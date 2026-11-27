@@ -16,9 +16,10 @@ use std::{
     process::{Command, Stdio},
     sync::{Mutex, OnceLock},
 };
+use zeroize::Zeroizing;
 
 const V4_FORMAT1_HEADER: [u8; 6] = [0x07, 0x08, 0x56, 0x31, 0x08, 0x07];
-const V4_FORMAT2_HEADER: [u8; 6] = [0x07, 0x08, 0x56, 0x32, 0x08, 0x07];
+pub(crate) const V4_FORMAT2_HEADER: [u8; 6] = [0x07, 0x08, 0x56, 0x32, 0x08, 0x07];
 const V4_FORMAT1_AES_KEY: &[u8; 16] = b"cfcd208495d565ef";
 const DEFAULT_V4_XOR_KEY: u8 = 0x37;
 const MAX_MEDIA_BYTES: u64 = 50 * 1024 * 1024;
@@ -507,23 +508,35 @@ fn decrypt_aes_128_ecb_strict(ciphertext: &[u8], key: &[u8; 16]) -> Result<Vec<u
     Ok(out)
 }
 
-/// Decrypt a WeChat 4.x V4 `.dat` payload using explicit 16-byte AES key and 1-byte XOR key.
-pub fn decrypt_v4_dat_payload(data: &[u8], aes_key: &[u8; 16], xor_key: u8) -> Result<Vec<u8>> {
+pub(crate) fn v4_payload_lengths(data: &[u8]) -> Result<(usize, usize)> {
     if data.len() < 15 {
         bail!("V4 dat payload too short");
     }
     let aes_size = u32::from_le_bytes(data[6..10].try_into().unwrap()) as usize;
     let xor_size = u32::from_le_bytes(data[10..14].try_into().unwrap()) as usize;
-    let file_data = &data[15..];
-    let aligned_aes = ((aes_size / 16) + 1) * 16;
-    if file_data.len() < aligned_aes {
+    let aligned_aes = (aes_size / 16 * 16)
+        .checked_add(16)
+        .context("invalid V4 AES section size")?;
+    let payload_len = data.len() - 15;
+    if payload_len < aligned_aes {
         bail!("V4 dat file shorter than declared AES section");
     }
-    let aes_part = &file_data[..aligned_aes];
-    let remaining = &file_data[aligned_aes..];
-    if remaining.len() < xor_size {
+    if payload_len - aligned_aes < xor_size {
         bail!("V4 dat file shorter than declared XOR tail");
     }
+    Ok((aligned_aes, xor_size))
+}
+
+/// Decrypt a WeChat 4.x V4 `.dat` payload using explicit 16-byte AES key and 1-byte XOR key.
+pub(crate) fn decrypt_v4_dat_payload(
+    data: &[u8],
+    aes_key: &[u8; 16],
+    xor_key: u8,
+) -> Result<Vec<u8>> {
+    let (aligned_aes, xor_size) = v4_payload_lengths(data)?;
+    let file_data = &data[15..];
+    let aes_part = &file_data[..aligned_aes];
+    let remaining = &file_data[aligned_aes..];
     let aes_plain = decrypt_aes_128_ecb_strict(aes_part, aes_key)?;
     let raw_len = remaining.len() - xor_size;
     let raw_middle = &remaining[..raw_len];
@@ -632,33 +645,85 @@ pub fn decode_wechat_image(
     raw: &[u8],
     native_data_dir: &Path,
 ) -> Result<(&'static str, Vec<u8>)> {
+    decode_wechat_image_with_key(raw, native_data_dir, None, None)
+}
+
+fn image_aes_key(key: &str) -> Result<Zeroizing<[u8; 16]>> {
+    let prefix = key
+        .as_bytes()
+        .get(..16)
+        .context("image key must contain at least 16 bytes")?;
+    let mut array = Zeroizing::new([0; 16]);
+    array.copy_from_slice(prefix);
+    Ok(array)
+}
+
+fn infer_jpeg_xor(raw: &[u8], xor_size: usize) -> Option<u8> {
+    if xor_size < 2 || raw.len() < 17 {
+        return None;
+    }
+    let k0 = raw[raw.len() - 2] ^ 0xFF;
+    let k1 = raw[raw.len() - 1] ^ 0xD9;
+    (k0 == k1).then_some(k0)
+}
+
+pub(crate) fn image_template_verifies(raw: &[u8], img_key: &str, xor_key: Option<u8>) -> bool {
+    let Ok(aes_key) = image_aes_key(img_key) else {
+        return false;
+    };
+    let Ok((_, xor_size)) = v4_payload_lengths(raw) else {
+        return false;
+    };
+    let Some(xor) = xor_key
+        .or_else(|| infer_jpeg_xor(raw, xor_size))
+        .or_else(|| (xor_size == 0).then_some(0))
+    else {
+        return false;
+    };
+    let Ok(plain) = decrypt_v4_dat_payload(raw, &aes_key, xor) else {
+        return false;
+    };
+    if plain.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return plain.ends_with(&[0xFF, 0xD9]);
+    }
+    (xor_size == 0 || xor_key.is_some())
+        && (sniff_renderable_image_mime(&plain).is_some() || plain.starts_with(b"wxgf"))
+}
+
+/// Decode a local image, using a supplied key before consulting the local configuration.
+pub fn decode_wechat_image_with_key(
+    raw: &[u8],
+    native_data_dir: &Path,
+    explicit_img_key: Option<&str>,
+    explicit_xor_key: Option<u8>,
+) -> Result<(&'static str, Vec<u8>)> {
     if let Some(mime) = sniff_renderable_image_mime(raw) {
         return Ok((mime, raw.to_vec()));
     }
     if raw.len() >= 15 && (raw[..6] == V4_FORMAT1_HEADER || raw[..6] == V4_FORMAT2_HEADER) {
-        let aes_key: [u8; 16] = if raw[..6] == V4_FORMAT1_HEADER {
-            *V4_FORMAT1_AES_KEY
+        let is_format2 = raw[..6] == V4_FORMAT2_HEADER;
+        let aes_key = if !is_format2 {
+            Zeroizing::new(*V4_FORMAT1_AES_KEY)
+        } else if let Some(key) = explicit_img_key {
+            image_aes_key(key)?
         } else {
             let Some(img_key) = discover_img_key_for_data_dir(native_data_dir) else {
-                bail!("WeChat V4 Format 2 image requires img_key in ~/.chatlog/chatlog.json");
+                bail!("WeChat V4 Format 2 image requires a locally supplied image key");
             };
-            let bytes = img_key.as_bytes();
-            if bytes.len() < 16 {
-                bail!("img_key shorter than 16 bytes");
-            }
-            bytes[..16].try_into().unwrap()
+            image_aes_key(&img_key)?
         };
 
-        // Fast-path XOR key from JPEG EOF marker if xor_size >= 2.
-        let xor_size = u32::from_le_bytes(raw[10..14].try_into().unwrap()) as usize;
-        let inferred_xor = if xor_size >= 2 && raw.len() >= 17 {
-            let k0 = raw[raw.len() - 2] ^ 0xFF;
-            let k1 = raw[raw.len() - 1] ^ 0xD9;
-            (k0 == k1).then_some(k0)
-        } else {
-            None
-        };
-        let xor_key = inferred_xor.unwrap_or_else(|| account_xor_key(native_data_dir));
+        let (_, xor_size) = v4_payload_lengths(raw)?;
+        let xor_key = explicit_xor_key
+            .filter(|_| is_format2)
+            .or_else(|| infer_jpeg_xor(raw, xor_size))
+            .unwrap_or_else(|| {
+                if xor_size == 0 {
+                    0
+                } else {
+                    account_xor_key(native_data_dir)
+                }
+            });
         let decrypted = decrypt_v4_dat_payload(raw, &aes_key, xor_key)?;
         if let Some(mime) = sniff_renderable_image_mime(&decrypted) {
             return Ok((mime, decrypted));
@@ -760,6 +825,8 @@ fn read_first_valid_row(
     native_data_dir: &Path,
     kind: &str,
     rows: &[HardlinkRow],
+    explicit_img_key: Option<&str>,
+    explicit_xor_key: Option<u8>,
 ) -> Option<LoadedNativeMedia> {
     for row in rows {
         let Some(rel) = reconstruct_media_rel_path(kind, row) else {
@@ -776,7 +843,12 @@ fn read_first_valid_row(
             continue;
         };
         if kind == "image" {
-            if let Ok((mime, decoded)) = decode_wechat_image(&raw_bytes, native_data_dir) {
+            if let Ok((mime, decoded)) = decode_wechat_image_with_key(
+                &raw_bytes,
+                native_data_dir,
+                explicit_img_key,
+                explicit_xor_key,
+            ) {
                 return Some(LoadedNativeMedia {
                     mime: mime.to_owned(),
                     bytes: decoded,
@@ -806,6 +878,32 @@ pub fn load_native_media(
     file_name: Option<&str>,
     file_size: Option<u64>,
 ) -> Result<Option<LoadedNativeMedia>> {
+    load_native_media_with_img_key(
+        native_data_dir,
+        keys_file,
+        kind,
+        md5,
+        thumb_md5,
+        file_name,
+        file_size,
+        None,
+        None,
+    )
+}
+
+/// Locate and load native media, using a supplied image key for V4 Format 2 files.
+#[allow(clippy::too_many_arguments)]
+pub fn load_native_media_with_img_key(
+    native_data_dir: &Path,
+    keys_file: &Path,
+    kind: &str,
+    md5: Option<&str>,
+    thumb_md5: Option<&str>,
+    file_name: Option<&str>,
+    file_size: Option<u64>,
+    explicit_img_key: Option<&str>,
+    explicit_xor_key: Option<u8>,
+) -> Result<Option<LoadedNativeMedia>> {
     let mut candidates = Vec::new();
     for raw in [md5, thumb_md5].into_iter().flatten() {
         let norm = raw.trim().to_ascii_lowercase();
@@ -817,19 +915,37 @@ pub fn load_native_media(
     for candidate_md5 in candidates {
         let rows = query_hardlink_rows(native_data_dir, keys_file, kind, &candidate_md5)
             .with_context(|| format!("failed to query hardlink.db for {kind} {candidate_md5}"))?;
-        if let Some(loaded) = read_first_valid_row(native_data_dir, kind, &rows) {
+        if let Some(loaded) = read_first_valid_row(
+            native_data_dir,
+            kind,
+            &rows,
+            explicit_img_key,
+            explicit_xor_key,
+        ) {
             return Ok(Some(loaded));
         }
     }
 
     if let Some(name) = file_name.map(str::trim).filter(|s| !s.is_empty()) {
         let rows = query_hardlink_rows_by_name(native_data_dir, keys_file, kind, name, file_size)?;
-        if let Some(loaded) = read_first_valid_row(native_data_dir, kind, &rows) {
+        if let Some(loaded) = read_first_valid_row(
+            native_data_dir,
+            kind,
+            &rows,
+            explicit_img_key,
+            explicit_xor_key,
+        ) {
             return Ok(Some(loaded));
         }
         if file_size.is_some() {
             let rows = query_hardlink_rows_by_name(native_data_dir, keys_file, kind, name, None)?;
-            if let Some(loaded) = read_first_valid_row(native_data_dir, kind, &rows) {
+            if let Some(loaded) = read_first_valid_row(
+                native_data_dir,
+                kind,
+                &rows,
+                explicit_img_key,
+                explicit_xor_key,
+            ) {
                 return Ok(Some(loaded));
             }
         }
@@ -925,35 +1041,94 @@ mod tests {
 
     #[test]
     fn decrypts_v4_format1_dat_jpeg_roundtrip() {
-        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
-        jpeg.extend_from_slice(&[0x42; 30]);
-        jpeg.extend_from_slice(&[0xFF, 0xD9]);
-
-        // Encrypt first 16 bytes with AES-128-ECB + PKCS7 padding, middle raw, last 4 bytes XOR 0x5A
-        let aes_plain = &jpeg[..16];
-        let mut enc = Crypter::new(Cipher::aes_128_ecb(), Mode::Encrypt, V4_FORMAT1_AES_KEY, None).unwrap();
-        enc.pad(true);
-        let mut aes_ct = vec![0u8; 48];
-        let mut n = enc.update(aes_plain, &mut aes_ct).unwrap();
-        n += enc.finalize(&mut aes_ct[n..]).unwrap();
-        aes_ct.truncate(n);
-
-        let middle = &jpeg[16..jpeg.len() - 4];
-        let xor_key = 0x5Au8;
-        let xor_tail: Vec<u8> = jpeg[jpeg.len() - 4..].iter().map(|&b| b ^ xor_key).collect();
-
-        let mut dat = Vec::new();
-        dat.extend_from_slice(&V4_FORMAT1_HEADER);
-        dat.extend_from_slice(&(aes_plain.len() as u32).to_le_bytes());
-        dat.extend_from_slice(&(xor_tail.len() as u32).to_le_bytes());
-        dat.push(0);
-        dat.extend_from_slice(&aes_ct);
-        dat.extend_from_slice(middle);
-        dat.extend_from_slice(&xor_tail);
-
+        let jpeg = synthetic_jpeg();
+        let dat = synthetic_v4_dat(&V4_FORMAT1_HEADER, V4_FORMAT1_AES_KEY, &jpeg, 0x5a);
         let tmp = tempfile::tempdir().unwrap();
         let (mime, decoded) = decode_wechat_image(&dat, tmp.path()).unwrap();
         assert_eq!(mime, "image/jpeg");
         assert_eq!(decoded, jpeg);
+    }
+
+    fn synthetic_jpeg() -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpeg.extend_from_slice(&[0x42; 30]);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    fn synthetic_v4_dat(header: &[u8; 6], key: &[u8; 16], plain: &[u8], xor: u8) -> Vec<u8> {
+        let aes_plain = &plain[..16];
+        let encrypted =
+            openssl::symm::encrypt(Cipher::aes_128_ecb(), key, None, aes_plain).unwrap();
+        let middle = &plain[16..plain.len() - 4];
+        let xor_tail: Vec<u8> = plain[plain.len() - 4..].iter().map(|&b| b ^ xor).collect();
+        let mut dat = Vec::new();
+        dat.extend_from_slice(header);
+        dat.extend_from_slice(&(aes_plain.len() as u32).to_le_bytes());
+        dat.extend_from_slice(&(xor_tail.len() as u32).to_le_bytes());
+        dat.push(0);
+        dat.extend_from_slice(&encrypted);
+        dat.extend_from_slice(middle);
+        dat.extend_from_slice(&xor_tail);
+        dat
+    }
+
+    #[test]
+    fn saved_image_key_checks_and_decodes_a_v4_format2_sample() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("native");
+        fs::create_dir(&dir).unwrap();
+        let key = "synthetic-key-01";
+        let xor = 0x5a;
+        let jpeg = synthetic_jpeg();
+        let dat = synthetic_v4_dat(
+            &V4_FORMAT2_HEADER,
+            key.as_bytes().try_into().unwrap(),
+            &jpeg,
+            xor,
+        );
+        fs::write(dir.join("sample_t.dat"), &dat).unwrap();
+        crate::image_key::save_image_key(tmp.path(), "test", &dir, key, Some(xor), "local")
+            .unwrap();
+        let record = crate::image_key::load_saved_image_key(tmp.path(), "test").unwrap();
+        let sample = crate::image_key::find_v4_image_template(&dir).unwrap();
+        assert!(image_template_verifies(
+            &sample,
+            &record.img_key,
+            record.xor_key
+        ));
+        assert!(image_template_verifies(&sample, &record.img_key, None));
+        assert!(!image_template_verifies(
+            &sample,
+            &record.img_key,
+            Some(0x33)
+        ));
+        assert!(!image_template_verifies(
+            &sample,
+            "wrong-sample-key",
+            Some(xor)
+        ));
+        let (mime, decoded) =
+            decode_wechat_image_with_key(&dat, &dir, Some(&record.img_key), record.xor_key)
+                .unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(decoded, jpeg);
+    }
+
+    #[test]
+    fn supplied_xor_key_decodes_an_image_without_jpeg_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = b"synthetic-key-01";
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0x42; 24]);
+        let dat = synthetic_v4_dat(&V4_FORMAT2_HEADER, key, &png, 0x5a);
+        let result = decode_wechat_image_with_key(
+            &dat,
+            tmp.path(),
+            Some(std::str::from_utf8(key).unwrap()),
+            Some(0x5a),
+        )
+        .unwrap();
+        assert_eq!(result, ("image/png", png));
     }
 }

@@ -51,6 +51,29 @@ export interface WcdbSyncConfig {
   pollIntervalMs: number;
 }
 
+export interface WcdbDatabaseKeyState {
+  present: boolean;
+  verifiedDatabases: number;
+  totalDatabases: number;
+  keysFile: string | null;
+}
+
+export interface WcdbImageKeyState {
+  present: boolean;
+  verified: boolean;
+  method: string | null;
+  templateAvailable: boolean;
+  updatedAt: string | null;
+}
+
+export interface WcdbKeyReadiness {
+  platform: string;
+  dataDir: string | null;
+  databaseKey: WcdbDatabaseKeyState;
+  imageKey: WcdbImageKeyState;
+  guidance: string[];
+}
+
 export interface WcdbMessageCategoryStats {
   total: number;
   group: number;
@@ -309,6 +332,38 @@ export class ChatlogExtensionsClient {
       "GET",
       `/v1/accounts/${encodeURIComponent(accountId)}/wcdb-sync/discover`,
       undefined,
+      signal,
+    );
+  }
+
+  /** Check the account's locally supplied database and image keys. */
+  getWcdbKeyReadiness(
+    accountId: string,
+    params?: { nativeDataDir?: string },
+    signal?: AbortSignal,
+  ): Promise<WcdbKeyReadiness> {
+    const qs = new URLSearchParams();
+    if (params?.nativeDataDir !== undefined)
+      qs.set("nativeDataDir", params.nativeDataDir);
+    const suffix = qs.size > 0 ? `?${qs.toString()}` : "";
+    return this.request(
+      "GET",
+      `/v1/accounts/${encodeURIComponent(accountId)}/wcdb-sync/keys/status${suffix}`,
+      undefined,
+      signal,
+    );
+  }
+
+  /** Save an image key on the daemon and return readiness metadata, not the key. */
+  saveWcdbImageKey(
+    accountId: string,
+    input: { imgKey: string; xorKey?: number; nativeDataDir?: string },
+    signal?: AbortSignal,
+  ): Promise<WcdbKeyReadiness> {
+    return this.request(
+      "PUT",
+      `/v1/accounts/${encodeURIComponent(accountId)}/wcdb-sync/keys/image`,
+      input,
       signal,
     );
   }

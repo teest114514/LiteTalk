@@ -37,6 +37,33 @@ and wait for active operations to finish first; otherwise the response is `409`.
 Removed IDs and profile paths stay reserved. The existing token scopes apply:
 creation, renaming and removal use `admin`; sign-in and sign-out use `login`.
 
+### Check local WCDB keys
+
+Use a token with `read` scope for the account to check keys already supplied on
+the daemon's machine.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/wcdb-sync/keys/status"
+```
+
+An abridged response might be
+`{"databaseKey":{"verifiedDatabases":4,"totalDatabases":5},"imageKey":{"present":true,"verified":false,"templateAvailable":false}}`.
+Here, four mapped keys passed a database first-page check. The daemon has an
+image key but did not find a thumbnail to check it against. See the response's
+`guidance` for next steps. This request does not return key values or change the
+sync configuration. If you pass `nativeDataDir`, use the configured path or one
+returned for this account by `GET /wcdb-sync/discover` under the same account.
+
+To save a key you already have, send `PUT /v1/accounts/{a}/wcdb-sync/keys/image`
+with a token that has `admin` scope for the account. The JSON body takes
+`imgKey` (16–128 UTF-8 bytes after trimming; decoding uses the first 16 bytes),
+an optional `xorKey` (an integer from 0 to 255), and an optional
+`nativeDataDir` with the same path restrictions as the status check. The
+daemon stores the key locally in an owner-only file and returns `200` with
+the same readiness fields, never the key itself. A saved key can be
+unverified if a thumbnail is missing or the sample check fails. If no
+profile can be selected, the request returns `409`.
+
 ## Read
 
 ```bash

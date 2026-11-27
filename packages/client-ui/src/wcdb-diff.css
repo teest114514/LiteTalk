@@ -359,6 +359,202 @@ body[data-theme="dark"] .wcdb-panel {
   margin-left: 0;
 }
 
+.wcdb-readiness {
+  --wcdb-ready: #10b981;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.wcdb-readiness-head,
+.wcdb-key-card header {
+  justify-content: space-between;
+}
+
+.wcdb-readiness h3,
+.wcdb-readiness h4,
+.wcdb-readiness p {
+  margin: 0;
+}
+
+.wcdb-readiness h3 { font-size: 15px; }
+.wcdb-readiness h4 { font-size: 13px; }
+
+.wcdb-recheck,
+.wcdb-key-badge,
+.wcdb-platform {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.wcdb-key-badge,
+.wcdb-platform {
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 11px;
+}
+
+.wcdb-platform { color: var(--muted); }
+
+.wcdb-key-badge {
+  --wcdb-key-accent: #94a3b8;
+  background: color-mix(in srgb, var(--wcdb-key-accent) var(--wcdb-tint), var(--surface));
+  font-weight: 600;
+}
+
+.wcdb-key-badge[data-key-state="ready"] { --wcdb-key-accent: var(--wcdb-ready); }
+.wcdb-key-badge[data-key-state="needs-sample"] { --wcdb-key-accent: var(--wcdb-sky); }
+.wcdb-key-badge:is([data-key-state="partial"], [data-key-state="unverified"]) {
+  --wcdb-key-accent: var(--wcdb-amber);
+}
+
+.wcdb-key-badge::before,
+.wcdb-readiness[data-checking="true"] .wcdb-recheck::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--wcdb-key-accent, var(--wcdb-sky));
+}
+
+.wcdb-readiness[data-checking="true"] .wcdb-recheck::before {
+  animation: wcdb-check-pulse 1.25s ease-in-out infinite;
+}
+
+@keyframes wcdb-check-pulse {
+  50% { opacity: .4; transform: scale(.72); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wcdb-readiness[data-checking="true"] .wcdb-recheck::before { animation: none; }
+}
+
+.wcdb-readiness-steps,
+.wcdb-key-cards {
+  display: grid;
+  gap: 8px;
+}
+
+.wcdb-readiness-steps {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 118px), 1fr));
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.wcdb-readiness-steps li {
+  --wcdb-step-accent: var(--line);
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-content: start;
+  align-items: baseline;
+  gap: 2px 6px;
+  padding: 8px;
+  border: 1px solid color-mix(in srgb, var(--wcdb-step-accent) 42%, var(--line));
+  border-radius: 8px;
+  background: var(--canvas);
+  font-weight: 600;
+}
+
+.wcdb-readiness-steps [data-step-state="done"] { --wcdb-step-accent: var(--wcdb-ready); }
+.wcdb-readiness-steps [data-step-state="active"] { --wcdb-step-accent: var(--wcdb-sky); }
+
+.wcdb-step-number {
+  display: inline-grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--wcdb-step-accent) 28%, var(--surface));
+  color: var(--ink);
+  font-size: 11px;
+}
+
+.wcdb-readiness-steps small {
+  grid-column: 2;
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.wcdb-key-cards {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+}
+
+.wcdb-key-card,
+.wcdb-key-details,
+.wcdb-image-form {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wcdb-key-card {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--canvas);
+}
+
+.wcdb-key-details {
+  gap: 5px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.wcdb-key-details progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--wcdb-ready);
+}
+
+.wcdb-key-card button { justify-self: start; }
+
+.wcdb-image-config summary,
+.wcdb-server-guidance summary {
+  cursor: pointer;
+  width: fit-content;
+  padding-block: 3px;
+}
+
+.wcdb-image-config summary { font-weight: 600; }
+.wcdb-image-form { padding-top: 8px; }
+
+.wcdb-image-form small,
+.wcdb-server-guidance { color: var(--muted); }
+
+.wcdb-guidance {
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--wcdb-sky) 32%, var(--line));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--wcdb-sky) var(--wcdb-tint), var(--canvas));
+}
+
+.wcdb-guidance ol,
+.wcdb-server-guidance ul {
+  margin: 5px 0 0;
+  padding-inline-start: 18px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.wcdb-check-error,
+.wcdb-image-notice {
+  border-inline-start: 2px solid var(--wcdb-amber);
+  padding-inline-start: 8px;
+  line-height: 1.5;
+}
+
 .wcdb-config-drawer summary {
   padding: 12px 14px;
   cursor: pointer;

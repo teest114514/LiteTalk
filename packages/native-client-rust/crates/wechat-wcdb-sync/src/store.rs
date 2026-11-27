@@ -440,9 +440,26 @@ impl WcdbSyncStore {
     }
 
     pub fn load_config(&self) -> Result<Option<WcdbSyncConfig>> {
-        self.with_conn(|db| {
-            Ok(db
-                .query_row(
+        self.with_conn(|db| Self::query_config(db))
+    }
+
+    pub(crate) fn read_existing_config(
+        store_root: &Path,
+        account_id: &str,
+    ) -> Result<Option<WcdbSyncConfig>> {
+        if !Self::exists_for_account(store_root, account_id) {
+            return Ok(None);
+        }
+        let db = Connection::open_with_flags(
+            Self::account_path(store_root, account_id),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        Self::query_config(&db)
+    }
+
+    fn query_config(db: &Connection) -> Result<Option<WcdbSyncConfig>> {
+        Ok(db.query_row(
                     "SELECT enabled, native_data_dir, keys_file, poll_interval_ms FROM sync_config WHERE id = 1",
                     [],
                     |r| {
@@ -455,7 +472,6 @@ impl WcdbSyncStore {
                     },
                 )
                 .optional()?)
-        })
     }
 
     pub fn record_sync_outcome(&self, error: Option<&str>) -> Result<()> {

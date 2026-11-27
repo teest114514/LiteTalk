@@ -41,6 +41,9 @@ macro_rules! payloads {
 }
 
 payloads! {
+    "WcdbKeyReadiness" => wechat_wcdb_sync::WcdbKeyReadiness,
+    "WcdbKeyReadinessQuery" => crate::chatlog_routes::WcdbKeyReadinessQuery,
+    "SaveWcdbImageKeyRequest" => crate::chatlog_routes::SaveWcdbImageKeyRequest,
     "McpTestRequest" => crate::mcp::McpTestRequest,
     "McpTestResult" => crate::mcp::McpTestResult,
     "SummaryLlmTestRequest" => crate::chatlog_routes::SummaryLlmTestRequest,

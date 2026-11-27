@@ -1890,8 +1890,8 @@ function Chats({
         </button>
         <button
           className={`nav-btn ${wcdbOpen ? "active" : ""}`}
-          aria-label="macOS WCDB 4.x 实时同步"
-          title="macOS WCDB 4.x 实时同步"
+          aria-label={t("wcdbSync.syncDialog")}
+          title={t("wcdbSync.syncDialog")}
           onClick={() => {
             setMentionsOpen(false);
             setAutomationOpen(false);
@@ -2789,14 +2789,14 @@ function Chats({
             className="modal settings-modal"
             role="dialog"
             aria-modal="true"
-            aria-label="macOS WCDB 4.x 实时同步"
+            aria-label={t("wcdbSync.syncDialog")}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-head">
-              <h2>macOS WCDB 4.x 实时同步</h2>
+              <h2>{t("wcdbSync.syncDialog")}</h2>
               <Button
                 icon="close"
-                label="关闭"
+                label={t("contactsUi.close")}
                 onClick={() => {
                   setWcdbOpen(false);
                   setWcdbRefreshTick((n) => n + 1);

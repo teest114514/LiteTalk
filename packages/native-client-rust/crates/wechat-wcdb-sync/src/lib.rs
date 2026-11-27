@@ -4,17 +4,23 @@
 //! WeChat databases while syncing deltas efficiently into `agent/wcdb_sync.sqlite`
 //! and tracking per-message differences (`matched`, `native_only`, `agent_only`,
 //! `content_diff`) for color-coded UI rendering.
+pub mod image_key;
 pub mod keys;
 pub mod media;
 pub mod parser;
+mod readiness;
 pub mod store;
 pub mod sync;
 
-pub use media::{decode_wechat_image, load_native_media, load_native_voice, LoadedNativeMedia};
+pub use media::{
+    decode_wechat_image, decode_wechat_image_with_key, load_native_media,
+    load_native_media_with_img_key, load_native_voice, LoadedNativeMedia,
+};
 pub use parser::{
     is_safe_sticker_url, parse_native_message, unescape_xml, ForwardRecord, ForwardRecordItem,
     NativeCdnCandidate, NativeMediaInfo, NativeRemoteMedia, ParsedNativeMessage, StickerMeta,
 };
+pub use readiness::{WcdbDatabaseKeyState, WcdbImageKeyState, WcdbKeyReadiness};
 
 pub use keys::{
     discover_chatlog_extra_config_at, discover_img_key_for_data_dir, discover_local_chatlog_config,
@@ -35,7 +41,7 @@ pub use sync::{
     SyncedMention, WcdbSyncRunResult,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -85,13 +91,19 @@ impl WatcherControl {
     }
 }
 
+#[derive(Default)]
+struct WcdbMediaCache {
+    entries: BTreeMap<(String, String, String), LoadedNativeMedia>,
+    revision: u64,
+}
+
 /// Manages per-account background WCDB 4.x WAL watchers and incremental sync loops.
 #[derive(Default)]
 pub struct WcdbSyncManager {
     running: Mutex<BTreeMap<String, Arc<WatcherControl>>>,
     sync_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     avatar_cache: Mutex<BTreeMap<(String, String), (String, Vec<u8>)>>,
-    media_cache: Mutex<BTreeMap<(String, String, String), LoadedNativeMedia>>,
+    media_cache: Mutex<WcdbMediaCache>,
 }
 
 impl WcdbSyncManager {
@@ -193,11 +205,14 @@ impl WcdbSyncManager {
             return Ok(None);
         }
         let cache_key = (account.to_owned(), kind.to_owned(), primary);
-        if let Ok(cache) = self.media_cache.lock() {
-            if let Some(hit) = cache.get(&cache_key) {
+        let revision = if let Ok(cache) = self.media_cache.lock() {
+            if let Some(hit) = cache.entries.get(&cache_key) {
                 return Ok(Some(hit.clone()));
             }
-        }
+            Some(cache.revision)
+        } else {
+            None
+        };
         let _ = self.ensure_auto_configured_from_chatlog(store.clone(), account, own_username);
         if !WcdbSyncStore::exists_for_account(&store.root, account) {
             return Ok(None);
@@ -206,22 +221,32 @@ impl WcdbSyncManager {
         let Some(cfg) = sync_store.load_config()? else {
             return Ok(None);
         };
-        let loaded = load_native_media(
-            Path::new(&cfg.native_data_dir),
+        let data_dir = Path::new(&cfg.native_data_dir);
+        let image_key = (kind == "image")
+            .then(|| image_key::load_saved_image_key(&store.root, account))
+            .flatten()
+            .filter(|key| Path::new(&key.data_dir) == data_dir);
+        let loaded = load_native_media_with_img_key(
+            data_dir,
             Path::new(&cfg.keys_file),
             kind,
             md5,
             thumb_md5,
             file_name,
             file_size,
+            image_key.as_ref().map(|key| key.img_key.as_str()),
+            image_key.as_ref().and_then(|key| key.xor_key),
         )?;
         if let Some(ref item) = loaded {
             if item.bytes.len() <= 4 * 1024 * 1024 {
                 if let Ok(mut cache) = self.media_cache.lock() {
-                    if cache.len() >= 64 {
-                        cache.clear();
+                    // A save may have invalidated the key while this load was decoding.
+                    if Some(cache.revision) == revision {
+                        if cache.entries.len() >= 64 {
+                            cache.entries.clear();
+                        }
+                        cache.entries.insert(cache_key, item.clone());
                     }
-                    cache.insert(cache_key, item.clone());
                 }
             }
         }
@@ -277,6 +302,56 @@ impl WcdbSyncManager {
         Ok(status)
     }
 
+    /// Inspect the supplied keys and local samples without changing sync settings.
+    pub fn key_readiness(
+        &self,
+        store_root: &Path,
+        account: &str,
+        own_username: Option<&str>,
+        requested_data_dir: Option<&Path>,
+    ) -> Result<WcdbKeyReadiness> {
+        readiness::key_readiness(store_root, account, own_username, requested_data_dir)
+    }
+
+    /// Store a locally supplied image key for the selected profile, then check its readiness.
+    pub fn save_local_image_key(
+        &self,
+        store_root: &Path,
+        account: &str,
+        own_username: Option<&str>,
+        requested_data_dir: Option<&Path>,
+        img_key: &str,
+        xor_key: Option<u8>,
+    ) -> Result<WcdbKeyReadiness> {
+        let lock = self.account_lock(account);
+        let _guard = lock.lock().unwrap_or_else(|err| err.into_inner());
+        let config = WcdbSyncStore::read_existing_config(store_root, account)?;
+        let data_dir = readiness::resolve_data_dir(
+            config.as_ref().map(|cfg| Path::new(&cfg.native_data_dir)),
+            own_username,
+            requested_data_dir,
+        )?
+        .context("wcdb_profile_not_configured")?;
+        let trimmed = img_key.trim();
+        if !(16..=128).contains(&trimmed.len()) {
+            anyhow::bail!("invalid_image_key");
+        }
+        image_key::save_image_key(store_root, account, &data_dir, trimmed, xor_key, "local")?;
+        self.invalidate_media_cache(account);
+        self.key_readiness(store_root, account, own_username, Some(&data_dir))
+    }
+
+    fn invalidate_media_cache(&self, account: &str) {
+        let mut cache = self
+            .media_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        cache.revision = cache.revision.wrapping_add(1);
+        cache
+            .entries
+            .retain(|(cached_account, _, _), _| cached_account != account);
+    }
+
     fn populate_sync_stats(
         &self,
         mirror: &WcdbSyncStore,
@@ -310,6 +385,7 @@ impl WcdbSyncManager {
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let sync_store = self.open_store(&store.root, account)?;
         sync_store.save_config(&config)?;
+        self.invalidate_media_cache(account);
         self.stop_watcher(account);
         if config.enabled {
             self.start_watcher(store, account.to_owned(), own_username);
@@ -879,6 +955,48 @@ mod vnode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_an_image_key_invalidates_only_the_selected_accounts_media() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("data")).unwrap();
+        store.create_account("one").unwrap();
+        let manager = WcdbSyncManager::new();
+        let dir = tmp.path().join("profile");
+        std::fs::create_dir(&dir).unwrap();
+        manager
+            .open_store(&store.root, "one")
+            .unwrap()
+            .save_config(&WcdbSyncConfig {
+                enabled: false,
+                native_data_dir: dir.display().to_string(),
+                keys_file: dir.join("keys.json").display().to_string(),
+                poll_interval_ms: 1000,
+            })
+            .unwrap();
+        let entry = |account: &str| (account.to_owned(), "image".to_owned(), "fixture".to_owned());
+        {
+            let mut cache = manager.media_cache.lock().unwrap();
+            for account in ["one", "two"] {
+                cache.entries.insert(
+                    entry(account),
+                    LoadedNativeMedia {
+                        mime: "image/jpeg".to_owned(),
+                        bytes: vec![1],
+                        file_name: None,
+                    },
+                );
+            }
+        }
+        let readiness = manager
+            .save_local_image_key(&store.root, "one", None, None, "synthetic-key-01", None)
+            .unwrap();
+        assert!(readiness.image_key.present);
+        let cache = manager.media_cache.lock().unwrap();
+        assert!(!cache.entries.contains_key(&entry("one")));
+        assert!(cache.entries.contains_key(&entry("two")));
+        assert_eq!(cache.revision, 1);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

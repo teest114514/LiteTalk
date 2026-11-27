@@ -6,34 +6,39 @@
 
 > 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
 
-### 2026-11-27 16:01 — 通话低延迟与流畅度优化、WCDB 同步/FTS5/速率、二进制视频 IPC、macOS 原生截图（`9e15c905`）
+### 2026-11-27 17:01 — 本地数据库/图片密钥就绪检测、独立图片密钥保存验真与 macOS 引导状态面板
 
 #### 架构分层影响范围
 
 | 架构层 | 影响程度 | 平台相关性 | 核心变化概要 |
 | --- | --- | --- | --- |
-| **macOS 桌面客户端（Tauri 外壳：`packages/desktop/src-tauri/`）** | **高** | **macOS 强相关** | 音视频预热与设备异步切换、原始二进制视频帧 IPC、新增 macOS 原生截图、内嵌 `wx 3.2.1` ARM64 sidecar |
-| **前端 UI 层（`packages/client-ui/`、`packages/shared/`）** | **中-高** | 桌面 WebView + Web 端 | 二进制视频帧接收（保留 JSON 降级）、移除弹窗重复设备枚举、截图入口、WCDB 同步面板与速率/差异展示 |
-| **原生 Rust 后端 — 通话与协议层（`packages/native-client-rust/`）** | **高** | 跨平台（编解码针对 macOS 专项加速） | 短链 MMTLS 复用、`AppSession` 缓存与冷认证后置、响铃期 UDP 预连接、CoreAudio 播放锁拆分、macOS VideoToolbox 硬编 + 单 FFmpeg 双输出 |
-| **原生 Rust 后端 — WCDB 同步与 API 层（`wechat-wcdb-sync`、`wechat-profile`、`wechat-api`）** | **中-高** | 主要面向 macOS 本机官方微信库 | WCDB 密钥提取、增量同步与 FTS5 索引/速率优化、Profile 读取增强、对应 HTTP 路由更新 |
+| **原生 Rust 后端 — WCDB 密钥与媒体层（`wechat-wcdb-sync`）** | **高** | 主要面向 macOS 本机微信 4.x | 新增账号级独立图片密钥存储（`0600` `wcdb_image_key.json`）、只读逐库首屏覆盖率检测与 V4 Format 2 缩略图样本验真；解码优先使用本账号图片密钥并自动失效缓存 |
+| **原生 Rust 后端 — HTTP API 与接口契约（`wechat-api`、`interfaces/http/`、`docs/`）** | **中** | 跨平台守护进程 | 新增 `GET /v1/accounts/{a}/wcdb-sync/keys/status`（只读元数据，不回显密钥）与 `PUT /v1/accounts/{a}/wcdb-sync/keys/image`（仅 `admin` 权限，保存并即时验真），同步更新 OpenAPI / 路由表 / API 文档 |
+| **共享 SDK 与前端 UI 层（`packages/shared/`、`packages/client-ui/`）** | **高** | macOS 桌面 WebView + Web 端 | 新增 `getWcdbKeyReadiness` / `saveWcdbImageKey` 客户端方法；在 WCDB 面板落地四步实时引导清单、数据库/图片密钥双状态卡片、掩码式本地图片密钥保存与实时状态刷新 |
+| **macOS 桌面客户端（Tauri Sidecar：`packages/desktop/src-tauri/`）** | **低-中** | macOS ARM64 | 已重编并同步最新 ARM64 Release 版 `wx 3.2.1` sidecar（无需新增 Tauri 原生 IPC 命令） |
 | **OpenClaw 扩展 / npm CLI / 容器部署** | **无** | — | `packages/openclaw-extension`、`packages/cli`、`deploy/native` 均未改动 |
 
 #### 各层具体改动与影响拆解
 
-- **macOS 桌面客户端（Tauri 外壳：`packages/desktop/src-tauri/`）**
-  - **通话桥接与音视频管线**（`src/calls.rs`、`src/transport.rs`）：拨号/接听/会议时预热音频设备并在取消/拒接/挂断/异常时严格回收；并行执行 `AttachMedia`，摄像头与音频设备切换移出 20ms 音频主循环；新增 `Channel<InvokeResponseBody::Raw>` 原始二进制视频帧通道；优化帧节拍（自视图 40ms、ACK 超时 80ms、2 帧在途）。
-  - **macOS 原生截图**（`src/screenshot.rs`、`src/main.rs`、`src/config.rs`）：新增桌面端原生截图模块与桥接命令。
-  - **内嵌 Sidecar**：已同步 ARM64 Release 版 `wx 3.2.1` 二进制。
-- **前端 UI 层（`packages/client-ui/`、`packages/shared/`）**
-  - **通话界面与传输**（`src/calls/desktop-transport.ts`、`src/calls/call-modals.tsx`）：接入 Tauri 二进制视频帧通道（带 JSON 回退兼容），移除预览弹窗重复的 `refreshDevices()` 调用。
-  - **桌面桥接与同步面板**（`src/desktop.ts`、`src/desktop-ui.tsx`、`src/session.ts`、`src/main.tsx`、`src/wcdb-sync-panel.tsx`、`src/wcdb-diff.css`、`packages/shared/src/chatlog-extensions.ts`）：接入截图交互、完善 WCDB 同步状态/速率/差异展示及中英文文案。
-- **本地原生 Rust 后端（`wx` 守护进程：`packages/native-client-rust/`）**
-  - **拨号信令低延迟**（`wechat-protocol/src/account_operations.rs`、`wechat-protocol/src/calls/app_session.rs`、`wechat-calls/src/session*.rs`、`wechat-core/src/calls/native*.rs`）：`call_rpc_async` 复用 `ShortLinkCache`（省去每次拨号 2 次冗余 TCP + 3-RTT MMTLS 握手）；新增账号级 30 分钟 `AppSession` 缓存；直拨冷启动将 `AppAuth (7994)` 延后至发出 `voipilinkinvite (10342)` 之后；主叫响铃期提前建立 UDP 中继预连接（`PreconnectHandle`），交接等待窗由 250ms 提至 600ms；支持 `WX_CALL_TIMING=1` 脱敏耗时诊断日志。
-  - **音视频采集/编解码/播放流畅度**（`wechat-audio/src/playback.rs`、`wechat-call-client/src/video.rs`、`wechat-calls/src/video_codec.rs`、`wechat-core/src/calls/native/media.rs`、`wechat-core/src/calls/service.rs`）：拆分播放队列与重采样器锁消除 CoreAudio 回调竞争；macOS 启用 VideoToolbox 硬件编码（支持软件回退及 `WX_CALL_SW_ENCODE=1`）、单 FFmpeg 双输出（省掉第二路 FFmpeg 自视图解码进程）、摄像头列表 15 秒 TTL 缓存、帧率上限由 15fps 提至 24fps；解码线程提至 2 并缩短丢帧后 IDR 等待与关键帧请求间隔。
-  - **WCDB 同步、检索与 HTTP API**（`wechat-wcdb-sync/src/{keys,sync,store,lib}.rs`、`wechat-profile/src/reader.rs`、`wechat-api/src/chatlog_routes.rs`）：优化本地 WCDB 密钥发现、增量同步、FTS5 检索与速率统计，补充 Profile 读取与 HTTP 路由。
+- **本地原生 Rust 后端（`packages/native-client-rust/crates/wechat-wcdb-sync/`、`wechat-api/`）**
+  - **独立图片密钥存储与样本文验**（`src/image_key.rs`、`src/media.rs`）：新增 `accounts/<id>/agent/wcdb_image_key.json`（原子写入 + `0600` 权限校验 + 拒绝符号链接），V4 Format 2 图片解码优先读取本账号独立图片密钥、其次兼容 `~/.chatlog/chatlog.json`，导入 chatlog 配置时同步落地且不覆盖已有本地配置；保存新图片密钥后自动清理该账号 `media_cache`。
+  - **只读密钥就绪与覆盖率检查**（`src/readiness.rs`、`src/keys.rs`、`src/lib.rs`、`src/store.rs`）：提供账号级目录白名单校验、逐库首屏 SQLCipher 4 校验统计（`verifiedDatabases / totalDatabases`）、V4 Format 2 缩略图样本探测与验真，以及下一步配置引导列表（全程只返回元数据，不泄露密钥明文）。
+  - **HTTP 接口与文档**（`chatlog_routes.rs`、`http_route_table.rs`、`http_interface_tests.rs`、`interfaces/http/*`、`docs/src/content/docs/use/api.mdx`）：新增 `GET /v1/accounts/{a}/wcdb-sync/keys/status`（`read` 权限）与 `PUT /v1/accounts/{a}/wcdb-sync/keys/image`（`admin` 权限）。
+- **共享 SDK 与前端 UI 层（`packages/shared/`、`packages/client-ui/`）**
+  - **SDK 扩展**（`packages/shared/src/chatlog-extensions.ts`、`test/chatlog-extensions.test.mjs`）：补充 `WcdbKeyReadiness`、`WcdbDatabaseKeyState`、`WcdbImageKeyState` 类型及 `getWcdbKeyReadiness` / `saveWcdbImageKey` 方法。
+  - **macOS 引导界面与实时状态指示**（`src/wcdb-sync-panel.tsx`、`src/wcdb-key-readiness.ts`、`src/wcdb-diff.css`、`locales/{en,zh-CN}.json`、`test/wcdb-key-readiness.test.mjs`）：在 WCDB 面板顶部展示四步进度清单（数据目录 → 数据库密钥覆盖率 → 图片密钥样本验真 → 后台实时同步）、数据库/图片密钥双状态卡片（彩色状态点、覆盖率进度条、缩略图样本检测提示、掩码输入框提交即清空）、可操作的下一步引导条，并随 SSE `wcdb.synced`、配置保存与手动「重新检测」实时刷新。
 - **兼容性与构建要求**
-  - 本次改动横跨 `wx` 后端 + Tauri 外壳 + `client-ui` 前端，打包新 Mac 客户端时三者需配套构建发布；
-  - **无新增数据库 Schema 迁移**，升级安装兼容现有本地数据；macOS 专属优化均带条件编译或回退逻辑，不影响其他平台编译。
+  - **无数据库 Schema 迁移**，完全向后兼容现有本地账号与同步库；
+  - 本机 ARM64 `wx 3.2.1` sidecar 已同步更新，打包 Mac 客户端时需随最新 `client-ui` 前端构建产物一起打入。
+
+<details>
+<summary><strong>2026-11-27 16:01 — 通话低延迟与流畅度优化、WCDB 同步/FTS5/速率、二进制视频 IPC、macOS 原生截图（<code>9e15c905</code>）</strong></summary>
+
+- **macOS 桌面客户端（Tauri 外壳：`packages/desktop/src-tauri/`）**：通话音频预热与严格回收、并行 `AttachMedia`、设备切换移出 20ms 音频主循环、原始二进制视频帧 IPC 通道（`Channel<InvokeResponseBody::Raw>`）、帧节拍优化、新增 macOS 原生截图（`src/screenshot.rs`）、同步 ARM64 Release 版 `wx 3.2.1` sidecar。
+- **前端 UI 层（`packages/client-ui/`、`packages/shared/`）**：对接二进制视频帧通道（带 JSON 降级）、移除预览弹窗重复 `refreshDevices()`、接入截图交互与 WCDB 同步状态/速率/差异展示。
+- **本地原生 Rust 后端（`packages/native-client-rust/`）**：短链 `ShortLinkCache` 复用、`AppSession` 30 分钟缓存与冷启动 `AppAuth` 后置、主叫响铃期 UDP 中继预连接、CoreAudio 播放队列/重采样锁拆分、macOS VideoToolbox 硬件编码 + 单 FFmpeg 双输出 + 15 秒摄像头缓存 + 24fps 上限 + 双线程解码、WCDB 密钥/增量同步/FTS5/速率与 Profile 读取优化。
+
+</details>
 
 <details>
 <summary><strong>2026-11-27 15:52 — 同步合并上游 origin/main 至 v3.2.1（<code>727d9cf6</code>）</strong></summary>

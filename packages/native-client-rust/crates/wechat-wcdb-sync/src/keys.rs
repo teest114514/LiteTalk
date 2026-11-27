@@ -694,6 +694,11 @@ pub fn import_from_chatlog_config_at(
         );
     };
 
+    let img_key = chosen.img_key.trim();
+    if img_key.len() >= 16 {
+        crate::image_key::import_image_key(store_root, account_id, &account_dir, img_key)?;
+    }
+
     Ok(crate::store::WcdbSyncConfig {
         enabled: true,
         native_data_dir: account_dir.display().to_string(),
@@ -766,6 +771,52 @@ pub fn verify_wcdb_first_page(db_path: &Path, key_hex: &str) -> Result<bool> {
     let mut derived = Zeroizing::new([0u8; 32]);
     pbkdf2::pbkdf2_hmac::<Sha512>(&key_bytes, &salt, WCDB_KDF_ITERATIONS, &mut *derived);
     Ok(verify_page_hmac(&page, &*derived, &salt))
+}
+
+/// Count local databases and verify their mapped keys, without trying keys
+/// against databases they are not mapped to.
+pub fn inspect_wcdb_keys_coverage(data_dir: &Path, keys_file: Option<&Path>) -> (usize, usize) {
+    let keys = keys_file
+        .and_then(|path| load_all_keys_json(path).ok())
+        .unwrap_or_default();
+    inspect_database_coverage(data_dir, &keys)
+}
+
+pub(crate) fn inspect_database_coverage(
+    data_dir: &Path,
+    keys: &BTreeMap<String, Zeroizing<String>>,
+) -> (usize, usize) {
+    let storage = data_dir.join("db_storage");
+    if !fs::symlink_metadata(&storage).is_ok_and(|meta| meta.is_dir()) {
+        return (0, 0);
+    }
+    let mut dirs = vec![storage.clone()];
+    let (mut verified, mut total) = (0, 0);
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                dirs.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "db") {
+                total += 1;
+                let key = path
+                    .strip_prefix(&storage)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .and_then(|rel| keys.get(&normalize_db_key(rel)));
+                if key.is_some_and(|key| verify_wcdb_first_page(&path, key).unwrap_or(false)) {
+                    verified += 1;
+                }
+            }
+        }
+    }
+    (verified, total)
 }
 
 fn verify_page_hmac(page: &[u8; WCDB_PAGE_SIZE], enc_key: &[u8], salt: &[u8; 16]) -> bool {
@@ -1065,6 +1116,9 @@ mod tests {
             assert_eq!(Path::new(&imported.native_data_dir), a);
             assert_eq!(Path::new(&imported.keys_file), a_keys);
         }
+        let image_key = crate::image_key::load_saved_image_key(root, "agent").unwrap();
+        assert_eq!(image_key.img_key.as_str(), "aaaaaaaaaaaaaaaa");
+        assert_eq!(Path::new(&image_key.data_dir), a);
         assert_eq!(
             import(Some("wxid_b_2222"), Some("wxid_a"))
                 .unwrap_err()
@@ -1158,5 +1212,40 @@ mod tests {
         let account_keys = account.join("all_keys.json");
         write_keys(&account_keys, "message/message_0.db", &wrong);
         assert_eq!(find(work.to_str().unwrap()), Some(account_keys));
+    }
+
+    #[test]
+    fn reports_coverage_of_mapped_keys_without_following_database_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("db_storage/message");
+        fs::create_dir_all(&dir).unwrap();
+        let key = "ab".repeat(32);
+        let db = dir.join("one.db");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(&format!(
+                r#"PRAGMA key = "x'{key}'"; CREATE TABLE fixture (id INTEGER);"#
+            ))
+            .unwrap();
+        }
+        fs::write(dir.join("two.db"), b"incomplete").unwrap();
+        fs::write(dir.join("one.db-wal"), b"not a database").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&db, dir.join("linked.db")).unwrap();
+
+        let keys_file = tmp.path().join("agent/wcdb_all_keys.json");
+        save_all_keys_json(
+            &keys_file,
+            &BTreeMap::from([
+                ("message/one.db".to_owned(), Zeroizing::new(key.clone())),
+                ("message/two.db".to_owned(), Zeroizing::new(key)),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_wcdb_keys_coverage(tmp.path(), Some(&keys_file)),
+            (1, 2)
+        );
+        assert_eq!(inspect_wcdb_keys_coverage(tmp.path(), None), (0, 2));
     }
 }

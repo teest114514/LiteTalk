@@ -147,6 +147,10 @@ request RefreshAvatarRequest | object, rejects unknown fields | Optional group c
 request RefreshAvatarRequest.roomId | string, nullable | Group containing this known member, when context is required by WeChat.
 request RoomQuery | object, rejects unknown fields | Options for looking up one group.
 request RoomQuery.version | integer, min 0, format uint32, default 0 | The member-list version you already know. Defaults to 0.
+request SaveWcdbImageKeyRequest | object, rejects unknown fields | Locally supplied image key and optional profile selection.
+request SaveWcdbImageKeyRequest.imgKey | string, required | Locally supplied 16-byte image key for V4 Format 2 media decoding.
+request SaveWcdbImageKeyRequest.nativeDataDir | string, nullable | Optional target local WeChat profile directory matching the configured or discovered account.
+request SaveWcdbImageKeyRequest.xorKey | integer, nullable, min 0, max 255, format uint8 | Optional single-byte XOR key override.
 request SendKeyQuery | object, rejects unknown fields | Options for finding a send by its idempotency key.
 request SendKeyQuery.key | string, required | The `Idempotency-Key` the send was submitted with, up to 200 characters.
 request ShareSendRequest | object | A share card to send: a link with a title, an optional description and an optional thumbnail address. Nothing is fetched from the linked page.
@@ -212,6 +216,8 @@ request TokenRequest.scopes | array of string, required | Scopes the token grant
 request UpdateAccountRequest | object, rejects unknown fields | Request to change an account.
 request UpdateAccountRequest.alias | string, nullable | The new alias.
 request UpdateAccountRequest.autoConnect | boolean, nullable | Whether the account connects automatically when the daemon starts.
+request WcdbKeyReadinessQuery | object, rejects unknown fields | Optional per-account profile selection for the key readiness check.
+request WcdbKeyReadinessQuery.nativeDataDir | string, nullable | Select the configured directory or one discovered for this account.
 response AccountSettings | object | Hub policy; this is never written into an official WeChat profile.
 response AccountSettings.autoDownloadMaxBytes | integer, required, min 0, format uint64 | Largest advertised size in bytes that the daemon downloads automatically for this account, from 0 to 536870912. Thumbnails and voice notes are always downloaded, and 0 limits automatic downloads to those; the default is 52428800.
 response CallSnapshot | object | The state of calling for one account, as returned by the HTTP snapshot route. The `hello` event carries the same fields.
@@ -1273,6 +1279,21 @@ response StickerPackStickers.items[].thumbnail.sha256 | string, required, nullab
 response StickerPackStickers.items[].thumbnail.state | string, required | `pending` (not downloaded yet), `available` (downloaded and checked), `expired` (WeChat no longer has it) or `unsupported`.
 response StickerPackStickers.items[].thumbnail.variant | string, required, values best|thumbnail|standard|original|normal|encoded | Which copy this is, as advertised by the message.
 response StickerPackStickers.packId | string, required | Product identity.
+response WcdbKeyReadiness | object | Local key readiness for an account. Contains metadata only.
+response WcdbKeyReadiness.dataDir | string, required, nullable | Account's selected local data directory, if configured or discovered.
+response WcdbKeyReadiness.databaseKey | object, required | Status and first-page coverage of the database key file.
+response WcdbKeyReadiness.databaseKey.keysFile | string, required, nullable | Path of the configured key file, if applicable to the selected profile.
+response WcdbKeyReadiness.databaseKey.present | boolean, required | Whether the configured file contains any usable key entries.
+response WcdbKeyReadiness.databaseKey.totalDatabases | integer, required, min 0, format uint | Number of regular database files found under the profile's database directory.
+response WcdbKeyReadiness.databaseKey.verifiedDatabases | integer, required, min 0, format uint | Number of databases whose first page passed verification with their mapped key.
+response WcdbKeyReadiness.guidance | array of string, required | Next steps for configuring or validating existing local key files.
+response WcdbKeyReadiness.imageKey | object, required | Status of the image key and its sample check.
+response WcdbKeyReadiness.imageKey.method | string, required, nullable | Local source of the key, never the key itself.
+response WcdbKeyReadiness.imageKey.present | boolean, required | Whether an image key is available from local configuration.
+response WcdbKeyReadiness.imageKey.templateAvailable | boolean, required | Whether the bounded search found a V4 Format 2 thumbnail.
+response WcdbKeyReadiness.imageKey.updatedAt | string, required, nullable | When the per-account record was saved, if available.
+response WcdbKeyReadiness.imageKey.verified | boolean, required | Whether the supplied key was validated on the sample.
+response WcdbKeyReadiness.platform | string, required | Operating system on which the daemon is running.
 route DELETE /v1/access-tokens/{id} | scope owner token, response untyped | Revoke an API token so it stops working.
 route DELETE /v1/accounts/{a} | scope admin, request NativeAccountRemovalRequest, response NativeAccountRemoval, sdk response NativeAccountRemoval | Unregister a signed-out account. Its local files are kept. The body must repeat the account ID to confirm.
 route DELETE /v1/accounts/{a}/contact-requests/{id} | scope admin, idempotency key required, request NativeContactRequestVersion, response NativeOperation, status 202, sdk response NativeOperation | Delete local request history; does not reject or cancel on the server.
@@ -1350,6 +1371,7 @@ route GET /v1/accounts/{a}/threads/{thread}/messages | scope read, query PageQue
 route GET /v1/accounts/{a}/threads/{thread}/wcdb-overlay | scope read, query untyped, response untyped | Read local database overlay data for a chat.
 route GET /v1/accounts/{a}/wcdb-sync/diffs | scope read, query untyped, response untyped | List recorded local database differences.
 route GET /v1/accounts/{a}/wcdb-sync/discover | scope read, response untyped | Discover local database sync sources.
+route GET /v1/accounts/{a}/wcdb-sync/keys/status | scope read, query WcdbKeyReadinessQuery, response WcdbKeyReadiness, sdk response WcdbKeyReadiness | Check local database and image key readiness without returning keys.
 route GET /v1/accounts/{a}/wcdb-sync/media | scope read, query untyped, response application/octet-stream | Read media through the local sync source.
 route GET /v1/accounts/{a}/wcdb-sync/status | scope read, response untyped | Read local database sync configuration and status.
 route GET /v1/accounts/{a}/wcdb-sync/sticker | scope read, query untyped, response application/octet-stream | Read a sticker through the local sync source.
@@ -1430,3 +1452,4 @@ route PUT /v1/accounts/{a}/sticker-packs/{id}/membership | scope send, idempoten
 route PUT /v1/accounts/{a}/threads/{id}/notifications | scope admin, idempotency key required, request NativeThreadNotificationsRequest, response NativeOperation, status 202, sdk response NativeOperation | Mute or unmute notifications for a chat.
 route PUT /v1/accounts/{a}/threads/{id}/pin | scope admin, idempotency key required, request NativeThreadPinRequest, response NativeOperation, status 202, sdk response NativeOperation | Pin or unpin a chat.
 route PUT /v1/accounts/{a}/wcdb-sync/config | scope admin, request untyped, response untyped | Configure the local database sync source.
+route PUT /v1/accounts/{a}/wcdb-sync/keys/image | scope admin, request SaveWcdbImageKeyRequest, response WcdbKeyReadiness, sdk response WcdbKeyReadiness | Save a locally supplied WCDB image key and check it against a thumbnail without returning the key.

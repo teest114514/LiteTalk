@@ -1,173 +1,245 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import {
   ChatlogExtensionsClient,
   type ChatlogConfigDiscovery,
+  type WcdbKeyReadiness,
   type WcdbMessageCategoryStats,
   type WcdbSyncStatus,
 } from "@agent-wechat/shared";
 import { formatLocale, t } from "./i18n.ts";
 import type { HubSession } from "./session.ts";
 import { WcdbLegendBar } from "./wcdb-diff-helpers.tsx";
+import { parseWcdbXorKey, wcdbReadinessSteps } from "./wcdb-key-readiness.ts";
 import "./wcdb-diff.css";
 
 const basename = (path: string) => path.split("/").filter(Boolean).pop() ?? path;
 
-export function WcdbSyncPanel({
-  client,
-  accountId,
-  session,
-}: {
+type Props = {
   client: ChatlogExtensionsClient;
   accountId: string;
   session?: HubSession;
-}) {
+};
+
+export function WcdbSyncPanel(props: Props) {
+  return <AccountWcdbSyncPanel key={props.accountId} {...props} />;
+}
+
+function AccountWcdbSyncPanel({ client, accountId, session }: Props) {
+  const guideId = useId();
   const [status, setStatus] = useState<WcdbSyncStatus | null>(null);
+  const [readiness, setReadiness] = useState<WcdbKeyReadiness | null>(null);
+  const [platform, setPlatform] = useState("");
+  const [checking, setChecking] = useState(true);
+  const [checkFailed, setCheckFailed] = useState(false);
   const [dirs, setDirs] = useState<string[]>([]);
   const [chatlogConfig, setChatlogConfig] = useState<ChatlogConfigDiscovery | null>(null);
   const [nativeDataDir, setNativeDataDir] = useState("");
   const [keysFile, setKeysFile] = useState("");
   const [enabled, setEnabled] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"sync" | "config" | "import" | "extract" | "image" | null>(null);
   const [notice, setNotice] = useState("");
-  const statusRequest = useRef<AbortController | null>(null);
+  const [imageFeedback, setImageFeedback] = useState<
+    "invalid-length" | "invalid-xor" | "failed" | { savedFor: string } | null
+  >(null);
+  const lifetime = useRef<AbortController | null>(null);
+  const refreshRequest = useRef<{ controller: AbortController; checksKeys: boolean } | null>(null);
+  const configDrawer = useRef<HTMLDetailsElement>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const xorInput = useRef<HTMLInputElement>(null);
 
-  const refreshStatusOnly = useCallback(async () => {
-    if (statusRequest.current) return;
-    const request = new AbortController();
-    statusRequest.current = request;
+  const refresh = useCallback(async ({
+    discover = false,
+    checkKeys = true,
+    replace = false,
+  } = {}) => {
+    const current = refreshRequest.current;
+    if (current && !replace && (current.checksKeys || !checkKeys)) return;
+    current?.controller.abort();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const request = { controller, checksKeys: checkKeys };
+    refreshRequest.current = request;
+    if (checkKeys) setChecking(true);
     try {
-      const next = await client.getWcdbSyncStatus(accountId, request.signal);
-      if (!request.signal.aborted) setStatus(next);
-    } catch {
-      // Keep the last status and any form notice on a background refresh failure.
+      const sync = client.getWcdbSyncStatus(accountId, signal);
+      const discovery = discover ? client.discoverMacosWcdbDirs(accountId, signal) : undefined;
+      // Reading sync status can import chatlog configuration. Check keys after
+      // that read settles so the scan sees the newly selected profile.
+      const keys = checkKeys
+        ? sync.catch(() => {}).then(() => signal.aborted
+          ? undefined
+          : client.getWcdbKeyReadiness(accountId, undefined, signal))
+        : undefined;
+      const [st, found, result] = await Promise.allSettled([sync, discovery, keys]);
+      if (signal.aborted) return;
+      if (st.status === "fulfilled") setStatus(st.value);
+      if (found.status === "fulfilled" && found.value) {
+        const discovered = found.value;
+        const initial = st.status === "fulfilled" ? st.value : null;
+        setPlatform(discovered.platform);
+        setDirs(discovered.dataDirs);
+        setChatlogConfig(discovered.chatlogConfig ?? null);
+        setNativeDataDir(initial?.nativeDataDir ??
+          discovered.chatlogConfig?.accounts[0]?.dataDir ?? discovered.dataDirs[0] ?? "");
+        setKeysFile(initial?.keysFile ?? discovered.chatlogConfig?.accounts[0]?.keysFile ?? "");
+      } else if (discover && st.status === "fulfilled") {
+        setNativeDataDir(st.value.nativeDataDir ?? "");
+        setKeysFile(st.value.keysFile ?? "");
+      }
+      if (discover && st.status === "fulfilled") setEnabled(st.value.enabled);
+      if (result.status === "fulfilled" && result.value) setReadiness(result.value);
+      if (checkKeys) setCheckFailed(st.status === "rejected" || result.status === "rejected");
     } finally {
-      if (statusRequest.current === request) statusRequest.current = null;
+      if (refreshRequest.current === request) {
+        refreshRequest.current = null;
+        if (checkKeys) setChecking(false);
+      }
     }
   }, [client, accountId]);
 
-  async function refresh() {
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    void refresh({ discover: true });
+    return () => {
+      controller.abort();
+      lifetime.current = null;
+      refreshRequest.current?.controller.abort();
+      refreshRequest.current = null;
+      if (imageInput.current) imageInput.current.value = "";
+      if (xorInput.current) xorInput.current.value = "";
+    };
+  }, [refresh]);
+
+  useEffect(() => {
+    return session?.onEvent((event, eventAccount) => {
+      if (eventAccount !== accountId) return;
+      if (event.kind === "wcdb.synced") void refresh();
+      else if (event.kind === "message.committed" || event.kind === "message.recalled") {
+        void refresh({ checkKeys: false });
+      }
+    });
+  }, [session, accountId, refresh]);
+
+  async function runAction(
+    kind: NonNullable<typeof busy>,
+    action: (signal: AbortSignal) => Promise<void>,
+  ) {
+    const signal = lifetime.current?.signal;
+    if (!signal || signal.aborted || busy) return;
+    setBusy(kind);
+    if (kind === "image") setImageFeedback(null);
+    else setNotice("");
     try {
-      const [st, discovered] = await Promise.all([
-        client.getWcdbSyncStatus(accountId),
-        client.discoverMacosWcdbDirs(accountId),
-      ]);
-      setStatus(st);
-      setDirs(discovered.dataDirs);
-      setChatlogConfig(discovered.chatlogConfig ?? null);
-      setNativeDataDir(
-        st.nativeDataDir ??
-          discovered.chatlogConfig?.accounts[0]?.dataDir ??
-          discovered.dataDirs[0] ??
-          "",
-      );
-      setKeysFile(
-        st.keysFile ?? discovered.chatlogConfig?.accounts[0]?.keysFile ?? "",
-      );
-      setEnabled(st.enabled);
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
+      await action(signal);
+    } catch {
+      // Do not put response bodies (which could be supplied by a remote hub) in the form.
+      if (!signal.aborted) {
+        if (kind === "image") setImageFeedback("failed");
+        else setNotice(t("wcdbSync.actionFailed"));
+      }
+    } finally {
+      if (!signal.aborted) setBusy(null);
     }
   }
 
-  async function handleImportChatlog(chatlogAccount?: string) {
-    setBusy(true);
-    setNotice("");
-    try {
+  function handleImportChatlog(chatlogAccount?: string) {
+    return runAction("import", async (signal) => {
       const res = await client.importFromLocalChatlog(accountId, {
         chatlogAccount,
         syncNow: true,
-      });
+      }, signal);
+      if (signal.aborted) return;
       setStatus(res.status);
       if (res.status.nativeDataDir) setNativeDataDir(res.status.nativeDataDir);
       if (res.status.keysFile) setKeysFile(res.status.keysFile);
       setEnabled(res.status.enabled);
-      const syncInfo = res.syncResult
-        ? `，已增量同步 ${res.syncResult.messagesSynced} 条消息`
-        : "";
-      setNotice(`已复用本机 chatlog 配置并开启实时同步${syncInfo}`);
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+      setNotice(res.syncResult
+        ? t("wcdbSync.importedAndSynced", { messages: res.syncResult.messagesSynced })
+        : t("wcdbSync.imported"));
+      await refresh({ replace: true });
+    });
   }
 
-  useEffect(() => {
-    void refresh();
-    return () => {
-      statusRequest.current?.abort();
-      statusRequest.current = null;
-    };
-  }, [client, accountId]);
-
-  useEffect(() => {
-    return session?.onEvent((event, eventAccount) => {
-      if (
-        eventAccount === accountId &&
-        (event.kind === "wcdb.synced" ||
-          event.kind === "message.committed" ||
-          event.kind === "message.recalled")
-      ) {
-        void refreshStatusOnly();
-      }
-    });
-  }, [session, accountId, refreshStatusOnly]);
-
-  async function handleSave(e: React.FormEvent) {
+  function handleSave(e: React.FormEvent) {
     e.preventDefault();
-    setBusy(true);
-    setNotice("");
-    try {
+    return runAction("config", async (signal) => {
       const next = await client.configureWcdbSync(accountId, {
         enabled,
         nativeDataDir: nativeDataDir.trim(),
         keysFile: keysFile.trim(),
         pollIntervalMs: status?.pollIntervalMs || 1000,
-      });
+      }, signal);
+      if (signal.aborted) return;
       setStatus(next);
-      setNotice("已保存 macOS WCDB 4.x 实时同步配置");
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+      setNotice(t("wcdbSync.savedSettings"));
+      await refresh({ replace: true });
+    });
   }
 
-  async function handleExtractKeys() {
+  function handleExtractKeys() {
     if (!nativeDataDir.trim()) {
-      setNotice("请先选择或填写 macOS 微信数据目录");
+      setNotice(t("wcdbSync.chooseDataDir"));
       return;
     }
-    setBusy(true);
-    setNotice("正在通过 Frida Hook CCKeyDerivationPBKDF 提取密钥，请在重启后的微信中完成登录…");
-    try {
+    return runAction("extract", async (signal) => {
+      setNotice(t("wcdbSync.extractingKeys"));
       const res = await client.extractMacosWcdbKeys(accountId, {
         nativeDataDir: nativeDataDir.trim(),
         timeoutSeconds: 60,
-      });
+      }, signal);
+      if (signal.aborted) return;
       setKeysFile(res.keysFile);
-      setNotice(`密钥提取完成，已校验 ${res.verifiedDatabases} 个 WCDB 数据库`);
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+      setNotice(t("wcdbSync.extractedKeys", { databases: res.verifiedDatabases }));
+    });
   }
 
-  async function handleSyncNow() {
-    setBusy(true);
-    setNotice("");
-    try {
-      const res = await client.runWcdbSyncNow(accountId);
-      await refresh();
-      setNotice(
-        `同步完成：扫描 ${res.shardsScanned} 个分片（跳过未变更 ${res.shardsSkippedUnchanged} 个），新增/更新 ${res.messagesSynced} 条消息，索引 ${res.mentionsIndexed} 条被 @ 记录`,
-      );
-    } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
+  function handleSyncNow() {
+    return runAction("sync", async (signal) => {
+      const res = await client.runWcdbSyncNow(accountId, signal);
+      if (signal.aborted) return;
+      setNotice(t("wcdbSync.syncFinished", {
+        scanned: res.shardsScanned, skipped: res.shardsSkippedUnchanged,
+        messages: res.messagesSynced, mentions: res.mentionsIndexed,
+      }));
+      await refresh({ replace: true });
+    });
+  }
+
+  function handleSaveImageKey(e: React.FormEvent) {
+    e.preventDefault();
+    if (busy || !imageInput.current || !readiness?.dataDir) return;
+    const imgKey = imageInput.current.value.trim();
+    const length = new TextEncoder().encode(imgKey).length;
+    if (length < 16 || length > 128) {
+      setImageFeedback("invalid-length");
+      return;
     }
+    const xorKey = parseWcdbXorKey(xorInput.current?.value ?? "");
+    if (xorKey === null) {
+      setImageFeedback("invalid-xor");
+      return;
+    }
+    // Keep the secret out of React state and clear the form before submitting.
+    imageInput.current.value = "";
+    if (xorInput.current) xorInput.current.value = "";
+    const selectedDir = readiness.dataDir;
+    return runAction("image", async (signal) => {
+      const next = await client.saveWcdbImageKey(accountId, {
+        imgKey, xorKey, nativeDataDir: selectedDir,
+      }, signal);
+      if (signal.aborted) return;
+      setReadiness(next);
+      setImageFeedback({ savedFor: selectedDir });
+      await refresh({ replace: true });
+    });
+  }
+
+  function openConfig() {
+    const drawer = configDrawer.current;
+    if (!drawer) return;
+    drawer.open = true;
+    drawer.querySelector("summary")?.focus();
   }
 
   const stats: WcdbMessageCategoryStats = status?.categoryStats ?? {
@@ -226,6 +298,40 @@ export function WcdbSyncPanel({
       ? ["paused", t("wcdbSync.paused")]
       : ["unconfigured", t("wcdbSync.unconfigured")];
 
+  const steps = wcdbReadinessSteps(readiness, status);
+  const stepLabels = [
+    t("wcdbSync.stepDataDir"), t("wcdbSync.stepDatabase"),
+    t("wcdbSync.stepImage"), t("wcdbSync.stepSync"),
+  ];
+  const db = readiness?.databaseKey;
+  const image = readiness?.imageKey;
+  const dbState = !db ? "unknown" : steps[1] === "done" ? "ready" : db.present ? "partial" : "missing";
+  const imageState = !image ? "unknown" : !image.present ? "missing" : image.verified ? "ready"
+    : image.templateAvailable ? "unverified" : "needs-sample";
+  const unknownLabel = t(checking ? "wcdbSync.checking" : "wcdbSync.checkUnavailable");
+  const dbLabel = !db ? unknownLabel : t(dbState === "ready" ? "wcdbSync.keyReady"
+    : dbState === "partial" ? "wcdbSync.keyPartial" : "wcdbSync.keyMissing");
+  const imageLabel = !image ? unknownLabel : t(imageState === "ready" ? "wcdbSync.imageVerified"
+    : imageState === "needs-sample" ? "wcdbSync.imageNeedsSample"
+      : imageState === "unverified" ? "wcdbSync.imageUnverified" : "wcdbSync.keyMissing");
+  const imageNotice = imageFeedback === "invalid-length" ? t("wcdbSync.imageKeyLength")
+    : imageFeedback === "invalid-xor" ? t("wcdbSync.invalidXorKey")
+      : imageFeedback === "failed" ? t("wcdbSync.imageSaveFailed")
+        : imageFeedback?.savedFor === readiness?.dataDir && image?.present
+          ? t(image.verified ? "wcdbSync.imageSavedVerified"
+            : image.templateAvailable ? "wcdbSync.imageSavedUnverified" : "wcdbSync.imageSavedNeedsSample")
+          : "";
+  const sampleHint = t("wcdbSync.imageSampleMissing");
+  const tips = [
+    t("wcdbSync.guideDataDir"),
+    t(chatlogConfig?.found ? "wcdbSync.guideReuseDatabase" : "wcdbSync.guideDatabase"),
+    t(!image?.present ? "wcdbSync.guideImageKey" : !image.templateAvailable
+      ? "wcdbSync.guideImageSample" : "wcdbSync.guideImageRetry"),
+    t("wcdbSync.guideSync"),
+  ];
+  const keyPlatform = readiness?.platform || platform;
+  const canReuse = chatlogConfig?.found && steps[1] !== "done";
+
   return (
     <section className="wcdb-panel">
       <div className="wcdb-header-strip">
@@ -246,7 +352,7 @@ export function WcdbSyncPanel({
           type="button"
           className="wcdb-button wcdb-button-primary"
           onClick={handleSyncNow}
-          disabled={busy || !status?.configured}
+          disabled={Boolean(busy) || !status?.configured}
         >
           {t("wcdbSync.syncNow")}
         </button>
@@ -316,7 +422,127 @@ export function WcdbSyncPanel({
         <WcdbLegendBar />
       </div>
 
-      <details className="wcdb-config-drawer" open={!status?.configured}>
+      <section className="wcdb-readiness" aria-labelledby={guideId} data-checking={checking}>
+        <header className="wcdb-readiness-head wcdb-panel-row">
+          <div className="wcdb-panel-row">
+            <h3 id={guideId}>{t("wcdbSync.keyGuideTitle")}</h3>
+            {keyPlatform && (
+              <span className="wcdb-platform">
+                {keyPlatform === "macos" ? t("wcdbSync.platformMac") : keyPlatform}
+              </span>
+            )}
+          </div>
+          <button type="button" className="wcdb-button wcdb-button-secondary wcdb-recheck"
+            disabled={checking || Boolean(busy)} onClick={() => void refresh()}>
+            {t(checking ? "wcdbSync.checking" : "wcdbSync.recheck")}
+          </button>
+        </header>
+
+        {checkFailed && <p className="wcdb-check-error" role="status">{t("wcdbSync.checkFailed")}</p>}
+        <ol className="wcdb-readiness-steps">
+          {steps.map((step, i) => (
+            <li key={i} data-step-state={step}>
+              <span className="wcdb-step-number" aria-hidden="true">{step === "done" ? "✓" : i + 1}</span>
+              <span>{stepLabels[i]}</span>
+              <small>{t(step === "done" ? "wcdbSync.stepDone"
+                : step === "active" ? "wcdbSync.stepActive" : "wcdbSync.stepPending")}</small>
+            </li>
+          ))}
+        </ol>
+
+        <div className="wcdb-key-cards">
+          <article className="wcdb-key-card">
+            <header className="wcdb-panel-row">
+              <h4>{t("wcdbSync.databaseKey")}</h4>
+              <span className="wcdb-key-badge" data-key-state={dbState}>{dbLabel}</span>
+            </header>
+            {db && (
+              <div className="wcdb-key-details">
+                <span>{t("wcdbSync.databaseCoverage", {
+                  verified: db.verifiedDatabases.toLocaleString(locale),
+                  total: db.totalDatabases.toLocaleString(locale),
+                })}</span>
+                {db.totalDatabases > 0 && (
+                  <progress value={db.verifiedDatabases} max={db.totalDatabases}
+                    aria-label={t("wcdbSync.databaseCoverageLabel")} />
+                )}
+                {db.keysFile && <code title={db.keysFile}>{basename(db.keysFile)}</code>}
+              </div>
+            )}
+            {canReuse ? (
+              <button type="button" className="wcdb-button wcdb-button-soft"
+                onClick={() => void handleImportChatlog()} disabled={Boolean(busy)}>
+                {t("wcdbSync.reuseDatabaseKeys")}
+              </button>
+            ) : (
+              <button type="button" className="wcdb-button wcdb-button-secondary" onClick={openConfig}>
+                {t("wcdbSync.openDataSettings")}
+              </button>
+            )}
+          </article>
+
+          <article className="wcdb-key-card">
+            <header className="wcdb-panel-row">
+              <h4>{t("wcdbSync.imageKey")}</h4>
+              <span className="wcdb-key-badge" data-key-state={imageState}>{imageLabel}</span>
+            </header>
+            {image && readiness?.dataDir && (
+              <div className="wcdb-key-details">
+                {(image.method === "local" || image.method === "chatlog") && (
+                  <span>{t("wcdbSync.imageSource", {
+                    source: t(image.method === "local" ? "wcdbSync.imageSourceLocal" : "wcdbSync.imageSourceChatlog"),
+                  })}</span>
+                )}
+                <span>{image.templateAvailable ? t("wcdbSync.imageSampleFound") : sampleHint}</span>
+                {image.updatedAt && Number.isFinite(Date.parse(image.updatedAt)) && (
+                  <time dateTime={image.updatedAt}>{t("wcdbSync.imageUpdatedAt", {
+                    time: new Date(image.updatedAt).toLocaleString(locale),
+                  })}</time>
+                )}
+              </div>
+            )}
+            <details className="wcdb-image-config">
+              <summary>{t("wcdbSync.configureImage")}</summary>
+              <form onSubmit={handleSaveImageKey} className="wcdb-image-form" autoComplete="off">
+                {!readiness?.dataDir && <p>{t("wcdbSync.imageNeedsProfile")}</p>}
+                <label className="wcdb-field">
+                  <span>{t("wcdbSync.imageKeyInput")}</span>
+                  <input ref={imageInput} type="password" autoComplete="off" spellCheck={false}
+                    required disabled={!readiness?.dataDir || Boolean(busy)} />
+                </label>
+                <label className="wcdb-field">
+                  <span>{t("wcdbSync.xorKeyInput")}</span>
+                  <input ref={xorInput} type="password" autoComplete="off" spellCheck={false}
+                    disabled={!readiness?.dataDir || Boolean(busy)} />
+                  <small>{t("wcdbSync.xorKeyHint")}</small>
+                </label>
+                <button type="submit" className="wcdb-button wcdb-button-primary"
+                  disabled={!readiness?.dataDir || Boolean(busy) || checking}>
+                  {t(busy === "image" ? "wcdbSync.savingImage" : "wcdbSync.saveImage")}
+                </button>
+                {imageNotice && <p className="wcdb-image-notice" role="status">{imageNotice}</p>}
+              </form>
+            </details>
+          </article>
+        </div>
+
+        {readiness && steps.some((step) => step !== "done") && (
+          <div className="wcdb-guidance">
+            <h4>{t("wcdbSync.nextSteps")}</h4>
+            <ol>
+              {tips.map((tip, i) => steps[i] !== "done" && <li key={i} value={i + 1}>{tip}</li>)}
+            </ol>
+          </div>
+        )}
+        {!!readiness?.guidance.length && (
+          <details className="wcdb-server-guidance">
+            <summary>{t("wcdbSync.serverGuidance")}</summary>
+            <ul>{readiness.guidance.map((tip, i) => <li key={i}>{tip}</li>)}</ul>
+          </details>
+        )}
+      </section>
+
+      <details ref={configDrawer} className="wcdb-config-drawer" open={!status?.configured}>
         <summary>
           <strong>{t("wcdbSync.configure")}</strong>
           {status?.configured && status.nativeDataDir && (
@@ -334,7 +560,7 @@ export function WcdbSyncPanel({
                   className="wcdb-button wcdb-button-soft"
                   type="button"
                   onClick={() => void handleImportChatlog()}
-                  disabled={busy}
+                  disabled={Boolean(busy)}
                 >
                   {t("wcdbSync.importDefault")}
                 </button>
@@ -347,11 +573,12 @@ export function WcdbSyncPanel({
                       key={`${acc.account}:${acc.dataDir}`}
                       className="wcdb-button wcdb-button-chip"
                       type="button"
-                      disabled={busy}
+                      disabled={Boolean(busy)}
                       onClick={() => void handleImportChatlog(acc.account || undefined)}
                     >
                       {t("wcdbSync.importAccount", { account: acc.account || basename(acc.dataDir) })}
-                      {acc.keysFile ? " (all_keys.json)" : acc.hasDataKey ? " (data_key)" : ""}
+                      {acc.keysFile ? t("wcdbSync.chatlogKeysFileSuffix")
+                        : acc.hasDataKey ? t("wcdbSync.chatlogDataKeySuffix") : ""}
                     </button>
                   ))}
                 </div>
@@ -365,7 +592,7 @@ export function WcdbSyncPanel({
               type="text"
               value={nativeDataDir}
               onChange={(e) => setNativeDataDir(e.target.value)}
-              placeholder="~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/..."
+              placeholder={t("wcdbSync.dataDirPlaceholder")}
             />
           </label>
           {dirs.length > 0 && (
@@ -378,7 +605,7 @@ export function WcdbSyncPanel({
                   type="button"
                   title={dir}
                   aria-pressed={nativeDataDir === dir}
-                  disabled={busy}
+                  disabled={Boolean(busy)}
                   onClick={() => setNativeDataDir(dir)}
                 >
                   {basename(dir)}
@@ -393,7 +620,7 @@ export function WcdbSyncPanel({
               type="text"
               value={keysFile}
               onChange={(e) => setKeysFile(e.target.value)}
-              placeholder="/path/to/all_keys.json"
+              placeholder={t("wcdbSync.keysFilePlaceholder")}
             />
           </label>
 
@@ -409,10 +636,10 @@ export function WcdbSyncPanel({
           </div>
 
           <div className="wcdb-panel-row">
-            <button type="submit" className="wcdb-button wcdb-button-primary" disabled={busy}>
+            <button type="submit" className="wcdb-button wcdb-button-primary" disabled={Boolean(busy)}>
               {t("wcdbSync.save")}
             </button>
-            <button type="button" className="wcdb-button wcdb-button-secondary" onClick={handleExtractKeys} disabled={busy}>
+            <button type="button" className="wcdb-button wcdb-button-secondary" onClick={handleExtractKeys} disabled={Boolean(busy)}>
               {t("wcdbSync.extractKeys")}
             </button>
           </div>

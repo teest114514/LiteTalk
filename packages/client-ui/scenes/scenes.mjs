@@ -1627,6 +1627,62 @@ export const scenes = [
     mask: (page) => [page.getByText(/^http:\/\/127\.0\.0\.1:\d+$/), page.locator(".cache-usage")],
   },
   {
+    name: "wcdb-key-readiness",
+    route: "chat",
+    description: "The macOS sync guide shows partial database coverage and an image key awaiting a thumbnail after a local save.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.mei }),
+    prepare: async ({ page }) => {
+      const prefix = "**/v1/accounts/*/wcdb-sync";
+      const dataDir = "/local/WeChat/fixture";
+      const keysFile = "/local/all_keys.json";
+      const imgKey = "synthetic-key-01";
+      let saved = false;
+      const readiness = () => ({
+        platform: "macos", dataDir,
+        databaseKey: { present: true, verifiedDatabases: 17, totalDatabases: 18, keysFile },
+        imageKey: {
+          present: saved, verified: false, method: saved ? "local" : null,
+          templateAvailable: false, updatedAt: saved ? FIXED_TIME : null,
+        },
+        guidance: [],
+      });
+      await page.route(`${prefix}/status`, route => route.fulfill({ json: {
+        configured: true, enabled: true, running: true, nativeDataDir: dataDir, keysFile,
+        pollIntervalMs: 1000, syncedMessages: 18, matchedCount: 18, nativeOnlyCount: 0,
+        agentOnlyCount: 0, contentDiffCount: 0, lastSyncAt: FIXED_TIME,
+      } }));
+      await page.route(`${prefix}/discover`, route => route.fulfill({ json: {
+        platform: "macos", dataDirs: [dataDir],
+      } }));
+      await page.route(`${prefix}/keys/status`, route => route.fulfill({ json: readiness() }));
+      await page.route(`${prefix}/keys/image`, route => {
+        const payload = route.request().postDataJSON();
+        if (saved || route.request().method() !== "PUT" ||
+            payload.imgKey !== imgKey || payload.xorKey !== 90 || payload.nativeDataDir !== dataDir) {
+          throw Error("Invalid or duplicate local image key save");
+        }
+        saved = true;
+        return route.fulfill({ json: readiness() });
+      });
+    },
+    ready: async ({ page, expect }) => {
+      const title = "macOS WCDB 4.x live sync";
+      await page.getByRole("button", { name: title }).click();
+      const guide = page.getByRole("region", { name: "Key readiness & setup guide" });
+      await expect(guide.getByText("17 / 18 databases verified")).toBeVisible();
+      await guide.getByText("Configure image key", { exact: true }).click();
+      const keyInput = guide.getByLabel("Local image key", { exact: true });
+      await keyInput.fill("synthetic-key-01");
+      await guide.getByLabel("XOR byte (optional)").fill("0x5A");
+      await guide.getByRole("button", { name: "Save & verify" }).click();
+      await expect(guide.getByText("Needs sample", { exact: true })).toBeVisible();
+      await expect(keyInput).toHaveValue("");
+      await expect(guide.getByRole("button", { name: "Recheck" })).toBeEnabled();
+    },
+  },
+  {
     name: "hub-picker",
     route: "servers",
     // The app leaves the hub picker's address when it starts with a hub open, so open

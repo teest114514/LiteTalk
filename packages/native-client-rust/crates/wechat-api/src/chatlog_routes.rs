@@ -1,7 +1,7 @@
 //! HTTP routes for group mentions index, recall retention snapshots, and macOS WCDB 4.x sync.
 use crate::{ApiError, ApiResult, ApiRoute, App, Claims};
 use axum::{
-    extract::{Path, Query, State},
+    extract::{rejection::JsonRejection, Path, Query, State},
     http::{header, StatusCode},
     response::IntoResponse,
     routing::{delete, get, post, put},
@@ -11,14 +11,14 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 use wechat_store::{MentionQuery, SummaryJobQuery};
 use wechat_wcdb_sync::{
     discover_local_chatlog_config_for, discover_macos_wechat_data_dirs,
     extract_keys_via_frida_macos, is_safe_sticker_url, matches_wechat_account_id,
-    AgentMessageSnapshot, WcdbDiffKind, WcdbSyncConfig, WcdbSyncStore,
+    AgentMessageSnapshot, WcdbDiffKind, WcdbKeyReadiness, WcdbSyncConfig, WcdbSyncStore,
 };
 
 #[derive(Deserialize, Default)]
@@ -34,6 +34,26 @@ struct WcdbDiffQuery {
     thread_id: Option<String>,
     kind: Option<String>,
     limit: Option<usize>,
+}
+
+/// Optional per-account profile selection for the key readiness check.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct WcdbKeyReadinessQuery {
+    /// Select the configured directory or one discovered for this account.
+    native_data_dir: Option<String>,
+}
+
+/// Locally supplied image key and optional profile selection.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SaveWcdbImageKeyRequest {
+    /// Locally supplied 16-byte image key for V4 Format 2 media decoding.
+    img_key: String,
+    /// Optional single-byte XOR key override.
+    xor_key: Option<u8>,
+    /// Optional target local WeChat profile directory matching the configured or discovered account.
+    native_data_dir: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -259,6 +279,54 @@ async fn wcdb_status(
     Ok(Json(
         serde_json::to_value(status).map_err(anyhow::Error::from)?,
     ))
+}
+
+async fn wcdb_key_readiness(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path(a): Path<String>,
+    Query(q): Query<WcdbKeyReadinessQuery>,
+) -> ApiResult<Json<WcdbKeyReadiness>> {
+    c.require(Some(&a), "read")?;
+    let readiness = tokio::task::spawn_blocking(move || {
+        app.core.store.account(&a)?;
+        let own = app.core.profile_username(&a).ok().flatten();
+        app.wcdb_sync.key_readiness(
+            &app.core.store.root,
+            &a,
+            own.as_deref(),
+            q.native_data_dir.as_deref().map(FsPath::new),
+        )
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))??;
+    Ok(Json(readiness))
+}
+
+async fn wcdb_save_image_key(
+    State(app): State<App>,
+    Extension(c): Extension<Claims>,
+    Path(a): Path<String>,
+    body: Result<Json<SaveWcdbImageKeyRequest>, JsonRejection>,
+) -> ApiResult<Json<WcdbKeyReadiness>> {
+    c.require(Some(&a), "admin")?;
+    // Deserialization diagnostics can quote user input. Do not expose them.
+    let Json(req) = body.map_err(|err| ApiError(err.status(), "invalid_image_key_request"))?;
+    let readiness = tokio::task::spawn_blocking(move || {
+        app.core.store.account(&a)?;
+        let own = app.core.profile_username(&a).ok().flatten();
+        app.wcdb_sync.save_local_image_key(
+            &app.core.store.root,
+            &a,
+            own.as_deref(),
+            req.native_data_dir.as_deref().map(FsPath::new),
+            &req.img_key,
+            req.xor_key,
+        )
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))??;
+    Ok(Json(readiness))
 }
 
 async fn wcdb_import_chatlog(
@@ -1495,6 +1563,14 @@ pub(crate) fn routes() -> Router<App> {
         )
         .api_route("/v1/accounts/{a}/wcdb-sync/discover", get(wcdb_discover))
         .api_route("/v1/accounts/{a}/wcdb-sync/status", get(wcdb_status))
+        .api_route(
+            "/v1/accounts/{a}/wcdb-sync/keys/status",
+            get(wcdb_key_readiness),
+        )
+        .api_route(
+            "/v1/accounts/{a}/wcdb-sync/keys/image",
+            put(wcdb_save_image_key),
+        )
         .api_route("/v1/accounts/{a}/wcdb-sync/config", put(wcdb_configure))
         .api_route(
             "/v1/accounts/{a}/wcdb-sync/import-chatlog",
@@ -1583,6 +1659,7 @@ mod wcdb_overlay_tests {
     use crate::wcdb_test_support::{fixture, get, TOKEN};
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
+    use sha2::{Digest, Sha256};
     use tower::ServiceExt;
 
     fn assert_global_counts(body: &Value) {
@@ -1591,6 +1668,213 @@ mod wcdb_overlay_tests {
         assert_eq!(body["agentOnlyCount"], 1);
         assert_eq!(body["syncedMessages"], 2);
         assert_eq!(body["agentTotalMessages"], 2);
+    }
+
+    #[tokio::test]
+    async fn wcdb_key_status_checks_supplied_keys_without_returning_them() {
+        let (tmp, core, app) = fixture(false);
+        let db_secret = "ab".repeat(32);
+        let img_secret = "synthetic-key-01";
+        let db_storage = tmp.path().join("db_storage/message");
+        std::fs::create_dir_all(&db_storage).unwrap();
+        std::fs::write(db_storage.join("one.db"), b"incomplete").unwrap();
+        std::fs::write(
+            tmp.path().join("keys.json"),
+            json!({ "message/one.db": db_secret }).to_string(),
+        )
+        .unwrap();
+        wechat_wcdb_sync::image_key::save_image_key(
+            &core.store.root,
+            "one",
+            tmp.path(),
+            img_secret,
+            None,
+            img_secret,
+        )
+        .unwrap();
+
+        let body = get(&app, "/v1/accounts/one/wcdb-sync/keys/status").await;
+        assert_eq!(body["databaseKey"]["present"], true);
+        assert_eq!(body["databaseKey"]["verifiedDatabases"], 0);
+        assert_eq!(body["databaseKey"]["totalDatabases"], 1);
+        assert_eq!(body["imageKey"]["present"], true);
+        assert_eq!(body["imageKey"]["verified"], false);
+        assert_eq!(body["imageKey"]["method"], "local");
+        assert_eq!(body["imageKey"]["templateAvailable"], false);
+        assert!(!body.to_string().contains(&db_secret));
+        assert!(!body.to_string().contains(img_secret));
+
+        core.store.create_account("unconfigured").unwrap();
+        let body = get(&app, "/v1/accounts/unconfigured/wcdb-sync/keys/status").await;
+        assert!(body["dataDir"].is_null());
+        assert!(!WcdbSyncStore::exists_for_account(
+            &core.store.root,
+            "unconfigured"
+        ));
+    }
+
+    #[tokio::test]
+    async fn wcdb_key_status_rejects_unapproved_paths_and_other_accounts() {
+        let (_tmp, core, app) = fixture(false);
+        core.store.create_account("other").unwrap();
+        let token = "synthetic-read-for-other-account";
+        let hash = format!("{:x}", Sha256::digest(token));
+        core.store
+            .issue_token(
+                "read other",
+                &hash,
+                &["other".into()],
+                &["read".into()],
+                None,
+            )
+            .unwrap();
+        let path = "/v1/accounts/one/wcdb-sync/keys/status?nativeDataDir=%2Funrelated";
+        for (token, expected) in [
+            (token, StatusCode::FORBIDDEN),
+            (TOKEN, StatusCode::BAD_REQUEST),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn wcdb_save_image_key_is_admin_only_private_and_verified() {
+        let (tmp, core, app) = fixture(false);
+        let read_token = "synthetic-wcdb-read";
+        core.store
+            .issue_token(
+                "read one",
+                &format!("{:x}", Sha256::digest(read_token)),
+                &["one".into()],
+                &["read".into()],
+                None,
+            )
+            .unwrap();
+        core.store.create_account("unconfigured").unwrap();
+        let secret = "synthetic-key-01";
+        // V4 Format 2 header, a PKCS#7-padded AES-128-ECB JPEG prefix
+        // (ffd8ffe00010 followed by ten 42 bytes), and the XOR'd JPEG end marker.
+        let mut sample = vec![7, 8, 0x56, 0x32, 8, 7, 16, 0, 0, 0, 2, 0, 0, 0, 0];
+        sample.extend_from_slice(&[
+            0x25, 0x4a, 0x06, 0x28, 0x89, 0x1f, 0x0f, 0x2c, 0x05, 0xdf, 0x9f, 0xb0, 0x92, 0xcd,
+            0x13, 0x9b, 0x30, 0x55, 0xee, 0x38, 0x25, 0x8b, 0xb1, 0x4d, 0xe4, 0x61, 0x50, 0xe7,
+            0x37, 0x9c, 0xb8, 0xbf,
+        ]);
+        sample.extend_from_slice(&[0xff ^ 0x5a, 0xd9 ^ 0x5a]);
+        std::fs::write(tmp.path().join("fixture_t.dat"), sample).unwrap();
+        let key_file = core
+            .store
+            .root
+            .join("accounts/one/agent/wcdb_image_key.json");
+        let put = |account: &str, token: &str, input: Value| {
+            app.clone().oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/v1/accounts/{account}/wcdb-sync/keys/image"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(input.to_string()))
+                    .unwrap(),
+            )
+        };
+        for (account, token, input, status, code) in [
+            (
+                "one",
+                read_token,
+                json!({"imgKey": secret}),
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                "one",
+                TOKEN,
+                json!({"imgKey": secret, "nativeDataDir": "/unrelated"}),
+                StatusCode::BAD_REQUEST,
+                "wcdb_source_not_allowed",
+            ),
+            (
+                "unconfigured",
+                TOKEN,
+                json!({"imgKey": secret}),
+                StatusCode::CONFLICT,
+                "wcdb_profile_not_configured",
+            ),
+            (
+                "one",
+                TOKEN,
+                json!({"imgKey": "short"}),
+                StatusCode::BAD_REQUEST,
+                "invalid_image_key",
+            ),
+            (
+                "one",
+                TOKEN,
+                json!({"imgKey": "é".repeat(65)}),
+                StatusCode::BAD_REQUEST,
+                "invalid_image_key",
+            ),
+            (
+                "one",
+                TOKEN,
+                json!({"imgKey": secret, (secret): true}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_image_key_request",
+            ),
+        ] {
+            let response = put(account, token, input).await.unwrap();
+            assert_eq!(response.status(), status);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body, json!({"error": {"code": code}}));
+        }
+        assert!(!key_file.exists());
+
+        let response = put(
+            "one",
+            TOKEN,
+            json!({
+                "imgKey": format!("  {secret}  "),
+                "xorKey": 90,
+                "nativeDataDir": tmp.path(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let readiness: WcdbKeyReadiness = serde_json::from_value(body.clone()).unwrap();
+        assert!(readiness.image_key.present);
+        assert!(readiness.image_key.template_available);
+        assert!(readiness.image_key.verified);
+        assert_eq!(readiness.image_key.method.as_deref(), Some("local"));
+        assert!(readiness.image_key.updated_at.is_some());
+        assert!(body["imageKey"].get("imgKey").is_none());
+        assert!(body["imageKey"].get("xorKey").is_none());
+        assert!(!String::from_utf8_lossy(&bytes).contains(secret));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        let saved = wechat_wcdb_sync::image_key::load_saved_image_key(&core.store.root, "one")
+            .expect("private image key");
+        assert!(saved.img_key.as_str() == secret);
+        assert_eq!(saved.xor_key, Some(90));
     }
 
     #[tokio::test]

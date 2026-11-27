@@ -140,6 +140,9 @@ impl From<anyhow::Error> for ApiError {
     fn from(error: anyhow::Error) -> Self {
         let message = error.to_string();
         for (code, status) in [
+            ("wcdb_source_not_allowed", StatusCode::BAD_REQUEST),
+            ("wcdb_profile_not_configured", StatusCode::CONFLICT),
+            ("invalid_image_key", StatusCode::BAD_REQUEST),
             ("stale_contact_request", StatusCode::PRECONDITION_FAILED),
             ("stale_contact_privacy", StatusCode::PRECONDITION_FAILED),
             ("contact_privacy_unresolved", StatusCode::CONFLICT),
