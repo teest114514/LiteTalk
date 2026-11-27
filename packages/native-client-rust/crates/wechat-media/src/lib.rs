@@ -5,7 +5,9 @@
 //! frame count and alpha semantics remain unknown; the original stays WXGF.
 
 pub mod channels;
+pub mod forwarded;
 mod image;
+pub mod message_cards;
 #[cfg(not(target_arch = "wasm32"))]
 mod sticker_archive;
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,7 +29,7 @@ pub use sticker_video::{prepare_sticker, prepare_sticker_file};
 pub use stickers::*;
 pub use video::{inspect_video_container, inspect_video_reader};
 #[cfg(not(target_arch = "wasm32"))]
-pub use wxgf::wxgf_preview;
+pub use wxgf::{validate_wxgf_container, wxgf_hevc_still, wxgf_preview, WxgfHevcStill};
 
 pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Native ordinary-file plaintext limit, shared by transport and local storage.

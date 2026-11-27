@@ -39,6 +39,22 @@ pub fn validate_link_thumbnail_url(value: &str) -> Result<url::Url> {
     }
     Ok(url)
 }
+
+/// For an explicitly pinned HTTPS thumbnail connection. This does not resolve a hostname.
+pub fn validate_pinned_link_thumbnail(
+    value: &str,
+    address: std::net::SocketAddr,
+) -> Result<url::Url> {
+    let url = validate_link_thumbnail_url(value)?;
+    ensure!(
+        url.scheme() == "https"
+            && address.port() == 443
+            && super::sticker::public_ip(address.ip())
+            && !matches!(address, std::net::SocketAddr::V6(v6) if v6.scope_id() != 0),
+        "link_thumbnail_endpoint_not_allowed"
+    );
+    Ok(url)
+}
 // Legacy blocking thumbnail downloader kept for 3.x native compatibility (#701).
 // Prefer `fetch_link_thumbnail_async` over `HttpTransport` for new code.
 /// Download one bounded link-card thumbnail from a validated public host without redirects.

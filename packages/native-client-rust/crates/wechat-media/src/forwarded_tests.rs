@@ -306,3 +306,68 @@ fn big_xml_inline_record_renders_entries_and_non_19_inner_type_is_ignored() {
     let unknown = "<msg><appmsg><title>Opaque</title><type>40</type></appmsg></msg>";
     assert!(render_big_xml(unknown).is_none());
 }
+
+#[test]
+fn mobile_preview_preserves_order_with_safe_download_hints() {
+    let full = include_str!("../tests/fixtures/merged-forward-nested.xml");
+    let item = preview(full).unwrap();
+    let text = item.transcript.unwrap();
+    assert_eq!(item.title.as_deref(), Some("Test conversation"));
+    assert!(text.find("Extra text").unwrap() < text.find("First forwarded text").unwrap());
+    assert!(text.contains("  Bob: [Photo]"));
+    assert!(!item.truncated && item.download.is_none());
+    let stub = "<msg><appmsg sdkver='7'><title>Large record</title><des>2 messages</des><type>40</type><realinnertype>19</realinnertype><appattach><attachid>opaque</attachid><totallen>900</totallen></appattach></appmsg></msg>";
+    let projected = preview(stub).unwrap();
+    let hint = projected.download.unwrap();
+    assert_eq!(projected.summary.as_deref(), Some("2 messages"));
+    assert_eq!(
+        (hint.sdk_version, hint.total_length, hint.media_id.as_str()),
+        (7, 900, "opaque")
+    );
+    assert!(projected.transcript.is_none());
+    assert!(preview(&stub.replace("<type>40</type>", "<type>40</type><type>19</type>")).is_none());
+    assert!(preview(&stub.replace(
+        "<realinnertype>19</realinnertype>",
+        "<realinnertype>6</realinnertype>"
+    ))
+    .is_none());
+    assert!(preview(&stub.replace(
+        "<totallen>900</totallen>",
+        "<totallen>900</totallen><totallen>1</totallen>"
+    ))
+    .unwrap()
+    .download
+    .is_none());
+    assert!(
+        preview(&stub.replace("<totallen>900</totallen>", "<totallen>1048577</totallen>"))
+            .unwrap()
+            .download
+            .is_none()
+    );
+}
+
+#[test]
+fn expansion_accepts_only_complete_forwarded_content_with_app_siblings() {
+    let payload = outer(&record(&item("Alice", "downloaded")));
+    let fragment = payload
+        .strip_prefix("<msg>")
+        .unwrap()
+        .strip_suffix("</msg>")
+        .unwrap();
+    let data = format!(
+        "\u{feff}<?xml version='1.0'?><!--ok-->{fragment}<fromusername>fixture</fromusername>"
+    );
+    assert_eq!(
+        expanded(data.as_bytes()).unwrap().transcript.as_deref(),
+        Some("Alice: downloaded")
+    );
+    assert!(expanded(b"<!DOCTYPE msg [<!ENTITY bad 'x'>]><msg/>").is_none());
+    assert!(expanded(
+        payload
+            .replace("<type>19</type>", "<type>40</type>")
+            .as_bytes()
+    )
+    .is_none());
+    assert!(expanded(payload.replace("recordinfo", "unrecognized").as_bytes()).is_none());
+    assert!(expanded(&[0xff, 0xfe]).is_none());
+}

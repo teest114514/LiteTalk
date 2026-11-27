@@ -1,0 +1,1277 @@
+import CryptoKit
+import Foundation
+import Darwin
+import UniformTypeIdentifiers
+
+struct AttachedFile: Codable, Equatable {
+    static let maxDownloadBytes: UInt64 = 512 * 1024 * 1024
+    let name: String
+    let byteCount: UInt64?
+    let protectedPacket: Data?
+    var sourceSHA256: String? = nil
+
+    var isValid: Bool {
+        Self.validName(name) && (byteCount.map { $0 > 0 } ?? true) &&
+            (sourceSHA256.map { protectedPacket == nil && (byteCount ?? 0) > UInt64(OutgoingFile.maxBytes)
+                && (byteCount ?? 0) <= Self.maxDownloadBytes && Self.validDigest($0) } ?? true) &&
+            (protectedPacket.map {
+                !$0.isEmpty && $0.count <= 24 * 1024 && (byteCount ?? 0) > 0 &&
+                    (byteCount ?? 0) <= Self.maxDownloadBytes
+            } ?? true)
+    }
+
+    var sizeLabel: String? {
+        guard let byteCount, let length = Int64(exactly: byteCount) else { return nil }
+        return ByteCountFormatter.string(fromByteCount: length, countStyle: .file)
+    }
+
+    static func validDigest(_ sha: String) -> Bool {
+        sha.utf8.count == 64 && sha.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func validName(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 255 && value != "." && value != ".." &&
+            value.trimmingCharacters(in: .whitespacesAndNewlines) == value &&
+            !value.contains("/") && !value.contains("\\") && !value.contains(":") &&
+            value.unicodeScalars.allSatisfy { scalar in
+                !CharacterSet.controlCharacters.contains(scalar) &&
+                    ![0x061c, 0x200e, 0x200f].contains(scalar.value) &&
+                    !(0x202a...0x202e).contains(scalar.value) &&
+                    !(0x2066...0x2069).contains(scalar.value)
+            }
+    }
+}
+
+enum FileChoiceError: Error { case invalidName, tooLarge, notRegular, changed }
+
+/// Holds only an explicitly selected file in memory. Never follows a bookmark
+/// after the picker returns, uploads a directory, or retains a staging copy.
+struct OutgoingFile: Sendable, Identifiable {
+    static let maxBytes = 16 * 1024 * 1024
+    let id = UUID()
+    let name: String
+    let bytes: Data
+    let sha256: String
+
+    var summary: AttachedFile { .init(name: name, byteCount: UInt64(bytes.count), protectedPacket: nil) }
+
+    init(name: String, bytes: Data) throws {
+        guard AttachedFile.validName(name) else { throw FileChoiceError.invalidName }
+        guard (1...Self.maxBytes).contains(bytes.count) else { throw FileChoiceError.tooLarge }
+        self.name = name
+        self.bytes = bytes
+        sha256 = MCPFileIdentity.digest(bytes)
+    }
+
+    static func read(_ url: URL, limit: Int = maxBytes) throws -> OutgoingFile {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let name = url.lastPathComponent
+        guard AttachedFile.validName(name) else { throw FileChoiceError.invalidName }
+        let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard values.isRegularFile == true, values.isSymbolicLink != true else { throw FileChoiceError.notRegular }
+        guard let size = values.fileSize, (1...max(1, min(maxBytes, limit))).contains(size) else { throw FileChoiceError.tooLarge }
+        // Open the same picker URL without following a replacement symlink.
+        // Nonblocking open also avoids hanging if a provider swaps in a FIFO.
+        let fd = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            return Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard fd >= 0 else { throw FileChoiceError.notRegular }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var before = stat()
+        guard fstat(fd, &before) == 0, (before.st_mode & S_IFMT) == S_IFREG,
+              before.st_size == Int64(size) else { throw FileChoiceError.changed }
+        var data = Data()
+        data.reserveCapacity(size)
+        while data.count <= size {
+            try Task.checkCancellation()
+            let want = min(size - data.count + 1, 256 * 1024)
+            guard let batch = try handle.read(upToCount: want), !batch.isEmpty else { break }
+            data.append(batch)
+        }
+        var after = stat()
+        guard data.count == size, fstat(fd, &after) == 0, after.st_size == before.st_size,
+              after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec,
+              after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec
+        else { throw FileChoiceError.changed }
+        return try .init(name: name, bytes: data)
+    }
+}
+
+struct FileSubmission {
+    let delivery: TextDelivery
+    let file: OutgoingFile
+    let confirmedRecipient: String
+}
+
+struct MCPFileIdentity: Equatable, Sendable {
+    static let maximumBytes = 4 * 1024 * 1024
+    let name: String
+    let count: Int
+    let sha256: String
+
+    init?(name: String, count: Int, sha256: String) {
+        guard AttachedFile.validName(name), (1...Self.maximumBytes).contains(count), AttachedFile.validDigest(sha256)
+        else { return nil }
+        self.name = name
+        self.count = count
+        self.sha256 = sha256
+    }
+
+    static func digest(_ bytes: Data) -> String {
+        SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    var fingerprint: String {
+        Self.digest(Data(("xiaomei.mcp-file.v1\u{0}" + name + "\u{0}" + String(count) + "\u{0}" + sha256).utf8))
+    }
+
+    func matches(_ file: OutgoingFile) -> Bool {
+        file.name == name && file.bytes.count == count && file.sha256 == sha256
+    }
+}
+
+@MainActor
+protocol FileSubmissionDriver {
+    var account: String { get }
+    func submitFile(_ input: FileSubmission) async -> TextSubmissionOutcome
+}
+
+extension FixtureTextDriver: FileSubmissionDriver {
+    func submitFile(_ intent: FileSubmission) async -> TextSubmissionOutcome {
+        guard !Task.isCancelled, intent.delivery.account == account,
+              intent.delivery.recipient == intent.confirmedRecipient else { return .notSubmitted }
+        return .simulated
+    }
+}
+
+struct AttachmentReceipt: Decodable {
+    let byteCount: UInt64
+    let sha256: String
+
+    var isValid: Bool {
+        (1...AttachedFile.maxDownloadBytes).contains(byteCount) &&
+            sha256.utf8.count == 64 && sha256.utf8.allSatisfy {
+                (48...57).contains($0) || (97...102).contains($0)
+            }
+    }
+}
+
+/// Owns an empty, private, uniquely named file for one transfer. The native
+/// worker retains it while writing; the view can cancel and drop its copy.
+final class AttachmentStaging: @unchecked Sendable, Identifiable {
+    enum Boundary: Equatable, Sendable {
+        case exact(UInt64)
+        case atMost(UInt64)
+
+        var limit: UInt64 {
+            switch self { case .exact(let n), .atMost(let n): n }
+        }
+    }
+
+    let id = UUID()
+    let url: URL
+    let name: String
+    let boundary: Boundary
+    var expectedBytes: UInt64 {
+        if case .exact(let count) = boundary { return count }
+        return 0
+    }
+    let descriptor: Int32
+    private let directory: URL
+
+    #if os(iOS)
+    private static let removedAbandonedDownloads: Void = {
+        // This runs before the first private file of this process is created.
+        // Never sweep other temporary files or user-exported copies.
+        let manager = FileManager.default
+        let prefix = "xiaomei-attachment-"
+        let entries = (try? manager.contentsOfDirectory(at: manager.temporaryDirectory,
+                          includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? []
+        for item in entries {
+            let name = item.lastPathComponent
+            guard name.hasPrefix(prefix), UUID(uuidString: String(name.dropFirst(prefix.count))) != nil,
+                  let info = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  info.isDirectory == true, info.isSymbolicLink != true else { continue }
+            try? manager.removeItem(at: item)
+        }
+    }()
+    #endif
+
+    convenience init(file: AttachedFile, readable: Bool = false) throws {
+        guard let count = file.byteCount else { throw FileChoiceError.tooLarge }
+        try self.init(name: file.name, boundary: .exact(count), readable: readable)
+    }
+
+    init(name: String, boundary: Boundary, readable: Bool) throws {
+        #if os(iOS)
+        _ = Self.removedAbandonedDownloads
+        #endif
+        guard AttachedFile.validName(name), (1...AttachedFile.maxDownloadBytes).contains(boundary.limit) else {
+            throw FileChoiceError.tooLarge
+        }
+        self.boundary = boundary
+        self.name = name
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("xiaomei-attachment-" + id.uuidString, isDirectory: true)
+        directory = folder
+        let destination = folder.appendingPathComponent(name, isDirectory: false)
+        url = destination
+        #if os(iOS)
+        let attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700, .protectionKey: FileProtectionType.complete]
+        #else
+        let attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        #endif
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: attributes)
+        let fd = destination.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            let access = readable ? O_RDWR : O_WRONLY
+            return Darwin.open(path, access | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        }
+        guard fd >= 0 else {
+            try? FileManager.default.removeItem(at: folder)
+            throw FileChoiceError.notRegular
+        }
+        #if os(iOS)
+        do {
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: destination.path)
+        } catch {
+            _ = Darwin.close(fd)
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+        #endif
+        descriptor = fd
+    }
+
+    deinit {
+        _ = Darwin.close(descriptor)
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    var currentBytes: UInt64 {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, let size = UInt64(exactly: info.st_size) else { return 0 }
+        return size
+    }
+
+    func matches(_ receipt: AttachmentReceipt) -> Bool {
+        receipt.isValid && receipt.byteCount == expectedBytes && ready
+    }
+
+    var ready: Bool { ready(at: url) }
+
+    func ready(at candidate: URL) -> Bool {
+        expectedBytes > 0 && ready(at: candidate, confirmedBytes: expectedBytes)
+    }
+
+    /// A bounded staging file must never be exposed using only its current
+    /// size. The caller supplies the successful, verified transport length.
+    func ready(at candidate: URL, confirmedBytes: UInt64) -> Bool {
+        switch boundary {
+        case .exact(let count):
+            guard confirmedBytes == count else { return false }
+        case .atMost(let limit):
+            guard (1...limit).contains(confirmedBytes) else { return false }
+        }
+        guard candidate.isFileURL, candidate.deletingLastPathComponent() == directory else { return false }
+        var original = stat()
+        var target = stat()
+        guard fstat(descriptor, &original) == 0,
+              candidate.withUnsafeFileSystemRepresentation({ path in
+                  guard let path else { return Int32(-1) }
+                  return lstat(path, &target)
+              }) == 0,
+              (target.st_mode & S_IFMT) == S_IFREG && target.st_nlink == 1,
+              target.st_ino == original.st_ino && target.st_dev == original.st_dev,
+              UInt64(exactly: original.st_size) == confirmedBytes,
+              UInt64(exactly: target.st_size) == confirmedBytes else { return false }
+        return true
+    }
+
+    /// Read a small verified staging copy without returning its private path.
+    func readBoundedCopy(at candidate: URL, confirmedBytes: UInt64, maximum: Int) throws -> Data {
+        guard maximum > 0, maximum < Int.max, (1...UInt64(maximum)).contains(confirmedBytes),
+              ready(at: candidate, confirmedBytes: confirmedBytes) else { throw FileChoiceError.changed }
+        let fd = candidate.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) } ?? -1
+        }
+        guard fd >= 0 else { throw FileChoiceError.notRegular }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var original = stat(), before = stat(), after = stat()
+        guard fstat(descriptor, &original) == 0, fstat(fd, &before) == 0,
+              before.st_ino == original.st_ino, before.st_dev == original.st_dev,
+              (before.st_mode & S_IFMT) == S_IFREG, before.st_nlink == 1,
+              before.st_size == Int64(confirmedBytes) else { throw FileChoiceError.changed }
+        guard let data = try handle.read(upToCount: Int(confirmedBytes) + 1), data.count == Int(confirmedBytes),
+              fstat(fd, &after) == 0, before.st_size == after.st_size, after.st_nlink == 1,
+              before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
+              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+              ready(at: candidate, confirmedBytes: confirmedBytes) else { throw FileChoiceError.changed }
+        return data
+    }
+
+    func openSendHandles() throws -> AttachmentSendHandles {
+        guard ready else { throw FileChoiceError.changed }
+        let source = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            return Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard source >= 0 else { throw FileChoiceError.notRegular }
+        var original = stat()
+        var current = stat()
+        guard fstat(descriptor, &original) == 0, fstat(source, &current) == 0,
+              current.st_ino == original.st_ino && current.st_dev == original.st_dev,
+              (current.st_mode & S_IFMT) == S_IFREG && current.st_nlink == 1,
+              UInt64(exactly: current.st_size) == expectedBytes else {
+            _ = Darwin.close(source)
+            throw FileChoiceError.changed
+        }
+        let journalURL = directory.appendingPathComponent(".xiaomei-transfer-" + UUID().uuidString)
+        let journal = journalURL.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            return Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        }
+        guard journal >= 0 else {
+            _ = Darwin.close(source)
+            throw FileChoiceError.notRegular
+        }
+        let handles = AttachmentSendHandles(source: source, journal: journal, journalURL: journalURL)
+        #if os(iOS)
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: journalURL.path)
+        #endif
+        return handles
+    }
+
+    func writeDemo(_ data: Data) throws {
+        try writeVerifiedPayload(data, maximum: OutgoingFile.maxBytes)
+    }
+
+    /// For narrow callers that already verified a complete in-memory
+    /// response. This only checks staging boundaries, not network evidence.
+    func writeVerifiedPayload(_ data: Data, maximum: Int) throws {
+        guard expectedBytes > 0, data.count <= maximum, UInt64(data.count) == expectedBytes, currentBytes == 0
+        else { throw FileChoiceError.changed }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
+        try output.write(contentsOf: data)
+        try output.synchronize()
+        guard ready else { throw FileChoiceError.changed }
+    }
+}
+
+
+struct VerifiedStagedCopy: Identifiable, Sendable {
+    let staging: AttachmentStaging
+    let url: URL
+    let bytes: UInt64
+    var id: UUID { staging.id }
+    var ready: Bool { staging.ready(at: url, confirmedBytes: bytes) }
+
+    /// Stage bytes already verified by the native media path. The unique
+    /// file remains private until the caller explicitly opens Files export.
+    static func stage(_ data: Data, name: String, maximum: Int) async throws -> Self {
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let bytes = UInt64(data.count)
+            let staging = try AttachmentStaging(name: name, boundary: .exact(bytes), readable: false)
+            try staging.writeVerifiedPayload(data, maximum: maximum)
+            try Task.checkCancellation()
+            return Self(staging: staging, url: staging.url, bytes: bytes)
+        }
+        let copy = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+        try Task.checkCancellation()
+        return copy
+    }
+}
+
+final class AttachmentSendHandles {
+    let source: Int32
+    let journal: Int32
+    private let journalURL: URL
+
+    init(source: Int32, journal: Int32, journalURL: URL) {
+        self.source = source; self.journal = journal; self.journalURL = journalURL
+    }
+
+    deinit {
+        _ = Darwin.close(source)
+        _ = Darwin.close(journal)
+        try? FileManager.default.removeItem(at: journalURL)
+    }
+}
+
+/// One selected, privately staged disk file. Provider access ends before review;
+/// the outbox records only metadata and the hash of the reviewed version.
+struct DiskOutgoingFile: Sendable, Identifiable {
+    let staging: AttachmentStaging
+    let sha256: String
+    var id: UUID { staging.id }
+    var summary: AttachedFile {
+        .init(name: staging.name, byteCount: staging.expectedBytes, protectedPacket: nil, sourceSHA256: sha256)
+    }
+
+    static func read(_ url: URL) throws -> Self {
+        try stage(url, name: url.lastPathComponent, minimum: UInt64(OutgoingFile.maxBytes) + 1)
+    }
+
+    static func stage(_ url: URL, name: String, minimum: UInt64,
+                      maximum: UInt64 = AttachedFile.maxDownloadBytes,
+                      reserve: ((UInt64) -> Bool)? = nil, cancelled: () -> Bool = { false }) throws -> Self {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard AttachedFile.validName(name) else { throw FileChoiceError.invalidName }
+        let fd = url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return Int32(-1) }
+            return Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard fd >= 0 else { throw FileChoiceError.notRegular }
+        let source = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? source.close() }
+        var before = stat()
+        guard fstat(fd, &before) == 0, (before.st_mode & S_IFMT) == S_IFREG else {
+            throw FileChoiceError.notRegular
+        }
+        guard let length = UInt64(exactly: before.st_size), length >= minimum, length > 0,
+              length <= maximum, length <= AttachedFile.maxDownloadBytes,
+              reserve?(length) != false else { throw FileChoiceError.tooLarge }
+        let staging = try AttachmentStaging(file: .init(name: name, byteCount: length, protectedPacket: nil))
+        let output = FileHandle(fileDescriptor: staging.descriptor, closeOnDealloc: false)
+        var sha = SHA256()
+        var copied: UInt64 = 0
+        while copied < length {
+            try Task.checkCancellation()
+            if cancelled() { throw CancellationError() }
+            let want = Int(min(length - copied, 512 * 1024))
+            copied += try autoreleasepool { () throws -> UInt64 in
+                guard let chunk = try source.read(upToCount: want), !chunk.isEmpty else {
+                    throw FileChoiceError.changed
+                }
+                try output.write(contentsOf: chunk)
+                sha.update(data: chunk)
+                return UInt64(chunk.count)
+            }
+        }
+        var after = stat()
+        guard fstat(fd, &after) == 0, before.st_size == after.st_size, before.st_ino == after.st_ino,
+              before.st_dev == after.st_dev, before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec,
+              before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec,
+              before.st_ctimespec.tv_sec == after.st_ctimespec.tv_sec,
+              before.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec,
+              staging.ready else { throw FileChoiceError.changed }
+        try output.synchronize()
+        try Task.checkCancellation()
+        return .init(staging: staging, sha256: sha.finalize().map { String(format: "%02x", $0) }.joined())
+    }
+}
+
+enum PickedOutgoingFile: Sendable, Identifiable {
+    case ordinary(OutgoingFile), disk(DiskOutgoingFile)
+
+    var id: UUID {
+        switch self { case .ordinary(let item): item.id; case .disk(let item): item.id }
+    }
+
+    var summary: AttachedFile {
+        switch self { case .ordinary(let item): item.summary; case .disk(let item): item.summary }
+    }
+
+    var sha256: String {
+        switch self { case .ordinary(let file): file.sha256; case .disk(let file): file.sha256 }
+    }
+
+    var ready: Bool {
+        switch self {
+        case .ordinary: return summary.isValid
+        case .disk(let file): return file.staging.ready && file.summary.isValid
+        }
+    }
+
+    static func read(_ url: URL, allowDisk: Bool,
+                     remainingTotal: UInt64 = AttachedFile.maxDownloadBytes,
+                     remainingMemory: UInt64 = UInt64(OutgoingFile.maxBytes)) throws -> Self {
+        guard url.isFileURL else { throw FileChoiceError.notRegular }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let metadata = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard metadata.isRegularFile == true, metadata.isSymbolicLink != true,
+              let size = metadata.fileSize, let length = UInt64(exactly: size) else { throw FileChoiceError.notRegular }
+        guard length > 0, length <= remainingTotal else { throw FileChoiceError.tooLarge }
+        if length > UInt64(OutgoingFile.maxBytes) {
+            guard allowDisk else { throw FileChoiceError.tooLarge }
+            return .disk(try DiskOutgoingFile.stage(url, name: url.lastPathComponent,
+                         minimum: UInt64(OutgoingFile.maxBytes) + 1, maximum: remainingTotal))
+        }
+        let limit = min(remainingMemory, remainingTotal, UInt64(OutgoingFile.maxBytes))
+        guard length <= limit else { throw FileChoiceError.tooLarge }
+        return .ordinary(try OutgoingFile.read(url, limit: Int(limit)))
+    }
+}
+
+struct FailedFileRetry: Equatable, Identifiable {
+    var id: MessageKey { key }
+    let key: MessageKey
+    let original: TextDelivery
+    let file: AttachedFile
+    let sha256: String
+
+    func matches(_ selected: PickedOutgoingFile) -> Bool {
+        selected.ready && selected.summary == file && selected.sha256 == sha256
+    }
+
+    @MainActor
+    func prepare(_ url: URL) async throws -> PickedOutgoingFile {
+        let name = file.name
+        guard let length = file.byteCount, url.lastPathComponent == name else { throw FileChoiceError.changed }
+        let worker = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try PickedOutgoingFile.read(url, allowDisk: length > UInt64(OutgoingFile.maxBytes), remainingTotal: length)
+        }
+        let selected = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+        try Task.checkCancellation()
+        guard matches(selected) else { throw FileChoiceError.changed }
+        return selected
+    }
+}
+
+/// All selected files are prepared before review. No provider URLs or payloads
+/// are persisted or reopened after the picker-granted import finishes.
+struct ReviewedFileBatch: Identifiable, Sendable {
+    static let limit = 10
+    static let totalLimit = AttachedFile.maxDownloadBytes
+    static let memoryLimit: UInt64 = 64 * 1024 * 1024
+
+    let id = UUID()
+    let files: [PickedOutgoingFile]
+    let byteCount: UInt64
+
+    enum Issue: Error { case invalidSelection, item(Int) }
+
+    init?(_ files: [PickedOutgoingFile]) {
+        guard (1...Self.limit).contains(files.count), Set(files.map(\.id)).count == files.count,
+              files.allSatisfy(\.ready) else { return nil }
+        var total: UInt64 = 0, memory: UInt64 = 0
+        for file in files {
+            guard let bytes = file.summary.byteCount, bytes <= Self.totalLimit - total else { return nil }
+            total += bytes
+            if case .ordinary = file {
+                guard bytes <= Self.memoryLimit - memory else { return nil }
+                memory += bytes
+            }
+        }
+        self.files = files
+        byteCount = total
+    }
+
+    static func read(_ urls: [URL], allowDisk: Bool) throws -> Self {
+        guard (1...Self.limit).contains(urls.count),
+              Set(urls.map(\.standardizedFileURL)).count == urls.count else { throw Issue.invalidSelection }
+        var remainingTotal = Self.totalLimit, remainingMemory = Self.memoryLimit
+        var files: [PickedOutgoingFile] = []
+        for (index, url) in urls.enumerated() {
+            try Task.checkCancellation()
+            do {
+                let file = try PickedOutgoingFile.read(url, allowDisk: allowDisk,
+                                                       remainingTotal: remainingTotal, remainingMemory: remainingMemory)
+                guard let bytes = file.summary.byteCount, bytes <= remainingTotal else { throw FileChoiceError.tooLarge }
+                remainingTotal -= bytes
+                if case .ordinary = file {
+                    guard bytes <= remainingMemory else { throw FileChoiceError.tooLarge }
+                    remainingMemory -= bytes
+                }
+                files.append(file)
+            } catch is CancellationError { throw CancellationError() }
+            catch { throw Issue.item(index + 1) }
+        }
+        guard let result = Self(files) else { throw Issue.invalidSelection }
+        return result
+    }
+
+    func reviewing(_ order: [UUID]) -> Self? {
+        let sources = Dictionary(uniqueKeysWithValues: files.map { ($0.id, $0) })
+        let scoped = order.compactMap { sources[$0] }
+        guard scoped.count == order.count else { return nil }
+        return .init(scoped)
+    }
+}
+
+enum StagedConversationAttachment: Identifiable, Sendable {
+    case picture(PickedPhoto), file(PickedOutgoingFile), video(PickedVideo)
+
+    var id: UUID {
+        switch self {
+        case .picture(let item): item.id
+        case .file(let item): item.id
+        case .video(let item): item.id
+        }
+    }
+
+    var memoryBytes: UInt64 {
+        switch self {
+        case .picture(let item): UInt64(item.picture.jpeg.count)
+        case .file(.ordinary(let file)): UInt64(file.bytes.count)
+        case .file(.disk): 0
+        case .video(let item): UInt64(item.payload.movie.count + item.payload.poster.count)
+        }
+    }
+
+    var stagedBytes: UInt64 {
+        switch self {
+        case .picture(let item): item.picture.original?.staging.expectedBytes ?? 0
+        case .file(.disk(let file)): file.staging.expectedBytes
+        case .file(.ordinary): 0
+        case .video(let item): item.payload.original?.staging.expectedBytes ?? 0
+        }
+    }
+
+    var ready: Bool {
+        switch self {
+        case .picture(let item): item.picture.original?.staging.ready != false
+        case .file(let file): file.ready
+        case .video(let item):
+            item.payload.summary.isValid && item.payload.original?.staging.ready != false
+        }
+    }
+}
+
+/// One Files selection can produce a mixed composer draft. Conversion is
+/// local and never changes the recipient or admits a partial selection.
+enum ConversationFileImport {
+    enum Mode: Sendable { case automatic, originalMedia, originalFiles }
+    enum Kind: Equatable, Sendable {
+        case picture, video, file
+
+        var label: String {
+            switch self {
+            case .picture: "图片"
+            case .video: "视频"
+            case .file: "文件"
+            }
+        }
+    }
+    enum Issue: Error, Equatable { case invalidSelection, item(Int, Kind) }
+
+    private static let photos: Set<UTType> = [.jpeg, .png, .heic, .heif, .gif, .webP]
+    private static let movieExtensions = ["mp4", "mov", "m4v", "3gp", "3g2", "mj2"]
+    private static let movies = Set(movieExtensions.compactMap { UTType(filenameExtension: $0) }.filter { !$0.isDynamic })
+    private static let pictureExtensions = ["jpg", "jpeg", "png", "heic", "heif", "gif", "webp"]
+
+    static func kind(contentType: UTType?, pathExtension: String) -> Kind {
+        if let contentType {
+            if photos.contains(contentType) { return .picture }
+            if movies.contains(contentType) { return .video }
+            // A specific reported type takes priority over the filename.
+            if contentType != .data && contentType != .item && contentType != .content &&
+                contentType != .image && contentType != .movie && !contentType.isDynamic {
+                return .file
+            }
+        }
+        let ext = pathExtension.lowercased()
+        if contentType != .movie && pictureExtensions.contains(ext) { return .picture }
+        if contentType != .image && movieExtensions.contains(ext) { return .video }
+        return .file
+    }
+
+    private static func kind(of url: URL) -> Kind {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let contentType = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType
+        return kind(contentType: contentType, pathExtension: url.pathExtension)
+    }
+
+    static func read(_ urls: [URL], mode: Mode, allowDisk: Bool) async throws -> [StagedConversationAttachment] {
+        guard (1...ConversationAttachmentDraft.limit).contains(urls.count),
+              urls.allSatisfy(\.isFileURL),
+              Set(urls.map(\.standardizedFileURL)).count == urls.count else { throw Issue.invalidSelection }
+        let originalQuality = mode == .originalMedia
+        guard !originalQuality || allowDisk else { throw Issue.invalidSelection }
+        var remainingSource = ReviewedFileBatch.totalLimit
+        var remainingMemory = ReviewedFileBatch.memoryLimit
+        var remainingStaged = ReviewedFileBatch.totalLimit
+        var items: [StagedConversationAttachment] = []
+        for (index, url) in urls.enumerated() {
+            try Task.checkCancellation()
+            let type = mode == .originalFiles ? .file : kind(of: url)
+            do {
+                let item: StagedConversationAttachment
+                let sourceBytes: UInt64
+                switch type {
+                case .picture:
+                    let bound = originalQuality ? min(remainingStaged, OutgoingPicture.maxOriginalBytes) : 50 * 1024 * 1024
+                    let source = try DiskOutgoingFile.stage(url, name: originalQuality ? "photo.jpg" : "source.image",
+                                                            minimum: 1, maximum: min(remainingSource, bound))
+                    defer { withExtendedLifetime(source) {} }
+                    item = .picture(try originalQuality
+                        ? PickedOriginalPhoto.importStagedImage(source)
+                        : PickedPhoto.importImage(source.staging.url))
+                    sourceBytes = source.staging.expectedBytes
+                case .video:
+                    let ext = url.pathExtension.lowercased()
+                    let filename = (originalQuality ? "original." : "source.") + (movieExtensions.contains(ext) ? ext : "mov")
+                    let bound = originalQuality ? min(remainingStaged, AttachedVideo.maxReceiveBytes) : OutgoingVideo.maxStandardSourceBytes
+                    let source = try DiskOutgoingFile.stage(url, name: filename, minimum: 1,
+                                                            maximum: min(remainingSource, bound))
+                    defer { withExtendedLifetime(source) {} }
+                    item = .video(try await PickedVideo.importStagedMovie(source, original: originalQuality))
+                    sourceBytes = source.staging.expectedBytes
+                case .file:
+                    let file = try PickedOutgoingFile.read(url, allowDisk: allowDisk,
+                                                           remainingTotal: min(remainingSource, remainingStaged),
+                                                           remainingMemory: remainingMemory)
+                    guard let bytes = file.summary.byteCount else { throw FileChoiceError.changed }
+                    item = .file(file)
+                    sourceBytes = bytes
+                }
+                try Task.checkCancellation()
+                guard sourceBytes <= remainingSource, item.memoryBytes <= remainingMemory,
+                      item.stagedBytes <= remainingStaged, item.ready
+                else { throw FileChoiceError.tooLarge }
+                remainingSource -= sourceBytes
+                remainingMemory -= item.memoryBytes
+                remainingStaged -= item.stagedBytes
+                items.append(item)
+            } catch is CancellationError { throw CancellationError() }
+            catch { throw Issue.item(index + 1, type) }
+        }
+        guard ConversationAttachmentDraft(items) != nil else { throw Issue.invalidSelection }
+        return items
+    }
+}
+
+/// Begins system item-provider loads synchronously in the paste/drop callback.
+/// The provider's temporary URL dies with its callback, so take ownership of
+/// the bytes there, under a shared budget, before doing any async conversion.
+final class ProviderAttachmentBatch: Sendable {
+    private static let documentTypes: [UTType] = [.pdf, .archive, .spreadsheet, .presentation, .rtf]
+    static let contentTypes: [UTType] = [.image, .movie] + documentTypes
+    private typealias Kind = ConversationFileImport.Kind
+
+    private struct Source: Sendable {
+        let index: Int
+        let kind: Kind
+        let file: DiskOutgoingFile
+    }
+
+    private final class Budget: @unchecked Sendable {
+        private let lock = NSLock()
+        private var remaining = ReviewedFileBatch.totalLimit
+        private var stopped = false
+        private var revoked = false
+
+        var cancelled: Bool { lock.withLock { stopped } }
+        var explicitlyCancelled: Bool { lock.withLock { revoked } }
+        func stop() { lock.withLock { stopped = true } }
+        func cancel() { lock.withLock { stopped = true; revoked = true } }
+        func reserve(_ bytes: UInt64) -> Bool {
+            lock.withLock {
+                guard !stopped, bytes <= remaining else { return false }
+                remaining -= bytes
+                return true
+            }
+        }
+    }
+
+    private let stream: AsyncThrowingStream<Source, Error>
+    private let continuation: AsyncThrowingStream<Source, Error>.Continuation
+    private let budget: Budget
+    private let transfers: [Progress]
+    private let count: Int
+    private let allowDisk: Bool
+
+    init(_ providers: [NSItemProvider], allowDisk: Bool) throws {
+        let plans = providers.compactMap(Self.plan)
+        guard (1...ConversationAttachmentDraft.limit).contains(providers.count),
+              plans.count == providers.count else { throw ConversationFileImport.Issue.invalidSelection }
+        let channel = AsyncThrowingStream<Source, Error>.makeStream()
+        let budget = Budget()
+        self.stream = channel.stream
+        self.continuation = channel.continuation
+        self.count = plans.count
+        self.budget = budget
+        self.allowDisk = allowDisk
+
+        var pending: [Progress] = []
+        for (index, provider) in providers.enumerated() {
+            let type = plans[index]
+            let name = provider.suggestedName
+            let receive: @Sendable (URL?) -> Void = { url in
+                guard !budget.cancelled else { return }
+                let kind = Self.kind(for: type)
+                do {
+                    guard let url, url.isFileURL, url.host?.isEmpty != false else { throw FileChoiceError.notRegular }
+                    let maximum: UInt64
+                    switch kind {
+                    case .picture: maximum = 50 * 1024 * 1024
+                    case .video: maximum = 256 * 1024 * 1024
+                    case .file: maximum = allowDisk ? ReviewedFileBatch.totalLimit : UInt64(OutgoingFile.maxBytes)
+                    }
+                    let filename = Self.filename(url: url, type: type, name: name, kind: kind)
+                    let copy = try DiskOutgoingFile.stage(url, name: filename, minimum: 1, maximum: maximum,
+                                                          reserve: budget.reserve, cancelled: { budget.cancelled })
+                    if !budget.cancelled { channel.continuation.yield(.init(index: index, kind: kind, file: copy)) }
+                } catch {
+                    if !budget.cancelled {
+                        channel.continuation.finish(throwing: ConversationFileImport.Issue.item(index + 1, kind))
+                        budget.stop()
+                    }
+                }
+            }
+            // Only request actual file representations. A provider that gives
+            // us a bare URL string or serialized path is not a file grant.
+            pending.append(provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
+                receive(error == nil ? url : nil)
+            })
+        }
+        self.transfers = pending
+    }
+
+    private static func plan(_ provider: NSItemProvider) -> UTType? {
+        let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
+        return types.first(where: {
+            ConversationFileImport.kind(contentType: $0, pathExtension: "") != .file
+        }) ?? types.first(where: { offered in
+            offered == .image || offered == .movie || documentTypes.contains(where: offered.conforms(to:))
+        })
+    }
+
+    private static func kind(for type: UTType) -> Kind {
+        if type == .image { return .picture }
+        if type == .movie { return .video }
+        return ConversationFileImport.kind(contentType: type, pathExtension: "")
+    }
+
+    private static func filename(url: URL, type: UTType, name: String?, kind: Kind) -> String {
+        switch kind {
+        case .picture: return "source.image"
+        case .video:
+            let ext = type.preferredFilenameExtension ?? url.pathExtension
+            return "source." + (["mov", "mp4", "m4v", "3gp", "3g2", "mj2"].contains(ext.lowercased()) ? ext : "mov")
+        case .file:
+            let supplied = name ?? url.lastPathComponent
+            let ext = type.preferredFilenameExtension
+            let adjusted = URL(fileURLWithPath: supplied).pathExtension.isEmpty && ext != nil
+                ? supplied + "." + (ext ?? "") : supplied
+            return AttachedFile.validName(adjusted) ? adjusted : "附件"
+        }
+    }
+
+    deinit { cancel() }
+
+    func cancel() {
+        budget.cancel()
+        continuation.finish(throwing: CancellationError())
+        for transfer in transfers { transfer.cancel() }
+    }
+
+    func read() async throws -> [StagedConversationAttachment] {
+        try await withTaskCancellationHandler {
+            defer { cancel() }
+            if budget.explicitlyCancelled { throw CancellationError() }
+            var sources: [Int: Source] = [:]
+            for try await source in stream {
+                try Task.checkCancellation()
+                sources[source.index] = source
+                if sources.count == count { break }
+            }
+            guard sources.count == count else { throw ConversationFileImport.Issue.invalidSelection }
+            var items: [StagedConversationAttachment] = []
+            var memory = ReviewedFileBatch.memoryLimit
+            for index in 0..<count {
+                try Task.checkCancellation()
+                if budget.explicitlyCancelled { throw CancellationError() }
+                guard let source = sources.removeValue(forKey: index) else { throw ConversationFileImport.Issue.invalidSelection }
+                defer { withExtendedLifetime(source.file) {} }
+                do {
+                    let item: StagedConversationAttachment
+                    switch source.kind {
+                    case .picture: item = .picture(try PickedPhoto.importImage(source.file.staging.url))
+                    case .video: item = .video(try await PickedVideo.importStagedMovie(source.file))
+                    case .file:
+                        if source.file.staging.expectedBytes > UInt64(OutgoingFile.maxBytes) {
+                            guard allowDisk else { throw FileChoiceError.tooLarge }
+                            item = .file(.disk(source.file))
+                        } else {
+                            let file = try OutgoingFile.read(source.file.staging.url, limit: Int(min(memory, UInt64(OutgoingFile.maxBytes))))
+                            item = .file(.ordinary(file))
+                        }
+                    }
+                    guard item.memoryBytes <= memory, item.ready else { throw FileChoiceError.tooLarge }
+                    memory -= item.memoryBytes
+                    items.append(item)
+                } catch is CancellationError { throw CancellationError() }
+                catch { throw ConversationFileImport.Issue.item(index + 1, source.kind) }
+            }
+            try Task.checkCancellation()
+            if budget.explicitlyCancelled { throw CancellationError() }
+            guard ConversationAttachmentDraft(items) != nil else { throw ConversationFileImport.Issue.invalidSelection }
+            return items
+        } onCancel: { self.cancel() }
+    }
+}
+
+/// One revision represents the exact attachment set being reviewed. Drafts
+/// retain only picker-created objects in this process; they are not Codable.
+struct ConversationAttachmentDraft: Identifiable {
+    static let limit = 10
+    static let maxThreads = 8
+
+    let id = UUID()
+    let items: [StagedConversationAttachment]
+    let memoryBytes: UInt64
+    let stagedBytes: UInt64
+
+    init?(_ items: [StagedConversationAttachment]) {
+        guard (1...Self.limit).contains(items.count), Set(items.map(\.id)).count == items.count,
+              items.allSatisfy(\.ready) else { return nil }
+        let memory = items.reduce(UInt64(0)) { $0 + $1.memoryBytes }
+        let staged = items.reduce(UInt64(0)) { $0 + $1.stagedBytes }
+        guard memory <= ReviewedFileBatch.memoryLimit, staged <= ReviewedFileBatch.totalLimit else { return nil }
+        self.items = items
+        self.memoryBytes = memory
+        self.stagedBytes = staged
+    }
+
+    func reviewing(_ order: [UUID]) -> Self? {
+        let source = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        let selected = order.compactMap { source[$0] }
+        guard selected.count == order.count else { return nil }
+        return .init(selected)
+    }
+}
+
+struct AttachmentBatchText {
+    let input: ConversationComposerDraft
+    let composerRevision: UUID?
+}
+
+enum AttachmentBatchKind: Equatable { case picture, file, video, mixed }
+
+struct AttachmentBatchProgress: Equatable {
+    let kind: AttachmentBatchKind
+    let recipient: String
+    let total: Int
+    var confirmed = 0
+}
+
+enum AttachmentBatchResult: Equatable {
+    enum Stop: Equatable { case interrupted, notSubmitted, rejected, needsReview }
+    case notStarted
+    case complete(Int)
+    case stopped(confirmed: Int, total: Int, reason: Stop)
+}
+
+struct DiskFileSubmission {
+    let delivery: TextDelivery
+    let file: DiskOutgoingFile
+    let confirmedRecipient: String
+}
+
+@MainActor
+protocol DiskFileSubmissionDriver {
+    var account: String { get }
+    func submitDiskFile(_ input: DiskFileSubmission) async -> TextSubmissionOutcome
+}
+
+struct DiskFileProgress: Equatable {
+    let recipient: String
+    let operation: String
+    let total: UInt64
+    let bytes: UInt64
+    let stage: UInt8
+
+    var title: String {
+        switch stage {
+        case 2: String(localized: "正在准备上传…")
+        case 3: String(localized: "正在加密上传…")
+        case 4: String(localized: "正在回读校验…")
+        case 5: String(localized: "正在提交消息…")
+        default: String(localized: "正在校验所选文件…")
+        }
+    }
+    var isDeterminate: Bool { (stage == 1 || stage == 3 || stage == 4) && total > 0 }
+}
+/// Device policy, stored inside the protected inbox for exactly one account.
+struct MediaDownloadPolicy: Codable, Equatable, Sendable {
+    enum Mode: String, Codable, CaseIterable, Sendable {
+        case off, wifi, any
+
+        var title: String {
+            switch self {
+            case .off: String(localized: "仅手动下载")
+            case .wifi: String(localized: "Wi-Fi 时自动下载")
+            case .any: String(localized: "任何可用网络")
+            }
+        }
+    }
+
+    static let mib: UInt64 = 1024 * 1024
+    static let limits: [UInt64] = [mib, 2 * mib, 5 * mib, 10 * mib]
+    static let maxQueued = 12
+    static let maxCacheBytes = 32 * mib
+    static let maxCacheItems = 12
+
+    var mode: Mode = .off
+    var limitBytes: UInt64 = 2 * Self.mib
+    var isValid: Bool { Self.limits.contains(limitBytes) }
+
+    func allows(_ network: MediaDownloadNetwork, foreground: Bool) -> Bool {
+        guard foreground, isValid, mode != .off, network.available, !network.constrained else { return false }
+        return mode == .any || (network.wifi && !network.expensive && !network.cellular)
+    }
+
+    func admits(_ size: UInt64?) -> Bool {
+        guard mode != .off, isValid, let size else { return false }
+        return (1...limitBytes).contains(size)
+    }
+}
+
+struct MediaDownloadNetwork: Equatable, Sendable {
+    var available = false
+    var wifi = false
+    var cellular = false
+    var expensive = false
+    var constrained = false
+}
+
+enum AutomaticMediaOffer: Equatable {
+    case file(AttachedFile)
+    case original(AttachedPicture, bytes: UInt64)
+    case movie(AttachedVideo, VideoCopy)
+    case preview(AttachedPicture, PictureVariant, bytes: UInt64)
+    case voice(AttachedVoice, bytes: UInt64)
+    case sticker(AttachedSticker, bytes: UInt64)
+
+    var bytes: UInt64 {
+        switch self {
+        case .file(let file): file.byteCount ?? 0
+        case .original(_, let bytes): bytes
+        case .movie(_, let copy): copy.byteCount
+        case .preview(_, _, let bytes), .voice(_, let bytes), .sticker(_, let bytes): bytes
+        }
+    }
+
+    var exactTransferLength: UInt64? {
+        switch self {
+        case .file, .original, .movie: bytes > 0 ? bytes : nil
+        case .preview, .voice, .sticker: nil
+        }
+    }
+}
+
+struct AutomaticMediaItem: Equatable {
+    struct Slot: Hashable {
+        enum Kind: Hashable {
+            case file, original, movie(VideoKind), preview(PictureVariant), voice, sticker
+
+            var title: String {
+                switch self {
+                case .file: String(localized: "文件")
+                case .original: String(localized: "原图")
+                case .movie(let copy): copy == .original ? String(localized: "原始视频") : String(localized: "标准视频")
+                case .preview: String(localized: "图片预览")
+                case .voice: String(localized: "语音")
+                case .sticker: String(localized: "表情")
+                }
+            }
+        }
+        let key: MessageKey
+        let kind: Kind
+    }
+    let key: MessageKey
+    let offer: AutomaticMediaOffer
+
+    var slot: Slot {
+        let kind: Slot.Kind
+        switch offer {
+        case .file: kind = .file
+        case .original: kind = .original
+        case .movie(_, let copy): kind = .movie(copy.kind)
+        case .preview(_, let variant, _): kind = .preview(variant)
+        case .voice: kind = .voice
+        case .sticker: kind = .sticker
+        }
+        return .init(key: key, kind: kind)
+    }
+
+    static func plans(_ row: ChatMessage, policy: MediaDownloadPolicy,
+                      originalBytes: () -> UInt64?, reservation: (String, Data) -> UInt64? = { _, _ in nil }) -> [Self] {
+        guard !row.isLocal, !row.outgoing, TextDelivery.validServerID(row.id),
+              policy.mode != .off, policy.isValid, ConversationReadBoundary.validThread(row.threadID) else { return [] }
+        func selected(_ offer: AutomaticMediaOffer) -> Self { .init(key: row.key, offer: offer) }
+        if let file = row.attachedFile, file.isValid, file.protectedPacket != nil, policy.admits(file.byteCount) {
+            return [selected(.file(file))]
+        }
+        if let picture = row.attachedImage, picture.isValid, let packet = picture.protectedPacket {
+            var results: [Self] = []
+            let previews: [PictureVariant] = [.standard, .thumbnail]
+            for variant in previews where picture.variants.contains(variant) {
+                if let bytes = reservation(variant.rawValue, packet), policy.admits(bytes) {
+                    results.append(selected(.preview(picture, variant, bytes: bytes)))
+                    break
+                }
+            }
+            if let bytes = originalBytes(), policy.admits(bytes) {
+                results.append(selected(.original(picture, bytes: bytes)))
+            }
+            return results
+        }
+        if let movie = row.attachedVideo, movie.isValid, movie.protectedPacket != nil,
+           let copy = movie.copies.first(where: { $0.kind == .standard && policy.admits($0.byteCount) })
+                ?? movie.copies.first(where: { $0.kind == .original && policy.admits($0.byteCount) }) {
+            return [selected(.movie(movie, copy))]
+        }
+        if let voice = row.attachedVoice, voice.isValid, let packet = voice.protectedPacket,
+           let bytes = reservation("voice", packet), policy.admits(bytes) {
+            return [selected(.voice(voice, bytes: bytes))]
+        }
+        if let sticker = row.attachedSticker, sticker.isValid, let packet = sticker.protectedPacket,
+           let bytes = reservation("sticker", packet), policy.admits(bytes) {
+            return [selected(.sticker(sticker, bytes: bytes))]
+        }
+        return []
+    }
+}
+
+/// Activity is in-memory and scoped to one connected inbox. The UI gets only
+/// the message/variant slot and progress, never the protected source packet.
+struct AutomaticMediaActivity {
+    enum Phase: Equatable {
+        case fetching
+        case receiving(bytes: UInt64, total: UInt64)
+        case verifying
+        case unavailable
+        case connectionLimit
+    }
+
+    struct Row: Identifiable, Equatable {
+        let id: AutomaticMediaItem.Slot
+        let phase: Phase
+    }
+
+    private var activeItem: AutomaticMediaItem?
+    private var activePhase: Phase = .fetching
+    private var recent: [(item: AutomaticMediaItem, phase: Phase)] = []
+    var active: Row? { activeItem.map { .init(id: $0.slot, phase: activePhase) } }
+    var issues: [Row] { recent.map { .init(id: $0.item.slot, phase: $0.phase) } }
+
+    func rows(for key: MessageKey, matching: (AutomaticMediaItem) -> Bool = { _ in true }) -> [Row] {
+        let rows = activeItem.map { [($0, activePhase)] } ?? []
+        return (rows + recent).compactMap { item, phase in
+            item.key == key && matching(item) ? .init(id: item.slot, phase: phase) : nil
+        }
+    }
+
+    mutating func begin(_ item: AutomaticMediaItem) {
+        clearIssue(item.slot)
+        activeItem = item
+        activePhase = item.offer.exactTransferLength.map { .receiving(bytes: 0, total: $0) } ?? .fetching
+    }
+
+    /// Count only bytes actually written to the scoped staging file. Reaching
+    /// the advertised length is not proof of a verified download.
+    mutating func report(_ stagedBytes: UInt64, for item: AutomaticMediaItem) {
+        guard activeItem == item, let total = item.offer.exactTransferLength,
+              case .receiving(let previous, _) = activePhase, stagedBytes > previous, stagedBytes <= total else { return }
+        activePhase = stagedBytes == total ? .verifying : .receiving(bytes: stagedBytes, total: total)
+    }
+
+    mutating func finish(_ item: AutomaticMediaItem, failed: Bool) {
+        guard activeItem == item else { return }
+        activeItem = nil
+        if failed { recordIssue(item, .unavailable) }
+    }
+
+    mutating func skipForConnectionLimit(_ item: AutomaticMediaItem) {
+        recordIssue(item, .connectionLimit)
+    }
+
+    mutating func clearIssue(_ slot: AutomaticMediaItem.Slot) {
+        recent.removeAll { $0.item.slot == slot }
+    }
+
+    /// Returns whether an in-flight source disappeared (including a recall).
+    mutating func retain(where keep: (AutomaticMediaItem) -> Bool) -> Bool {
+        recent.removeAll { !keep($0.item) }
+        guard let activeItem, !keep(activeItem) else { return false }
+        self.activeItem = nil
+        return true
+    }
+
+    private mutating func recordIssue(_ item: AutomaticMediaItem, _ phase: Phase) {
+        clearIssue(item.slot)
+        recent.insert((item, phase), at: 0)
+        if recent.count > MediaDownloadPolicy.maxQueued { recent.removeLast() }
+    }
+}
+
+enum AutomaticMediaCopy {
+    case file(AttachmentStaging)
+    case original(StagedOriginalPicture)
+    case movie(StagedVideo)
+    case preview(PicturePresentation)
+    case voice(Data)
+    case sticker(Data)
+
+    var ready: Bool {
+        switch self {
+        case .file(let file): file.ready
+        case .original(let photo): photo.ready
+        case .movie(let video): video.ready
+        case .preview(let image): !image.images.isEmpty
+        case .voice(let wave): VoiceWave.accepts(wave)
+        case .sticker(let bytes): (1...StickerFrames.receiveLimit).contains(bytes.count)
+        }
+    }
+
+    var storageBytes: UInt64 {
+        switch self {
+        case .file(let copy): copy.expectedBytes
+        case .original(let copy): copy.byteCount
+        case .movie(let copy): copy.staging.expectedBytes
+        case .preview(let image):
+            image.images.reduce(0) { $0 + UInt64($1.bytesPerRow) * UInt64($1.height) }
+        case .voice(let bytes), .sticker(let bytes): UInt64(bytes.count)
+        }
+    }
+
+    func matches(_ offer: AutomaticMediaOffer) -> Bool {
+        guard ready else { return false }
+        switch (self, offer) {
+        case (.file(let copy), .file(let file)):
+            return copy.name == file.name && copy.expectedBytes == file.byteCount
+        case (.original(let copy), .original(_, let bytes)):
+            return copy.byteCount == bytes
+        case (.movie(let movie), .movie(_, let copy)):
+            return movie.staging.expectedBytes == copy.byteCount
+        case (.preview, .preview), (.voice, .voice):
+            return true
+        case (.sticker(let bytes), .sticker(_, let encoded)):
+            return UInt64(bytes.count) == encoded
+        default: return false
+        }
+    }
+}
+
+/// Owns only already-verified temporary media. No payload or paths are
+/// persisted in the inbox, and dropping the cache releases its staging files.
+struct AutomaticMediaCache {
+    struct Entry {
+        let item: AutomaticMediaItem
+        let copy: AutomaticMediaCopy
+    }
+    private(set) var entries: [Entry] = []
+    var bytes: UInt64 { entries.reduce(0) { $0 + $1.copy.storageBytes } }
+
+    mutating func retain(where keep: (AutomaticMediaItem) -> Bool) { entries.removeAll { !keep($0.item) || !$0.copy.ready } }
+
+    mutating func insert(_ item: AutomaticMediaItem, copy: AutomaticMediaCopy) {
+        let stored = copy.storageBytes
+        guard copy.matches(item.offer), (1...MediaDownloadPolicy.maxCacheBytes).contains(stored) else { return }
+        entries.removeAll { $0.item.slot == item.slot }
+        while !entries.isEmpty && (entries.count >= MediaDownloadPolicy.maxCacheItems ||
+                bytes + stored > MediaDownloadPolicy.maxCacheBytes) { entries.removeFirst() }
+        entries.append(.init(item: item, copy: copy))
+    }
+}

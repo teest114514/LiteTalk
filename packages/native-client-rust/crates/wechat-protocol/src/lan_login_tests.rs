@@ -96,6 +96,44 @@ fn token_reply_matches_total_length_framing_and_string_scene_fixture() {
     assert_eq!(value["scene"], "xwechat");
     assert_eq!(value["token"], "quoted\"\\\n-token");
 }
+
+#[test]
+fn mobile_scoped_listener_replies_once_and_only_to_the_confirmed_ipv4() {
+    let local = Ipv4Addr::LOCALHOST;
+    let target = Ipv4Addr::new(192, 168, 1, 24);
+    assert!(LanLoginPeer::new(local, target).is_err());
+    assert!(LanLoginPeer::new(target, target).is_err());
+    assert!(LanLoginPeer::new(target, Ipv4Addr::new(192, 168, 1, 25)).is_ok());
+
+    let scope = || Scope::new(Instant::now() + Duration::from_secs(2), || false);
+    let listener = TcpListener::bind((local, 0)).unwrap();
+    let at = listener.local_addr().unwrap();
+    let refused = Challenge::from_scoped_listener(listener, vec![local], scope(), Some(target)).unwrap();
+    refused.arm(b"fixture-only").unwrap();
+    let mut stranger = TcpStream::connect(at).unwrap();
+    stranger.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut bytes = Vec::new();
+    stranger.read_to_end(&mut bytes).unwrap();
+    assert!(bytes.is_empty());
+    assert_eq!(refused.status(), "waiting_for_phone");
+    drop(refused);
+
+    let listener = TcpListener::bind((local, 0)).unwrap();
+    let at = listener.local_addr().unwrap();
+    let granted = Challenge::from_scoped_listener(listener, vec![local], scope(), Some(local)).unwrap();
+    granted.arm(b"fixture-only").unwrap();
+    let mut scanner = TcpStream::connect(at).unwrap();
+    scanner.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    scanner.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, reply_frame(b"fixture-only").unwrap().as_slice());
+    let end = Instant::now() + Duration::from_millis(250);
+    while !granted.worker.as_ref().unwrap().is_finished() && Instant::now() < end { thread::sleep(TICK); }
+    assert!(granted.worker.as_ref().unwrap().is_finished());
+    assert!(TcpStream::connect_timeout(&at, Duration::from_millis(50)).is_err());
+    assert_eq!(granted.status(), "token_sent", "closing the listener is not service approval");
+    granted.stop();
+    assert_eq!(granted.status(), "stopped");
+}
 #[test]
 fn rejected_missing_ambiguous_or_oversized_tokens_never_arm_a_reply() {
     for reply in [

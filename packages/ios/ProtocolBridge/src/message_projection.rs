@@ -1,0 +1,785 @@
+//! Narrow app-message display projection. This does not follow links or
+//! reuse received XML as an outgoing message.
+
+use roxmltree::{Document, Node, ParsingOptions};
+use std::collections::HashSet;
+use wechat_protocol::wire::AddMessage;
+
+fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    let mut matches = node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == name);
+    let first = matches.next()?;
+    (matches.next().is_none() && first.tag_name().namespace().is_none()).then_some(first)
+}
+
+fn leaf(node: Node<'_, '_>) -> Option<String> {
+    (!node.children().any(|n| n.is_element())).then(|| {
+        node.children()
+            .filter(|n| n.is_text())
+            .filter_map(|n| n.text())
+            .collect()
+    })
+}
+
+fn field(node: Node<'_, '_>, name: &str) -> Option<String> {
+    child(node, name).and_then(leaf)
+}
+
+fn id(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let positive = raw.parse::<u64>().ok().filter(|&n| n > 0)?;
+    (positive.to_string() == raw).then(|| raw.into())
+}
+
+fn group(name: &str) -> bool {
+    name.ends_with("@chatroom") || name.ends_with("@im.chatroom")
+}
+
+/// The desktop exposes plain 10000/11000 notices. Controls such as 10002
+/// remain on the typed recall/call paths; never show their XML as text.
+pub(crate) fn plain_system_notice<'a>(message: &'a AddMessage, account: &str) -> Option<&'a str> {
+    if !matches!(message.message_type, 10000 | 11000) || message.peer == account ||
+        (message.from != account && message.to != account) ||
+        message.peer.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let text = message.content_text.as_deref()?;
+    (!text.trim().is_empty()
+        && text.len() <= 16 * 1024
+        && !text.contains(['<', '>'])
+        && !text.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) ||
+                matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })).then_some(text)
+}
+
+fn bounded_xml(text: &str) -> Option<Document<'_>> {
+    if text.len() > 128 * 1024 {
+        return None;
+    }
+    let document = Document::parse_with_options(
+        text,
+        ParsingOptions {
+            allow_dtd: false,
+            nodes_limit: 1024,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    document
+        .descendants()
+        .all(|n| n.ancestors().take(34).count() <= 32)
+        .then_some(document)
+}
+
+fn message_xml<'a>(message: &'a AddMessage, account: &str) -> Option<Document<'a>> {
+    let text = message.content_text.as_deref()?;
+    if let Some(doc) = bounded_xml(text) {
+        return Some(doc);
+    }
+    // Permit the known incoming group envelope, not arbitrary text preceding
+    // XML. Never use envelope text or embedded metadata to search other threads.
+    if !message.outgoing
+        && group(&message.from)
+        && message.from == message.peer
+        && message.to == account
+        && text.len() <= 128 * 1024 + 514
+    {
+        let (sender, xml) = text.split_once(":\n")?;
+        if !sender.is_empty()
+            && sender.len() <= 512
+            && !group(sender)
+            && !sender.chars().any(|c| c.is_whitespace() || c.is_control())
+            && message.sender_id.as_deref().is_none_or(|id| id == sender)
+        {
+            return bounded_xml(xml);
+        }
+    }
+    None
+}
+
+/// Type 50 is stored call history, not an incoming-call control. Keep only
+/// the optional human-readable leaf, never XML, signaling or relay fields.
+pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<serde_json::Value> {
+    if message.message_type != 50 || message.peer == account ||
+        (message.from != account && message.to != account) ||
+        message.peer.chars().any(|c| c.is_control() || c.is_whitespace()) ||
+        message.content.len() > 64 * 1024
+    {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let root = doc.root_element();
+    if root.tag_name().namespace().is_some() { return None; }
+    let description = |bubble| {
+        child(bubble, "msg").and_then(leaf).or_else(|| leaf(bubble))
+    };
+    let detail = match root.tag_name().name() {
+        "voipmsg" => child(root, "voipbubblemsg").and_then(description),
+        "voipbubblemsg" => description(root),
+        "msg" => leaf(root),
+        _ => return None,
+    };
+    let detail = detail.and_then(|text| {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!text.is_empty() && text.len() <= 512 && !text.contains(['<', '>']) &&
+            !text.chars().any(|c| c.is_control() || matches!(
+                c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            ))).then_some(text)
+    });
+    Some(serde_json::json!({"detail":detail}))
+}
+
+pub(crate) fn static_card(
+    message: &AddMessage,
+    account: &str,
+) -> Option<(&'static str, &'static str, serde_json::Value)> {
+    use wechat_media::message_cards::{parse_shared_contact, parse_static_location};
+    if !matches!(message.message_type, 42 | 48)
+        || (message.from != account && message.to != account)
+    {
+        return None;
+    }
+    let raw = message.content_text.as_deref()?;
+    let content = group_sender(message, account)
+        .filter(|sender| message.sender_id.as_deref().is_none_or(|id| id == *sender))
+        .and_then(|sender| raw.strip_prefix(sender)?.strip_prefix(":\n"))
+        .unwrap_or(raw);
+    // Names are untrusted display text, not remote identity assertions.
+    let safe = |value: &str| {
+        !value.chars().any(|c| matches!(
+            c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        ))
+    };
+    if message.message_type == 42 {
+        let card = parse_shared_contact(content)?;
+        if !safe(&card.username) || !card.nickname.as_deref().is_none_or(safe) {
+            return None;
+        }
+        return Some((
+            "联系人名片",
+            "attachedContact",
+            serde_json::to_value(card).ok()?,
+        ));
+    }
+    let pin = parse_static_location(content)?;
+    if [
+        pin.name.as_deref(),
+        pin.address.as_deref(),
+        pin.map_type.as_deref(),
+        pin.poi_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| !safe(value))
+    {
+        return None;
+    }
+    let mut card = serde_json::to_value(pin).ok()?;
+    card["coordinateSystem"] = "unknown".into();
+    Some(("位置", "attachedLocation", card))
+}
+
+pub(crate) fn group_sender<'a>(message: &'a AddMessage, account: &str) -> Option<&'a str> {
+    if message.outgoing
+        || !group(&message.from)
+        || message.to != account
+        || message.from != message.peer
+    {
+        return None;
+    }
+    let (candidate, _) = message.content_text.as_deref()?.split_once(":\n")?;
+    crate::text_send::member_identity(candidate).then_some(candidate)
+}
+
+/// Only a direct, unique atuserlist in the authenticated source is valid.
+pub(crate) fn mention_ids(message: &AddMessage) -> Option<Vec<String>> {
+    if !group(&message.peer) {
+        return None;
+    }
+    let doc = bounded_xml(std::str::from_utf8(message.msgsource.as_deref()?).ok()?)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "msgsource" || root.tag_name().namespace().is_some() {
+        return None;
+    }
+    let list = field(root, "atuserlist")?;
+    let ids: Vec<_> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty()
+        || ids.len() > 128
+        || ids
+            .iter()
+            .any(|id| *id != "notify@all" && !crate::text_send::member_identity(id))
+    {
+        return None;
+    }
+    let unique: std::collections::BTreeSet<_> = ids.into_iter().collect();
+    Some(unique.into_iter().map(str::to_owned).collect())
+}
+
+pub(crate) struct QuoteProjection {
+    pub body: String,
+    pub target: String,
+    pub excerpt: Option<serde_json::Value>,
+}
+
+/// Names and IDs in received quote XML never authorize cross-thread lookups.
+/// With a same-thread binding, retain a small, inert excerpt from the parent.
+pub(crate) fn quote(message: &AddMessage, account: &str) -> Option<QuoteProjection> {
+    if message.message_type != 49 {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let (body, target_id, kind, reference, from) = quote_fields(&doc, message, account)?;
+    let mut excerpt = from.as_deref().and_then(|from| {
+        if message.from == account || message.to == account {
+            quote_excerpt(reference, kind, from)
+        } else {
+            None
+        }
+    });
+    if let (Some(view), Some(from)) = (&mut excerpt, from.as_deref()) {
+        if let Some(content) = quote_content(reference, from) {
+            match kind {
+                3 => {
+                    if let Some(offer) = crate::pictures::embedded_offer(&message.raw, &content) {
+                        view["image"] = offer;
+                    }
+                }
+                47 => {
+                    if let Some(offer) = crate::stickers::embedded_offer(&message.raw, &content) {
+                        view["sticker"] = offer;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(QuoteProjection { body, target: target_id, excerpt })
+}
+
+type QuoteFields<'a, 'i> = (String, String, u32, Node<'a, 'i>, Option<String>);
+
+fn quote_fields<'a, 'i>(
+    doc: &'a Document<'i>,
+    message: &AddMessage,
+    account: &str,
+) -> Option<QuoteFields<'a, 'i>> {
+    let root = doc.root_element();
+    if root.tag_name().name() != "msg" || root.tag_name().namespace().is_some() {
+        return None;
+    }
+    let app = child(root, "appmsg")?;
+    if field(app, "type")?.trim() != "57" {
+        return None;
+    }
+    let body = field(app, "title")?;
+    if body.trim().is_empty() || body.len() > 16 * 1024 || body.contains('\0') {
+        return None;
+    }
+    let reference = child(app, "refermsg")?;
+    let kind = field(reference, "type")?.trim().parse::<u32>().ok()?;
+    if kind == 0 {
+        return None;
+    }
+    let target_id = id(&field(reference, "svrid")?)?;
+    if message.server_message_id.as_deref() == Some(&target_id) {
+        return None;
+    }
+
+    let from_nodes: Vec<_> = reference
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "fromusr")
+        .collect();
+    let from = if !from_nodes.is_empty() {
+        let from = field(reference, "fromusr")?;
+        if from != account && from != message.peer {
+            return None;
+        }
+        Some(from)
+    } else {
+        None
+    };
+    Some((body, target_id, kind, reference, from))
+}
+
+/// Derive media only from the authenticated parent, never another message,
+/// an unbound quote, or a client-supplied XML fragment.
+pub(crate) fn quoted_media_content(message: &AddMessage, account: &str, expected_kind: u32) -> Option<String> {
+    if message.message_type != 49
+        || (message.from != account && message.to != account)
+        || message.raw.len() > crate::pictures::MAX_PACKET
+        || message.server_message_id.is_none()
+    {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let (_, _, kind, reference, from) = quote_fields(&doc, message, account)?;
+    if kind != expected_kind {
+        return None;
+    }
+    quote_content(reference, &from?)
+}
+
+fn quote_content(reference: Node<'_, '_>, from: &str) -> Option<String> {
+    let raw = field(reference, "content")?;
+    let sender = if group(from) {
+        field(reference, "chatusr").filter(|name| crate::text_send::member_identity(name))
+    } else {
+        Some(from.to_owned())
+    };
+    if let Some(content) = sender.as_ref().and_then(|id| raw.strip_prefix(id)?.strip_prefix(":\n")) {
+        return Some(content.to_owned());
+    }
+    Some(raw)
+}
+
+fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde_json::Value> {
+    let content = quote_content(reference, from)?;
+    let mut link = None;
+    let (label, text) = match kind {
+        1 => ("text", Some(content.clone())),
+        3 | 47 => {
+            let inner = bounded_xml(&content)?;
+            let root = inner.root_element();
+            if root.tag_name().name() != "msg" || root.tag_name().namespace().is_some() {
+                return None;
+            }
+            let (tag, label) = if kind == 3 { ("img", "image") } else { ("emoji", "sticker") };
+            child(root, tag)?;
+            (label, None)
+        }
+        42 => {
+            let card = wechat_media::message_cards::parse_shared_contact(&content)?;
+            ("contact", card.nickname)
+        }
+        48 => {
+            let pin = wechat_media::message_cards::parse_static_location(&content)?;
+            ("location", pin.name.or(pin.address))
+        }
+        49 => {
+            let inner = bounded_xml(&content)?;
+            let app = link_app(inner.root_element())?;
+            let subtype = field(app, "type")?.trim().parse::<u32>().ok()?;
+            let (label, text) = match subtype {
+                1 | 57 | 74 => ("text", field(app, "title")),
+                3..=5 => {
+                    link = web_link_view(app, subtype as u8, true);
+                    ("link", field(app, "title").or_else(|| field(app, "des")))
+                }
+                6 => ("file", field(app, "title")),
+                19 => ("forwarded", field(app, "title").or_else(|| field(app, "des"))),
+                51 => ("channels", field(child(app, "finderFeed")?, "desc")),
+                87 => ("text", field(app, "textannouncement")),
+                _ => return None,
+            };
+            (label, text)
+        }
+        _ => return None,
+    };
+    let text = text
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| safe_link_text(value, 16 * 1024) && !value.contains(['<', '>']));
+    if label == "text" && text.is_none() {
+        return None;
+    }
+    let clipped = text.map(|value| {
+        let mut end = value.len().min(1024);
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        &value[..end]
+    });
+    let mut view = serde_json::json!({
+        "kind": label,
+        "text": clipped,
+        "truncated": text.zip(clipped).is_some_and(|(full, shown)| full.len() > shown.len()),
+    });
+    if let Some(link) = link {
+        view["link"] = link;
+    }
+    Some(view)
+}
+
+/// An app message may display metadata but never fetch the URL or thumbnail.
+pub(crate) fn channels_post(
+    message: &AddMessage,
+    account: &str,
+) -> Option<wechat_protocol::ChannelsPost> {
+    let doc = message_xml(message, account)?;
+    let root = doc.root_element();
+    let app = link_app(root)?;
+    if field(app, "type")?.trim().parse::<u8>().ok()? != 51 {
+        return None;
+    }
+    wechat_protocol::ChannelsPost::from_video_feed(child(app, "finderFeed")?)
+}
+
+fn cover_sources(finder: Node<'_, '_>) -> Vec<String> {
+    let Some(media) = child(finder, "mediaList").and_then(|list| child(list, "media")) else {
+        return vec![];
+    };
+    ["coverUrl", "thumbUrl"]
+        .into_iter()
+        .filter_map(|name| {
+            let raw = field(media, name)?;
+            let url = wechat_protocol::media::validate_link_thumbnail_url(raw.trim()).ok()?;
+            (url.scheme() == "https").then(|| url.to_string())
+        })
+        .collect()
+}
+
+pub(crate) fn channels_cover_sources(message: &AddMessage, account: &str) -> Option<Vec<String>> {
+    let doc = message_xml(message, account)?;
+    let app = link_app(doc.root_element())?;
+    if message.message_type != 49 || field(app, "type")?.trim().parse::<u8>().ok()? != 51 {
+        return None;
+    }
+    Some(cover_sources(child(app, "finderFeed")?))
+}
+
+fn link_app<'a, 'b>(root: roxmltree::Node<'a, 'b>) -> Option<roxmltree::Node<'a, 'b>> {
+    if root.tag_name().namespace().is_some() {
+        return None;
+    }
+    match root.tag_name().name() {
+        "msg" => child(root, "appmsg"),
+        "appmsg" => Some(root),
+        _ => None,
+    }
+}
+
+fn card_text(node: Node<'_, '_>, name: &str, limit: usize) -> Option<String> {
+    let value = field(node, name)?;
+    let value = value.trim();
+    safe_link_text(value, limit).then(|| value.to_owned())
+}
+
+/// Ordinary and quoted web cards use the same address validation. The
+/// embedded form cannot advertise an image, carry media, or trigger a fetch.
+fn web_link_view(app: Node<'_, '_>, subtype: u8, embedded: bool) -> Option<serde_json::Value> {
+    let kind = match subtype {
+        3 => "music",
+        4 => "video",
+        5 => "link",
+        _ => return None,
+    };
+    let limit = if embedded { 1024 } else { 16_384 };
+    let title = card_text(app, "title", limit);
+    let summary = card_text(app, "des", limit);
+    let source = card_text(app, "sourcedisplayname", if embedded { 256 } else { 1024 });
+    let url = card_text(app, "url", 8192).and_then(|value| canonical_web(&value));
+    if (embedded && url.is_none())
+        || (title.is_none() && summary.is_none() && source.is_none() && url.is_none())
+    {
+        return None;
+    }
+    Some(serde_json::json!({
+        "kind": kind, "title": title, "summary": summary, "url": url, "source": source,
+        "durationSeconds": null, "channelsPacket": null,
+    }))
+}
+
+pub(crate) fn link_card(message: &AddMessage, account: &str) -> Option<serde_json::Value> {
+    if message.message_type != 49 {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let root = doc.root_element();
+    let app = link_app(root)?;
+    let subtype = field(app, "type")?.trim().parse::<u8>().ok()?;
+    if matches!(subtype, 3..=5) {
+        return web_link_view(app, subtype, false);
+    }
+    let text = card_text;
+    let (kind, node, title, url, duration, description_field, source_field) = match subtype {
+        51 => {
+            // The outer title/URL are an upgrade notice, not the post.
+            let finder = child(app, "finderFeed")?;
+            let duration = child(finder, "mediaList")
+                .and_then(|list| child(list, "media"))
+                .and_then(|item| text(item, "videoPlayDuration", 10))
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|value| *value > 0);
+            ("channels", finder, None::<String>, None::<String>, duration, "desc", "nickname")
+        }
+        _ => return None,
+    };
+    let desc = text(node, description_field, 16_384);
+    let source = text(node, source_field, 1024);
+    let retain_channels = kind == "channels"
+        && !message.raw.is_empty()
+        && message.raw.len() <= crate::channels_playback::MAX_PACKET;
+    let has_cover = retain_channels && !cover_sources(node).is_empty();
+    let channels_packet = (retain_channels
+        && wechat_protocol::ChannelsPost::from_video_feed(node).is_some())
+    .then(|| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &message.raw));
+    let cover_packet = (has_cover && channels_packet.is_none())
+        .then(|| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &message.raw));
+    if title.is_none()
+        && desc.is_none()
+        && url.is_none()
+        && source.is_none()
+        && channels_packet.is_none()
+        && cover_packet.is_none()
+    {
+        return None;
+    }
+    let mut view = serde_json::json!({
+        "kind": kind, "title": title, "summary": desc, "url": url,
+        "source": source, "durationSeconds": duration, "channelsPacket":channels_packet
+    });
+    if kind == "channels" {
+        view["hasChannelsCover"] = serde_json::json!(has_cover);
+        if let Some(packet) = cover_packet {
+            view["channelsCoverPacket"] = serde_json::json!(packet);
+        }
+    }
+    Some(view)
+}
+
+pub(crate) fn safe_link_text(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.len() <= max &&
+        !value.chars().any(|c| (c.is_control() && !matches!(c, '\n' | '\t')) ||
+            matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+/// Require an explicit origin. Keep the ASCII/IDNA host chosen by the same
+/// upstream parser used for sending; Swift separately checks before opening.
+pub(crate) fn canonical_web(value: &str) -> Option<String> {
+    if value
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let (scheme, authority) = value.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || authority.starts_with('/')
+        || authority.split(['/', '?', '#']).next()?.contains('@')
+    {
+        return None;
+    }
+    let parsed = wechat_protocol::media::validate_shared_link_url(value).ok()?;
+    if parsed.port() == Some(0) {
+        return None;
+    }
+    let url = parsed.to_string();
+    (url.len() <= 8192).then_some(url)
+}
+
+pub(crate) fn canonical_thumbnail(value: &str) -> Option<String> {
+    let canonical = canonical_web(value)?;
+    wechat_protocol::media::validate_link_thumbnail_url(&canonical).ok()?;
+    Some(canonical)
+}
+
+/// Validate only the syntax of an optional preview URL; never resolves an
+/// address or downloads the image.
+/// # Safety
+/// The input must be readable for the declared length.
+#[no_mangle]
+pub unsafe extern "C" fn xm_share_thumbnail_valid(data: *const u8, len: usize) -> u8 {
+    let result = unsafe { crate::checked_bytes(data, len, 8192) }
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(canonical_thumbnail);
+    u8::from(result.is_some())
+}
+
+/// Accept a recognized wire recall only when it names the same thread as the
+/// authenticated message. The command's own AddMsg ID is never used as target.
+pub(crate) fn recall(message: &AddMessage, account: &str) -> Option<String> {
+    if message.message_type != 10002 {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "sysmsg"
+        || root.tag_name().namespace().is_some()
+        || root.attribute("type") != Some("revokemsg")
+        || root.children().filter(|n| n.is_element()).count() != 1
+    {
+        return None;
+    }
+    let revoke = child(root, "revokemsg")?;
+    let mut fields = HashSet::new();
+    for node in revoke.children().filter(|n| n.is_element()) {
+        let name = node.tag_name().name();
+        if node.tag_name().namespace().is_some()
+            || !fields.insert(name)
+            || !matches!(
+                name,
+                "session" | "newmsgid" | "msgid" | "replacemsg" | "revoketime" | "announcement_id"
+            )
+            || leaf(node).is_none()
+        {
+            return None;
+        }
+    }
+    if fields.contains("announcement_id") {
+        let announcement = child(revoke, "announcement_id")?;
+        if announcement.attributes().len() != 0
+            || !leaf(announcement)?.is_empty()
+            || fields.contains("revoketime")
+        {
+            return None;
+        }
+    }
+    let thread = field(revoke, "session")?;
+    if thread != message.peer
+        || thread.is_empty()
+        || thread.len() > 512
+        || thread.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    id(&field(revoke, "newmsgid")?)
+}
+
+/// The projection couldn't apply a recall-shaped notification. Do not
+/// include the related thread's originals in a new outbound quote until
+/// the notification is understood.
+pub(crate) fn possible_recall(message: &AddMessage) -> bool {
+    matches!(message.message_type, 10000 | 10002)
+        && message
+            .content
+            .windows(b"revokemsg".len())
+            .any(|piece| piece == b"revokemsg")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make(xml: &str, kind: u64) -> AddMessage {
+        let packet = crate::fixture_message_kind("peer", "self", xml, 31, 1, kind);
+        wechat_protocol::wire::decode_add_message(&packet, "self").unwrap()
+    }
+
+    #[test]
+    fn quote_excerpt_requires_same_thread_and_projects_only_display_fields() {
+        let xml = "<msg><appmsg><type>57</type><title>Comment &amp; more</title><refermsg><type>1</type><svrid>30</svrid><fromusr>peer</fromusr><content>Example &amp; reply</content></refermsg></appmsg></msg>";
+        let result = quote(&make(xml, 49), "self").unwrap();
+        assert_eq!(result.body, "Comment & more");
+        assert_eq!(result.target, "30");
+        assert_eq!(result.excerpt, Some(serde_json::json!({
+            "kind":"text", "text":"Example & reply", "truncated":false
+        })));
+        assert!(quote(&make(&xml.replace("<fromusr>peer</fromusr>", ""), 49), "self")
+            .unwrap().excerpt.is_none());
+        let image = xml
+            .replace("<type>1</type>", "<type>3</type>")
+            .replace("Example &amp; reply", "<![CDATA[<msg><img cdnurl=\"https://private.invalid\" aeskey=\"private-key\"/></msg>]]>");
+        assert_eq!(
+            quote(&make(&image, 49), "self").unwrap().excerpt,
+            Some(serde_json::json!({"kind":"image", "text":null, "truncated":false}))
+        );
+        let image = image.replace(
+            "cdnurl=\"https://private.invalid\" aeskey=\"private-key\"",
+            "cdnthumburl=\"opaque_thumb\" cdnthumbaeskey=\"0123456789abcdef0123456789abcdef\" cdnthumblength=\"100\"",
+        );
+        let image = make(&image, 49);
+        let projected = quote(&image, "self").unwrap().excerpt.unwrap();
+        assert_eq!(projected["image"]["variants"], serde_json::json!(["thumbnail"]));
+        assert!(!projected.to_string().contains("opaque_thumb"));
+        assert!(crate::pictures::plan_for(
+            &image.raw, "self", "peer", "31", crate::pictures::Variant::Thumbnail
+        ).is_some());
+        assert!(crate::pictures::plan_for(
+            &image.raw, "self", "peer", "30", crate::pictures::Variant::Thumbnail
+        ).is_none());
+        assert!(crate::pictures::plan_for(
+            &image.raw, "self", "foreign", "31", crate::pictures::Variant::Thumbnail
+        ).is_none());
+        assert!(crate::pictures::plan_for(
+            &image.raw, "self", "peer", "31", crate::pictures::Variant::Original
+        ).is_none());
+        let sticker = xml.replace("<type>1</type>", "<type>47</type>").replace(
+            "Example &amp; reply",
+            "<![CDATA[<msg><emoji cdnurl=\"https://wxapp.tc.qq.com/fixture\" len=\"100\" md5=\"0123456789abcdef0123456789abcdef\"/></msg>]]>",
+        );
+        let sticker = make(&sticker, 49);
+        let result = quote(&sticker, "self").unwrap().excerpt.unwrap();
+        assert_eq!(result["sticker"]["digest"], "0123456789abcdef0123456789abcdef");
+        assert!(crate::stickers::descriptor_for(&sticker.raw, "self", "peer", "31").is_some());
+        assert!(crate::stickers::descriptor_for(&sticker.raw, "self", "peer", "30").is_none());
+        let longer = xml.replace("Example &amp; reply", &"你好".repeat(400));
+        let truncated = quote(&make(&longer, 49), "self").unwrap().excerpt.unwrap();
+        assert_eq!(truncated["truncated"], true);
+        assert_eq!(truncated["text"].as_str().unwrap().len(), 1023);
+        let link = xml.replace("<type>1</type>", "<type>49</type>").replace(
+            "Example &amp; reply",
+            "<![CDATA[<msg><appmsg><type>5</type><title>Link preview</title><url>https://example.invalid/embedded?q=one&amp;v=two</url><thumburl>https://private.invalid/no-fetch</thumburl></appmsg></msg>]]>",
+        );
+        let view = quote(&make(&link, 49), "self").unwrap().excerpt.unwrap();
+        assert_eq!(view["kind"], "link");
+        assert_eq!(view["text"], "Link preview");
+        assert_eq!(view["link"]["url"], "https://example.invalid/embedded?q=one&v=two");
+        assert!(!view.to_string().contains("private.invalid"));
+        for unsafe_url in ["javascript:alert(1)", "file:///private/file", "https://user:secret@example.invalid/"] {
+            let replacement = link.replace("https://example.invalid/embedded?q=one&amp;v=two", unsafe_url);
+            let view = quote(&make(&replacement, 49), "self").unwrap().excerpt.unwrap();
+            assert_eq!(view["text"], "Link preview");
+            assert!(view.get("link").is_none());
+        }
+        let duplicate = link.replace("</url>", "</url><url>https://changed.invalid/</url>");
+        assert!(quote(&make(&duplicate, 49), "self").unwrap().excerpt.unwrap().get("link").is_none());
+        assert!(quote(
+            &make(&xml.replace("<fromusr>peer", "<fromusr>foreign"), 49),
+            "self"
+        )
+        .is_none());
+        assert!(quote(&make(&xml.replace("<svrid>30", "<svrid>31"), 49), "self").is_none());
+        assert!(quote(
+            &make(&xml.replace("</svrid>", "</svrid><svrid>2</svrid>"), 49),
+            "self"
+        )
+        .is_none());
+        assert!(quote(&make(&format!("<!DOCTYPE msg>{xml}"), 49), "self").is_none());
+    }
+
+    #[test]
+    fn group_envelope_and_mentions_keep_authoritative_boundaries() {
+        let packet = crate::fixture_message("r@chatroom", "self", "member:\nhi", 32, 1);
+        let mut message = wechat_protocol::wire::decode_add_message(&packet, "self").unwrap();
+        assert_eq!(group_sender(&message, "self"), Some("member"));
+        assert_eq!(group_sender(&message, "foreign"), None);
+        message.msgsource = Some(
+            b"<msgsource><atuserlist><![CDATA[self,member]]></atuserlist></msgsource>".to_vec(),
+        );
+        assert_eq!(
+            mention_ids(&message),
+            Some(vec!["member".into(), "self".into()])
+        );
+        message.msgsource =
+            Some(b"<msgsource><quote><atuserlist>self</atuserlist></quote></msgsource>".to_vec());
+        assert!(mention_ids(&message).is_none());
+        message.msgsource = Some(
+            b"<msgsource><atuserlist>self</atuserlist><atuserlist>member</atuserlist></msgsource>"
+                .to_vec(),
+        );
+        assert!(mention_ids(&message).is_none());
+    }
+
+    #[test]
+    fn recall_never_accepts_foreign_session_or_ambiguous_id() {
+        let xml = "<sysmsg type='revokemsg'><revokemsg><session>peer</session><newmsgid>30</newmsgid></revokemsg></sysmsg>";
+        assert_eq!(recall(&make(xml, 10002), "self"), Some("30".into()));
+        assert!(recall(&make(&xml.replace("peer", "elsewhere"), 10002), "self").is_none());
+        assert!(recall(
+            &make(
+                &xml.replace("</newmsgid>", "</newmsgid><newmsgid>2</newmsgid>"),
+                10002
+            ),
+            "self"
+        )
+        .is_none());
+        assert!(recall(&make(xml, 10000), "self").is_none());
+    }
+}

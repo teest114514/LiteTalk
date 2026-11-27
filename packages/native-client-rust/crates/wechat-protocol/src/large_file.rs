@@ -2157,8 +2157,8 @@ mod tests {
             }
         }
 
-        struct PeerHttp(Mutex<Peer<'static>>);
-        impl HttpTransport for PeerHttp {
+        struct PeerHttp<'a>(Mutex<Peer<'a>>);
+        impl HttpTransport for PeerHttp<'_> {
             fn send<'a>(
                 &'a self,
                 request: HttpRequest,
@@ -2242,6 +2242,37 @@ mod tests {
             .unwrap();
         assert_eq!(uploaded_src.descriptor.file_id, "completed-object");
         assert_eq!(uploaded_src.sha256, memory.sha256);
+
+        let mut original = memory.clone();
+        original.kind = MediaQuality::Video;
+        original.file_name = "original.mp4".into();
+        let stream = PreparedAsyncUpload::new(
+            Arc::new(VecSource(Arc::new(vec![0x5a; MAX_CDN_TRANSFER_BYTES + 17]))),
+            u64::from(original.plaintext_bytes),
+            &original.md5,
+            &original.sha256,
+            original.kind,
+            &original.file_name,
+            &original.destination,
+            &original.aes_key,
+            &original.file_key,
+        )
+        .unwrap();
+        let wire = PeerHttp(Mutex::new(Peer::new(&original, 1024 * 1024)));
+        let receipt = cdn
+            .upload_video_original_from_source_with_progress_async(
+                &stream,
+                987654321,
+                &wire,
+                &InstantClock,
+                |_, _| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt.descriptor.quality, MediaQuality::Video);
+        assert_eq!(receipt.sha256, original.sha256);
+        let peer = wire.0.lock().unwrap();
+        assert_eq!(peer.requests, peer.blocks() + 3);
     }
     #[tokio::test]
     async fn async_upload_resends_unreadable_replies_and_retries_server_errors() {

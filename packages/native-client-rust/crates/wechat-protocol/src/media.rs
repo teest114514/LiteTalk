@@ -1064,7 +1064,17 @@ impl<'a> AsyncCdnSession<'a> {
                         error,
                         prefer_failover: false,
                     },
-                    Some(TransportError::ResponseTooLarge) | None => PostAttemptError::Fatal(error),
+                    // Downloads also use HTTP POST. Retry only these known read routes; an
+                    // interrupted upload may already have been accepted by the peer.
+                    Some(TransportError::Interrupted)
+                        if matches!(path, "/download" | "/downloadbig" | "/downloadstorage") =>
+                    {
+                        PostAttemptError::Retryable {
+                            error,
+                            prefer_failover: false,
+                        }
+                    }
+                    _ => PostAttemptError::Fatal(error),
                 })?;
         let status = response.status;
         if status != 200 {
@@ -1106,6 +1116,7 @@ impl<'a> AsyncCdnSession<'a> {
                 .map_err(|error| CdnPostFailure::local(error, 0))?;
         let mut ip_index = self.current_ip % self.endpoints.len();
         let mut retried_same_ip = false;
+        let mut retried_interruption = false;
         let max_attempts = self.policy.backoffs.len() + 1;
         for attempt in 0..max_attempts {
             let attempts = attempt as u32 + 1;
@@ -1127,8 +1138,16 @@ impl<'a> AsyncCdnSession<'a> {
                     let Some(&delay) = self.policy.backoffs.get(attempt) else {
                         return Err(CdnPostFailure::attempt(error, attempts));
                     };
-                    let retry_same_ip =
-                        !prefer_failover && self.had_success_on_current_ip && !retried_same_ip;
+                    let interrupted =
+                        find_transport_error(&error) == Some(TransportError::Interrupted);
+                    if interrupted && retried_interruption {
+                        return Err(CdnPostFailure::attempt(error, attempts));
+                    }
+                    retried_interruption |= interrupted;
+                    let retry_same_ip = interrupted
+                        || (!prefer_failover
+                            && self.had_success_on_current_ip
+                            && !retried_same_ip);
                     if retry_same_ip {
                         retried_same_ip = true;
                     } else if self.endpoints.len() > 1 {
@@ -5800,6 +5819,81 @@ mod tests {
             .unwrap();
         assert_eq!(err.to_string(), "media_cancelled");
         assert_eq!(fence_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn async_cdn_retries_interrupted_download_range_at_same_address() {
+        let mut config = client().config;
+        config.server_ips.push(Ipv4Addr::new(8, 8, 8, 8));
+        let cdn = CdnClient::new(config, Duration::from_secs(25)).unwrap();
+        let (descriptor, raw, ciphertext) =
+            download_fixture(UPLOAD_CHUNK + 200, MediaQuality::File);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let http = FnHttp(|req: HttpRequest| {
+            let fields = unpack_cdn(&req.body)?;
+            let mut seen = seen.lock().unwrap();
+            seen.push((
+                req.url.host_str().unwrap().to_owned(),
+                integer(&fields, "rangestart")?,
+                req.body,
+            ));
+            if seen.len() == 2 {
+                return Err(TransportError::Interrupted.into());
+            }
+            let reply = download_reply(&fields, &descriptor, &ciphertext);
+            Ok(crate::transport::HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: pack_cdn(&reply)?,
+            })
+        });
+        let clock = RecordingClock::new(1_700_000_000);
+        let download = cdn.download_async(&descriptor, &http, &clock).await.unwrap();
+        assert_eq!(download.bytes, raw);
+        let requests = seen.into_inner().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|(host, _, _)| host == "1.1.1.1"));
+        assert_eq!(requests[0].1, 0);
+        assert!(requests[1].1 > 0);
+        assert_eq!(requests[1], requests[2], "retry only the unfinished range");
+    }
+
+    #[tokio::test]
+    async fn async_cdn_bounds_interruption_retry_and_never_replays_an_upload() {
+        let mut config = client().config;
+        config.server_ips.push(Ipv4Addr::new(8, 8, 8, 8));
+        let cdn = CdnClient::new(config, Duration::from_secs(25)).unwrap();
+        for (path, cancelled, expected_hosts) in [
+            ("/download", false, &["1.1.1.1", "1.1.1.1"][..]),
+            ("/downloadbig", false, &["1.1.1.1", "1.1.1.1"][..]),
+            ("/downloadstorage", false, &["1.1.1.1", "1.1.1.1"][..]),
+            ("/download", true, &["1.1.1.1"][..]),
+            ("/uploadv3", false, &["1.1.1.1"][..]),
+            ("/cdn/12345/1/5/complete", false, &["1.1.1.1"][..]),
+        ] {
+            let clock = RecordingClock::new(1_700_000_000);
+            let hosts = std::sync::Mutex::new(Vec::new());
+            let http = FnHttp(|req: HttpRequest| {
+                hosts.lock().unwrap().push(req.url.host_str().unwrap().to_owned());
+                Err(TransportError::Interrupted.into())
+            });
+            let mut fields = CdnFields::new();
+            put(&mut fields, "seq", 1);
+            let error = cdn
+                .async_session(&http, &clock)
+                .post(path, &fields, || {
+                    ensure!(!cancelled, "media_cancelled");
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            if cancelled {
+                assert_eq!(error.to_string(), "media_cancelled");
+            } else {
+                assert_eq!(find_transport_error(&error), Some(TransportError::Interrupted));
+            }
+            assert_eq!(hosts.into_inner().unwrap(), expected_hosts, "{path}");
+        }
     }
 
     #[tokio::test]

@@ -2,6 +2,36 @@
 //! as before these types existed; the types let callers branch without parsing.
 use anyhow::Result;
 
+/// Safe context for the one-shot exchange of an already approved QR.
+/// Does not carry a challenge, account identifier, endpoint, or packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginCompletionStage {
+    Challenge,
+    Request,
+    Exchange,
+    RedirectMap,
+    RedirectExchange,
+    Response,
+    Account,
+}
+
+impl std::fmt::Display for LoginCompletionStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let stage = match self {
+            Self::Challenge => "approved challenge",
+            Self::Request => "credential request",
+            Self::Exchange => "initial credential exchange",
+            Self::RedirectMap => "authentication redirect response",
+            Self::RedirectExchange => "redirected credential exchange",
+            Self::Response => "credential response",
+            Self::Account => "accepted account response",
+        };
+        write!(f, "Login completion: {stage}")
+    }
+}
+
+impl std::error::Error for LoginCompletionStage {}
+
 /// The response boundary that reported a non-zero service code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

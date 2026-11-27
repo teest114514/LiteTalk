@@ -40,7 +40,8 @@ pub const MAX_STREAM_BYTES: usize = 512 * 1024;
 /// mobile clients' 70-second recording ceiling while staying bounded).
 const MAX_DECODE_MS: u32 = 300_000;
 const MAX_DECODE_SAMPLES: usize = (MAX_DECODE_MS / 1000 * SAMPLE_RATE) as usize;
-const MAX_DECODE_STREAM_BYTES: usize = 4 * 1024 * 1024;
+/// Encoded input cap for the five-minute decoder, independent of outgoing notes.
+pub const MAX_DECODE_STREAM_BYTES: usize = 4 * 1024 * 1024;
 /// Encoded-size bound for one maximum-length note from the bundled profile:
 /// the 10-byte header plus, per 20 ms packet, a 2-byte length prefix and the
 /// 40 kbit/s payload budget (100 bytes) with 1.5x headroom. SILK rate control

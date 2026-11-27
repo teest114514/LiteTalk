@@ -2,17 +2,19 @@
 use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::ToSocketAddrs;
+/// Hosts accepted for exact, server-advertised avatar URLs.
+pub const AVATAR_HOSTS: &[&str] = &[
+    "wx.qlogo.cn",
+    "mmhead.c2c.wechat.com",
+    "mmhead.hk.wechat.com",
+    "wework.qpic.cn",
+];
+
 pub fn validate_avatar_url(value: &str) -> Result<url::Url> {
     let u = url::Url::parse(value).map_err(|_| anyhow::anyhow!("avatar_source_invalid"))?;
     ensure!(
         matches!(u.scheme(), "http" | "https")
-            && u.host_str().is_some_and(|h| [
-                "wx.qlogo.cn",
-                "mmhead.c2c.wechat.com",
-                "mmhead.hk.wechat.com",
-                "wework.qpic.cn"
-            ]
-            .contains(&h))
+            && u.host_str().is_some_and(|h| AVATAR_HOSTS.contains(&h))
             && u.username().is_empty()
             && u.password().is_none()
             && u.fragment().is_none()
@@ -20,6 +22,20 @@ pub fn validate_avatar_url(value: &str) -> Result<url::Url> {
         "avatar_source_not_allowed"
     );
     Ok(u)
+}
+
+/// Check an HTTPS avatar URL against a caller-approved public TCP endpoint.
+/// This predicate does not discover an address or perform a DNS lookup.
+pub fn validate_avatar_endpoint(url: &url::Url, address: std::net::SocketAddr) -> Result<()> {
+    validate_avatar_url(url.as_str())?;
+    ensure!(
+        url.scheme() == "https"
+            && address.port() == 443
+            && super::sticker::public_ip(address.ip())
+            && !matches!(address, std::net::SocketAddr::V6(v6) if v6.scope_id() != 0),
+        "avatar_endpoint_not_allowed"
+    );
+    Ok(())
 }
 // Legacy blocking downloader kept for 3.x native compatibility (#701).
 // Prefer `download_advertised_avatar_async` over `HttpTransport` for new code.

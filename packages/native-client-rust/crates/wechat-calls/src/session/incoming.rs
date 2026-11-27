@@ -224,6 +224,19 @@ impl NativeIncomingSession {
         current: AppAuthority,
         tasks: TaskIds,
     ) -> Result<()> {
+        self.ringing_ack_with_camera(client, state, current, true, tasks)
+    }
+
+    /// A camera-off controller can retain video-room semantics without
+    /// announcing that its camera is sending during ringing.
+    pub fn ringing_ack_with_camera(
+        &mut self,
+        client: &impl PersonalTransport,
+        state: &mut AccountState,
+        current: AppAuthority,
+        camera_enabled: bool,
+        tasks: TaskIds,
+    ) -> Result<()> {
         self.base.check(state, current)?;
         ensure!(
             self.phase == IncomingPhase::Invited && !self.ack_spent,
@@ -232,7 +245,7 @@ impl NativeIncomingSession {
         self.base.reserve(tasks)?;
         self.ack_spent = true;
         self.phase = IncomingPhase::Uncertain;
-        let result = self.ringing_ack_once(client, state, tasks);
+        let result = self.ringing_ack_once(client, state, camera_enabled, tasks);
         if result
             .as_ref()
             .is_err_and(|error| error.is::<CallRpcNotSubmitted>())
@@ -247,12 +260,11 @@ impl NativeIncomingSession {
         &mut self,
         client: &impl PersonalTransport,
         state: &mut AccountState,
+        camera_enabled: bool,
         tasks: TaskIds,
     ) -> Result<()> {
         let mode = if self.invite.video_mode {
-            personal::CallMediaMode::Video {
-                camera_enabled: true,
-            }
+            personal::CallMediaMode::Video { camera_enabled }
         } else {
             personal::CallMediaMode::Voice
         };

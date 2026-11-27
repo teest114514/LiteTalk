@@ -22,10 +22,12 @@ use zeroize::{Zeroize, Zeroizing};
 /// Approved Enterprise WeChat (WeCom) media download hosts.
 pub const TP_MEDIA_HOSTS: &[&str] = &["wwfile.work.weixin.qq.com"];
 
-const TP_CHUNK_BYTES: usize = 512 * 1024;
+/// Maximum request range size of the TP media downloader.
+pub const TP_CHUNK_BYTES: usize = 512 * 1024;
 const TP_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 const TP_READ_STEP: usize = 64 * 1024;
-const TP_USER_AGENT: &str = "MicroMessenger Client";
+/// User agent used for the TP media route.
+pub const TP_USER_AGENT: &str = "MicroMessenger Client";
 const TP_MIN_CHUNK_BYTES: usize = 64 * 1024;
 const TP_MAX_CHUNKS: usize = 16_384;
 
@@ -85,6 +87,16 @@ pub fn validate_tp_media_url(value: &str) -> Result<url::Url> {
         "tp_media_source_not_allowed"
     );
     Ok(url)
+}
+
+/// Verify the embedding transport's explicit HTTPS address without DNS.
+pub fn validate_tp_media_endpoint(url: &url::Url, address: std::net::SocketAddr) -> Result<()> {
+    validate_tp_media_url(url.as_str())?;
+    ensure!(
+        address.port() == 443 && super::sticker::public_ip(address.ip()),
+        "tp_media_source_not_allowed"
+    );
+    Ok(())
 }
 
 /// Validate an Enterprise WeChat transfer auth key (`tpauthkey`) before placing it in an HTTP

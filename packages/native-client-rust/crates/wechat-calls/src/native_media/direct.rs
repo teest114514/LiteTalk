@@ -732,8 +732,11 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
                             }
                             match channel.seal_video(epoch, clock(), 1, true, pkt) {
                                 Ok(datagram) => {
-                                    let _ = host.submit(&socket, endpoint, &datagram, &[])?;
-                                    Ok(VideoTxSendAction::Sent)
+                                    if host.submit_video(&socket, endpoint, &datagram, pkt_gen)? {
+                                        Ok(VideoTxSendAction::Sent)
+                                    } else {
+                                        Ok(VideoTxSendAction::StaleGeneration)
+                                    }
                                 }
                                 Err(_) => Ok(VideoTxSendAction::SequenceExhausted),
                             }

@@ -124,42 +124,6 @@ pub struct PeerClassification {
     pub open_im: Option<PeerOpenIm>,
 }
 
-fn system_peer(id: &str) -> bool {
-    matches!(
-        id,
-        "filehelper"
-            | "weixin"
-            | "weibo"
-            | "fmessage"
-            | "floatbottle"
-            | "medianote"
-            | "qmessage"
-            | "tmessage"
-            | "masssendapp"
-            | "newsapp"
-            | "blogapp"
-            | "qqmail"
-            | "qqsync"
-            | "lbsapp"
-            | "shakeapp"
-            | "brandsessionholder"
-            | "brandservicesessionholder"
-            | "appbrandcustomerservicemsg"
-            | "service_officialaccounts"
-            | "notifymessage"
-            | "notification_messages"
-            | "@placeholder_foldgroup"
-            | "@opencustomerservicemsg"
-            | "wa_app_kefu_message"
-            | "wxzhifu"
-            | "gh_22b87fa7cb3c"
-            | "gh_43f2581f6fd6"
-            | "gh_3dfda90e39d6"
-            | "gh_25d9ac85a4bc"
-            | "gh_579db1f2cf89"
-    )
-}
-
 pub(crate) fn peer_classification(id: &str, metadata: Option<&PeerMetadata>) -> PeerClassification {
     let namespace = if id.contains("@kefu.openim") {
         PeerNamespace::OpenimCustomerService
@@ -180,12 +144,9 @@ pub(crate) fn peer_classification(id: &str, metadata: Option<&PeerMetadata>) -> 
         namespace,
         ..Default::default()
     };
-    if system_peer(id) {
+    if wechat_protocol::peer_identity::is_builtin_peer(id) {
         classification.category = PeerCategory::System;
-    } else if id.contains("@chatroom")
-        || namespace == PeerNamespace::ImChatroom
-        || id.ends_with("@qy_g")
-    {
+    } else if wechat_protocol::peer_identity::is_group_peer(id) {
         classification.category = PeerCategory::Group;
     } else if matches!(
         namespace,

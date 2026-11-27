@@ -1,0 +1,7685 @@
+//! Single-owner native session adapter. Connecting anything requires an
+//! explicitly supplied authorized transport. The app ships no live endpoint
+//! configuration. Credential bytes are never returned through the app bridge.
+
+use crate::{
+    attachments, call_notifications, directory,
+    native_transport::{bind_cdn, ApprovedTcp, BoundCdn, CdnFence, EndpointError},
+    pictures, project_batch_with_calls, stickers,
+    text_send::{
+        classify_quote, classify_send, mention_source, PersistedText, QuoteOriginal, ShareFields,
+        TextOutcome,
+    },
+    videos, voices, MAX_CURSOR,
+};
+use std::{
+    collections::HashSet,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+};
+use wechat_protocol::{
+    is_session_rejected, login_lan_error_reason,
+    transport::{ProtocolTransport, TransportError},
+    wire, AccountPersistence, AccountState, DeviceProfile, LanLoginPeer, LoginAttempt, LoginCompletionStage,
+    LoginStatus, MessageRecall, NativeClient, NativeOptions, NativeRequestNotSubmitted, ServiceRejected,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionError {
+    InvalidConfiguration,
+    Terminal,
+    NotApproved,
+    AccountMismatch,
+    TransportUnavailable,
+    ServiceRequiresApproval,
+    UnsupportedConfirmation,
+    LanConfirmationFailed,
+    InvalidPage,
+    MediaUnavailable,
+    Rejected,
+}
+
+fn classify(error: anyhow::Error) -> SessionError {
+    if let Some(reason) = login_lan_error_reason(&error) {
+        return if reason == "unsupported_transport" { SessionError::UnsupportedConfirmation }
+        else { SessionError::LanConfirmationFailed };
+    }
+    if is_session_rejected(&error) {
+        return SessionError::ServiceRequiresApproval;
+    }
+    if matches!(
+        error.downcast_ref::<TransportError>(),
+        Some(TransportError::Disconnected | TransportError::Interrupted | TransportError::Timeout)
+    ) {
+        return SessionError::TransportUnavailable;
+    }
+    SessionError::Rejected
+}
+
+fn valid_account(account: &str) -> bool {
+    !account.is_empty()
+        && account.len() <= 256
+        && account == account.trim()
+        && !account.chars().any(char::is_control)
+}
+
+/// Constructible only with an explicit device configuration and a caller-owned
+/// authorized transport. Creating a connector performs no I/O.
+pub struct NativeConnector {
+    options: NativeOptions,
+    transport: ProtocolTransport,
+    device: DeviceProfile,
+    expected_account: String,
+}
+
+impl NativeConnector {
+    pub fn new(
+        options: NativeOptions,
+        transport: ProtocolTransport,
+        device: DeviceProfile,
+        expected_account: String,
+    ) -> Result<Self, SessionError> {
+        if !valid_account(&expected_account)
+            || device.validate().is_err()
+            || NativeClient::with_transport(options.clone(), transport.clone()).is_err()
+        {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        Ok(Self {
+            options,
+            transport,
+            device,
+            expected_account,
+        })
+    }
+
+    /// Use the TCP adapter only if both upstream bootstrap destinations are
+    /// explicitly covered. Any subsequent service endpoint must also be
+    /// approved by the same policy at connection time.
+    pub fn with_approved_tcp(
+        options: NativeOptions,
+        endpoints: ApprovedTcp,
+        device: DeviceProfile,
+        expected_account: String,
+    ) -> Result<Self, SessionError> {
+        const NATIVE_PORT: u16 = 80;
+        if !endpoints.permits(&options.short_host, NATIVE_PORT)
+            || !endpoints.permits(&options.long_host, NATIVE_PORT)
+        {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        Self::new(options, endpoints.protocol(), device, expected_account)
+    }
+
+    /// Make one request for a private user-approved QR challenge. This
+    /// initial request is never retried on failure.
+    pub async fn request_pairing(self, label: &str) -> Result<NativePairing, SessionError> {
+        let client = NativeClient::with_transport(self.options.clone(), self.transport.clone())
+            .map_err(|_| SessionError::InvalidConfiguration)?;
+        let attempt = client
+            .start_qr_login_async(self.device, label)
+            .await
+            .map_err(classify)?;
+        Ok(NativePairing {
+            client,
+            options: self.options,
+            transport: self.transport,
+            expected_account: self.expected_account,
+            attempt: Some(attempt),
+            lan_peer: None,
+            renewal: PairingRenewal::default(),
+        })
+    }
+
+    pub(crate) async fn resume(
+        &self,
+        accepted: AccountState,
+        label: &str,
+        persistence: Arc<dyn AccountPersistence>,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<NativeSession, SessionError> {
+        if accepted.own_username != self.expected_account
+            || accepted.device.device_id != self.device.device_id
+            || accepted.device.device_type != self.device.device_type
+            || accepted.device.client_version != self.device.client_version
+        {
+            return Err(SessionError::AccountMismatch);
+        }
+        if !allowed.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        // These names came from the Keychain record for this exact account
+        // and device, not from editable profile fields or an HTTP redirect.
+        self.transport.streams.prepare_authenticated_region(&accepted.long_host, &accepted.short_host)
+            .await.map_err(classify)?;
+        if !allowed.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        let session = NativeSession::bind_with_persistence(
+            accepted,
+            self.options.clone(),
+            self.transport.clone(),
+            &self.expected_account,
+            Some(persistence),
+        )?;
+        let permit = allowed.clone();
+        let renewed = tokio::time::timeout(
+            std::time::Duration::from_secs(35),
+            session.client.renew_session_guarded(label, move || {
+                anyhow::ensure!(permit.load(Ordering::Acquire), "Account restore cancelled");
+                Ok(())
+            }),
+        )
+        .await;
+        let result = match renewed {
+            Ok(Ok(())) if allowed.load(Ordering::Acquire) => session.ensure_identity(),
+            Ok(Ok(())) => Err(SessionError::Terminal),
+            Ok(Err(error)) => Err(classify(error)),
+            Err(_) => Err(SessionError::TransportUnavailable),
+        };
+        if let Err(error) = result {
+            let _ = session.shutdown().await;
+            return Err(error);
+        }
+        Ok(session)
+    }
+}
+
+pub struct NativePairing {
+    client: NativeClient,
+    options: NativeOptions,
+    transport: ProtocolTransport,
+    expected_account: String,
+    attempt: Option<LoginAttempt>,
+    lan_peer: Option<LanLoginPeer>,
+    renewal: PairingRenewal,
+}
+
+/// Only an accepted and cryptographically checked QR can produce a hint.
+/// An identity mismatch never constructs an account owner.
+pub(crate) enum PairingCompletion {
+    Bound(NativeSession),
+    DifferentAccount(String),
+    ExchangeFailed(PairingDiagnostic),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PairingDiagnostic {
+    pub(crate) error: &'static str,
+    pub(crate) code: String,
+}
+
+impl PairingDiagnostic {
+    /// Only fixed labels and verified numeric service codes cross the bridge.
+    /// In particular never format the source error (which may hold a URL).
+    pub(crate) fn from_exchange(error: &anyhow::Error) -> Self {
+        use LoginCompletionStage as Stage;
+        let stage = error.downcast_ref::<Stage>().copied();
+        let label = match stage {
+            Some(Stage::Challenge) => "CHALLENGE",
+            Some(Stage::Request) => "REQUEST",
+            Some(Stage::Exchange) => "EXCHANGE",
+            Some(Stage::RedirectMap) => "REDIRECT",
+            Some(Stage::RedirectExchange) => "REGION",
+            Some(Stage::Response) => "REPLY",
+            Some(Stage::Account) => "ACCOUNT",
+            None => "UNKNOWN",
+        };
+        if let Some(code) = ServiceRejected::find(error) {
+            return Self { error: "login_service_error", code: format!("AUTH-WX-{}", code.code) };
+        }
+        if error.downcast_ref::<EndpointError>() == Some(&EndpointError::NotApproved) {
+            return Self {
+                error: if stage == Some(Stage::RedirectExchange) {
+                    "login_region_unapproved"
+                } else { "login_route_unapproved" },
+                code: format!("AUTH-ROUTE-{label}"),
+            };
+        }
+        let transport = error.downcast_ref::<TransportError>();
+        if matches!(transport, Some(TransportError::Timeout | TransportError::Disconnected | TransportError::Interrupted)) {
+            return Self { error: "transport_unavailable", code: format!("AUTH-NET-{label}") };
+        }
+        Self {
+            error: if stage == Some(Stage::Challenge) { "login_challenge_invalid" } else { "login_exchange_unverified" },
+            code: format!("AUTH-{label}"),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PairingRenewal {
+    remaining: u8,
+    uncertain: bool,
+}
+
+impl PairingRenewal {
+    pub(crate) fn new(remaining: u8) -> Option<Self> {
+        (remaining <= 3).then_some(Self { remaining, uncertain: false })
+    }
+
+    fn observe(&mut self, result: Result<LoginStatus, SessionError>) -> bool {
+        match result {
+            Ok(LoginStatus::Pending) => self.uncertain = false,
+            Err(SessionError::TransportUnavailable) => self.uncertain = true,
+            Ok(LoginStatus::Expired) if !self.uncertain && self.remaining > 0 => {
+                self.remaining -= 1;
+                return true;
+            }
+            _ => self.remaining = 0, // once scanned, rejected or terminal, never rotate
+        }
+        false
+    }
+}
+
+pub(crate) enum PairingObservation {
+    State(LoginStatus),
+    Renewed,
+    RenewalFailed,
+}
+
+impl NativePairing {
+    pub(crate) fn allow_renewal(&mut self, renewal: PairingRenewal) {
+        self.renewal = renewal;
+    }
+
+    pub(crate) fn renewals_remaining(&self) -> u8 {
+        self.renewal.remaining
+    }
+
+    pub(crate) fn restrict_lan_to(&mut self, peer: Option<LanLoginPeer>) {
+        self.lan_peer = peer;
+    }
+
+    pub(crate) fn lan_state(&self) -> Option<&'static str> {
+        self.attempt.as_ref()?.lan_login_state()
+    }
+
+    pub(crate) fn remaining_seconds(&self) -> Option<(u32, u32)> {
+        let attempt = self.attempt.as_ref()?;
+        let now = wire::unix_time().ok()?;
+        Some((
+            attempt.qr_deadline().saturating_sub(now),
+            attempt.approval_deadline().saturating_sub(now),
+        ))
+    }
+
+    /// Borrow the private challenge. Do not log or persist this image.
+    pub fn qr_png(&self) -> Option<&[u8]> {
+        self.attempt
+            .as_ref()
+            .filter(|attempt| attempt.width <= 1024 && attempt.height <= 1024)
+            .map(|attempt| attempt.qr_png.as_slice())
+    }
+
+    /// Poll the upstream state; a terminal reply destroys challenge secrets.
+    pub(crate) async fn poll(&mut self, allowed: Arc<AtomicBool>) -> Result<PairingObservation, SessionError> {
+        let attempt = self.attempt.as_mut().ok_or(SessionError::Terminal)?;
+        if matches!(attempt.status, LoginStatus::Scanned | LoginStatus::Approved) {
+            self.renewal.remaining = 0;
+        }
+        if attempt.status == LoginStatus::Approved {
+            return Ok(PairingObservation::State(LoginStatus::Approved));
+        }
+        let result = match self.lan_peer {
+            Some(peer) => {
+                let permit = allowed.clone();
+                self.client.poll_login_with_lan_async(attempt, peer, move || !permit.load(Ordering::Acquire)).await
+            }
+            None => self.client.poll_login_async(attempt).await,
+        }.map_err(classify);
+        if self.renewal.observe(result) && !attempt.qr_png.is_empty() {
+            let expired = self.attempt.take().ok_or(SessionError::Terminal)?;
+            if !allowed.load(Ordering::Acquire) {
+                return Err(SessionError::Terminal);
+            }
+            // Reuse the upstream installation key, device, and approved
+            // transport rather than making a fresh unrelated login.
+            return match self.client.refresh_qr_login_async(&expired).await {
+                Ok(next) if allowed.load(Ordering::Acquire) => {
+                    self.attempt = Some(next);
+                    Ok(PairingObservation::Renewed)
+                }
+                Ok(_) => Err(SessionError::Terminal),
+                Err(_) => Ok(PairingObservation::RenewalFailed),
+            };
+        }
+        match result {
+            Ok(LoginStatus::Pending | LoginStatus::Scanned | LoginStatus::Approved)
+            | Err(SessionError::TransportUnavailable) => {}
+            _ => {
+                self.attempt.take();
+            }
+        }
+        result.map(PairingObservation::State)
+    }
+
+    /// Cancel locally without trying another challenge or sending anything.
+    pub fn cancel(&mut self) {
+        self.attempt.take();
+    }
+
+    /// Consume the challenge before the credential exchange. Even if the
+    /// future fails or is cancelled, that challenge cannot be submitted again.
+    pub(crate) async fn finish(
+        &mut self,
+        persistence: Option<Arc<dyn AccountPersistence>>,
+    ) -> Result<PairingCompletion, SessionError> {
+        let ready = self.attempt.as_ref().ok_or(SessionError::Terminal)?;
+        if ready.status != LoginStatus::Approved {
+            return Err(SessionError::NotApproved);
+        }
+        let mut attempt = self.attempt.take().ok_or(SessionError::Terminal)?;
+        let accepted = match self.client.complete_login_async(&mut attempt).await {
+            Ok(state) => state,
+            Err(error) => return Ok(PairingCompletion::ExchangeFailed(PairingDiagnostic::from_exchange(&error))),
+        };
+        if accepted.own_username != self.expected_account {
+            return Ok(PairingCompletion::DifferentAccount(accepted.own_username.clone()));
+        }
+        NativeSession::bind_with_persistence(
+            accepted,
+            self.options.clone(),
+            self.transport.clone(),
+            &self.expected_account,
+            persistence,
+        ).map(PairingCompletion::Bound)
+    }
+}
+
+struct DiscardFileBytes;
+
+/// The upstream transport supplies full HTTP bodies. Shrink that buffer even
+/// when a server ignores Range, leaving room for the CDN envelope. The
+/// download itself and the decoded result must still match the plaintext cap.
+struct PrefetchHttp<'a> {
+    inner: &'a dyn wechat_protocol::transport::HttpTransport,
+    max_body: usize,
+}
+
+impl<'a> PrefetchHttp<'a> {
+    fn new(inner: &'a dyn wechat_protocol::transport::HttpTransport, limit: u64) -> Self {
+        Self {
+            inner,
+            max_body: limit as usize + 16 * 1024,
+        }
+    }
+}
+
+impl wechat_protocol::transport::HttpTransport for PrefetchHttp<'_> {
+    fn send<'a>(
+        &'a self,
+        mut request: wechat_protocol::transport::HttpRequest,
+    ) -> wechat_protocol::transport::TransportFuture<
+        'a,
+        anyhow::Result<wechat_protocol::transport::HttpResponse>,
+    > {
+        request.max_response_bytes = request.max_response_bytes.min(self.max_body);
+        self.inner.send(request)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReceivedMedia {
+    File,
+    Video,
+    OriginalPicture,
+}
+
+impl wechat_protocol::media::AsyncDownloadSink for DiscardFileBytes {
+    fn write_all<'a>(
+        &'a mut self,
+        _: &'a [u8],
+    ) -> wechat_protocol::transport::TransportFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn flush(&mut self) -> wechat_protocol::transport::TransportFuture<'_, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecallIntent {
+    account: String,
+    recipient: String,
+    confirmed_recipient: String,
+    server_id: String,
+    source_operation: String,
+    local_id: u32,
+    created_at: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RecallOutcome {
+    Accepted,
+    Rejected,
+    NotSubmitted,
+    NeedsReview,
+}
+
+impl RecallOutcome {
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Accepted => "recall_accepted",
+            Self::Rejected => "rejected",
+            Self::NotSubmitted => "not_submitted",
+            Self::NeedsReview => "needs_review",
+        }
+    }
+}
+
+/// One account owner. The caller owns the projected inbox and its cursor.
+/// The caller also owns the durable outbox; this session admits a client ID at
+/// most once, even if a submitted operation has an ambiguous result.
+pub struct NativeSession {
+    client: NativeClient,
+    transport: ProtocolTransport,
+    expected_account: String,
+    sticker_library: crate::sticker_library::Library,
+    attempted_send: HashSet<u32>,
+    completed_files: crate::file_send_reuse::CompletedFiles,
+    attempted_recall: HashSet<(String, String)>,
+    friends: crate::friends::Friends,
+    friend_accepts: crate::friend_inbox::Attempts,
+    contact_remarks: crate::contact_remark::State,
+    contact_privacy: crate::contact_privacy::State,
+    contact_removals: crate::contact_removal::State,
+    group_creations: crate::group_creation::State,
+    group_management: crate::group_management::State,
+    thread_preferences: crate::thread_preferences::State,
+    read_notifications: crate::read_sync::State,
+    call_notice_nonce: Option<[u8; 32]>,
+    call_actions: Option<call_notifications::Offers>,
+    voice_call: Option<crate::call_voice::VoiceCall>,
+    outgoing_calls: HashSet<String>,
+    avatar_room: Option<crate::avatars::RoomProof>,
+    direct_cdn: Option<Arc<AtomicBool>>,
+}
+
+impl NativeSession {
+    #[cfg(test)]
+    pub(crate) fn bind(
+        accepted: AccountState,
+        options: NativeOptions,
+        transport: ProtocolTransport,
+        expected: &str,
+    ) -> Result<Self, SessionError> {
+        Self::bind_with_persistence(accepted, options, transport, expected, None)
+    }
+
+    fn bind_with_persistence(
+        accepted: AccountState,
+        options: NativeOptions,
+        transport: ProtocolTransport,
+        expected: &str,
+        persistence: Option<Arc<dyn AccountPersistence>>,
+    ) -> Result<Self, SessionError> {
+        if accepted.own_username != expected {
+            return Err(SessionError::AccountMismatch);
+        }
+        let client = match persistence {
+            Some(store) => NativeClient::from_account_with_transport_and_persistence(
+                accepted,
+                options,
+                transport.clone(),
+                store,
+            ),
+            None => NativeClient::from_account_with_transport(accepted, options, transport.clone()),
+        }
+        .map_err(|_| SessionError::InvalidConfiguration)?;
+        Ok(Self {
+            client,
+            transport,
+            expected_account: expected.into(),
+            sticker_library: crate::sticker_library::Library::default(),
+            attempted_send: HashSet::new(),
+            completed_files: crate::file_send_reuse::CompletedFiles::default(),
+            attempted_recall: HashSet::new(),
+            friends: crate::friends::Friends::default(),
+            friend_accepts: crate::friend_inbox::Attempts::default(),
+            contact_remarks: crate::contact_remark::State::default(),
+            contact_privacy: crate::contact_privacy::State::default(),
+            contact_removals: crate::contact_removal::State::default(),
+            group_creations: crate::group_creation::State::default(),
+            group_management: crate::group_management::State::default(),
+            thread_preferences: crate::thread_preferences::State::default(),
+            read_notifications: crate::read_sync::State::default(),
+            call_notice_nonce: wechat_protocol::crypto::random().ok(),
+            call_actions: None,
+            voice_call: None,
+            outgoing_calls: HashSet::new(),
+            avatar_room: None,
+            direct_cdn: None,
+        })
+    }
+
+    pub(crate) fn enable_direct_cdn(&mut self, allowed: Arc<AtomicBool>) {
+        self.direct_cdn = Some(allowed);
+    }
+
+    fn bind_cdn(&self, config: wechat_protocol::media::CdnConfig,
+                timeout: std::time::Duration) -> anyhow::Result<BoundCdn> {
+        let scope = if let Some(allowed) = self.direct_cdn.clone() {
+            let lease = self.client.account_lease()?;
+            Some(Arc::new(move || lease.current() && allowed.load(Ordering::Acquire)) as CdnFence)
+        } else { None };
+        bind_cdn(config, timeout, &self.transport, scope)
+    }
+
+    fn ensure_identity(&self) -> Result<(), SessionError> {
+        let identity = self.client.account_identity().map_err(classify)?;
+        if identity.own_username != self.expected_account {
+            return Err(SessionError::AccountMismatch);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bound_account(&self) -> Result<&str, SessionError> {
+        self.ensure_identity()?;
+        Ok(&self.expected_account)
+    }
+
+    pub(crate) fn reserve_logout(&self) -> Result<wechat_protocol::PendingLogout, SessionError> {
+        self.ensure_identity()?;
+        self.client.prepare_logout().map_err(classify)
+    }
+
+    pub(crate) fn push_client(&self) -> Result<NativeClient, SessionError> {
+        self.ensure_identity()?;
+        self.client.account_lease().map_err(classify)?;
+        Ok(self.client.clone())
+    }
+
+    pub(crate) fn bind_call_installation(&mut self, installation: [u8; 16]) {
+        if self.call_actions.is_some() {
+            return;
+        }
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"XiaoeMei/installation-call-id/v1");
+        hash.update(installation);
+        self.call_notice_nonce = Some(hash.finalize().into());
+        self.call_actions = Some(call_notifications::Offers::default());
+    }
+
+    pub(crate) fn decline_incoming(
+        &mut self,
+        runtime: &tokio::runtime::Runtime,
+        generation: u64,
+        account: &str,
+        id: &str,
+        caller: &str,
+        owner: Arc<AtomicBool>,
+        foreground: Arc<AtomicBool>,
+    ) -> crate::call_signaling::DeclineOutcome {
+        use crate::call_signaling::{self, DeclineOutcome};
+        if self.bound_account() != Ok(account)
+            || !owner.load(Ordering::Acquire)
+            || !foreground.load(Ordering::Acquire)
+            || self
+                .voice_call
+                .as_ref()
+                .is_some_and(crate::call_voice::VoiceCall::busy)
+        {
+            return DeclineOutcome::NotSubmitted;
+        }
+        let Some(offer) = self
+            .call_actions
+            .as_mut()
+            .and_then(|incoming| incoming.claim(generation, id, caller, std::time::Instant::now()))
+        else {
+            return DeclineOutcome::NotSubmitted;
+        };
+        call_signaling::decline(
+            &self.client,
+            runtime,
+            account,
+            caller,
+            generation,
+            owner,
+            foreground,
+            offer,
+        )
+    }
+
+    pub(crate) fn answer_voice(
+        &mut self,
+        generation: u64,
+        account: &str,
+        id: &str,
+        caller: &str,
+        video: bool,
+        owner: Arc<AtomicBool>,
+        foreground: Arc<AtomicBool>,
+        rules: crate::call_voice::RelayRules,
+    ) -> crate::call_voice::Phase {
+        use crate::call_voice::{self, Phase};
+        if rules.empty()
+            || self.bound_account() != Ok(account)
+            || !owner.load(Ordering::Acquire)
+            || !foreground.load(Ordering::Acquire)
+            || self
+                .voice_call
+                .as_ref()
+                .is_some_and(call_voice::VoiceCall::busy)
+        {
+            return Phase::NotSubmitted;
+        }
+        let Some(offer) = self.call_actions.as_mut().and_then(|incoming| {
+            incoming.claim_kind(
+                generation,
+                id,
+                caller,
+                if video { 1 } else { 2 },
+                std::time::Instant::now(),
+            )
+        }) else {
+            return Phase::NotSubmitted;
+        };
+        let Ok(voice) = call_voice::start(
+            self.client.clone(),
+            account.into(),
+            id.into(),
+            caller.into(),
+            generation,
+            owner,
+            foreground,
+            offer,
+            rules,
+        ) else {
+            return Phase::NotSubmitted;
+        };
+        self.voice_call = Some(voice);
+        Phase::Connecting
+    }
+
+    pub(crate) fn voice_call(
+        &self,
+        id: &str,
+        generation: u64,
+    ) -> Option<&crate::call_voice::VoiceCall> {
+        self.voice_call
+            .as_ref()
+            .filter(|call| call.id == id && call.generation == generation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn join_conference(
+        &mut self,
+        generation: u64,
+        account: &str,
+        id: &str,
+        group: &str,
+        caller: &str,
+        video: bool,
+        owner: Arc<AtomicBool>,
+        foreground: Arc<AtomicBool>,
+        rules: crate::call_voice::RelayRules,
+    ) -> crate::call_voice::Phase {
+        use crate::call_voice::{self, Phase};
+        if rules.empty()
+            || self.bound_account() != Ok(account)
+            || !owner.load(Ordering::Acquire)
+            || !foreground.load(Ordering::Acquire)
+            || self
+                .voice_call
+                .as_ref()
+                .is_some_and(call_voice::VoiceCall::busy)
+        {
+            return Phase::NotSubmitted;
+        }
+        let Some(offer) = self.call_actions.as_mut().and_then(|incoming| {
+            incoming.claim_conference(
+                generation,
+                id,
+                account,
+                group,
+                caller,
+                std::time::Instant::now(),
+            )
+        }) else {
+            return Phase::NotSubmitted;
+        };
+        let Ok(call) = call_voice::join_conference(
+            self.client.clone(),
+            account.into(),
+            id.into(),
+            generation,
+            owner,
+            foreground,
+            offer,
+            video,
+            rules,
+        ) else {
+            return Phase::NotSubmitted;
+        };
+        self.voice_call = Some(call);
+        Phase::Connecting
+    }
+
+    pub(crate) fn dial_voice(
+        &mut self,
+        generation: u64,
+        account: &str,
+        id: &str,
+        peer: &str,
+        confirmed_peer: &str,
+        created_at: u64,
+        video: bool,
+        owner: Arc<AtomicBool>,
+        foreground: Arc<AtomicBool>,
+        rules: crate::call_voice::RelayRules,
+    ) -> crate::call_voice::Phase {
+        use crate::call_voice::{self, Phase};
+        if rules.empty()
+            || self.call_actions.is_none()
+            || self.bound_account() != Ok(account)
+            || !owner.load(Ordering::Acquire)
+            || !foreground.load(Ordering::Acquire)
+            || !call_voice::dial_target(account, peer, confirmed_peer)
+            || !call_notifications::unix_seconds()
+                .is_some_and(|now| created_at > 0 && created_at <= now && now - created_at <= 15)
+            || self
+                .voice_call
+                .as_ref()
+                .is_some_and(call_voice::VoiceCall::busy)
+            || self.outgoing_calls.len() >= 256
+            || !self.outgoing_calls.insert(id.to_owned())
+        {
+            return Phase::NotSubmitted;
+        }
+        let Ok(call) = call_voice::dial(
+            self.client.clone(),
+            account.into(),
+            id.into(),
+            peer.into(),
+            confirmed_peer,
+            video,
+            generation,
+            owner,
+            foreground,
+            rules,
+        ) else {
+            return Phase::NotSubmitted;
+        };
+        self.voice_call = Some(call);
+        Phase::Connecting
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_conference(
+        &mut self,
+        generation: u64,
+        account: &str,
+        id: &str,
+        group: &str,
+        invitees: Vec<String>,
+        created_at: u64,
+        video: bool,
+        owner: Arc<AtomicBool>,
+        foreground: Arc<AtomicBool>,
+        rules: crate::call_voice::RelayRules,
+    ) -> crate::call_voice::Phase {
+        use crate::call_voice::{self, Phase};
+        if rules.empty()
+            || self.bound_account() != Ok(account)
+            || !owner.load(Ordering::Acquire)
+            || !foreground.load(Ordering::Acquire)
+            || !call_voice::conference_targets(account, group, &invitees)
+            || !call_notifications::unix_seconds()
+                .is_some_and(|now| created_at > 0 && created_at <= now && now - created_at <= 15)
+            || self
+                .voice_call
+                .as_ref()
+                .is_some_and(call_voice::VoiceCall::busy)
+            || self.outgoing_calls.len() >= 256
+            || !self.outgoing_calls.insert(id.to_owned())
+        {
+            return Phase::NotSubmitted;
+        }
+        let Ok(call) = call_voice::create_conference(
+            self.client.clone(),
+            account.into(),
+            id.into(),
+            generation,
+            owner,
+            foreground,
+            group.into(),
+            invitees,
+            video,
+            rules,
+        ) else {
+            return Phase::NotSubmitted;
+        };
+        self.voice_call = Some(call);
+        Phase::Connecting
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn invite_conference_members(
+        &self,
+        generation: u64,
+        account: &str,
+        call_id: &str,
+        operation: String,
+        group: &str,
+        invitees: Vec<String>,
+    ) -> bool {
+        self.bound_account() == Ok(account)
+            && crate::call_voice::conference_targets(account, group, &invitees)
+            && self
+                .voice_call(call_id, generation)
+                .is_some_and(|call| call.queue_invite(group, operation, invitees))
+    }
+
+    pub(crate) fn remember(
+        &self,
+        vault: &crate::session_vault::Remembered,
+    ) -> Result<(), crate::session_vault::VaultError> {
+        use crate::session_vault::VaultError;
+        self.ensure_identity().map_err(|_| VaultError::Invalid)?;
+        self.client
+            .account_lease()
+            .map_err(|_| VaultError::Invalid)?;
+        let accepted = self
+            .client
+            .export_account_state()
+            .map_err(|_| VaultError::Invalid)?;
+        vault.remember(&accepted)
+    }
+
+    /// Request one authenticated read using the caller's committed cursor.
+    /// A transient error never advances it or starts a new credential exchange.
+    pub async fn sync_json(
+        &mut self,
+        cursor: &[u8],
+        allowed: Arc<AtomicBool>,
+        foreground: Option<Arc<AtomicBool>>,
+        scope: Option<(u64, u64)>,
+        received: Option<wire::SyncBatch>,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.ensure_identity()?;
+        if cursor.len() > MAX_CURSOR || (!cursor.is_empty() && wire::decode_cursor(cursor).is_err())
+        {
+            return Err(SessionError::InvalidPage);
+        }
+        let calls_allowed = foreground.is_some() && !cursor.is_empty();
+        let current = move || {
+            allowed.load(Ordering::Acquire)
+                && foreground
+                    .as_ref()
+                    .is_none_or(|scope| scope.load(Ordering::Acquire))
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let result = if let Some(batch) = received {
+            Ok(batch)
+        } else {
+            let before = current.clone();
+            self.client.sync_scene_guarded(cursor, 6, move || {
+                anyhow::ensure!(before(), "Inbox scope ended");
+                Ok(())
+            }).await
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let batch = result.map_err(classify)?;
+        self.ensure_identity()?;
+        let deleted: Vec<_> = batch
+            .commands
+            .iter()
+            .filter(|cmd| cmd.id == 4)
+            .filter_map(|cmd| crate::contact_removal::event(&cmd.payload, &self.expected_account))
+            .collect();
+        let page = project_batch_with_calls(batch, &self.expected_account, |batch| {
+            let (true, Some((generation, started_at)), Some(now), Some(nonce)) = (
+                calls_allowed,
+                scope,
+                call_notifications::unix_seconds(),
+                self.call_notice_nonce.as_ref(),
+            ) else {
+                return Vec::new();
+            };
+            let mut events =
+                call_notifications::events(batch, &self.expected_account, started_at, now, nonce);
+            if let Some(offers) = &mut self.call_actions {
+                offers.observe(generation, now, std::time::Instant::now(), &mut events);
+            }
+            events
+        })
+        .ok_or(SessionError::InvalidPage)?;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        for peer in deleted {
+            // The app still blocks new sends until it commits this same sync page.
+            self.contact_removals.settle(&peer, &false);
+        }
+        Ok(page)
+    }
+
+    pub(crate) async fn contact_changes(
+        &self,
+        cursor: &[u8],
+        message_cursor: &[u8],
+        continuation: bool,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        use wechat_protocol::contact_sync::validate_cursor;
+        self.ensure_identity()?;
+        if validate_cursor(cursor).is_err()
+            || message_cursor.len() > MAX_CURSOR
+            || (!message_cursor.is_empty() && wire::decode_cursor(message_cursor).is_err())
+            || (cursor.is_empty() && (message_cursor.is_empty() || continuation))
+        {
+            return Err(SessionError::InvalidPage);
+        }
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let before = current.clone();
+        let batch = self
+            .client
+            .contact_sync_guarded(cursor, message_cursor, continuation, move || {
+                anyhow::ensure!(before(), "Contact sync scope ended");
+                Ok(())
+            })
+            .await;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        crate::contact_changes::page(batch.map_err(classify)?, cursor, &self.expected_account)
+            .ok_or(SessionError::InvalidPage)
+    }
+
+    pub(crate) async fn contact_change_observation(
+        &self,
+        peer: &str,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        if !crate::contact_changes::valid_target(peer, &self.expected_account) {
+            return Err(SessionError::InvalidPage);
+        }
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let before = current.clone();
+        let row = self
+            .client
+            .lookup_contacts_guarded(&[peer.to_owned()], move || {
+                anyhow::ensure!(before(), "Contact sync scope ended");
+                Ok(())
+            })
+            .await;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        crate::contact_changes::observation(row.map_err(classify)?, peer, &self.expected_account)
+            .ok_or(SessionError::InvalidPage)
+    }
+
+    /// Read an image in the same account and conversation, using a descriptor
+    /// recovered from the stored authenticated AddMsg. The caller publishes
+    /// only a validated still preview, never partial or substituted data.
+    pub(crate) async fn image_preview(
+        &self,
+        locator: (&str, &str, pictures::Variant, &[u8]),
+        authorized: Arc<AtomicBool>,
+        transfer_allowed: Arc<AtomicBool>,
+        reservation: Option<u64>,
+    ) -> Result<pictures::Preview, SessionError> {
+        let (thread, id, variant, packet) = locator;
+        self.ensure_identity()?;
+        if !authorized.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        let plan = pictures::plan_for(packet, &self.expected_account, thread, id, variant)
+            .ok_or(SessionError::InvalidPage)?;
+        if plan
+            .expected_bytes()
+            .is_some_and(|n| n > pictures::MAX_SOURCE as u64)
+        {
+            return Err(SessionError::MediaUnavailable);
+        }
+        let lease = self.client.account_lease().map_err(classify)?;
+        let source_limit = match reservation {
+            Some(limit) if pictures::preview_reservation(&plan, variant) == Some(limit) => limit,
+            Some(_) => return Err(SessionError::InvalidPage),
+            None => pictures::MAX_SOURCE as u64,
+        };
+        let current = move || {
+            authorized.load(Ordering::Acquire)
+                && lease.current()
+                && transfer_allowed.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let preview = async {
+            let progress = |position, total: Option<u64>| {
+                anyhow::ensure!(current(), "Image authorization ended");
+                let cap = (source_limit / 16 + 1) * 16;
+                anyhow::ensure!(
+                    position <= cap && total.is_none_or(|n| n <= cap),
+                    "Image exceeds preview budget"
+                );
+                Ok(())
+            };
+            use attachments::DownloadPlan;
+            let bounded = PrefetchHttp::new(&*self.transport.http, source_limit);
+            let http: &dyn wechat_protocol::transport::HttpTransport = if reservation.is_some() {
+                &bounded
+            } else {
+                &*self.transport.http
+            };
+            let clock = self.transport.clock.as_ref();
+            match &plan {
+                DownloadPlan::Cdn(descriptor) => {
+                    let before = current.clone();
+                    let config = self
+                        .client
+                        .cdn_config_guarded(move || {
+                            anyhow::ensure!(before(), "Image authorization ended");
+                            Ok(())
+                        })
+                        .await
+                        .map_err(classify)?;
+                    if !current() {
+                        return Err(SessionError::Terminal);
+                    }
+                    let client = self.bind_cdn(
+                        config,
+                        std::time::Duration::from_secs(10),
+                    )
+                    .map_err(|_| SessionError::MediaUnavailable)?;
+                    let bounded_cdn = PrefetchHttp::new(client.http.as_ref(), source_limit);
+                    let http: &dyn wechat_protocol::transport::HttpTransport =
+                        if reservation.is_some() { &bounded_cdn } else { client.http.as_ref() };
+                    client
+                        .download_with_progress_async(descriptor, http, clock, progress)
+                        .await
+                }
+                DownloadPlan::Tp(descriptor) => {
+                    if !current() {
+                        return Err(SessionError::Terminal);
+                    }
+                    wechat_protocol::media::fetch_tp_media_async(descriptor, http, clock, progress)
+                        .await
+                }
+            }
+            .map_err(|_| SessionError::MediaUnavailable)
+        };
+        let fetched = tokio::time::timeout(std::time::Duration::from_secs(30), preview)
+            .await
+            .map_err(|_| SessionError::TransportUnavailable)??;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        if fetched.bytes.len() as u64 > source_limit {
+            return Err(SessionError::MediaUnavailable);
+        }
+        let decoded = pictures::verify_download(fetched, &plan, variant);
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        decoded.ok_or(SessionError::MediaUnavailable)
+    }
+
+    pub(crate) async fn discover_friend(
+        &mut self,
+        query: &str,
+        authorized: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.friends.clear_discovery();
+        self.ensure_identity()?;
+        if !crate::friends::valid_query(query) {
+            return Err(SessionError::InvalidPage);
+        }
+        let lease = self.client.account_lease().map_err(classify)?;
+        if !lease.current() || !authorized.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        let check = lease.clone();
+        let allowed = authorized.clone();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(23),
+            self.client.search_contact_guarded(query, move || {
+                anyhow::ensure!(
+                    check.current() && allowed.load(Ordering::Acquire),
+                    "Discovery authorization ended"
+                );
+                Ok(())
+            }),
+        )
+        .await
+        .map_err(|_| SessionError::TransportUnavailable)?
+        .map_err(classify)?;
+        if !lease.current() || !authorized.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        self.friends
+            .remember(
+                &self.expected_account,
+                result,
+                lease,
+                std::time::Instant::now(),
+            )
+            .map_err(|_| SessionError::InvalidPage)
+    }
+
+    pub(crate) async fn send_friend_request(
+        &mut self,
+        intent: crate::friends::Intent,
+        authorized: Arc<AtomicBool>,
+    ) -> crate::friends::Outcome {
+        use crate::friends::Outcome;
+        if self.ensure_identity().is_err() || !authorized.load(Ordering::Acquire) {
+            return Outcome::NotSubmitted;
+        }
+        let (key, input, lease) =
+            match self
+                .friends
+                .admit(&self.expected_account, intent, std::time::Instant::now())
+            {
+                Ok(found) => found,
+                Err(status) => return status,
+            };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(28),
+            self.client.send_contact_request_guarded(&input, move || {
+                if lease.current() && authorized.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Contact authorization ended")
+                        .context(NativeRequestNotSubmitted))
+                }
+            }),
+        )
+        .await;
+        let outcome = match result {
+            Ok(Ok(reply)) if reply.service_code == 0 => Outcome::Accepted,
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => Outcome::NotSubmitted,
+            Ok(Err(error)) if is_session_rejected(&error) => Outcome::AuthorizationEnded,
+            Ok(Err(error)) if wechat_protocol::ServiceRejected::find(&error).is_some() => {
+                Outcome::Rejected
+            }
+            _ => Outcome::NeedsReview,
+        };
+        self.friends.finish(&key, outcome);
+        outcome
+    }
+
+    pub(crate) async fn accept_incoming_friend(
+        &mut self,
+        intent: crate::friend_inbox::Intent,
+        authorized: Arc<AtomicBool>,
+    ) -> crate::friends::Outcome {
+        use crate::friends::Outcome;
+        if self.ensure_identity().is_err() || !authorized.load(Ordering::Acquire) {
+            return Outcome::NotSubmitted;
+        }
+        let Ok(now) = self.transport.clock.unix_time_secs() else {
+            return Outcome::NotSubmitted;
+        };
+        let Ok(lease) = self.client.account_lease() else {
+            return Outcome::NotSubmitted;
+        };
+        if !lease.current() {
+            return Outcome::NotSubmitted;
+        }
+        let (key, input) = match self
+            .friend_accepts
+            .admit(&self.expected_account, &intent, now)
+        {
+            Ok(value) => value,
+            Err(outcome) => return outcome,
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(28),
+            self.client.accept_contact_request_guarded(&input, move || {
+                if lease.current() && authorized.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Friend acceptance authorization ended")
+                        .context(NativeRequestNotSubmitted))
+                }
+            }),
+        )
+        .await;
+        let outcome = match result {
+            Ok(Ok(reply)) if reply.service_code == 0 => Outcome::Accepted,
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => Outcome::NotSubmitted,
+            Ok(Err(error)) if is_session_rejected(&error) => Outcome::AuthorizationEnded,
+            Ok(Err(error)) if wechat_protocol::ServiceRejected::find(&error).is_some() => {
+                Outcome::Rejected
+            }
+            _ => Outcome::NeedsReview,
+        };
+        self.friend_accepts.finish(&key, outcome);
+        outcome
+    }
+
+    /// Read the selected oversized forward from account transport, never a URL.
+    pub(crate) async fn download_forwarded(
+        &self,
+        thread: &str,
+        server_id: &str,
+        packet: &[u8],
+        authorized: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        use crate::forwarded_card::{request_for, Transfer, MAX_CHUNKS};
+
+        self.ensure_identity()?;
+        let mut request = request_for(packet, &self.expected_account, thread, server_id)
+            .ok_or(SessionError::InvalidPage)?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || lease.current() && authorized.load(Ordering::Acquire);
+        tokio::time::timeout(std::time::Duration::from_secs(45), async {
+            let mut transfer = Transfer::default();
+            for _ in 0..MAX_CHUNKS {
+                if !current() {
+                    return Err(SessionError::Terminal);
+                }
+                let guard = current.clone();
+                let reply = self
+                    .client
+                    .download_app_attach_chunk_guarded(&request, move || {
+                        anyhow::ensure!(guard(), "Forwarded record authorization ended");
+                        Ok(())
+                    })
+                    .await
+                    .map_err(classify)?;
+                if !current() {
+                    return Err(SessionError::Terminal);
+                }
+                if transfer
+                    .take(&mut request, reply)
+                    .ok_or(SessionError::InvalidPage)?
+                {
+                    return transfer.finish().ok_or(SessionError::MediaUnavailable);
+                }
+            }
+            Err(SessionError::MediaUnavailable)
+        })
+        .await
+        .map_err(|_| SessionError::TransportUnavailable)?
+    }
+
+    /// Fetch one verified file; the untrusted card can never supply a URL.
+    pub(crate) async fn download_file(
+        &self,
+        thread: &str,
+        id: &str,
+        packet: &[u8],
+        authorized: Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.ensure_identity()?;
+        let descriptor = attachments::descriptor_for(packet, &self.expected_account, thread, id)
+            .ok_or(SessionError::InvalidPage)?;
+        if descriptor
+            .expected_bytes
+            .is_none_or(|size| size > attachments::MAX_BYTES as u64)
+        {
+            return Err(SessionError::MediaUnavailable);
+        }
+        let downloaded = self.read_cdn_media(&descriptor, authorized).await?;
+        attachments::verified(downloaded, &descriptor).ok_or(SessionError::MediaUnavailable)
+    }
+
+    /// Fetch on the upstream ordinary or large-file route, without handing
+    /// plaintext to the app until it is fully checked on a private descriptor.
+    pub(crate) async fn download_file_into(
+        &self,
+        thread: &str,
+        id: &str,
+        packet: &[u8],
+        file: std::fs::File,
+        authorized: Arc<AtomicBool>,
+        transfer_allowed: Arc<AtomicBool>,
+    ) -> Result<wechat_protocol::media::DownloadReceipt, SessionError> {
+        self.ensure_identity()?;
+        let plan = attachments::plan_for(packet, &self.expected_account, thread, id)
+            .ok_or(SessionError::InvalidPage)?;
+        self.receive_media_into(
+            &plan,
+            file,
+            authorized,
+            transfer_allowed,
+            ReceivedMedia::File,
+        )
+        .await
+        .map(|(receipt, _)| receipt)
+    }
+
+    pub(crate) async fn download_video_into(
+        &self,
+        locator: (&str, &str, videos::CopyKind, &[u8]),
+        file: std::fs::File,
+        authorized: Arc<AtomicBool>,
+        transfer_allowed: Arc<AtomicBool>,
+    ) -> Result<(wechat_protocol::media::DownloadReceipt, &'static str), SessionError> {
+        self.ensure_identity()?;
+        let (thread, id, copy, packet) = locator;
+        let plan = videos::plan_for(packet, &self.expected_account, thread, id, copy)
+            .ok_or(SessionError::InvalidPage)?;
+        let (receipt, kind) = self
+            .receive_media_into(
+                &plan,
+                file,
+                authorized,
+                transfer_allowed,
+                ReceivedMedia::Video,
+            )
+            .await?;
+        Ok((receipt, kind.ok_or(SessionError::MediaUnavailable)?))
+    }
+
+    pub(crate) async fn download_original_picture_into(
+        &self,
+        locator: (&str, &str, &[u8]),
+        file: std::fs::File,
+        authorized: Arc<AtomicBool>,
+        transfer_allowed: Arc<AtomicBool>,
+    ) -> Result<(wechat_protocol::media::DownloadReceipt, &'static str), SessionError> {
+        self.ensure_identity()?;
+        let (thread, id, packet) = locator;
+        let plan = pictures::original_plan(packet, &self.expected_account, thread, id)
+            .ok_or(SessionError::InvalidPage)?;
+        let (receipt, kind) = self
+            .receive_media_into(
+                &plan,
+                file,
+                authorized,
+                transfer_allowed,
+                ReceivedMedia::OriginalPicture,
+            )
+            .await?;
+        Ok((receipt, kind.ok_or(SessionError::MediaUnavailable)?))
+    }
+
+    async fn receive_media_into(
+        &self,
+        plan: &attachments::DownloadPlan,
+        file: std::fs::File,
+        authorized: Arc<AtomicBool>,
+        transfer_allowed: Arc<AtomicBool>,
+        media: ReceivedMedia,
+    ) -> Result<
+        (
+            wechat_protocol::media::DownloadReceipt,
+            Option<&'static str>,
+        ),
+        SessionError,
+    > {
+        use attachments::DownloadPlan;
+        use std::time::Duration;
+        use wechat_protocol::media::{
+            fetch_tp_media_to_async, LargeCdnRoute, MediaDescriptor, MediaQuality,
+            TpMediaDescriptor, MAX_CDN_TRANSFER_BYTES,
+        };
+        let expected = plan.expected_bytes();
+        let limit = match (expected, media) {
+            (Some(n), _) => n,
+            (None, ReceivedMedia::OriginalPicture) => MAX_CDN_TRANSFER_BYTES as u64,
+            (None, _) => return Err(SessionError::InvalidPage),
+        };
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current()
+                && authorized.load(Ordering::Acquire)
+                && transfer_allowed.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let mut sink = crate::attachment_sink::AttachmentSink::new(file, limit)
+            .map_err(|_| SessionError::MediaUnavailable)?;
+        enum Route<'a> {
+            Cdn(BoundCdn, &'a MediaDescriptor),
+            Tp(&'a TpMediaDescriptor),
+        }
+        let route = match plan {
+            DownloadPlan::Cdn(descriptor) => {
+                let bootstrap_scope = current.clone();
+                let config = tokio::time::timeout(Duration::from_secs(20), async {
+                    let check = move || {
+                        anyhow::ensure!(bootstrap_scope(), "Attachment scope ended");
+                        Ok(())
+                    };
+                    if descriptor.quality == MediaQuality::LargeFile {
+                        self.client
+                            .large_cdn_config_guarded(LargeCdnRoute::Download, check)
+                            .await
+                    } else {
+                        self.client.cdn_config_guarded(check).await
+                    }
+                })
+                .await
+                .map_err(|_| SessionError::TransportUnavailable)?
+                .map_err(classify)?;
+                let cdn = self.bind_cdn(config, Duration::from_secs(25))
+                    .map_err(|_| SessionError::MediaUnavailable)?;
+                Route::Cdn(cdn, descriptor)
+            }
+            DownloadPlan::Tp(descriptor) => Route::Tp(descriptor),
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let cap = (limit / 16 + 1) * 16;
+        let transfer = async {
+            let progress = |position, total: Option<u64>| {
+                anyhow::ensure!(current(), "Attachment scope ended");
+                anyhow::ensure!(
+                    position <= cap && total.is_none_or(|value| value <= cap),
+                    "Attachment exceeds approved length bound"
+                );
+                Ok(())
+            };
+            let http = self.transport.http.as_ref();
+            let clock = self.transport.clock.as_ref();
+            let receipt = match route {
+                Route::Cdn(cdn, desc) => {
+                    cdn.download_to_with_progress_async(desc, cdn.http.as_ref(), clock, progress, &mut sink)
+                        .await?
+                }
+                Route::Tp(desc) => {
+                    fetch_tp_media_to_async(desc, http, clock, progress, &mut sink).await?
+                }
+            };
+            anyhow::ensure!(
+                current()
+                    && match media {
+                        ReceivedMedia::File => plan.verifies(&receipt),
+                        ReceivedMedia::Video => videos::verifies(&receipt, plan),
+                        ReceivedMedia::OriginalPicture =>
+                            pictures::verifies_original(&receipt, plan),
+                    },
+                "Attachment integrity or scope check failed"
+            );
+            if expected.is_some() {
+                sink.finish().await?;
+            } else {
+                sink.finish_received(receipt.byte_length).await?;
+            }
+            let media_type = match media {
+                ReceivedMedia::Video => match sink.inspect_movie().await? {
+                    "video/mp4" => Some("mp4"),
+                    "video/quicktime" => Some("mov"),
+                    _ => anyhow::bail!("Unsupported movie container"),
+                },
+                ReceivedMedia::OriginalPicture => {
+                    Some(sink.inspect_original_picture(receipt.byte_length).await?)
+                }
+                ReceivedMedia::File => None,
+            };
+            anyhow::ensure!(current(), "Attachment scope ended");
+            Ok::<_, anyhow::Error>((receipt, media_type))
+        };
+        match tokio::time::timeout(Duration::from_secs(120 + limit / (512 * 1024)), transfer).await
+        {
+            Ok(Ok(receipt)) => Ok(receipt),
+            other => {
+                sink.discard().await;
+                if !current() {
+                    Err(SessionError::Terminal)
+                } else if other.is_err() {
+                    Err(SessionError::TransportUnavailable)
+                } else {
+                    Err(SessionError::MediaUnavailable)
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn channels_cover(
+        &self,
+        media: (&str, &str, &[u8]),
+        transport: &crate::native_transport::ChannelsCoverHttp,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.ensure_identity()?;
+        let (thread, id, packet) = media;
+        let sources =
+            crate::channels_playback::covers_for(packet, &self.expected_account, thread, id)
+                .ok_or(SessionError::InvalidPage)?;
+        let source = sources
+            .into_iter()
+            .find(|source| transport.permits(source))
+            .ok_or(SessionError::MediaUnavailable)?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let bytes = tokio::select! {
+            response = wechat_protocol::media::fetch_link_thumbnail_async(&source, transport, |_, _| {
+                anyhow::ensure!(current(), "Cover scope ended");
+                Ok(())
+            }) => response.map_err(|_| SessionError::MediaUnavailable)?,
+            () = async {
+                while current() { tokio::time::sleep(std::time::Duration::from_millis(60)).await; }
+            } => return Err(SessionError::Terminal),
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        crate::pictures::channels_cover_thumbnail(&bytes)
+            .filter(|_| current())
+            .ok_or(SessionError::MediaUnavailable)
+    }
+
+    pub(crate) async fn download_channels(
+        &self,
+        thread: &str,
+        server_id: &str,
+        packet: &[u8],
+        allowed: Arc<AtomicBool>,
+        transfer: Arc<AtomicBool>,
+        progress: Arc<AtomicU64>,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.ensure_identity()?;
+        if !allowed.load(Ordering::Acquire) || !transfer.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        let post =
+            crate::channels_playback::post_for(packet, &self.expected_account, thread, server_id)
+                .ok_or(SessionError::InvalidPage)?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let fence = move || {
+            anyhow::ensure!(
+                lease.current() && allowed.load(Ordering::Acquire) && transfer.load(Ordering::Acquire),
+                "Channels scope ended"
+            );
+            Ok(())
+        };
+        let watch = fence.clone();
+        let fetch = async {
+            let page = self
+                .client
+                .channels_page_guarded(&post, fence.clone())
+                .await?;
+            let ticket = self.client.channels_ticket_guarded(fence.clone()).await?;
+            let material = self
+                .client
+                .channels_media_guarded(&post, &ticket, &page, fence.clone())
+                .await?;
+            drop((page, ticket));
+            let video = wechat_protocol::media::fetch_channels_video_async(
+                &material,
+                crate::channels_playback::MAX_BYTES,
+                self.transport.http.as_ref(),
+                |bytes, _| {
+                    fence()?;
+                    progress.store(bytes, Ordering::Release);
+                    Ok(())
+                },
+            )
+            .await?;
+            fence()?;
+            Ok::<_, anyhow::Error>(video.bytes)
+        };
+        let fetched = tokio::select! {
+            biased;
+            _ = async {
+                while watch().is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                }
+            } => return Err(SessionError::Terminal),
+            result = tokio::time::timeout(std::time::Duration::from_secs(90), fetch) =>
+                result.map_err(|_| SessionError::TransportUnavailable)?.map_err(classify)?,
+        };
+        fence().map_err(|_| SessionError::Terminal)?;
+        crate::channels_playback::verified(fetched).ok_or(SessionError::MediaUnavailable)
+    }
+
+    pub(crate) async fn download_video(
+        &self,
+        thread: &str,
+        id: &str,
+        copy: videos::CopyKind,
+        packet: &[u8],
+        authorized: Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.ensure_identity()?;
+        let descriptor = videos::descriptor_for(packet, &self.expected_account, thread, id, copy)
+            .ok_or(SessionError::InvalidPage)?;
+        let downloaded = self.read_cdn_media(&descriptor, authorized).await?;
+        videos::verified(downloaded, &descriptor).ok_or(SessionError::MediaUnavailable)
+    }
+
+    pub(crate) async fn sticker_library(
+        &mut self,
+        command: crate::sticker_library::Command,
+        authorized: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(55),
+            self.sticker_library.request(
+                &self.client,
+                &self.transport,
+                &self.expected_account,
+                command,
+                authorized.clone(),
+                move || lease.current(),
+            ),
+        )
+        .await
+        .map_err(|_| SessionError::TransportUnavailable)?
+        .map_err(|_| SessionError::MediaUnavailable)?;
+        self.ensure_identity()?;
+        if !authorized.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn save_prepared_sticker(
+        &mut self,
+        operation: &str,
+        digest: &str,
+        gif: &[u8],
+        authorized: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let permit = move || lease.current() && authorized.load(Ordering::Acquire);
+        let value = tokio::time::timeout(
+            std::time::Duration::from_secs(65),
+            self.sticker_library.save_prepared(
+                &self.client,
+                operation,
+                digest,
+                gif,
+                permit.clone(),
+            ),
+        )
+        .await
+        .map_err(|_| SessionError::TransportUnavailable)?;
+        if !permit() {
+            return Err(SessionError::Terminal);
+        }
+        Ok(value)
+    }
+
+    pub(crate) async fn sticker_pack_archive(
+        &mut self,
+        request: crate::pack_archive::Download,
+        authorized: Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let permit = move || lease.current() && authorized.load(Ordering::Acquire);
+        if !permit() {
+            return Err(SessionError::Terminal);
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(100),
+            self.sticker_library.download_archive(
+                &self.client,
+                &self.transport,
+                &self.expected_account,
+                request,
+                self.direct_cdn.is_some(),
+                permit,
+            ),
+        )
+        .await
+        .map_err(|_| SessionError::TransportUnavailable)?
+        .map_err(|_| SessionError::MediaUnavailable)
+    }
+
+    pub(crate) async fn sticker_library_asset(
+        &self,
+        asset: crate::sticker_library::Asset,
+        authorized: Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.sticker_library
+                .asset(&self.client, &self.transport, asset, || {
+                    lease.current() && authorized.load(Ordering::Acquire)
+                }),
+        )
+        .await
+        .map_err(|_| SessionError::TransportUnavailable)?
+        .map_err(|_| SessionError::MediaUnavailable)?;
+        if !lease.current() || !authorized.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn download_sticker(
+        &self,
+        thread: &str,
+        id: &str,
+        packet: &[u8],
+        authorized: Arc<AtomicBool>,
+        transfer_allowed: Arc<AtomicBool>,
+        reservation: Option<u64>,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.ensure_identity()?;
+        let descriptor = stickers::descriptor_for(packet, &self.expected_account, thread, id)
+            .ok_or(SessionError::InvalidPage)?;
+        if reservation.is_some_and(|limit| limit != descriptor.expected_bytes) {
+            return Err(SessionError::InvalidPage);
+        }
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = || {
+            lease.current()
+                && authorized.load(Ordering::Acquire)
+                && transfer_allowed.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let http = stickers::BoundedRead {
+            inner: &*self.transport.http,
+            exact_length: descriptor.expected_bytes as usize,
+        };
+        let transfer = wechat_protocol::media::fetch_sticker_async(
+            &descriptor,
+            &http,
+            &*self.transport.clock,
+            |position, total| {
+                let limit = stickers::MAX_DOWNLOAD as u64;
+                anyhow::ensure!(
+                    current() && position <= limit && total.is_some_and(|n| n <= limit),
+                    "Sticker request revoked or over budget"
+                );
+                Ok(())
+            },
+        );
+        let (image, _) = tokio::time::timeout(std::time::Duration::from_secs(22), transfer)
+            .await
+            .map_err(|_| SessionError::TransportUnavailable)?
+            .map_err(|_| SessionError::MediaUnavailable)?;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        stickers::valid_image(&image, false)
+            .then_some(image)
+            .ok_or(SessionError::MediaUnavailable)
+    }
+
+    pub(crate) async fn submit_sticker_once(
+        &mut self,
+        intent: PersistedText<'_>,
+        gif: &[u8],
+        authorized: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        if self.ensure_identity().is_err()
+            || !intent.valid_for(&self.expected_account)
+            || intent.recipient.chars().any(char::is_whitespace)
+            || !intent.mentions.is_empty()
+            || !authorized.load(Ordering::Acquire)
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        if self.attempted_send.contains(&intent.client_id) {
+            return TextOutcome::NeedsReview;
+        }
+        if self.attempted_send.len() >= 8_000 || !stickers::valid_image(gif, true) {
+            return TextOutcome::NotSubmitted;
+        }
+        let Ok(lease) = self.client.account_lease() else {
+            return TextOutcome::NotSubmitted;
+        };
+        if !lease.current() || !authorized.load(Ordering::Acquire) {
+            return TextOutcome::NotSubmitted;
+        }
+        let client_id = format!("aw_{}", intent.operation_id.replace('-', ""));
+        self.attempted_send.insert(intent.client_id);
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            self.client
+                .send_sticker_guarded(intent.recipient, &client_id, gif, move || {
+                    anyhow::ensure!(
+                        lease.current() && authorized.load(Ordering::Acquire),
+                        "Sticker send authorization ended"
+                    );
+                    Ok(())
+                }),
+        )
+        .await
+        {
+            Ok(Ok(server_id)) => TextOutcome::Accepted { server_id },
+            Ok(Err(error)) if error.is::<wechat_protocol::NativeRequestNotSubmitted>() => {
+                TextOutcome::NotSubmitted
+            }
+            _ => TextOutcome::NeedsReview,
+        }
+    }
+
+    /// Resolve only the voice note identified in this authenticated inbox.
+    /// Inline bytes take precedence; CDN failure may fall back to the upstream
+    /// authenticated range API, not to any URL embedded in the message.
+    pub(crate) async fn download_voice(
+        &self,
+        thread: &str,
+        id: &str,
+        packet: &[u8],
+        authorized: Arc<AtomicBool>,
+        transfer_allowed: Arc<AtomicBool>,
+        options: voices::DownloadOptions,
+    ) -> Result<Vec<u8>, SessionError> {
+        use std::time::Duration;
+        let voices::DownloadOptions { reservation, preserve_encoded } = options;
+        self.ensure_identity()?;
+        let note = voices::offered(packet, &self.expected_account, thread, id)
+            .ok_or(SessionError::InvalidPage)?;
+        let source_limit = match reservation {
+            Some(limit) if note.prefetch_reservation() == Some(limit) => limit as usize,
+            Some(_) => return Err(SessionError::InvalidPage),
+            None => voices::MAX_ENCODED,
+        };
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current()
+                && authorized.load(Ordering::Acquire)
+                && transfer_allowed.load(Ordering::Acquire)
+        };
+        fn check(scope: impl Fn() -> bool) -> anyhow::Result<()> {
+            anyhow::ensure!(scope(), "Voice transfer authorization ended");
+            Ok(())
+        }
+        let verified = |bytes: &[u8]| {
+            let decoded = voices::to_wav(bytes)?;
+            Some(if preserve_encoded { bytes.to_vec() } else { decoded })
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        if let Some(output) = note
+            .inline
+            .as_deref()
+            .filter(|bytes| bytes.len() <= source_limit)
+            .and_then(verified)
+        {
+            return current().then_some(output).ok_or(SessionError::Terminal);
+        }
+        let payload = async {
+            if let Some(descriptor) = note.cdn {
+                let before = current.clone();
+                let config = tokio::time::timeout(
+                    Duration::from_secs(12),
+                    self.client.cdn_config_guarded(move || check(before)),
+                )
+                .await;
+                if !current() {
+                    return Err(SessionError::Terminal);
+                }
+                if matches!(&config, Ok(Err(error)) if is_session_rejected(error)) {
+                    return Err(SessionError::ServiceRequiresApproval);
+                }
+                if let Ok(Ok(config)) = config {
+                    if let Ok(cdn) = self.bind_cdn(config, Duration::from_secs(8)) {
+                        let bounded = PrefetchHttp::new(cdn.http.as_ref(), source_limit as u64);
+                        let http: &dyn wechat_protocol::transport::HttpTransport =
+                            if reservation.is_some() { &bounded } else { cdn.http.as_ref() };
+                        let cdn_result = tokio::time::timeout(
+                            Duration::from_secs(40),
+                            cdn.download_voice_with_progress_async(
+                                &descriptor,
+                                http,
+                                &*self.transport.clock,
+                                |position, total| {
+                                    let limit = (source_limit as u64 / 16 + 1) * 16;
+                                    anyhow::ensure!(
+                                        current()
+                                            && position <= limit
+                                            && total.is_none_or(|n| n <= limit),
+                                        "Voice was revoked or crossed the size bound"
+                                    );
+                                    Ok(())
+                                },
+                            ),
+                        )
+                        .await;
+                        if matches!(&cdn_result, Ok(Err(error)) if is_session_rejected(error)) {
+                            return Err(SessionError::ServiceRequiresApproval);
+                        }
+                        if let Ok(Ok(encoded)) = cdn_result {
+                            if let Some(output) = (encoded.len() <= source_limit)
+                                .then(|| verified(&encoded))
+                                .flatten()
+                            {
+                                return current().then_some(output).ok_or(SessionError::Terminal);
+                            }
+                        }
+                    }
+                }
+                // Do not spend another reservation on a second route. Manual
+                // playback can still follow the upstream CDN/CGI fallback.
+                if reservation.is_some() {
+                    return Err(SessionError::MediaUnavailable);
+                }
+            }
+            let total = note.length.ok_or(SessionError::MediaUnavailable)?;
+            if total as usize > source_limit {
+                return Err(SessionError::MediaUnavailable);
+            }
+            let server = id
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or(SessionError::InvalidPage)?;
+            let mut offset = 0;
+            let mut audio = Vec::with_capacity(total as usize);
+            for _ in 0..voices::MAX_CHUNKS {
+                if !current() {
+                    return Err(SessionError::Terminal);
+                }
+                let before = current.clone();
+                let chunk = self
+                    .client
+                    .download_voice_chunk_guarded(server, total, offset, move || check(before))
+                    .await
+                    .map_err(classify)?;
+                if !chunk.offset_matches
+                    || chunk.offset != offset
+                    || chunk.bytes.is_empty()
+                    || chunk.next_offset
+                        != offset.checked_add(chunk.bytes.len() as u32).unwrap_or(0)
+                    || chunk.next_offset as usize > source_limit
+                {
+                    return Err(SessionError::MediaUnavailable);
+                }
+                offset = chunk.next_offset;
+                audio.extend_from_slice(&chunk.bytes);
+                if chunk.complete && offset >= total {
+                    if !current() {
+                        return Err(SessionError::Terminal);
+                    }
+                    return verified(&audio).ok_or(SessionError::MediaUnavailable);
+                }
+            }
+            Err(SessionError::MediaUnavailable)
+        };
+        let output = tokio::time::timeout(Duration::from_secs(120), payload)
+            .await
+            .map_err(|_| SessionError::TransportUnavailable)??;
+        current().then_some(output).ok_or(SessionError::Terminal)
+    }
+
+    pub(crate) async fn submit_voice_once(
+        &mut self,
+        intent: PersistedText<'_>,
+        pcm: &[u8],
+        authorized: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        use std::time::Duration;
+        if self.ensure_identity().is_err()
+            || !intent.valid_for(&self.expected_account)
+            || intent.recipient.chars().any(char::is_whitespace)
+            || !intent.mentions.is_empty()
+            || !authorized.load(Ordering::Acquire)
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        if self.attempted_send.contains(&intent.client_id) {
+            return TextOutcome::NeedsReview;
+        }
+        if self.attempted_send.len() >= 8_000 {
+            return TextOutcome::NotSubmitted;
+        }
+        let Some((encoded, duration_ms)) = voices::encode(pcm) else {
+            return TextOutcome::NotSubmitted;
+        };
+        let Ok(lease) = self.client.account_lease() else {
+            return TextOutcome::NotSubmitted;
+        };
+        if !lease.current() || !authorized.load(Ordering::Acquire) {
+            return TextOutcome::NotSubmitted;
+        }
+        // Unlike text, the upstream voice uploader requires a long client ID.
+        let client_id = format!("aw_{}", intent.operation_id.replace('-', ""));
+        self.attempted_send.insert(intent.client_id);
+        match tokio::time::timeout(
+            Duration::from_secs(40),
+            self.client.send_voice_guarded(
+                intent.recipient,
+                &client_id,
+                intent.created_at,
+                duration_ms,
+                &encoded,
+                move || {
+                    anyhow::ensure!(
+                        lease.current() && authorized.load(Ordering::Acquire),
+                        "Voice send authorization ended"
+                    );
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        {
+            Ok(reply) => classify_quote(reply),
+            Err(_) => TextOutcome::NeedsReview,
+        }
+    }
+
+    async fn read_cdn_media(
+        &self,
+        descriptor: &wechat_protocol::media::MediaDescriptor,
+        authorized: Arc<AtomicBool>,
+    ) -> Result<wechat_protocol::media::DownloadedMedia, SessionError> {
+        use std::time::Duration;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = || lease.current() && authorized.load(Ordering::Acquire);
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let config = tokio::time::timeout(Duration::from_secs(15), self.client.cdn_config())
+            .await
+            .map_err(|_| SessionError::TransportUnavailable)?
+            .map_err(classify)?;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let cdn = self.bind_cdn(config, Duration::from_secs(10))
+            .map_err(|_| SessionError::MediaUnavailable)?;
+        let limit = descriptor
+            .expected_bytes
+            .ok_or(SessionError::MediaUnavailable)?
+            + 16;
+        let downloaded = tokio::time::timeout(
+            Duration::from_secs(45),
+            cdn.download_with_progress_async(
+                descriptor,
+                cdn.http.as_ref(),
+                &*self.transport.clock,
+                |position, total| {
+                    anyhow::ensure!(current(), "Media authorization ended");
+                    anyhow::ensure!(
+                        position <= limit && total.is_none_or(|n| n <= limit),
+                        "Media exceeds advertised size"
+                    );
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        .map_err(|_| SessionError::TransportUnavailable)?
+        .map_err(|_| SessionError::MediaUnavailable)?;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        Ok(downloaded)
+    }
+
+    /// A standard upload follows the upstream upload -> readback -> submit
+    /// sequence. Only the final guarded RPC can create a chat message.
+    pub(crate) async fn submit_file_once(
+        &mut self,
+        intent: PersistedText<'_>,
+        name: &str,
+        bytes: &[u8],
+        authorized: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        use std::time::Duration;
+        use wechat_protocol::media::{MediaQuality, PreparedUpload};
+
+        if self.ensure_identity().is_err()
+            || !intent.valid_for(&self.expected_account)
+            || intent.recipient.chars().any(char::is_whitespace)
+            || !intent.mentions.is_empty()
+            || !attachments::valid_name(name)
+            || bytes.is_empty()
+            || bytes.len() > attachments::MAX_BYTES
+            || !authorized.load(Ordering::Acquire)
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        if self.attempted_send.contains(&intent.client_id) {
+            return TextOutcome::NeedsReview;
+        }
+        if self.attempted_send.len() >= 8_000 {
+            return TextOutcome::NotSubmitted;
+        }
+        let Ok(prepared) =
+            PreparedUpload::prepare(bytes, MediaQuality::File, name, intent.recipient)
+        else {
+            return TextOutcome::NotSubmitted;
+        };
+        let Ok(lease) = self.client.account_lease() else {
+            return TextOutcome::NotSubmitted;
+        };
+        let current = || lease.current() && authorized.load(Ordering::Acquire);
+        if !current() {
+            return TextOutcome::NotSubmitted;
+        }
+        self.attempted_send.insert(intent.client_id);
+        let Ok(Ok(config)) =
+            tokio::time::timeout(Duration::from_secs(15), self.client.cdn_config()).await
+        else {
+            return TextOutcome::NotSubmitted;
+        };
+        let Ok(cdn) = self.bind_cdn(config, Duration::from_secs(10)) else {
+            return TextOutcome::NotSubmitted;
+        };
+        let limit = bytes.len() as u64 + 16;
+        let fence = |position, total: Option<u64>| {
+            anyhow::ensure!(current(), "File authorization ended");
+            anyhow::ensure!(
+                position <= limit && total.is_none_or(|n| n <= limit),
+                "Invalid file transfer size"
+            );
+            Ok(())
+        };
+        let Ok(Ok(upload)) = tokio::time::timeout(
+            Duration::from_secs(45),
+            cdn.upload_with_progress_async(
+                &prepared,
+                cdn.http.as_ref(),
+                &*self.transport.clock,
+                fence,
+            ),
+        )
+        .await
+        else {
+            return TextOutcome::NotSubmitted;
+        };
+        if !current() {
+            return TextOutcome::NotSubmitted;
+        }
+        let Ok(Ok(receipt)) = tokio::time::timeout(
+            Duration::from_secs(45),
+            cdn.download_to_with_progress_async(
+                &upload.descriptor,
+                cdn.http.as_ref(),
+                &*self.transport.clock,
+                fence,
+                &mut DiscardFileBytes,
+            ),
+        )
+        .await
+        else {
+            return TextOutcome::NotSubmitted;
+        };
+        if !current()
+            || receipt.byte_length != bytes.len() as u64
+            || receipt.requested_quality != MediaQuality::File
+            || receipt
+                .substituted_filetype
+                .is_some_and(|n| n != MediaQuality::File.filetype())
+            || receipt.sha256 != prepared.sha256
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        let client_id = intent.client_id.to_string();
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            self.client.send_ordinary_file_guarded(
+                intent.recipient,
+                &client_id,
+                intent.created_at,
+                &upload,
+                move || {
+                    anyhow::ensure!(
+                        lease.current() && authorized.load(Ordering::Acquire),
+                        "File send authorization ended"
+                    );
+                    Ok(())
+                },
+            ),
+        )
+        .await;
+        match result {
+            Ok(reply) => classify_quote(reply),
+            Err(_) => TextOutcome::NeedsReview,
+        }
+    }
+
+    /// Stream, verify, and submit one confirmed disk-backed file. The
+    /// reservation can create remote state before the final chat send.
+    pub(crate) async fn submit_disk_file_once(
+        &mut self,
+        intent: PersistedText<'_>,
+        input: crate::file_send::Input<'_>,
+        authorized: Arc<AtomicBool>,
+        transfer: crate::file_send::Transfer,
+    ) -> TextOutcome {
+        use crate::file_send::{self, Journal, Source, Stage};
+        use serde_json::json;
+        use std::time::Duration;
+        use wechat_protocol::media::{LargeCdnRoute, MediaQuality, PreparedAsyncUpload};
+
+        let Some((quality, modern)) = file_send::route(input.length) else {
+            return TextOutcome::NotSubmitted;
+        };
+        if self.ensure_identity().is_err()
+            || !intent.valid_for(&self.expected_account)
+            || intent.recipient.chars().any(char::is_whitespace)
+            || !intent.mentions.is_empty()
+            || !attachments::valid_name(input.name)
+            || !file_send::digest_shape(input.sha256)
+            || !authorized.load(Ordering::Acquire)
+            || !transfer.allowed.load(Ordering::Acquire)
+            || self.contact_removals.is_held(intent.recipient)
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        if self.attempted_send.contains(&intent.client_id) {
+            return TextOutcome::NeedsReview;
+        }
+        if self.attempted_send.len() >= 8_000 {
+            return TextOutcome::NotSubmitted;
+        }
+        let (Ok(source), Ok(mut journal), Ok(lease)) = (
+            Source::new(input.source, input.length),
+            Journal::new(input.journal),
+            self.client.account_lease(),
+        ) else {
+            return TextOutcome::NotSubmitted;
+        };
+        let permitted = transfer.allowed.clone();
+        let upload_epoch = lease.clone();
+        let current = move || {
+            lease.current()
+                && authorized.load(Ordering::Acquire)
+                && permitted.load(Ordering::Acquire)
+        };
+        fn handoff(
+            scope: impl Fn() -> bool + Send + 'static,
+        ) -> impl FnOnce() -> anyhow::Result<()> + Send + 'static {
+            move || {
+                if scope() {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("File send scope ended").context(NativeRequestNotSubmitted))
+                }
+            }
+        }
+        transfer.report(Stage::VerifySource, 0);
+        let Ok((md5, sha)) = source
+            .hashes(&current, |pos| transfer.report(Stage::VerifySource, pos))
+            .await
+        else {
+            return TextOutcome::NotSubmitted;
+        };
+        if sha != input.sha256 || !current() {
+            return TextOutcome::NotSubmitted;
+        }
+        let (Ok(key), Ok(file_key), Ok(task)) = (
+            wechat_protocol::crypto::random::<16>(),
+            wechat_protocol::crypto::random::<16>(),
+            wechat_protocol::crypto::random::<8>(),
+        ) else {
+            return TextOutcome::NotSubmitted;
+        };
+        let key = zeroize::Zeroizing::new(key);
+        let file_key = zeroize::Zeroizing::new(
+            file_key
+                .iter()
+                .map(|n| format!("{n:02x}"))
+                .collect::<String>(),
+        );
+        let task_id = u64::from_le_bytes(task).max(1);
+        let Ok(prepared) = PreparedAsyncUpload::new(
+            Arc::new(source),
+            input.length,
+            &md5,
+            &sha,
+            quality,
+            input.name,
+            intent.recipient,
+            &*key,
+            &file_key,
+        ) else {
+            return TextOutcome::NotSubmitted;
+        };
+        let progress_id = format!(
+            "{}_{}_{}",
+            intent.recipient, intent.created_at, intent.client_id
+        );
+        let client_id = if modern {
+            format!("{progress_id}_xwechat_1")
+        } else {
+            intent.client_id.to_string()
+        };
+        if journal.record(&json!({
+            "phase":"prepared","operation":intent.operation_id,"account":intent.account,"recipient":intent.recipient,
+            "sha256":sha,"key":&*key,"fileKey":file_key.as_str(),"task":task_id,"client":client_id
+        })).await.is_err() { return TextOutcome::NotSubmitted; }
+        self.attempted_send.insert(intent.client_id);
+        let Ok(Ok(config)) = tokio::time::timeout(Duration::from_secs(20), async {
+            if modern {
+                self.client
+                    .large_cdn_config_guarded(LargeCdnRoute::Upload, handoff(current.clone()))
+                    .await
+            } else {
+                self.client
+                    .cdn_config_guarded(handoff(current.clone()))
+                    .await
+            }
+        })
+        .await
+        else {
+            return TextOutcome::NotSubmitted;
+        };
+        let Ok(cdn) = self.bind_cdn(config, Duration::from_secs(25)) else {
+            return TextOutcome::NotSubmitted;
+        };
+        let reservation = if modern {
+            transfer.report(Stage::Reserving, 0);
+            if !current()
+                || journal
+                    .record(&json!({"phase":"reserving","progress":progress_id}))
+                    .await
+                    .is_err()
+            {
+                return TextOutcome::NotSubmitted;
+            }
+            match tokio::time::timeout(
+                Duration::from_secs(20),
+                self.client.reserve_file_upload_guarded(
+                    intent.recipient,
+                    &progress_id,
+                    input.name,
+                    input.length as usize,
+                    &md5,
+                    handoff(current.clone()),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(reservation)) => {
+                    if journal.record(&("reserved", &reservation)).await.is_err() {
+                        return TextOutcome::NeedsReview;
+                    }
+                    Some(reservation)
+                }
+                Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => {
+                    return TextOutcome::NotSubmitted
+                }
+                Ok(Err(error))
+                    if wechat_protocol::ServiceRejected::find(&error).is_some_and(|error| {
+                        error.service == wechat_protocol::Service::FileUploadReservation
+                    }) =>
+                {
+                    return TextOutcome::Rejected
+                }
+                _ => return TextOutcome::NeedsReview,
+            }
+        } else {
+            None
+        };
+        let stopped = if reservation.is_some() {
+            TextOutcome::NeedsReview
+        } else {
+            TextOutcome::NotSubmitted
+        };
+        if !current() {
+            return stopped;
+        }
+        let cap = prepared.encrypted_len() as u64;
+        let deadline = Duration::from_secs(120 + input.length / (512 * 1024));
+        let progress = |stage, pos: u64, total: Option<u64>| {
+            anyhow::ensure!(
+                current() && pos <= cap && total.is_none_or(|n| n <= cap),
+                "File transfer scope or length changed"
+            );
+            transfer.report(stage, pos.min(input.length));
+            Ok(())
+        };
+        transfer.report(Stage::Uploading, 0);
+        let Ok(Ok(upload)) = tokio::time::timeout(deadline, async {
+            let hook = |pos, total| progress(Stage::Uploading, pos, total);
+            if modern {
+                cdn.upload_large_file_from_source_with_progress_async(
+                    &prepared,
+                    task_id,
+                    cdn.http.as_ref(),
+                    &*self.transport.clock,
+                    hook,
+                )
+                .await
+            } else {
+                cdn.upload_source_with_progress_async(
+                    &prepared,
+                    cdn.http.as_ref(),
+                    &*self.transport.clock,
+                    hook,
+                )
+                .await
+            }
+        })
+        .await
+        else {
+            return stopped;
+        };
+        if !current()
+            || upload.sha256 != sha
+            || upload.descriptor.expected_bytes != Some(input.length)
+            || upload.descriptor.quality != quality
+        {
+            return stopped;
+        }
+        transfer.report(Stage::Readback, 0);
+        let receipt = async {
+            let config = tokio::time::timeout(Duration::from_secs(20), async {
+                if quality == MediaQuality::LargeFile {
+                    self.client
+                        .large_cdn_config_guarded(LargeCdnRoute::Download, handoff(current.clone()))
+                        .await
+                } else {
+                    self.client
+                        .cdn_config_guarded(handoff(current.clone()))
+                        .await
+                }
+            })
+            .await
+            .ok()?.ok()?;
+            let download = self.bind_cdn(config, Duration::from_secs(25)).ok()?;
+            tokio::time::timeout(deadline, download.download_to_with_progress_async(
+                &upload.descriptor,
+                download.http.as_ref(),
+                &*self.transport.clock,
+                |pos, total| progress(Stage::Readback, pos, total),
+                &mut DiscardFileBytes,
+            )).await.ok()?.ok()
+        }.await;
+        if !current() {
+            return stopped;
+        }
+        if !receipt.as_ref().is_some_and(|receipt| {
+            attachments::verified_receipt(receipt, &upload.descriptor)
+                && receipt.sha256 == sha && receipt.md5 == md5
+        }) {
+            // The reserved upload finished, but no final send was even
+            // prepared. Only retain this capability on the accepted epoch.
+            if upload.file_name == input.name && u64::from(upload.plaintext_bytes) == input.length {
+                if let Some(entry) = reservation.and_then(|ticket| {
+                    crate::file_send_reuse::CompletedFile::new(
+                        intent, upload, ticket, &md5, &sha, move || upload_epoch.current()
+                    )
+                }) {
+                    self.completed_files.put(entry);
+                }
+            }
+            return stopped;
+        }
+        if journal.record(&json!({"phase":"sending","sha256":sha})).await.is_err() {
+            return stopped;
+        }
+        transfer.report(Stage::Sending, input.length);
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            let guard = handoff(current.clone());
+            match reservation.as_ref() {
+                Some(ticket) => {
+                    self.client
+                        .send_reserved_file_guarded(
+                            intent.recipient,
+                            &client_id,
+                            intent.created_at,
+                            &upload,
+                            ticket,
+                            guard,
+                        )
+                        .await
+                }
+                None => {
+                    self.client
+                        .send_ordinary_file_guarded(
+                            intent.recipient,
+                            &client_id,
+                            intent.created_at,
+                            &upload,
+                            guard,
+                        )
+                        .await
+                }
+            }
+        })
+        .await;
+        match result {
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => stopped,
+            Ok(reply) => match classify_quote(reply) {
+                confirmed @ TextOutcome::Accepted { .. } => confirmed,
+                other if !modern => other,
+                _ => TextOutcome::NeedsReview,
+            },
+            Err(_) => TextOutcome::NeedsReview,
+        }
+    }
+
+    pub(crate) fn completed_file_offered(&self, intent: PersistedText<'_>, name: &str, size: u64, sha: &str) -> bool {
+        self.completed_files.offered(intent, name, size, sha)
+    }
+
+    /// Only re-read the completed upload and perform the first chat submit.
+    /// No upload, reservation or replacement client ID is possible here.
+    pub(crate) async fn resume_completed_file(
+        &mut self, intent: PersistedText<'_>, name: &str, size: u64, sha: &str, allowed: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        use std::time::Duration;
+        use wechat_protocol::media::{LargeCdnRoute, MediaQuality};
+
+        if self.ensure_identity().is_err()
+            || !intent.valid_for(&self.expected_account)
+            || !allowed.load(Ordering::Acquire)
+            || !self.attempted_send.contains(&intent.client_id)
+            || self.contact_removals.is_held(intent.recipient)
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        let Some(entry) = self.completed_files.take(intent, name, size, sha) else {
+            return TextOutcome::NotSubmitted;
+        };
+        let Ok(epoch) = self.client.account_lease() else { return TextOutcome::NotSubmitted };
+        let current = || allowed.load(Ordering::Acquire) && entry.current() && epoch.current();
+        let check = async {
+            if !current() { return None; }
+            let epoch = epoch.clone();
+            let permitted = allowed.clone();
+            let guard = move || {
+                anyhow::ensure!(epoch.current() && permitted.load(Ordering::Acquire), "File reuse scope ended");
+                Ok(())
+            };
+            let config = tokio::time::timeout(Duration::from_secs(20), async {
+                if entry.upload.descriptor.quality == MediaQuality::LargeFile {
+                    self.client.large_cdn_config_guarded(LargeCdnRoute::Download, guard).await
+                } else {
+                    self.client.cdn_config_guarded(guard).await
+                }
+            }).await.ok()?.ok()?;
+            let cdn = self.bind_cdn(config, Duration::from_secs(25)).ok()?;
+            let cap = size + 16;
+            tokio::time::timeout(Duration::from_secs(120 + size / (512 * 1024)),
+                cdn.download_to_with_progress_async(
+                    &entry.upload.descriptor, cdn.http.as_ref(), &*self.transport.clock,
+                    |position, total| {
+                        anyhow::ensure!(current() && position <= cap && total.is_none_or(|n| n <= cap), "Invalid file readback");
+                        Ok(())
+                    }, &mut DiscardFileBytes,
+                )
+            ).await.ok()?.ok()
+        }.await;
+        if !current() { return TextOutcome::NotSubmitted; }
+        if !check.is_some_and(|receipt| {
+            attachments::verified_receipt(&receipt, &entry.upload.descriptor)
+                && receipt.sha256 == entry.upload.sha256 && receipt.md5 == entry.upload.md5
+        }) {
+            self.completed_files.put(entry);
+            return TextOutcome::NotSubmitted;
+        }
+        // Entry consumed before the first guarded RPC. An uncertain result
+        // cannot re-admit this operation into the completed upload cache.
+        let permit = allowed.clone();
+        let deadline = entry.expires;
+        let result = tokio::time::timeout(Duration::from_secs(20),
+            self.client.send_reserved_file_guarded(intent.recipient, &entry.wire_id, entry.created_at,
+                &entry.upload, &entry.reservation, move || {
+                    anyhow::ensure!(permit.load(Ordering::Acquire) && epoch.current() &&
+                        std::time::Instant::now() < deadline, "File reuse scope ended");
+                    Ok(())
+                })
+        ).await;
+        match result {
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => TextOutcome::NotSubmitted,
+            Ok(reply) => match classify_quote(reply) {
+                accepted @ TextOutcome::Accepted { .. } => accepted,
+                _ => TextOutcome::NeedsReview,
+            },
+            Err(_) => TextOutcome::NeedsReview,
+        }
+    }
+
+    /// Upload and verify the compressed movie and its independent poster.
+    /// None of these CDN steps can create a chat message.
+    pub(crate) async fn submit_video_once(
+        &mut self,
+        intent: PersistedText<'_>,
+        clip: &[u8],
+        poster: &[u8],
+        seconds: u32,
+        authorized: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        self.submit_video_with_original(intent, clip, poster, seconds, authorized, None)
+            .await
+    }
+
+    /// The file-backed original is independent of the bounded playback and
+    /// poster. All three must be verified before the one message handoff.
+    pub(crate) async fn submit_video_with_original(
+        &mut self,
+        intent: PersistedText<'_>,
+        clip: &[u8],
+        poster: &[u8],
+        seconds: u32,
+        authorized: Arc<AtomicBool>,
+        original: Option<(crate::file_send::Input<'_>, crate::file_send::Transfer)>,
+    ) -> TextOutcome {
+        use crate::file_send::{Journal, Source, Stage};
+        use std::time::Duration;
+        use wechat_protocol::media::{
+            LargeCdnRoute, MediaQuality, PreparedAsyncUpload, MAX_NATIVE_UPLOAD_BYTES,
+        };
+        if self.ensure_identity().is_err()
+            || !intent.valid_for(&self.expected_account)
+            || intent.recipient.chars().any(char::is_whitespace)
+            || !intent.mentions.is_empty()
+            || !authorized.load(Ordering::Acquire)
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        if self.attempted_send.contains(&intent.client_id) {
+            return TextOutcome::NeedsReview;
+        }
+        if self.attempted_send.len() >= 8_000 {
+            return TextOutcome::NotSubmitted;
+        }
+        let Some(prepared) = videos::prepare_send(clip, poster, seconds, intent.recipient) else {
+            return TextOutcome::NotSubmitted;
+        };
+        let Ok(lease) = self.client.account_lease() else {
+            return TextOutcome::NotSubmitted;
+        };
+        let transfer = original.as_ref().map(|(_, transfer)| transfer.clone());
+        let permit = transfer.as_ref().map(|transfer| transfer.allowed.clone());
+        let final_permit = permit.clone();
+        let scope_lease = lease.clone();
+        let scope_auth = authorized.clone();
+        let current = move || {
+            scope_lease.current()
+                && scope_auth.load(Ordering::Acquire)
+                && permit
+                    .as_ref()
+                    .is_none_or(|flag| flag.load(Ordering::Acquire))
+        };
+        fn handoff(
+            scope: impl Fn() -> bool + Send + 'static,
+        ) -> impl FnOnce() -> anyhow::Result<()> + Send + 'static {
+            move || {
+                anyhow::ensure!(scope(), "Video send scope ended");
+                Ok(())
+            }
+        }
+        if !current() {
+            return TextOutcome::NotSubmitted;
+        }
+        let original = if let Some((input, transfer)) = original {
+            if !(1..=wechat_media::MAX_VIDEO_SOURCE_BYTES as u64).contains(&input.length)
+                || !attachments::valid_name(input.name)
+                || !crate::file_send::digest_shape(input.sha256)
+            {
+                return TextOutcome::NotSubmitted;
+            }
+            let Ok(mut inspected) = input.source.try_clone() else {
+                return TextOutcome::NotSubmitted;
+            };
+            let Ok(source) = Source::new(input.source, input.length) else {
+                return TextOutcome::NotSubmitted;
+            };
+            let Ok(mut journal) = Journal::new(input.journal) else {
+                return TextOutcome::NotSubmitted;
+            };
+            transfer.report(Stage::VerifySource, 0);
+            let length = input.length;
+            let inspected = tokio::task::spawn_blocking(move || {
+                wechat_media::inspect_video_reader(&mut inspected, length)
+            })
+            .await;
+            if !matches!(
+                inspected,
+                Ok(Ok("video/mp4"
+                    | "video/quicktime"
+                    | "video/3gpp"
+                    | "video/3gpp2"))
+            ) {
+                return TextOutcome::NotSubmitted;
+            }
+            let Ok((md5, sha)) = source
+                .hashes(&current, |n| transfer.report(Stage::VerifySource, n))
+                .await
+            else {
+                return TextOutcome::NotSubmitted;
+            };
+            if sha != input.sha256 || !current() {
+                return TextOutcome::NotSubmitted;
+            }
+            let (Ok(key), Ok(file_key), Ok(task)) = (
+                wechat_protocol::crypto::random::<16>(),
+                wechat_protocol::crypto::random::<16>(),
+                wechat_protocol::crypto::random::<8>(),
+            ) else {
+                return TextOutcome::NotSubmitted;
+            };
+            let key = zeroize::Zeroizing::new(key);
+            let file_key = zeroize::Zeroizing::new(
+                file_key
+                    .iter()
+                    .map(|n| format!("{n:02x}"))
+                    .collect::<String>(),
+            );
+            let task_id = u64::from_le_bytes(task).max(1);
+            let Ok(raw) = PreparedAsyncUpload::new(
+                Arc::new(source),
+                input.length,
+                &md5,
+                &sha,
+                MediaQuality::Video,
+                input.name,
+                intent.recipient,
+                &*key,
+                &file_key,
+            ) else {
+                return TextOutcome::NotSubmitted;
+            };
+            // Both independently generated file keys belong only to this
+            // protected operation; the durable chat outbox has no secrets.
+            if journal
+                .record(&(
+                    "video_prepared",
+                    intent.operation_id,
+                    intent.account,
+                    intent.recipient,
+                    task_id,
+                    input.length,
+                    &sha,
+                    &*key,
+                    &*file_key,
+                    &prepared.video.aes_key,
+                    &prepared.video.file_key,
+                ))
+                .await
+                .is_err()
+                || !current()
+            {
+                return TextOutcome::NotSubmitted;
+            }
+            Some((raw, task_id, journal))
+        } else {
+            None
+        };
+        if let Some(transfer) = &transfer {
+            transfer.report(Stage::Reserving, 0);
+        }
+        self.attempted_send.insert(intent.client_id);
+        let Ok(Ok(config)) = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.client.cdn_config_guarded(handoff(current.clone())),
+        )
+        .await
+        else {
+            return TextOutcome::NotSubmitted;
+        };
+        let Ok(cdn) = self.bind_cdn(config, Duration::from_secs(10)) else {
+            return TextOutcome::NotSubmitted;
+        };
+        let Ok(Ok(mut upload)) = tokio::time::timeout(
+            Duration::from_secs(45),
+            cdn.upload_video_with_progress_async(
+                &prepared,
+                cdn.http.as_ref(),
+                &*self.transport.clock,
+                |_, _| {
+                    anyhow::ensure!(current(), "Video upload authorization ended");
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        else {
+            return TextOutcome::NotSubmitted;
+        };
+        let mut original_receipt = None;
+        let mut fresh_readback = None;
+        if let Some((raw, task_id, mut journal)) = original {
+            let transfer = transfer.as_ref().expect("original transfer capability");
+            if !current() {
+                return TextOutcome::NotSubmitted;
+            }
+            let large = raw.plaintext_bytes as usize > MAX_NATIVE_UPLOAD_BYTES;
+            let raw_client = if large {
+                let Ok(Ok(config)) = tokio::time::timeout(
+                    Duration::from_secs(20),
+                    self.client
+                        .large_cdn_config_guarded(LargeCdnRoute::Upload, handoff(current.clone())),
+                )
+                .await
+                else {
+                    return TextOutcome::NotSubmitted;
+                };
+                let Ok(client) = self.bind_cdn(config, Duration::from_secs(25)) else {
+                    return TextOutcome::NotSubmitted;
+                };
+                Some(client)
+            } else {
+                None
+            };
+            let size = u64::from(raw.plaintext_bytes);
+            let cap = raw.encrypted_len() as u64;
+            let deadline = Duration::from_secs(120 + size / (512 * 1024));
+            transfer.report(Stage::Uploading, 0);
+            let raw_client = raw_client.as_ref().unwrap_or(&cdn);
+            let Ok(Ok(copy)) = tokio::time::timeout(
+                deadline,
+                raw_client.upload_video_original_from_source_with_progress_async(
+                        &raw,
+                        task_id,
+                        raw_client.http.as_ref(),
+                        self.transport.clock.as_ref(),
+                        |position, total| {
+                            anyhow::ensure!(
+                                current() && position <= cap && total.is_none_or(|v| v <= cap),
+                                "Video original scope or length changed"
+                            );
+                            transfer.report(Stage::Uploading, position.min(size));
+                            Ok(())
+                        },
+                    ),
+            )
+            .await
+            else {
+                return TextOutcome::NotSubmitted;
+            };
+            if !current()
+                || copy.sha256 != raw.sha256
+                || copy.md5 != raw.md5
+                || copy.descriptor.quality != MediaQuality::Video
+                || copy.descriptor.expected_bytes != Some(size)
+                || journal
+                    .record(&("video_original_uploaded", &copy))
+                    .await
+                    .is_err()
+            {
+                return TextOutcome::NotSubmitted;
+            }
+            let Ok(Ok(config)) = tokio::time::timeout(
+                Duration::from_secs(20),
+                self.client.cdn_config_guarded(handoff(current.clone())),
+            )
+            .await
+            else {
+                return TextOutcome::NotSubmitted;
+            };
+            let Ok(client) = self.bind_cdn(config, Duration::from_secs(25)) else {
+                return TextOutcome::NotSubmitted;
+            };
+            fresh_readback = Some(client);
+            original_receipt = Some((size, raw.sha256.clone(), deadline, cap));
+            upload.original = Some(copy);
+        }
+        let cdn = fresh_readback.as_ref().unwrap_or(&cdn);
+        for (copy, size, expected_sha, deadline, raw_cap) in
+            [
+                (
+                    &upload.video,
+                    clip.len() as u64,
+                    &prepared.video.sha256,
+                    Duration::from_secs(45),
+                    None,
+                ),
+                (
+                    &upload.thumbnail,
+                    poster.len() as u64,
+                    &prepared.thumbnail.sha256,
+                    Duration::from_secs(45),
+                    None,
+                ),
+            ]
+            .into_iter()
+            .chain(upload.original.as_ref().zip(original_receipt.as_ref()).map(
+                |(copy, (size, sha, deadline, cap))| (copy, *size, sha, *deadline, Some(*cap)),
+            ))
+        {
+            if !current() {
+                return TextOutcome::NotSubmitted;
+            }
+            let Ok(Ok(receipt)) = tokio::time::timeout(
+                deadline,
+                cdn.download_to_with_progress_async(
+                    &copy.descriptor,
+                    cdn.http.as_ref(),
+                    &*self.transport.clock,
+                    |position, total| {
+                        anyhow::ensure!(
+                            current()
+                                && position <= raw_cap.unwrap_or(size + 16)
+                                && total.is_none_or(|n| n <= raw_cap.unwrap_or(size + 16)),
+                            "Invalid or revoked video readback"
+                        );
+                        if raw_cap.is_some() {
+                            if let Some(transfer) = &transfer {
+                                transfer.report(Stage::Readback, position.min(size));
+                            }
+                        }
+                        Ok(())
+                    },
+                    &mut DiscardFileBytes,
+                ),
+            )
+            .await
+            else {
+                return TextOutcome::NotSubmitted;
+            };
+            if receipt.byte_length != size
+                || receipt.sha256 != *expected_sha
+                || receipt.advertised_size_matches != Some(true)
+                || receipt.requested_quality != copy.descriptor.quality
+                || receipt
+                    .substituted_filetype
+                    .is_some_and(|n| n != copy.descriptor.quality.filetype())
+            {
+                return TextOutcome::NotSubmitted;
+            }
+        }
+        if !current() {
+            return TextOutcome::NotSubmitted;
+        }
+        if let (Some(transfer), Some((size, _, _, _))) = (&transfer, &original_receipt) {
+            transfer.report(Stage::Sending, *size);
+        }
+        let client_id = intent.client_id.to_string();
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            self.client.send_video_guarded(
+                intent.recipient,
+                &client_id,
+                &upload,
+                seconds,
+                move || {
+                    anyhow::ensure!(
+                        lease.current()
+                            && authorized.load(Ordering::Acquire)
+                            && final_permit
+                                .as_ref()
+                                .is_none_or(|flag| flag.load(Ordering::Acquire)),
+                        "Video send authorization ended"
+                    );
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        {
+            Ok(reply) => classify_quote(reply),
+            Err(_) => TextOutcome::NeedsReview,
+        }
+    }
+
+    /// Upload a selected still, then send the actual image RPC at most once.
+    /// A failed upload never produces a chat message or triggers a retry.
+    pub(crate) async fn submit_picture_once(
+        &mut self,
+        intent: PersistedText<'_>,
+        jpeg: &[u8],
+        authorized: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        self.submit_picture_with_original(intent, jpeg, authorized, None)
+            .await
+    }
+
+    pub(crate) async fn submit_picture_with_original(
+        &mut self,
+        intent: PersistedText<'_>,
+        jpeg: &[u8],
+        authorized: Arc<AtomicBool>,
+        original: Option<(crate::file_send::Input<'_>, crate::file_send::Transfer)>,
+    ) -> TextOutcome {
+        use crate::file_send::{digest_shape, Journal, Source, Stage};
+        use sha2::{Digest, Sha256};
+        use std::time::Duration;
+        use wechat_protocol::media::{
+            AsyncUploadSource, MediaQuality, MAX_NATIVE_UPLOAD_BYTES,
+        };
+        if self.ensure_identity().is_err()
+            || !intent.valid_for(&self.expected_account)
+            || intent.recipient.chars().any(char::is_whitespace)
+            || !intent.mentions.is_empty()
+            || !authorized.load(Ordering::Acquire)
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        if self.attempted_send.contains(&intent.client_id) {
+            return TextOutcome::NeedsReview;
+        }
+        if self.attempted_send.len() >= 8_000 {
+            return TextOutcome::NotSubmitted;
+        }
+        let Ok(lease) = self.client.account_lease() else {
+            return TextOutcome::NotSubmitted;
+        };
+        let transfer = original.as_ref().map(|(_, transfer)| transfer.clone());
+        let scope_lease = lease.clone();
+        let scope_allowed = authorized.clone();
+        let permit = transfer.as_ref().map(|transfer| transfer.allowed.clone());
+        let active = move || {
+            scope_lease.current()
+                && scope_allowed.load(Ordering::Acquire)
+                && permit
+                    .as_ref()
+                    .is_none_or(|flag| flag.load(Ordering::Acquire))
+        };
+        fn check(
+            scope: impl Fn() -> bool + Send + 'static,
+        ) -> impl FnOnce() -> anyhow::Result<()> + Send + 'static {
+            move || {
+                anyhow::ensure!(scope(), "Image send authorization ended");
+                Ok(())
+            }
+        }
+        if !active() {
+            return TextOutcome::NotSubmitted;
+        }
+        let mut journal = None;
+        let prepared = if let Some((input, operation)) = original {
+            if input.name != "photo.jpg"
+                || !(1..=MAX_NATIVE_UPLOAD_BYTES as u64).contains(&input.length)
+                || !digest_shape(input.sha256)
+            {
+                return TextOutcome::NotSubmitted;
+            }
+            let Ok(source) = Source::new(input.source, input.length) else {
+                return TextOutcome::NotSubmitted;
+            };
+            let Ok(mut private_journal) = Journal::new(input.journal) else {
+                return TextOutcome::NotSubmitted;
+            };
+            operation.report(Stage::VerifySource, 0);
+            let mut bytes = zeroize::Zeroizing::new(vec![0u8; input.length as usize]);
+            let mut hash = Sha256::new();
+            let mut offset = 0u64;
+            for chunk in bytes.chunks_mut(512 * 1024) {
+                if !active() || source.read_at(offset, chunk).await.is_err() {
+                    return TextOutcome::NotSubmitted;
+                }
+                hash.update(&*chunk);
+                offset += chunk.len() as u64;
+                operation.report(Stage::VerifySource, offset);
+            }
+            if format!("{:x}", hash.finalize()) != input.sha256 || !active() {
+                return TextOutcome::NotSubmitted;
+            }
+            let Some(prepared) = pictures::prepare_original_upload(&bytes, jpeg, intent.recipient)
+            else {
+                return TextOutcome::NotSubmitted;
+            };
+            if prepared.original.sha256 != input.sha256
+                || private_journal
+                    .record(&(
+                        "photo_prepared",
+                        intent.operation_id,
+                        intent.account,
+                        intent.recipient,
+                        input.length,
+                        input.sha256,
+                        &prepared.original.aes_key,
+                        &prepared.original.file_key,
+                    ))
+                    .await
+                    .is_err()
+            {
+                return TextOutcome::NotSubmitted;
+            }
+            journal = Some(private_journal);
+            prepared
+        } else {
+            let Some(prepared) = pictures::prepare_upload(jpeg, intent.recipient) else {
+                return TextOutcome::NotSubmitted;
+            };
+            prepared
+        };
+        if !active() {
+            return TextOutcome::NotSubmitted;
+        }
+        let size = u64::from(prepared.original.plaintext_bytes);
+        let deadline = if transfer.is_some() {
+            Duration::from_secs(45 + size / (256 * 1024))
+        } else {
+            Duration::from_secs(35)
+        };
+        if let Some(transfer) = &transfer {
+            transfer.report(Stage::Reserving, 0);
+        }
+        // Reserve the same correlation namespace as text and quotes before any
+        // network action. This remains reserved even after a local failure.
+        self.attempted_send.insert(intent.client_id);
+        let Ok(Ok(config)) = tokio::time::timeout(
+            Duration::from_secs(15),
+            self.client.cdn_config_guarded(check(active.clone())),
+        )
+        .await
+        else {
+            return TextOutcome::NotSubmitted;
+        };
+        if !active() {
+            return TextOutcome::NotSubmitted;
+        }
+        let Ok(cdn) = self.bind_cdn(config, Duration::from_secs(10)) else {
+            return TextOutcome::NotSubmitted;
+        };
+        let Ok(Ok(upload)) = tokio::time::timeout(
+            deadline,
+            cdn.upload_image_with_progress_async(
+                &prepared,
+                cdn.http.as_ref(),
+                &*self.transport.clock,
+                |position, total| {
+                    anyhow::ensure!(active(), "Image upload authorization ended");
+                    if let Some(transfer) = &transfer {
+                        anyhow::ensure!(
+                            position <= size + 16 && total.is_none_or(|total| total <= size + 16),
+                            "Image upload outside approved size"
+                        );
+                        transfer.report(Stage::Uploading, position.min(size));
+                    }
+                    Ok(())
+                },
+            ),
+        )
+        .await
+        else {
+            return TextOutcome::NotSubmitted;
+        };
+        if let (Some(transfer), Some(mut journal)) = (&transfer, journal) {
+            let Some(copy) = upload.original.as_ref() else {
+                return TextOutcome::NotSubmitted;
+            };
+            if !active() || journal.record(&("photo_uploaded", copy)).await.is_err() {
+                return TextOutcome::NotSubmitted;
+            }
+            let Ok(Ok(config)) = tokio::time::timeout(
+                Duration::from_secs(15),
+                self.client.cdn_config_guarded(check(active.clone())),
+            )
+            .await
+            else {
+                return TextOutcome::NotSubmitted;
+            };
+            let Ok(cdn) = self.bind_cdn(config, Duration::from_secs(10)) else {
+                return TextOutcome::NotSubmitted;
+            };
+            for (copy, quality, length, sha) in [
+                (
+                    &upload.thumbnail,
+                    MediaQuality::Thumbnail,
+                    u64::from(prepared.thumbnail.plaintext_bytes),
+                    &prepared.thumbnail.sha256,
+                ),
+                (
+                    &upload.standard,
+                    MediaQuality::Standard,
+                    u64::from(prepared.standard.plaintext_bytes),
+                    &prepared.standard.sha256,
+                ),
+                (
+                    copy,
+                    MediaQuality::Original,
+                    size,
+                    &prepared.original.sha256,
+                ),
+            ] {
+                if !active()
+                    || copy.descriptor.quality != quality
+                    || copy.descriptor.expected_bytes != Some(length)
+                    || copy.sha256 != *sha
+                {
+                    return TextOutcome::NotSubmitted;
+                }
+                let Ok(Ok(receipt)) = tokio::time::timeout(
+                    if quality == MediaQuality::Original {
+                        deadline
+                    } else {
+                        Duration::from_secs(20)
+                    },
+                    cdn.download_to_with_progress_async(
+                        &copy.descriptor,
+                        cdn.http.as_ref(),
+                        &*self.transport.clock,
+                        |position, total| {
+                            anyhow::ensure!(
+                                active()
+                                    && position <= length + 16
+                                    && total.is_none_or(|n| n <= length + 16),
+                                "Image readback outside approved scope"
+                            );
+                            transfer.report(
+                                Stage::Readback,
+                                if quality == MediaQuality::Original {
+                                    position.min(length)
+                                } else {
+                                    0
+                                },
+                            );
+                            Ok(())
+                        },
+                        &mut DiscardFileBytes,
+                    ),
+                )
+                .await
+                else {
+                    return TextOutcome::NotSubmitted;
+                };
+                if receipt.byte_length != length
+                    || receipt.sha256 != *sha
+                    || receipt.advertised_size_matches != Some(true)
+                    || receipt.requested_quality != quality
+                    || receipt
+                        .substituted_filetype
+                        .is_some_and(|n| n != quality.filetype())
+                {
+                    return TextOutcome::NotSubmitted;
+                }
+            }
+            transfer.report(Stage::Sending, size);
+        }
+        if !active() {
+            return TextOutcome::NotSubmitted;
+        }
+        let client_id = intent.client_id.to_string();
+        match tokio::time::timeout(
+            Duration::from_secs(20),
+            self.client
+                .send_image_guarded(intent.recipient, &client_id, &upload, check(active)),
+        )
+        .await
+        {
+            // The upstream receipt checks client ID, sender and recipient.
+            Ok(result) => classify_quote(result),
+            Err(_) => TextOutcome::NeedsReview,
+        }
+    }
+
+    /// Fetch one account-scoped contact inventory page. The caller decides
+    /// when the returned sequences are durable.
+    pub(crate) async fn directory_page(
+        &mut self,
+        contacts: u32,
+        rooms: u32,
+        current: impl Fn() -> bool + Send + Clone + 'static,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        if !current() { return Err(SessionError::Terminal); }
+        let before = current.clone();
+        let page = self
+            .client
+            .init_contacts_guarded(contacts, rooms, move || {
+                anyhow::ensure!(before(), "Contact inventory scope ended");
+                Ok(())
+            })
+            .await
+            .map_err(classify)?;
+        if !current() { return Err(SessionError::Terminal); }
+        self.ensure_identity()?;
+        directory::page(page, &self.expected_account).ok_or(SessionError::InvalidPage)
+    }
+
+    async fn contact_for_edit(
+        &self,
+        peer: &str,
+        lease: wechat_protocol::AccountLease,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<wire::ContactRecord, SessionError> {
+        self.ensure_identity()?;
+        if !crate::contact_remark::valid_peer(peer, &self.expected_account) {
+            return Err(SessionError::InvalidPage);
+        }
+        let current = move || lease.current() && allowed.load(Ordering::Acquire);
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let guard = current.clone();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(16),
+            self.client
+                .lookup_contacts_guarded(&[peer.to_owned()], move || {
+                    anyhow::ensure!(guard(), "Contact lookup authorization ended");
+                    Ok(())
+                }),
+        )
+        .await
+        .map_err(|_| SessionError::TransportUnavailable)?
+        .map_err(classify)?;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        directory::one_contact(result, peer).ok_or(SessionError::InvalidPage)
+    }
+
+    async fn read_remark(
+        &self,
+        peer: &str,
+        lease: wechat_protocol::AccountLease,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<(wire::ContactRecord, crate::contact_remark::Observed), SessionError> {
+        let record = self.contact_for_edit(peer, lease, allowed).await?;
+        let view = crate::contact_remark::observe(&record, &self.expected_account)
+            .ok_or(SessionError::InvalidPage)?;
+        Ok((record, view))
+    }
+
+    pub(crate) async fn open_remark(
+        &mut self,
+        peer: &str,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.contact_remarks.forget();
+        let lease = self.client.account_lease().map_err(classify)?;
+        let (_, view) = self.read_remark(peer, lease.clone(), allowed).await?;
+        self.contact_remarks
+            .observe(peer, &view, lease, std::time::Instant::now());
+        Ok(view.view())
+    }
+
+    pub(crate) async fn submit_remark(
+        &mut self,
+        intent: crate::contact_remark::Intent,
+        allowed: Arc<AtomicBool>,
+    ) -> serde_json::Value {
+        use crate::contact_remark::outcome;
+        if self.ensure_identity().is_err()
+            || !allowed.load(Ordering::Acquire)
+            || self.contact_privacy.is_held(&intent.peer)
+            || self.contact_removals.is_held(&intent.peer)
+        {
+            return outcome("not_submitted", None, false);
+        }
+        let lease = match self.contact_remarks.admit(
+            &intent,
+            &self.expected_account,
+            std::time::Instant::now(),
+        ) {
+            Ok(lease) => lease,
+            Err(status) => return outcome(status, None, false),
+        };
+        let (current, view) = match self
+            .read_remark(&intent.peer, lease.clone(), allowed.clone())
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                return outcome(
+                    "not_submitted",
+                    None,
+                    error == SessionError::ServiceRequiresApproval,
+                )
+            }
+        };
+        if view.version != intent.expected_version {
+            self.contact_remarks
+                .observe(&intent.peer, &view, lease, std::time::Instant::now());
+            return outcome("stale", Some(&view), false);
+        }
+        if view.remark == intent.desired {
+            self.contact_remarks
+                .observe(&intent.peer, &view, lease, std::time::Instant::now());
+            return outcome("confirmed", Some(&view), false);
+        }
+        let Ok(rpc) = wechat_protocol::contact_remark_request(&current, &intent.desired) else {
+            return outcome("not_submitted", None, false);
+        };
+        let packet_shape = wechat_protocol::GroupRpc {
+            cgi: rpc.cgi,
+            path: rpc.path.clone(),
+            opcode: Some(2),
+            body: Vec::new(),
+        };
+        let fence = lease.clone();
+        let permitted = allowed.clone();
+        let raw = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.client.contact_rpc_raw_guarded(&rpc, move || {
+                if fence.current() && permitted.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Remark authorization ended")
+                        .context(NativeRequestNotSubmitted))
+                }
+            }),
+        )
+        .await;
+        let status = match raw {
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => {
+                return outcome("not_submitted", None, false)
+            }
+            Ok(Err(error)) if is_session_rejected(&error) => {
+                self.contact_remarks.hold(intent);
+                return outcome("needs_review", None, true);
+            }
+            Ok(Ok(raw)) => match wechat_protocol::decode_group_mutation(&packet_shape, &raw, &[]) {
+                Ok(reply) if reply.accepted && !reply.uncertain => "awaiting_readback",
+                Ok(reply) if !reply.uncertain => return outcome("rejected", None, false),
+                _ => "needs_review",
+            },
+            _ => "needs_review",
+        };
+        match self.read_remark(&intent.peer, lease.clone(), allowed).await {
+            Ok((_, observed)) if observed.remark == intent.desired => {
+                self.contact_remarks.observe(
+                    &intent.peer,
+                    &observed,
+                    lease,
+                    std::time::Instant::now(),
+                );
+                outcome("confirmed", Some(&observed), false)
+            }
+            Ok((_, observed)) => {
+                self.contact_remarks.hold(intent);
+                outcome(status, Some(&observed), false)
+            }
+            Err(error) => {
+                self.contact_remarks.hold(intent);
+                outcome(status, None, error == SessionError::ServiceRequiresApproval)
+            }
+        }
+    }
+
+    async fn read_privacy(
+        &self,
+        peer: &str,
+        lease: wechat_protocol::AccountLease,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<crate::contact_privacy::Observed, SessionError> {
+        let record = self.contact_for_edit(peer, lease, allowed).await?;
+        crate::contact_privacy::observe(&record, &self.expected_account)
+            .ok_or(SessionError::InvalidPage)
+    }
+
+    pub(crate) async fn open_contact_privacy(
+        &mut self,
+        peer: &str,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.contact_privacy.forget();
+        let lease = self.client.account_lease().map_err(classify)?;
+        let view = self.read_privacy(peer, lease.clone(), allowed).await?;
+        self.contact_privacy.observe(
+            peer,
+            &view.version,
+            &view.settings,
+            lease,
+            std::time::Instant::now(),
+        );
+        Ok(view.view())
+    }
+
+    pub(crate) async fn submit_contact_privacy(
+        &mut self,
+        intent: crate::contact_privacy::Intent,
+        allowed: Arc<AtomicBool>,
+    ) -> serde_json::Value {
+        use crate::contact_privacy::{outcome, result, Receipt};
+        if self.ensure_identity().is_err()
+            || !allowed.load(Ordering::Acquire)
+            || intent.account != self.expected_account
+            || !crate::contact_remark::valid_peer(&intent.peer, &self.expected_account)
+            || self.contact_remarks.is_held(&intent.peer)
+            || self.contact_removals.is_held(&intent.peer)
+        {
+            return outcome("not_submitted", None, false);
+        }
+        let lease = match self.contact_privacy.admit(
+            &intent.peer,
+            &intent.expected_version,
+            &intent.operation,
+            std::time::Instant::now(),
+        ) {
+            Ok(lease) => lease,
+            Err(status) => return outcome(status, None, false),
+        };
+        let before = match self
+            .read_privacy(&intent.peer, lease.clone(), allowed.clone())
+            .await
+        {
+            Ok(view) => view,
+            Err(error) => {
+                return outcome(
+                    "not_submitted",
+                    None,
+                    error == SessionError::ServiceRequiresApproval,
+                )
+            }
+        };
+        if before.version != intent.expected_version || before.settings == intent.desired {
+            let status = if before.version != intent.expected_version {
+                "stale"
+            } else {
+                "confirmed"
+            };
+            self.contact_privacy.observe(
+                &intent.peer,
+                &before.version,
+                &before.settings,
+                lease,
+                std::time::Instant::now(),
+            );
+            return outcome(status, Some(&before), false);
+        }
+        let fence = lease.clone();
+        let permitted = allowed.clone();
+        let raw = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.client.update_contact_privacy_guarded(
+                &intent.peer,
+                before.settings,
+                intent.desired,
+                move || {
+                    if fence.current() && permitted.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("Privacy authorization ended")
+                            .context(NativeRequestNotSubmitted))
+                    }
+                },
+            ),
+        )
+        .await;
+        let receipt = match raw {
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => {
+                return outcome("not_submitted", None, false)
+            }
+            Ok(Err(error)) if is_session_rejected(&error) => Receipt::AuthorizationEnded,
+            Ok(Ok(reply)) => {
+                crate::contact_privacy::classify(&reply, before.settings, intent.desired)
+            }
+            _ => Receipt::Unknown,
+        };
+        let (status, partial) = match receipt {
+            Receipt::Rejected => return outcome("rejected", None, false),
+            Receipt::AuthorizationEnded => {
+                self.contact_privacy.hold(intent.peer, intent.desired, None);
+                return outcome("needs_review", None, true);
+            }
+            Receipt::Partial(settings) => ("partial_pending", Some(settings)),
+            Receipt::Accepted => ("awaiting_readback", None),
+            Receipt::Unknown => ("needs_review", None),
+        };
+        match self
+            .read_privacy(&intent.peer, lease.clone(), allowed)
+            .await
+        {
+            Ok(view) if view.settings == intent.desired || Some(view.settings) == partial => {
+                self.contact_privacy.observe(
+                    &intent.peer,
+                    &view.version,
+                    &view.settings,
+                    lease,
+                    std::time::Instant::now(),
+                );
+                outcome(
+                    if view.settings == intent.desired {
+                        "confirmed"
+                    } else {
+                        "partial"
+                    },
+                    Some(&view),
+                    false,
+                )
+            }
+            Ok(view) => {
+                self.contact_privacy
+                    .hold(intent.peer, intent.desired, partial);
+                result(status, Some(&view), false, partial)
+            }
+            Err(error) => {
+                self.contact_privacy
+                    .hold(intent.peer, intent.desired, partial);
+                result(
+                    status,
+                    None,
+                    error == SessionError::ServiceRequiresApproval,
+                    partial,
+                )
+            }
+        }
+    }
+
+    async fn read_contact_removal(
+        &self,
+        peer: &str,
+        lease: wechat_protocol::AccountLease,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<crate::contact_removal::Observed, SessionError> {
+        let record = self.contact_for_edit(peer, lease, allowed).await?;
+        crate::contact_removal::observe(&record, &self.expected_account)
+            .ok_or(SessionError::InvalidPage)
+    }
+
+    pub(crate) async fn open_contact_removal(
+        &mut self,
+        peer: &str,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.contact_removals.forget();
+        let lease = self.client.account_lease().map_err(classify)?;
+        let view = self
+            .read_contact_removal(peer, lease.clone(), allowed)
+            .await?;
+        self.contact_removals.observe(
+            peer,
+            &view.version,
+            &view.member,
+            lease,
+            std::time::Instant::now(),
+        );
+        Ok(view.view())
+    }
+
+    pub(crate) async fn submit_contact_removal(
+        &mut self,
+        intent: crate::contact_removal::Intent,
+        allowed: Arc<AtomicBool>,
+    ) -> serde_json::Value {
+        use crate::contact_removal::{outcome, Receipt};
+        if self.ensure_identity().is_err()
+            || !allowed.load(Ordering::Acquire)
+            || intent.account != self.expected_account
+            || !crate::contact_remark::valid_peer(&intent.peer, &self.expected_account)
+            || self.contact_remarks.is_held(&intent.peer)
+            || self.contact_privacy.is_held(&intent.peer)
+        {
+            return outcome("not_submitted", None, false);
+        }
+        let lease = match self.contact_removals.admit(
+            &intent.peer,
+            &intent.expected_version,
+            &intent.operation,
+            std::time::Instant::now(),
+        ) {
+            Ok(lease) => lease,
+            Err(status) => return outcome(status, None, false),
+        };
+        let before = match self
+            .read_contact_removal(&intent.peer, lease.clone(), allowed.clone())
+            .await
+        {
+            Ok(view) => view,
+            Err(error) => {
+                return outcome(
+                    "not_submitted",
+                    None,
+                    error == SessionError::ServiceRequiresApproval,
+                )
+            }
+        };
+        if !before.member {
+            return outcome("confirmed", Some(&before), false);
+        }
+        if before.version != intent.expected_version {
+            self.contact_removals.observe(
+                &intent.peer,
+                &before.version,
+                &before.member,
+                lease,
+                std::time::Instant::now(),
+            );
+            return outcome("stale", Some(&before), false);
+        }
+        let fence = lease.clone();
+        let permitted = allowed.clone();
+        let raw = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.client.remove_contact_guarded(&intent.peer, move || {
+                if fence.current() && permitted.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Contact removal authorization ended")
+                        .context(NativeRequestNotSubmitted))
+                }
+            }),
+        )
+        .await;
+        let receipt = match raw {
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => {
+                return outcome("not_submitted", None, false)
+            }
+            Ok(Err(error)) if is_session_rejected(&error) => Receipt::AuthorizationEnded,
+            Ok(Ok(reply)) => crate::contact_removal::receipt(&reply),
+            _ => Receipt::Unknown,
+        };
+        let status = match receipt {
+            Receipt::AuthorizationEnded => {
+                self.contact_removals.hold(intent.peer, false, None);
+                return outcome("needs_review", None, true);
+            }
+            Receipt::Rejected => return outcome("rejected", None, false),
+            Receipt::Accepted => "awaiting_readback",
+            Receipt::Unknown => "needs_review",
+        };
+        match self
+            .read_contact_removal(&intent.peer, lease, allowed)
+            .await
+        {
+            Ok(view) if !view.member => outcome("confirmed", Some(&view), false),
+            Ok(view) => {
+                self.contact_removals.hold(intent.peer, false, None);
+                outcome(status, Some(&view), false)
+            }
+            Err(error) => {
+                self.contact_removals.hold(intent.peer, false, None);
+                outcome(status, None, error == SessionError::ServiceRequiresApproval)
+            }
+        }
+    }
+
+    pub(crate) async fn create_chatroom(
+        &mut self,
+        intent: crate::group_creation::Intent,
+        allowed: Arc<AtomicBool>,
+    ) -> serde_json::Value {
+        use crate::group_creation::{exact_friends, outcome, receipt};
+        if self.ensure_identity().is_err()
+            || !allowed.load(Ordering::Acquire)
+            || !intent.valid(&self.expected_account)
+            || intent
+                .members
+                .iter()
+                .any(|peer| self.contact_removals.is_held(peer))
+        {
+            return outcome(&intent, "not_submitted", false);
+        }
+        let Ok(lease) = self.client.account_lease() else {
+            return outcome(&intent, "not_submitted", false);
+        };
+        if !self.group_creations.admit(&intent) {
+            return outcome(&intent, "not_submitted", false);
+        }
+        let current = move || lease.current() && allowed.load(Ordering::Acquire);
+        // GetContact takes at most two identities at a time. A missing,
+        // non-friend, foreign, or partial result prevents the entire mutation.
+        let verification = tokio::time::timeout(std::time::Duration::from_secs(50), async {
+            for chunk in intent.members.chunks(2) {
+                let fence = current.clone();
+                let found = self
+                    .client
+                    .lookup_contacts_guarded(chunk, move || {
+                        anyhow::ensure!(fence(), "Group verification authorization ended");
+                        Ok(())
+                    })
+                    .await
+                    .map_err(classify)?;
+                if !exact_friends(&found, chunk, &self.expected_account) {
+                    return Err(SessionError::InvalidPage);
+                }
+            }
+            Ok(())
+        })
+        .await;
+        match verification {
+            Ok(Ok(())) if current() => {}
+            Ok(Err(SessionError::ServiceRequiresApproval)) => {
+                return outcome(&intent, "not_submitted", true)
+            }
+            _ => return outcome(&intent, "not_submitted", false),
+        }
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.client.create_chatroom_guarded(
+                &intent.members,
+                intent.name.as_deref(),
+                move || {
+                    if current() {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("Group creation authorization ended")
+                            .context(NativeRequestNotSubmitted))
+                    }
+                },
+            ),
+        )
+        .await;
+        let response = match result {
+            Ok(Ok(reply)) => receipt(&intent, reply),
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => {
+                outcome(&intent, "not_submitted", false)
+            }
+            Ok(Err(error)) if is_session_rejected(&error) => outcome(&intent, "needs_review", true),
+            _ => outcome(&intent, "needs_review", false),
+        };
+        if response["status"] == "needs_review" {
+            self.group_creations.held.insert(intent.membership_key());
+        }
+        response
+    }
+
+    async fn read_group_management(
+        &self,
+        room: &str,
+        allow_departure: bool,
+        lease: wechat_protocol::AccountLease,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<crate::group_management::RoomRead, SessionError> {
+        use crate::group_management::{membership, observe, RoomRead};
+        self.ensure_identity()?;
+        if !crate::group_management::valid_room(room) {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let current = move || lease.current() && allowed.load(Ordering::Acquire);
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let contact_fence = current.clone();
+        let roster_fence = current.clone();
+        let (contact, roster) = tokio::time::timeout(std::time::Duration::from_secs(24), async {
+            let contact = match self
+                .client
+                .lookup_contacts_guarded(&[room.to_owned()], move || {
+                    anyhow::ensure!(contact_fence(), "Room contact lookup authorization ended");
+                    Ok(())
+                })
+                .await
+                .map_err(classify)
+            {
+                Ok(result) => directory::one_contact(result, room),
+                Err(error) if allow_departure && error != SessionError::ServiceRequiresApproval => {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if !allow_departure && contact.is_none() {
+                return Err(SessionError::InvalidPage);
+            }
+            let roster = match self
+                .client
+                .lookup_room_guarded(room, 0, move || {
+                    anyhow::ensure!(roster_fence(), "Room roster lookup authorization ended");
+                    Ok(())
+                })
+                .await
+                .map_err(classify)
+            {
+                Ok(roster) => Some(roster),
+                Err(error) if allow_departure && error != SessionError::ServiceRequiresApproval => {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            Ok((contact, roster))
+        })
+        .await
+        .map_err(|_| SessionError::TransportUnavailable)??;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        match membership(
+            contact.as_ref(),
+            roster.as_ref(),
+            &self.expected_account,
+            room,
+        ) {
+            Some(false) if allow_departure => return Ok(RoomRead::Departed),
+            Some(true) => {}
+            _ => return Err(SessionError::InvalidPage),
+        }
+        let (Some(contact), Some(roster)) = (contact, roster) else {
+            return Err(SessionError::InvalidPage);
+        };
+        let detail_fence = current.clone();
+        let detail = match tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            self.client.group_detail_guarded(room, move || {
+                anyhow::ensure!(detail_fence(), "Group details authorization ended");
+                Ok(())
+            }),
+        )
+        .await
+        {
+            Ok(Ok(detail)) => Some(detail),
+            Ok(Err(error)) if is_session_rejected(&error) => {
+                return Err(SessionError::ServiceRequiresApproval)
+            }
+            _ => None, // Missing announcement data does not disable unrelated edits.
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        observe(&contact, roster, &self.expected_account, room, detail)
+            .map(RoomRead::Joined)
+            .ok_or(SessionError::InvalidPage)
+    }
+
+    pub(crate) async fn group_announcement(
+        &self,
+        room: &str,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        if !crate::group_management::valid_room(room) {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire);
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let room_fence = current.clone();
+        let roster = self.client.lookup_room_guarded(room, 0, move || {
+            anyhow::ensure!(room_fence(), "Group membership read authorization ended");
+            Ok(())
+        }).await.map_err(classify)?;
+        if !current() || crate::group_management::membership(None, Some(&roster), &self.expected_account, room) != Some(true) {
+            return Err(SessionError::Terminal);
+        }
+        let detail_fence = current.clone();
+        let detail = self.client.group_detail_guarded(room, move || {
+            anyhow::ensure!(detail_fence(), "Announcement read authorization ended");
+            Ok(())
+        }).await.map_err(classify)?;
+        if !current() { return Err(SessionError::Terminal); }
+        crate::group_management::announcement_view(&detail, room).ok_or(SessionError::InvalidPage)
+    }
+
+    pub(crate) async fn open_group_management(
+        &mut self,
+        room: &str,
+        check_departure: bool,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        use crate::group_management::RoomRead;
+        self.group_management.forget();
+        let lease = self.client.account_lease().map_err(classify)?;
+        match self
+            .read_group_management(room, check_departure, lease.clone(), allowed)
+            .await?
+        {
+            RoomRead::Joined(observed) => {
+                self.group_management.observed(&observed, lease);
+                Ok(serde_json::json!({"snapshot":observed.view(&self.expected_account)}))
+            }
+            RoomRead::Departed => {
+                self.group_management.departed(room);
+                Ok(serde_json::json!({"departedRoom":room}))
+            }
+        }
+    }
+
+    pub(crate) async fn edit_group(
+        &mut self,
+        intent: crate::group_management::Intent,
+        allowed: Arc<AtomicBool>,
+    ) -> serde_json::Value {
+        use crate::contact_removal::{receipt, Receipt};
+        use crate::group_management::{departed_outcome, outcome, RoomRead};
+        let Some(room) = intent.valid_room_for(&self.expected_account) else {
+            return outcome(&intent, "not_submitted", None, false);
+        };
+        if self.ensure_identity().is_err() || !allowed.load(Ordering::Acquire) {
+            return outcome(&intent, "not_submitted", None, false);
+        }
+        let lease = match self.group_management.admit(room, &intent) {
+            Ok(lease) => lease,
+            Err(status) => return outcome(&intent, status, None, false),
+        };
+        if let wechat_protocol::GroupMutation::AddMembers { members, .. } = &intent.change {
+            if members
+                .iter()
+                .any(|peer| self.contact_removals.is_held(peer))
+            {
+                return outcome(&intent, "not_submitted", None, false);
+            }
+            let checked = tokio::time::timeout(std::time::Duration::from_secs(50), async {
+                for chunk in members.chunks(2) {
+                    let scope = lease.clone();
+                    let permission = allowed.clone();
+                    let lookup = self
+                        .client
+                        .lookup_contacts_guarded(chunk, move || {
+                            anyhow::ensure!(
+                                scope.current() && permission.load(Ordering::Acquire),
+                                "Group invite verification ended"
+                            );
+                            Ok(())
+                        })
+                        .await
+                        .map_err(classify)?;
+                    if !crate::group_creation::exact_friends(&lookup, chunk, &self.expected_account)
+                    {
+                        return Err(SessionError::InvalidPage);
+                    }
+                }
+                Ok(())
+            })
+            .await;
+            match checked {
+                Ok(Ok(())) => {}
+                Ok(Err(SessionError::ServiceRequiresApproval)) => {
+                    return outcome(&intent, "not_submitted", None, true)
+                }
+                _ => return outcome(&intent, "not_submitted", None, false),
+            }
+        }
+        let before = match self
+            .read_group_management(room, false, lease.clone(), allowed.clone())
+            .await
+        {
+            Ok(RoomRead::Joined(observed)) => observed,
+            Ok(RoomRead::Departed) => return outcome(&intent, "not_submitted", None, false),
+            Err(error) => {
+                return outcome(
+                    &intent,
+                    "not_submitted",
+                    None,
+                    error == SessionError::ServiceRequiresApproval,
+                )
+            }
+        };
+        if before.matches(&intent.change)
+            || before.version != intent.expected_version
+            || !before.permits(&intent.change, &self.expected_account)
+        {
+            self.group_management.observed(&before, lease);
+            return outcome(
+                &intent,
+                if before.matches(&intent.change) {
+                    "confirmed"
+                } else {
+                    "stale"
+                },
+                Some(&before),
+                false,
+            );
+        }
+        let fence = lease.clone();
+        let permission = allowed.clone();
+        let leaving = matches!(intent.change, wechat_protocol::GroupMutation::Leave { .. });
+        let before_submit = move || {
+            if fence.current() && permission.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("Room edit authorization ended")
+                    .context(NativeRequestNotSubmitted))
+            }
+        };
+        let raw = if leaving {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                self.client.leave_chatroom_guarded(room, before_submit),
+            )
+            .await
+        } else {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                self.client
+                    .edit_chatroom_guarded(&intent.change, before_submit),
+            )
+            .await
+        };
+        let receipt = match raw {
+            Ok(Ok(value)) => receipt(&value),
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => {
+                return outcome(&intent, "not_submitted", None, false)
+            }
+            Ok(Err(error)) if is_session_rejected(&error) => Receipt::AuthorizationEnded,
+            _ => Receipt::Unknown,
+        };
+        match receipt {
+            Receipt::Accepted if leaving => {
+                // The sequence reports Accepted only for the final Quit command.
+                self.group_management.departed(room);
+                return departed_outcome(&intent, room);
+            }
+            Receipt::Rejected => return outcome(&intent, "rejected", None, false),
+            Receipt::AuthorizationEnded => {
+                self.group_management.hold(room, intent.change.clone());
+                return outcome(&intent, "needs_review", None, true);
+            }
+            _ => {}
+        }
+        let after = self
+            .read_group_management(room, leaving, lease.clone(), allowed)
+            .await;
+        match after {
+            Ok(RoomRead::Departed) => {
+                self.group_management.departed(room);
+                departed_outcome(&intent, room)
+            }
+            Ok(RoomRead::Joined(value)) if value.matches(&intent.change) => {
+                self.group_management.observed(&value, lease);
+                outcome(&intent, "confirmed", Some(&value), false)
+            }
+            Ok(RoomRead::Joined(value)) => {
+                self.group_management.hold(room, intent.change.clone());
+                outcome(&intent, "needs_review", Some(&value), false)
+            }
+            Err(error) => {
+                self.group_management.hold(room, intent.change.clone());
+                outcome(
+                    &intent,
+                    "needs_review",
+                    None,
+                    error == SessionError::ServiceRequiresApproval,
+                )
+            }
+        }
+    }
+
+    async fn read_thread_preferences(
+        &self,
+        thread: &str,
+        lease: wechat_protocol::AccountLease,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<crate::thread_preferences::Snapshot, SessionError> {
+        self.ensure_identity()?;
+        if !crate::thread_preferences::valid_target(thread, &self.expected_account) {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let current = move || lease.current() && allowed.load(Ordering::Acquire);
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let contact_fence = current.clone();
+        let roster_fence = current.clone();
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(24), async {
+            let lookup = self
+                .client
+                .lookup_contacts_guarded(&[thread.to_owned()], move || {
+                    anyhow::ensure!(
+                        contact_fence(),
+                        "Conversation contact read authorization ended"
+                    );
+                    Ok(())
+                })
+                .await
+                .map_err(classify)?;
+            let record = directory::one_contact(lookup, thread).ok_or(SessionError::InvalidPage)?;
+            let mut joined = false;
+            if thread.ends_with("@chatroom") {
+                let membership = crate::group_management::membership(
+                    Some(&record),
+                    None,
+                    &self.expected_account,
+                    thread,
+                );
+                joined = match membership {
+                    Some(value) => value,
+                    None => {
+                        let roster = self
+                            .client
+                            .lookup_room_guarded(thread, 0, move || {
+                                anyhow::ensure!(
+                                    roster_fence(),
+                                    "Conversation roster authorization ended"
+                                );
+                                Ok(())
+                            })
+                            .await
+                            .map_err(classify)?;
+                        crate::group_management::membership(
+                            Some(&record),
+                            Some(&roster),
+                            &self.expected_account,
+                            thread,
+                        ) == Some(true)
+                    }
+                };
+            }
+            crate::thread_preferences::observe(record, thread, &self.expected_account, joined)
+                .ok_or(SessionError::InvalidPage)
+        })
+        .await
+        .map_err(|_| SessionError::TransportUnavailable)??;
+        if current() {
+            Ok(observed)
+        } else {
+            Err(SessionError::Terminal)
+        }
+    }
+
+    pub(crate) async fn open_thread_preferences(
+        &mut self,
+        thread: &str,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.thread_preferences.forget();
+        let lease = self.client.account_lease().map_err(classify)?;
+        let view = self
+            .read_thread_preferences(thread, lease.clone(), allowed)
+            .await?;
+        self.thread_preferences.observed(&view, lease);
+        Ok(view.view())
+    }
+
+    pub(crate) async fn edit_thread_preference(
+        &mut self,
+        intent: crate::thread_preferences::Intent,
+        allowed: Arc<AtomicBool>,
+    ) -> serde_json::Value {
+        use crate::contact_removal::{receipt, Receipt};
+        use crate::thread_preferences::outcome;
+        if !intent.valid(&self.expected_account)
+            || self.ensure_identity().is_err()
+            || !allowed.load(Ordering::Acquire)
+            || self.contact_removals.is_held(&intent.thread)
+        {
+            return outcome(&intent, "not_submitted", None, false);
+        }
+        let lease = match self.thread_preferences.admit(&intent) {
+            Ok(lease) => lease,
+            Err(status) => return outcome(&intent, status, None, false),
+        };
+        let view = match self
+            .read_thread_preferences(&intent.thread, lease.clone(), allowed.clone())
+            .await
+        {
+            Ok(view) => view,
+            Err(error) => {
+                return outcome(
+                    &intent,
+                    "not_submitted",
+                    None,
+                    error == SessionError::ServiceRequiresApproval,
+                )
+            }
+        };
+        if view.version != intent.expected_version || !view.permits(&intent) {
+            self.thread_preferences.observed(&view, lease);
+            return outcome(
+                &intent,
+                if view.matches(&intent) {
+                    "confirmed"
+                } else {
+                    "stale"
+                },
+                Some(&view),
+                false,
+            );
+        }
+        let fence = lease.clone();
+        let permitted = allowed.clone();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            self.client
+                .set_thread_preference_guarded(&view.record, &intent.action(), move || {
+                    if fence.current() && permitted.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(
+                            anyhow::anyhow!("Conversation preference authorization ended")
+                                .context(NativeRequestNotSubmitted),
+                        )
+                    }
+                }),
+        )
+        .await;
+        let receipt = match result {
+            Ok(Ok(reply)) => receipt(&reply),
+            Ok(Err(e)) if e.is::<NativeRequestNotSubmitted>() => {
+                return outcome(&intent, "not_submitted", None, false)
+            }
+            Ok(Err(e)) if is_session_rejected(&e) => Receipt::AuthorizationEnded,
+            _ => Receipt::Unknown,
+        };
+        match receipt {
+            Receipt::Rejected => return outcome(&intent, "rejected", None, false),
+            Receipt::AuthorizationEnded => {
+                let response = outcome(&intent, "needs_review", None, true);
+                self.thread_preferences.hold(intent);
+                return response;
+            }
+            _ => {}
+        }
+        match self
+            .read_thread_preferences(&intent.thread, lease.clone(), allowed)
+            .await
+        {
+            Ok(after) if after.matches(&intent) => {
+                self.thread_preferences.observed(&after, lease);
+                outcome(&intent, "confirmed", Some(&after), false)
+            }
+            Ok(after) => {
+                let response = outcome(&intent, "needs_review", Some(&after), false);
+                self.thread_preferences.hold(intent);
+                response
+            }
+            Err(error) => {
+                let response = outcome(
+                    &intent,
+                    "needs_review",
+                    None,
+                    error == SessionError::ServiceRequiresApproval,
+                );
+                self.thread_preferences.hold(intent);
+                response
+            }
+        }
+    }
+
+    pub(crate) async fn notify_conversation_read(
+        &mut self,
+        intent: crate::read_sync::Intent,
+        authorized: Arc<AtomicBool>,
+    ) -> serde_json::Value {
+        if !intent.valid(&self.expected_account)
+            || self.ensure_identity().is_err()
+            || !authorized.load(Ordering::Acquire)
+            || self.contact_removals.is_held(&intent.boundary.thread)
+        {
+            return intent.outcome("not_submitted", false);
+        }
+        if !self.read_notifications.can_submit(&intent.boundary) {
+            return intent.outcome("needs_review", false);
+        }
+        let Ok(lease) = self.client.account_lease() else {
+            return intent.outcome("not_submitted", false);
+        };
+        let notification = intent.notification();
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            self.client
+                .notify_read_session_guarded(&notification, move || {
+                    if lease.current() && authorized.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("Read notification scope ended")
+                            .context(NativeRequestNotSubmitted))
+                    }
+                }),
+        )
+        .await;
+        let (status, approval) = match outcome {
+            Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => {
+                return intent.outcome("not_submitted", false)
+            }
+            Ok(Err(error)) if is_session_rejected(&error) => ("needs_review", true),
+            Ok(Ok(reply))
+                if reply.service_code == wechat_protocol::ServiceRejected::SESSION_REJECTED =>
+            {
+                ("rejected", true)
+            }
+            Ok(Ok(reply)) if reply.accepted => ("accepted", false),
+            Ok(Ok(_)) => ("rejected", false),
+            _ => ("needs_review", false),
+        };
+        self.read_notifications.record_submission(&intent.boundary);
+        intent.outcome(status, approval)
+    }
+
+    pub(crate) async fn own_account_nickname(
+        &self,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        let own = self.bound_account()?.to_owned();
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let before = current.clone();
+        let result = self
+            .client
+            .lookup_contacts_guarded(std::slice::from_ref(&own), move || {
+                anyhow::ensure!(before(), "Account nickname scope ended");
+                Ok(())
+            })
+            .await
+            .map_err(classify)?;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        self.ensure_identity()?;
+        directory::own_account_nickname(result, &own).ok_or(SessionError::InvalidPage)
+    }
+
+    pub(crate) async fn conversation_contacts(
+        &self,
+        peers: Vec<String>,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        if !directory::valid_conversation_peers(&peers, &self.expected_account) {
+            return Err(SessionError::InvalidPage);
+        }
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let before = current.clone();
+        let result = self
+            .client
+            .lookup_contacts_guarded(&peers, move || {
+                anyhow::ensure!(before(), "Conversation metadata scope ended");
+                Ok(())
+            })
+            .await
+            .map_err(classify)?;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        directory::conversation_contacts(result, &peers).ok_or(SessionError::InvalidPage)
+    }
+
+    pub(crate) async fn directory_names(
+        &self,
+        peers: Vec<String>,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        if !directory::valid_name_peers(&peers, &self.expected_account) {
+            return Err(SessionError::InvalidPage);
+        }
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let before = current.clone();
+        if let Some(peer) = peers.first().filter(|peer| peer.ends_with("@openim")) {
+            let raw = self
+                .client
+                .lookup_openim_contact_raw_guarded(peer, None, None, move || {
+                    anyhow::ensure!(before(), "Directory name scope ended");
+                    Ok(())
+                })
+                .await
+                .map_err(classify)?;
+            let row = wechat_protocol::openim::decode_response(&raw, peer).map_err(classify)?;
+            if !current() {
+                return Err(SessionError::Terminal);
+            }
+            return Ok(serde_json::json!([directory::openim_view(&row)]));
+        }
+        let result = self
+            .client
+            .lookup_contacts_guarded(&peers, move || {
+                anyhow::ensure!(before(), "Directory name scope ended");
+                Ok(())
+            })
+            .await
+            .map_err(classify)?;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        directory::name_contacts(result, &peers).ok_or(SessionError::InvalidPage)
+    }
+
+    pub(crate) async fn avatar_preview(
+        &mut self,
+        peer: &str,
+        room: Option<&str>,
+        generation: u64,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, SessionError> {
+        use crate::avatars;
+        use std::time::Instant;
+        self.ensure_identity()?;
+        if !avatars::valid_target(peer, room, &self.expected_account) {
+            return Err(SessionError::InvalidPage);
+        }
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        if let Some(room) = room {
+            if !self
+                .avatar_room
+                .as_ref()
+                .is_some_and(|proof| proof.contains(peer, room, generation, Instant::now()))
+            {
+                let before = current.clone();
+                let roster = self
+                    .client
+                    .lookup_room_guarded(room, 0, move || {
+                        anyhow::ensure!(before(), "Avatar room scope ended");
+                        Ok(())
+                    })
+                    .await
+                    .map_err(classify)?;
+                self.avatar_room = avatars::RoomProof::from_roster(
+                    roster,
+                    room,
+                    &self.expected_account,
+                    generation,
+                    Instant::now(),
+                );
+                if !self
+                    .avatar_room
+                    .as_ref()
+                    .is_some_and(|proof| proof.contains(peer, room, generation, Instant::now()))
+                {
+                    return Err(SessionError::NotApproved);
+                }
+            }
+        }
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let before = current.clone();
+        let source = if peer.ends_with("@openim") {
+            let raw = self
+                .client
+                .lookup_openim_contact_raw_guarded(peer, room, None, move || {
+                    anyhow::ensure!(before(), "Avatar identity scope ended");
+                    Ok(())
+                })
+                .await
+                .map_err(classify)?;
+            wechat_protocol::openim::decode_response(&raw, peer)
+                .map_err(classify)?
+                .small_avatar_url
+        } else {
+            let reply = self
+                .client
+                .lookup_contacts_guarded(&[peer.to_owned()], move || {
+                    anyhow::ensure!(before(), "Avatar identity scope ended");
+                    Ok(())
+                })
+                .await
+                .map_err(classify)?;
+            directory::one_contact(reply, peer)
+                .ok_or(SessionError::InvalidPage)?
+                .small_avatar_url
+        }
+        .filter(|url| !url.is_empty() && url.len() <= 4096)
+        .ok_or(SessionError::MediaUnavailable)?;
+        let parsed = wechat_protocol::media::validate_avatar_url(&source)
+            .map_err(|_| SessionError::MediaUnavailable)?;
+        if parsed.scheme() != "https" {
+            return Err(SessionError::NotApproved);
+        }
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let cancellable = current.clone();
+        let bytes = tokio::select! {
+            result = wechat_protocol::media::download_advertised_avatar_async(&source, self.transport.http.as_ref()) =>
+                result.map_err(|_| SessionError::MediaUnavailable)?,
+            () = async move {
+                while cancellable() { tokio::time::sleep(std::time::Duration::from_millis(60)).await; }
+            } => return Err(SessionError::Terminal),
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let image =
+            crate::pictures::avatar_thumbnail(&bytes).ok_or(SessionError::MediaUnavailable)?;
+        if current() {
+            Ok(image)
+        } else {
+            Err(SessionError::Terminal)
+        }
+    }
+
+    pub(crate) async fn contact_card(
+        &mut self,
+        peer: &str,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        if !valid_account(peer) || peer.chars().any(char::is_whitespace) {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let reply = self
+            .client
+            .lookup_contacts(&[peer.to_owned()])
+            .await
+            .map_err(classify)?;
+        self.ensure_identity()?;
+        directory::contact(reply, peer).ok_or(SessionError::InvalidPage)
+    }
+
+    pub(crate) async fn room_roster(
+        &mut self,
+        room: &str,
+        current: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        if !valid_account(room)
+            || room.chars().any(char::is_whitespace)
+            || !room.ends_with("@chatroom")
+        {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        self.avatar_room = None;
+        let roster = self.client.lookup_room_guarded(room, 0, move || {
+            anyhow::ensure!(current(), "Room roster scope ended");
+            Ok(())
+        }).await.map_err(classify)?;
+        self.ensure_identity()?;
+        directory::roster(roster, room).ok_or(SessionError::InvalidPage)
+    }
+
+    /// A stale or partial roster must never authorize a mention or an incoming
+    /// group quote. Fetch only the selected room, under this account.
+    async fn verify_group_targets(
+        &self,
+        room: &str,
+        ids: &[String],
+        sender: Option<&str>,
+        everyone: bool,
+        current: impl Fn() -> bool + Clone + Send + 'static,
+    ) -> bool {
+        if ids.is_empty() && sender.is_none() && !everyone {
+            return true;
+        }
+        if !room.ends_with("@chatroom") || !current() {
+            return false;
+        }
+        fn check(
+            scope: impl Fn() -> bool + Send + 'static,
+        ) -> impl FnOnce() -> anyhow::Result<()> + Send + 'static {
+            move || {
+                anyhow::ensure!(scope(), "Group mention authorization ended");
+                Ok(())
+            }
+        }
+        let fetch = async {
+            let contact = if everyone {
+                let found = self
+                    .client
+                    .lookup_contacts_guarded(&[room.to_owned()], check(current.clone()))
+                    .await
+                    .ok()?;
+                Some(directory::one_contact(found, room)?)
+            } else {
+                None
+            };
+            let roster = self
+                .client
+                .lookup_room_guarded(room, 0, check(current.clone()))
+                .await
+                .ok()?;
+            Some((contact, roster))
+        };
+        let Ok(Some((contact, roster))) =
+            tokio::time::timeout(std::time::Duration::from_secs(22), fetch).await
+        else {
+            return false;
+        };
+        current()
+            && self.ensure_identity().is_ok()
+            && members_confirmed(&roster, room, &self.expected_account, ids, sender)
+            && (!everyone
+                || contact.as_ref().is_some_and(|contact| {
+                    everyone_confirmed(contact, &roster, room, &self.expected_account)
+                }))
+    }
+
+    /// The app durably claims an accepted local outbox row before calling.
+    /// Its recorded source ID and timestamp supply the local fields expected
+    /// by the upstream builder. A service receipt is not a sync cursor.
+    pub(crate) async fn recall_once(
+        &mut self,
+        intent: RecallIntent,
+        authorized: Arc<AtomicBool>,
+    ) -> RecallOutcome {
+        if self.ensure_identity().is_err()
+            || intent.account != self.expected_account
+            || intent.recipient != intent.confirmed_recipient
+            || !valid_account(&intent.recipient)
+            || intent.recipient.chars().any(char::is_whitespace)
+            || crate::text_send::client_id(intent.source_operation.as_bytes()) != intent.local_id
+            || !authorized.load(Ordering::Acquire)
+        {
+            return RecallOutcome::NotSubmitted;
+        }
+        let request = MessageRecall::for_source(
+            intent.recipient,
+            intent.server_id,
+            intent.local_id,
+            intent.created_at,
+        );
+        if request.validate().is_err() {
+            return RecallOutcome::NotSubmitted;
+        }
+        let target = (request.peer_username.clone(), request.server_id.clone());
+        if self.attempted_recall.contains(&target) {
+            return RecallOutcome::NeedsReview;
+        }
+        let Ok(lease) = self.client.account_lease() else {
+            return RecallOutcome::NotSubmitted;
+        };
+        if self.attempted_recall.len() >= 8_000 || !lease.current() {
+            return RecallOutcome::NotSubmitted;
+        }
+        self.attempted_recall.insert(target);
+        match self
+            .client
+            .recall_message_guarded(&request, move || {
+                if lease.current() && authorized.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Recall authorization has ended")
+                        .context(NativeRequestNotSubmitted))
+                }
+            })
+            .await
+        {
+            Ok(reply) if reply.accepted => RecallOutcome::Accepted,
+            Ok(_) => RecallOutcome::Rejected,
+            Err(error) if error.is::<NativeRequestNotSubmitted>() => RecallOutcome::NotSubmitted,
+            Err(_) => RecallOutcome::NeedsReview,
+        }
+    }
+
+    /// Submit one user-confirmed text from a durable outbox. Authorization is
+    /// revocable immediately before handoff. No retry or fallback is performed.
+    pub async fn submit_text_once(
+        &mut self,
+        text: PersistedText<'_>,
+        authorized: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        self.submit_text_with_everyone(text, false, authorized)
+            .await
+    }
+
+    pub(crate) async fn submit_text_with_everyone(
+        &mut self,
+        text: PersistedText<'_>,
+        everyone: bool,
+        authorized: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        if self.ensure_identity().is_err()
+            || !text.valid_for(&self.expected_account)
+            || (everyone && !crate::text_send::valid_everyone_intent(text))
+            || !authorized.load(Ordering::Acquire)
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        if self.attempted_send.contains(&text.client_id) {
+            return TextOutcome::NeedsReview;
+        }
+        if self.attempted_send.len() >= 8_000 {
+            return TextOutcome::NotSubmitted;
+        }
+        let Ok(lease) = self.client.account_lease() else {
+            return TextOutcome::NotSubmitted;
+        };
+        let permission_lease = lease.clone();
+        let permission_auth = authorized.clone();
+        if !self
+            .verify_group_targets(text.recipient, text.mentions, None, everyone, move || {
+                permission_lease.current() && permission_auth.load(Ordering::Acquire)
+            })
+            .await
+            || !authorized.load(Ordering::Acquire)
+            || !lease.current()
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        let source = if everyone {
+            Some(crate::text_send::everyone_source())
+        } else {
+            mention_source(text.mentions)
+        };
+        self.attempted_send.insert(text.client_id);
+        let result = self
+            .client
+            .send_text_guarded(
+                text.recipient,
+                text.content,
+                wechat_protocol::TextSendOptions {
+                    created_at: text.created_at,
+                    client_message_id: text.client_id,
+                    source,
+                },
+                move || {
+                    anyhow::ensure!(
+                        lease.current() && authorized.load(Ordering::Acquire),
+                        "Text send authorization has ended"
+                    );
+                    Ok(())
+                },
+            )
+            .await;
+        classify_send(result)
+    }
+
+    /// Send a confirmed structured card, never caller-provided XML or a URL fetch.
+    pub(crate) async fn submit_share_once(
+        &mut self,
+        intent: PersistedText<'_>,
+        card: &ShareFields,
+        authorized: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        if self.ensure_identity().is_err()
+            || !intent.valid_for(&self.expected_account)
+            || intent.recipient.chars().any(char::is_whitespace)
+            || !intent.mentions.is_empty()
+            || intent.content != card.title
+            || !authorized.load(Ordering::Acquire)
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        let Some(xml) = card.build(&self.expected_account) else {
+            return TextOutcome::NotSubmitted;
+        };
+        if self.attempted_send.contains(&intent.client_id) {
+            return TextOutcome::NeedsReview;
+        }
+        let Ok(lease) = self.client.account_lease() else {
+            return TextOutcome::NotSubmitted;
+        };
+        if self.attempted_send.len() >= 8_000 || !lease.current() {
+            return TextOutcome::NotSubmitted;
+        }
+        let client_id = format!("aw_{}", intent.operation_id.replace('-', ""));
+        self.attempted_send.insert(intent.client_id);
+        let result = self
+            .client
+            .send_share_guarded(
+                intent.recipient,
+                &client_id,
+                intent.created_at,
+                &xml,
+                move || {
+                    if lease.current() && authorized.load(Ordering::Acquire) {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("Share authorization has ended")
+                            .context(NativeRequestNotSubmitted))
+                    }
+                },
+            )
+            .await;
+        if result.as_ref().is_ok_and(|receipt| {
+            receipt.status == wechat_protocol::media_send::SendStatus::Rejected
+                && receipt.service_code != 0
+        }) {
+            return TextOutcome::Rejected;
+        }
+        // Quote and share use the same final app message acknowledgement.
+        classify_quote(result)
+    }
+
+    /// Submit a persisted reply to one verified, same-thread original.
+    pub async fn submit_quote_once(
+        &mut self,
+        text: PersistedText<'_>,
+        original: QuoteOriginal<'_>,
+        authorized: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        self.submit_quote_with_everyone(text, original, false, authorized)
+            .await
+    }
+
+    pub(crate) async fn submit_quote_with_everyone(
+        &mut self,
+        text: PersistedText<'_>,
+        original: QuoteOriginal<'_>,
+        everyone: bool,
+        authorized: Arc<AtomicBool>,
+    ) -> TextOutcome {
+        if self.ensure_identity().is_err()
+            || !text.valid_for(&self.expected_account)
+            || (everyone && !crate::text_send::valid_everyone_intent(text))
+            || !authorized.load(Ordering::Acquire)
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        let Some(xml) = original.build(&text) else {
+            return TextOutcome::NotSubmitted;
+        };
+        if self.attempted_send.contains(&text.client_id) {
+            return TextOutcome::NeedsReview;
+        }
+        if self.attempted_send.len() >= 8_000 {
+            return TextOutcome::NotSubmitted;
+        }
+        let Ok(lease) = self.client.account_lease() else {
+            return TextOutcome::NotSubmitted;
+        };
+        let permission_lease = lease.clone();
+        let permission_auth = authorized.clone();
+        if !self
+            .verify_group_targets(
+                text.recipient,
+                text.mentions,
+                original.group_sender,
+                everyone,
+                move || permission_lease.current() && permission_auth.load(Ordering::Acquire),
+            )
+            .await
+            || !authorized.load(Ordering::Acquire)
+            || !lease.current()
+        {
+            return TextOutcome::NotSubmitted;
+        }
+        let source = if everyone {
+            Some(crate::text_send::everyone_source())
+        } else {
+            mention_source(text.mentions)
+        };
+        self.attempted_send.insert(text.client_id);
+        let client_id = text.client_id.to_string();
+        let result = self
+            .client
+            .send_quote_guarded(
+                text.recipient,
+                &client_id,
+                text.created_at,
+                &xml,
+                source.as_deref(),
+                move || {
+                    anyhow::ensure!(
+                        lease.current() && authorized.load(Ordering::Acquire),
+                        "Quote send authorization has ended"
+                    );
+                    Ok(())
+                },
+            )
+            .await;
+        classify_quote(result)
+    }
+
+    /// Stop accepting work and drain outstanding protocol operations.
+    pub async fn shutdown(self) -> Result<(), SessionError> {
+        self.client.shutdown().await.map_err(classify)
+    }
+}
+
+pub(crate) fn members_confirmed(
+    roster: &wire::RoomRoster,
+    room: &str,
+    account: &str,
+    ids: &[String],
+    sender: Option<&str>,
+) -> bool {
+    if roster.room_id != room {
+        return false;
+    }
+    let Some(full) = &roster.full_member_ids else {
+        return false;
+    };
+    let member = |id: &str| full.iter().any(|row| row == id);
+    member(account) && ids.iter().all(|id| member(id)) && sender.is_none_or(member)
+}
+
+fn everyone_confirmed(
+    contact: &wire::ContactRecord,
+    roster: &wire::RoomRoster,
+    room: &str,
+    account: &str,
+) -> bool {
+    use wechat_protocol::protobuf as p;
+    let Ok(fields) = p::decode(&contact.raw) else {
+        return false;
+    };
+    // Absent self-membership can be supplied by the full roster, but malformed
+    // or explicitly departed contact evidence is never ignored.
+    let available = matches!(
+        p::optional(&fields, 85),
+        Ok(None | Some(p::Value::Varint(0 | 1)))
+    );
+    if contact.username != room
+        || roster.room_id != room
+        || !available
+        || crate::group_management::membership(Some(contact), Some(roster), account, room)
+            != Some(true)
+    {
+        return false;
+    }
+    let Some(members) = roster.full_member_ids.as_ref() else {
+        return false;
+    };
+    let complete: std::collections::HashSet<_> = members.iter().map(String::as_str).collect();
+    if complete.len() != members.len() || !complete.contains(account) {
+        return false;
+    }
+    if roster.owner.as_deref() == Some(account) {
+        return true;
+    }
+    roster.administrator_ids.as_ref().is_some_and(|admins| {
+        let unique: std::collections::HashSet<_> = admins.iter().map(String::as_str).collect();
+        unique.len() == admins.len() && unique.is_subset(&complete) && unique.contains(account)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_exchange_diagnostics_preserve_stage_and_do_not_emit_raw_errors() {
+        let context = |error: anyhow::Error| error.context(LoginCompletionStage::RedirectExchange);
+        let blocked = context(EndpointError::NotApproved.into());
+        assert_eq!(PairingDiagnostic::from_exchange(&blocked), PairingDiagnostic {
+            error: "login_region_unapproved", code: "AUTH-ROUTE-REGION".into(),
+        });
+        let timeout = context(TransportError::Timeout.into());
+        assert_eq!(PairingDiagnostic::from_exchange(&timeout).code, "AUTH-NET-REGION");
+        let service = anyhow::Error::from(ServiceRejected::new(wechat_protocol::Service::AccountAuthentication, -301));
+        assert_eq!(PairingDiagnostic::from_exchange(&service), PairingDiagnostic {
+            error: "login_service_error", code: "AUTH-WX--301".into(),
+        });
+        let private = anyhow::anyhow!("secret token and payload").context(LoginCompletionStage::Account);
+        assert_eq!(PairingDiagnostic::from_exchange(&private), PairingDiagnostic {
+            error: "login_exchange_unverified", code: "AUTH-ACCOUNT".into(),
+        });
+    }
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use std::time::Duration;
+    use wechat_protocol::{
+        transport::{
+            AsyncByteStream, HttpRequest, HttpResponse, HttpTransport, StreamTransport,
+            SystemClock, TransportFuture,
+        },
+        AuthSnapshot,
+    };
+
+    #[test]
+    fn interrupted_exchange_remains_a_transport_unavailable_error() {
+        assert_eq!(
+            classify(TransportError::Interrupted.into()),
+            SessionError::TransportUnavailable
+        );
+    }
+
+    /// A closed test boundary, not a socket: count any request the real crate
+    /// attempts and fail it without sending bytes.
+    #[derive(Default)]
+    struct ClosedTransport(AtomicUsize);
+
+    impl StreamTransport for ClosedTransport {
+        fn connect<'a>(
+            &'a self,
+            _: &'a str,
+            _: u16,
+            _: Duration,
+        ) -> TransportFuture<'a, anyhow::Result<Box<dyn AsyncByteStream>>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err(TransportError::Disconnected.into()) })
+        }
+    }
+
+    impl HttpTransport for ClosedTransport {
+        fn send<'a>(&'a self, _: HttpRequest) -> TransportFuture<'a, anyhow::Result<HttpResponse>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err(TransportError::Disconnected.into()) })
+        }
+    }
+
+    fn transport(closed: Arc<ClosedTransport>) -> ProtocolTransport {
+        ProtocolTransport::new(closed.clone(), closed, Arc::new(SystemClock::new()))
+    }
+
+    fn device() -> DeviceProfile {
+        DeviceProfile::generate("synthetic-device".into()).unwrap()
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    fn fixture_state() -> AccountState {
+        let options = NativeOptions::default();
+        AccountState {
+            schema: 1,
+            device: device(),
+            uin: 1,
+            own_username: "fixture_account".into(),
+            cookie: vec![],
+            session_key: vec![0; 16],
+            request_key: vec![],
+            response_key: vec![],
+            auto_auth_key: vec![],
+            key_info: vec![],
+            database_password: vec![],
+            auth_snapshot: AuthSnapshot::default(),
+            long_host: options.long_host,
+            short_host: options.short_host,
+        }
+    }
+
+    #[test]
+    fn concrete_tcp_requires_both_bootstrap_destinations_before_pairing() {
+        let options = NativeOptions::default();
+        let short = options.short_host.clone();
+        let long = options.long_host.clone();
+        // Documentation-only addresses; construction makes no connections.
+        let rules = ApprovedTcp::new([(short.clone(), "192.0.2.1:80".parse().unwrap())]).unwrap();
+        assert!(matches!(
+            NativeConnector::with_approved_tcp(options.clone(), rules, device(), "fixture".into()),
+            Err(SessionError::InvalidConfiguration)
+        ));
+        let rules = ApprovedTcp::new([
+            (short, "192.0.2.1:80".parse().unwrap()),
+            (long, "192.0.2.2:80".parse().unwrap()),
+        ])
+        .unwrap();
+        assert!(
+            NativeConnector::with_approved_tcp(options, rules, device(), "fixture".into()).is_ok()
+        );
+    }
+
+    #[test]
+    fn pairing_renewal_only_for_unscanned_expiry_with_remaining_budget() {
+        use LoginStatus::*;
+        assert!(PairingRenewal::new(4).is_none());
+        assert!(!PairingRenewal::default().observe(Ok(Expired)));
+        let mut opted_in = PairingRenewal::new(3).unwrap();
+        assert!(!opted_in.observe(Ok(Pending)));
+        for remaining in [2, 1, 0] {
+            assert!(opted_in.observe(Ok(Expired)));
+            assert_eq!(opted_in.remaining, remaining);
+        }
+        assert!(!opted_in.observe(Ok(Expired)));
+
+        for terminal in [Scanned, Approved, Cancelled, Rejected] {
+            let mut budget = PairingRenewal::new(2).unwrap();
+            assert!(!budget.observe(Ok(terminal)));
+            assert!(!budget.observe(Ok(Pending)));
+            assert!(!budget.observe(Ok(Expired)));
+        }
+        let mut disconnected = PairingRenewal::new(1).unwrap();
+        assert!(!disconnected.observe(Err(SessionError::TransportUnavailable)));
+        assert!(!disconnected.observe(Ok(Expired)));
+        let mut recovered = PairingRenewal::new(1).unwrap();
+        assert!(!recovered.observe(Err(SessionError::TransportUnavailable)));
+        assert!(!recovered.observe(Ok(Pending)));
+        assert!(recovered.observe(Ok(Expired)));
+    }
+
+    #[test]
+    fn actual_native_qr_entry_uses_injected_transport_without_retrying() {
+        let closed = Arc::new(ClosedTransport::default());
+        let result = NativeConnector::new(
+            NativeOptions::default(),
+            transport(closed.clone()),
+            device(),
+            "fixture_account".into(),
+        )
+        .unwrap();
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert!(matches!(
+            runtime().block_on(result.request_pairing("Synthetic test")),
+            Err(SessionError::TransportUnavailable)
+        ));
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn own_account_nickname_requires_session_and_foreground_authority() {
+        let closed = Arc::new(ClosedTransport::default());
+        let session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let runtime = runtime();
+        for (allowed, foreground) in [(false, true), (true, false)] {
+            let outcome = runtime.block_on(session.own_account_nickname(
+                Arc::new(AtomicBool::new(allowed)),
+                Arc::new(AtomicBool::new(foreground)),
+            ));
+            assert!(matches!(outcome, Err(SessionError::Terminal)));
+        }
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        let authorized = runtime.block_on(session.own_account_nickname(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        ));
+        assert!(matches!(authorized, Err(SessionError::TransportUnavailable)));
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn disk_file_send_rejects_scope_or_wrong_source_before_network() {
+        use crate::{
+            attachment_sink::tests::Temporary,
+            file_send::{Input, Transfer},
+        };
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::AtomicU64;
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let length = crate::attachments::MAX_BYTES as u64 + 1;
+        let account = Arc::new(AtomicBool::new(true));
+        let operation = "66f79abd-d470-429b-853c-fa9e752971bd";
+        let rt = runtime();
+        let mut sha = Sha256::new();
+        for _ in 0..16 {
+            sha.update([0; 1024 * 1024]);
+        }
+        sha.update([0]);
+        let valid = format!("{:x}", sha.finalize());
+        for (confirmed, sha, allowed, prepares) in [
+            ("wrong", valid.as_str(), true, false),
+            ("peer", "different", true, false),
+            (
+                "peer",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                true,
+                false,
+            ),
+            ("peer", valid.as_str(), false, false),
+            ("peer", valid.as_str(), true, true),
+        ] {
+            let (_staged, source) = Temporary::new();
+            source.set_len(length).unwrap();
+            let (journal_path, journal) = Temporary::new();
+            let input = Input {
+                name: "archive.zip",
+                length,
+                sha256: sha,
+                source,
+                journal,
+            };
+            let transfer = Transfer {
+                allowed: Arc::new(AtomicBool::new(allowed)),
+                packed_progress: Arc::new(AtomicU64::new(0)),
+            };
+            let intent = PersistedText {
+                operation_id: operation,
+                account: "fixture_account",
+                recipient: "peer",
+                confirmed_recipient: confirmed,
+                content: "文件",
+                client_id: crate::text_send::client_id(operation.as_bytes()),
+                created_at: 100,
+                mentions: &[],
+            };
+            assert!(matches!(
+                rt.block_on(session.submit_disk_file_once(
+                    intent,
+                    input,
+                    account.clone(),
+                    transfer
+                )),
+                TextOutcome::NotSubmitted
+            ));
+            assert_eq!(journal_path.size() > 0, prepares);
+        }
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1); // Only bootstrap, never reservations or sends.
+    }
+
+    #[test]
+    fn large_attachment_scope_and_cancel_are_checked_before_any_network() {
+        use crate::attachment_sink::tests::Temporary;
+        let closed = Arc::new(ClosedTransport::default());
+        let session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let cancellable = Arc::new(AtomicBool::new(true));
+        let account = Arc::new(AtomicBool::new(true));
+        let text = "<msg><appmsg><title>archive.zip</title><type>6</type><md5>0123456789abcdef0123456789abcdef</md5><appattach><totallen>30000000</totallen><cdnattachurl>fixture_cdn</cdnattachurl><aeskey>000102030405060708090a0b0c0d0e0f</aeskey></appattach></appmsg></msg>";
+        let packet = crate::fixture_message_kind("peer", "fixture_account", text, 38, 100, 49);
+        let rt = runtime();
+        for (peer, allowed) in [
+            ("wrong", cancellable.clone()),
+            ("peer", Arc::new(AtomicBool::new(false))),
+        ] {
+            let (tmp, output) = Temporary::new();
+            assert!(rt
+                .block_on(session.download_file_into(
+                    peer,
+                    "38",
+                    &packet,
+                    output,
+                    account.clone(),
+                    allowed
+                ))
+                .is_err());
+            assert_eq!(tmp.size(), 0);
+        }
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        let (tmp, output) = Temporary::new();
+        assert!(rt
+            .block_on(session.download_file_into(
+                "peer",
+                "38",
+                &packet,
+                output,
+                account,
+                cancellable
+            ))
+            .is_err());
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        assert_eq!(tmp.size(), 0);
+    }
+
+    #[test]
+    fn enterprise_attachment_reads_one_https_range_and_discards_rejected_output() {
+        use crate::attachment_sink::tests::Temporary;
+        use std::io::Read;
+        use wechat_protocol::transport::HttpMethod;
+
+        struct TpFixture {
+            calls: AtomicUsize,
+            cancel_after_request: Option<Arc<AtomicBool>>,
+        }
+
+        impl HttpTransport for TpFixture {
+            fn send<'a>(
+                &'a self,
+                request: HttpRequest,
+            ) -> TransportFuture<'a, anyhow::Result<HttpResponse>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(
+                    request.url.as_str(),
+                    "https://wwfile.work.weixin.qq.com/file"
+                );
+                assert!(matches!(request.method, HttpMethod::Get) && request.body.is_empty());
+                assert!(request
+                    .headers
+                    .iter()
+                    .any(|(name, value)| name == "authkey" && value == "fixture"));
+                assert!(request
+                    .headers
+                    .iter()
+                    .any(|(name, value)| name == "Range" && value == "bytes=0-524287"));
+                if let Some(flag) = &self.cancel_after_request {
+                    flag.store(false, Ordering::Release);
+                }
+                Box::pin(async {
+                    Ok(HttpResponse {
+                        status: 206,
+                        headers: vec![
+                            ("Content-Range".into(), "bytes 0-15/16".into()),
+                            ("Content-Length".into(), "16".into()),
+                        ],
+                        body: vec![
+                            0xaf, 0x32, 0x2a, 0x79, 0xc5, 0x51, 0x95, 0xde, 0xb2, 0xb6, 0x3c, 0x09,
+                            0xe9, 0x1e, 0x65, 0x45,
+                        ],
+                    })
+                })
+            }
+        }
+
+        let text = "<msg><appmsg><title>fixture.pdf</title><type>6</type><md5>098f6bcd4621d373cade4e832627b4f6</md5><appattach><totallen>4</totallen><tpurl>https://wwfile.work.weixin.qq.com/file</tpurl><tpauthkey>fixture</tpauthkey><aeskey>000102030405060708090a0b0c0d0e0f</aeskey></appattach></appmsg></msg>";
+        let rt = runtime();
+        for (peer, enabled, cancel, corrupt, expected_requests) in [
+            ("elsewhere", true, false, false, 0),
+            ("peer", false, false, false, 0),
+            ("peer", true, false, false, 1),
+            ("peer", true, true, false, 1),
+            ("peer", true, false, true, 1),
+        ] {
+            let allowed = Arc::new(AtomicBool::new(enabled));
+            let wire = Arc::new(TpFixture {
+                calls: AtomicUsize::new(0),
+                cancel_after_request: cancel.then(|| allowed.clone()),
+            });
+            let closed = Arc::new(ClosedTransport::default());
+            let session = NativeSession::bind(
+                fixture_state(),
+                NativeOptions::default(),
+                ProtocolTransport::new(closed.clone(), wire.clone(), Arc::new(SystemClock::new())),
+                "fixture_account",
+            )
+            .unwrap();
+            let changed = if corrupt {
+                text.replace("098f", "0980")
+            } else {
+                text.to_owned()
+            };
+            let packet =
+                crate::fixture_message_kind("peer", "fixture_account", &changed, 38, 100, 49);
+            let (tmp, output) = Temporary::new();
+            let result = rt.block_on(session.download_file_into(
+                peer,
+                "38",
+                &packet,
+                output,
+                Arc::new(AtomicBool::new(true)),
+                allowed,
+            ));
+            if expected_requests == 1 && !cancel && !corrupt {
+                assert_eq!(result.unwrap().byte_length, 4);
+                let mut bytes = Vec::new();
+                tmp.open().read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, b"test");
+            } else {
+                assert!(result.is_err());
+                assert_eq!(tmp.size(), 0);
+            }
+            assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+            assert_eq!(wire.calls.load(Ordering::Relaxed), expected_requests);
+        }
+    }
+
+    #[test]
+    fn prefetch_picture_caps_http_and_refuses_over_budget_plaintext() {
+        use wechat_protocol::media::{MediaQuality, PreparedUpload};
+        struct PhotoHttp {
+            body: Vec<u8>,
+            caps: std::sync::Mutex<Vec<usize>>,
+        }
+        impl HttpTransport for PhotoHttp {
+            fn send(
+                &self,
+                request: HttpRequest,
+            ) -> TransportFuture<'_, anyhow::Result<HttpResponse>> {
+                assert_eq!(
+                    request.url.as_str(),
+                    "https://wwfile.work.weixin.qq.com/preview"
+                );
+                self.caps.lock().unwrap().push(request.max_response_bytes);
+                Box::pin(async {
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: self.body.clone(),
+                    })
+                })
+            }
+        }
+        let jpeg = pictures::fixture_preview().unwrap();
+        let key: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let upload = PreparedUpload::with_material(
+            &jpeg,
+            MediaQuality::Original,
+            "photo.jpg",
+            "peer",
+            &key,
+            "000102030405060708090a0b0c0d0e0f",
+        )
+        .unwrap();
+        let http = Arc::new(PhotoHttp {
+            body: upload.encrypted.clone(),
+            caps: Default::default(),
+        });
+        let closed = Arc::new(ClosedTransport::default());
+        let session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            ProtocolTransport::new(closed.clone(), http.clone(), Arc::new(SystemClock::new())),
+            "fixture_account",
+        )
+        .unwrap();
+        let located = |size| {
+            let xml = format!("<msg><img tpurl='https://wwfile.work.weixin.qq.com/preview' tpauthkey='fixture' tplength='{size}' aeskey='000102030405060708090a0b0c0d0e0f'/></msg>");
+            crate::fixture_message_kind("peer", "fixture_account", &xml, 17, 100, 3)
+        };
+        let rt = runtime();
+        let exact = jpeg.len() as u64;
+        let active = Arc::new(AtomicBool::new(true));
+        let normal = located(exact);
+        let read = |packet: &[u8], reserved, permitted| {
+            rt.block_on(session.image_preview(
+                ("peer", "17", pictures::Variant::Standard, packet),
+                active.clone(),
+                Arc::new(AtomicBool::new(permitted)),
+                Some(reserved),
+            ))
+        };
+        assert!(matches!(
+            read(&normal, exact, false),
+            Err(SessionError::Terminal)
+        ));
+        assert!(matches!(
+            read(&normal, exact - 1, true),
+            Err(SessionError::InvalidPage)
+        ));
+        assert!(http.caps.lock().unwrap().is_empty());
+        assert!(matches!(
+            read(&normal, exact, true),
+            Ok(pictures::Preview::Still { .. })
+        ));
+        let short = exact - 128;
+        assert!(matches!(
+            read(&located(short), short, true),
+            Err(SessionError::MediaUnavailable)
+        ));
+        assert_eq!(
+            &*http.caps.lock().unwrap(),
+            &[exact as usize + 16 * 1024, short as usize + 16 * 1024]
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn streamed_enterprise_original_picture_preserves_announced_and_unannounced_bytes() {
+        use crate::attachment_sink::tests::Temporary;
+        use std::io::Read;
+        use wechat_protocol::{
+            media::{MediaQuality, PreparedUpload},
+            transport::HttpMethod,
+        };
+        struct PictureFixture {
+            calls: AtomicUsize,
+            encrypted: Vec<u8>,
+            cancel: Option<Arc<AtomicBool>>,
+        }
+        impl HttpTransport for PictureFixture {
+            fn send(
+                &self,
+                request: HttpRequest,
+            ) -> TransportFuture<'_, anyhow::Result<HttpResponse>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(
+                    request.url.as_str(),
+                    "https://wwfile.work.weixin.qq.com/photo"
+                );
+                assert!(matches!(request.method, HttpMethod::Get) && request.body.is_empty());
+                if let Some(cancel) = self.cancel.as_ref() {
+                    cancel.store(false, Ordering::Release);
+                }
+                Box::pin(async {
+                    Ok(HttpResponse {
+                        status: 206,
+                        headers: vec![(
+                            "Content-Range".into(),
+                            format!(
+                                "bytes 0-{}/{}",
+                                self.encrypted.len() - 1,
+                                self.encrypted.len()
+                            ),
+                        )],
+                        body: self.encrypted.clone(),
+                    })
+                })
+            }
+        }
+        let key: [u8; 16] = std::array::from_fn(|i| i as u8);
+        let mut jpeg = pictures::fixture_preview().unwrap();
+        jpeg.splice(2..2, [0xff, 0xfe, 0, 7, b'p', b'h', b'o', b't', b'o']);
+        let short = &jpeg[..jpeg.len() - 2];
+        let rt = runtime();
+        for (bytes, size, hash_ok, peer, enabled, cancel, success, calls) in [
+            (
+                jpeg.as_slice(),
+                Some(jpeg.len()),
+                Some(true),
+                "peer",
+                true,
+                false,
+                true,
+                1,
+            ),
+            (
+                jpeg.as_slice(),
+                None,
+                Some(true),
+                "peer",
+                true,
+                false,
+                true,
+                1,
+            ),
+            (jpeg.as_slice(), None, None, "peer", true, false, true, 1),
+            (
+                jpeg.as_slice(),
+                None,
+                Some(false),
+                "peer",
+                true,
+                false,
+                false,
+                1,
+            ),
+            (
+                jpeg.as_slice(),
+                Some(jpeg.len() + 1),
+                Some(true),
+                "peer",
+                true,
+                false,
+                false,
+                1,
+            ),
+            (short, None, Some(true), "peer", true, false, false, 1),
+            (
+                jpeg.as_slice(),
+                None,
+                Some(true),
+                "peer",
+                true,
+                true,
+                false,
+                1,
+            ),
+            (
+                jpeg.as_slice(),
+                None,
+                Some(true),
+                "elsewhere",
+                true,
+                false,
+                false,
+                0,
+            ),
+            (
+                jpeg.as_slice(),
+                None,
+                Some(true),
+                "peer",
+                false,
+                false,
+                false,
+                0,
+            ),
+        ] {
+            let upload = PreparedUpload::with_material(
+                bytes,
+                MediaQuality::Original,
+                "photo.jpg",
+                "peer",
+                &key,
+                "000102030405060708090a0b0c0d0e0f",
+            )
+            .unwrap();
+            let allowed = Arc::new(AtomicBool::new(enabled));
+            let fixture = Arc::new(PictureFixture {
+                calls: AtomicUsize::new(0),
+                encrypted: upload.encrypted.clone(),
+                cancel: cancel.then(|| allowed.clone()),
+            });
+            let closed = Arc::new(ClosedTransport::default());
+            let session = NativeSession::bind(
+                fixture_state(),
+                NativeOptions::default(),
+                ProtocolTransport::new(
+                    closed.clone(),
+                    fixture.clone(),
+                    Arc::new(SystemClock::new()),
+                ),
+                "fixture_account",
+            )
+            .unwrap();
+            let md5 = match hash_ok {
+                Some(true) => format!("md5='{}'", upload.md5.to_ascii_uppercase()),
+                Some(false) => format!("md5='{}'", "f".repeat(32)),
+                None => String::new(),
+            };
+            let length = size.map_or_else(String::new, |size| format!("tphdlength='{size}'"));
+            let xml = format!(
+                "<msg><img tphdurl='https://wwfile.work.weixin.qq.com/photo' tpauthkey='fixture' {length} aeskey='000102030405060708090a0b0c0d0e0f' {md5}/></msg>"
+            );
+            let packet = crate::fixture_message_kind("peer", "fixture_account", &xml, 38, 100, 3);
+            let (temp, file) = Temporary::new();
+            let result = rt.block_on(session.download_original_picture_into(
+                (peer, "38", &packet),
+                file,
+                Arc::new(AtomicBool::new(true)),
+                allowed,
+            ));
+            if success {
+                let (receipt, format) = result.unwrap();
+                assert_eq!(format, "jpg");
+                assert_eq!(receipt.sha256, upload.sha256);
+                assert_eq!(receipt.advertised_size_matches, size.map(|_| true));
+                let mut actual = Vec::new();
+                temp.open().read_to_end(&mut actual).unwrap();
+                assert_eq!(actual, bytes);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(temp.size(), 0);
+            }
+            assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+            assert_eq!(fixture.calls.load(Ordering::Relaxed), calls);
+        }
+    }
+
+    #[test]
+    fn streamed_video_formats_are_checked_before_publishing_and_bad_bytes_are_discarded() {
+        use crate::attachment_sink::tests::Temporary;
+        use crate::videos::CopyKind;
+        use wechat_protocol::transport::HttpMethod;
+
+        struct VideoFixture {
+            calls: AtomicUsize,
+            contents: &'static [u8],
+        }
+        impl HttpTransport for VideoFixture {
+            fn send(
+                &self,
+                request: HttpRequest,
+            ) -> TransportFuture<'_, anyhow::Result<HttpResponse>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(
+                    request.url.as_str(),
+                    "https://wwfile.work.weixin.qq.com/video"
+                );
+                assert!(matches!(request.method, HttpMethod::Get) && request.body.is_empty());
+                Box::pin(async {
+                    Ok(HttpResponse {
+                        status: 206,
+                        headers: vec![(
+                            "Content-Range".into(),
+                            format!(
+                                "bytes 0-{}/{}",
+                                self.contents.len() - 1,
+                                self.contents.len()
+                            ),
+                        )],
+                        body: self.contents.to_vec(),
+                    })
+                })
+            }
+        }
+        // Synthetic AES-ECB/PKCS#7 fixtures. The MP4 and MOV variants here
+        // contain only enough boxes for the container reader, not playable streams.
+        let mp4 = &[
+            0xec, 0xd0, 0x75, 0x7d, 0x6e, 0xf9, 0xff, 0xbb, 0x6b, 0x3b, 0x0e, 0xe3, 0xc3, 0x56,
+            0x7a, 0x58, 0xb3, 0x60, 0xf7, 0x28, 0x24, 0xc3, 0x61, 0x81, 0x23, 0x3c, 0x82, 0xeb,
+            0x6f, 0xbe, 0x61, 0x9f, 0x9e, 0xbc, 0xaa, 0x79, 0xb7, 0x37, 0xd4, 0x36, 0xb2, 0xea,
+            0xa3, 0xcb, 0x83, 0xea, 0x12, 0x7e,
+        ];
+        let mov = &[
+            0xb3, 0x60, 0xf7, 0x28, 0x24, 0xc3, 0x61, 0x81, 0x23, 0x3c, 0x82, 0xeb, 0x6f, 0xbe,
+            0x61, 0x9f, 0x9e, 0xbc, 0xaa, 0x79, 0xb7, 0x37, 0xd4, 0x36, 0xb2, 0xea, 0xa3, 0xcb,
+            0x83, 0xea, 0x12, 0x7e,
+        ];
+        let bad = &[
+            0xc6, 0xa1, 0x3b, 0x37, 0x87, 0x8f, 0x5b, 0x82, 0x6f, 0x4f, 0x81, 0x62, 0xa1, 0xc8,
+            0xd8, 0x79, 0xc6, 0xa1, 0x3b, 0x37, 0x87, 0x8f, 0x5b, 0x82, 0x6f, 0x4f, 0x81, 0x62,
+            0xa1, 0xc8, 0xd8, 0x79, 0x45, 0xe5, 0x94, 0x0c, 0x88, 0x9e, 0x4d, 0xaa, 0x5e, 0x96,
+            0xcf, 0xc7, 0x75, 0x70, 0x9e, 0xec,
+        ];
+        let rt = runtime();
+        for (contents, size, peer, allowed, kind) in [
+            (mp4.as_slice(), 34, "peer", true, Some("mp4")),
+            (mov.as_slice(), 18, "peer", true, Some("mov")),
+            (bad.as_slice(), 34, "peer", true, None),
+            (mp4.as_slice(), 34, "wrong", true, None),
+            (mp4.as_slice(), 34, "peer", false, None),
+        ] {
+            let text = format!("<msg><videomsg length='{size}' tpvideourl='https://wwfile.work.weixin.qq.com/video' tpauthkey='fixture' aeskey='000102030405060708090a0b0c0d0e0f'/></msg>");
+            let packet = crate::fixture_message_kind("peer", "fixture_account", &text, 38, 100, 43);
+            let wire = Arc::new(VideoFixture {
+                calls: AtomicUsize::new(0),
+                contents,
+            });
+            let closed = Arc::new(ClosedTransport::default());
+            let session = NativeSession::bind(
+                fixture_state(),
+                NativeOptions::default(),
+                ProtocolTransport::new(closed.clone(), wire.clone(), Arc::new(SystemClock::new())),
+                "fixture_account",
+            )
+            .unwrap();
+            let (tmp, output) = Temporary::new();
+            let result = rt.block_on(session.download_video_into(
+                (peer, "38", CopyKind::Standard, &packet),
+                output,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(allowed)),
+            ));
+            if let Some(kind) = kind {
+                let (receipt, got) = result.unwrap();
+                assert_eq!(kind, got);
+                assert_eq!(receipt.byte_length, size);
+                assert_eq!(tmp.size(), size);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(tmp.size(), 0);
+            }
+            assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                wire.calls.load(Ordering::Relaxed),
+                usize::from(peer == "peer" && allowed)
+            );
+        }
+    }
+
+    #[test]
+    fn channels_playback_does_not_start_for_a_foreign_or_cancelled_message() {
+        let closed = Arc::new(ClosedTransport::default());
+        let session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let packet = crate::fixture_message_kind(
+            "peer",
+            "fixture_account",
+            crate::channels_playback::tests::CARD,
+            81,
+            100,
+            49,
+        );
+        let rt = runtime();
+        let progress = Arc::new(AtomicU64::new(0));
+        for (peer, session_allowed, transfer_allowed) in [
+            ("bad", true, true),
+            ("peer", false, true),
+            ("peer", true, false),
+        ] {
+            assert!(rt.block_on(session.download_channels(
+                peer, "81", &packet,
+                Arc::new(AtomicBool::new(session_allowed)),
+                Arc::new(AtomicBool::new(transfer_allowed)),
+                progress.clone(),
+            )).is_err());
+        }
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert!(rt.block_on(session.download_channels(
+            "peer", "81", &packet,
+            Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)), progress.clone(),
+        )).is_err());
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1); // Failure before ticket or CDN.
+        assert_eq!(progress.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn thread_preferences_never_write_for_another_thread_or_without_a_fresh_read() {
+        use crate::thread_preferences::Intent;
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let intent = |account, thread, unfolded| {
+            serde_json::from_value::<Intent>(serde_json::json!({
+            "account":account,"thread":thread,"operation":"550e8400-e29b-41d4-a716-446655440101",
+            "expected_version":"a".repeat(64),"kind":"pin","value":true,"require_unfold":unfolded
+        })).unwrap()
+        };
+        for request in [
+            intent("foreign", "peer", false),
+            intent("fixture_account", "filehelper", false),
+            intent("fixture_account", "peer", true),
+            intent("fixture_account", "peer", false),
+        ] {
+            assert_eq!(
+                rt.block_on(session.edit_thread_preference(request, allowed.clone()))["status"],
+                "not_submitted"
+            );
+        }
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert!(rt
+            .block_on(session.open_thread_preferences("peer", allowed.clone()))
+            .is_err());
+        assert_eq!(
+            rt.block_on(
+                session.edit_thread_preference(intent("fixture_account", "peer", false), allowed)
+            )["status"],
+            "not_submitted"
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1); // one read, no edits
+    }
+
+    #[test]
+    fn group_management_rejects_unscoped_writes_without_contacting_transport() {
+        use crate::group_management::Intent;
+        use wechat_protocol::GroupMutation;
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let change = || Intent {
+            account: "fixture_account".into(),
+            operation: "550e8400-e29b-41d4-a716-446655440101".into(),
+            expected_version: "a".repeat(64),
+            change: GroupMutation::Rename {
+                group_id: "room@chatroom".into(),
+                name: "Group name".into(),
+            },
+        };
+        for invalid in [
+            Intent {
+                account: "wrong".into(),
+                ..change()
+            },
+            Intent {
+                change: GroupMutation::Mute {
+                    thread_id: "room@chatroom".into(),
+                    muted: true,
+                },
+                ..change()
+            },
+            Intent {
+                change: GroupMutation::Rename {
+                    group_id: "other@also@chatroom".into(),
+                    name: "Group name".into(),
+                },
+                ..change()
+            },
+            change(), // syntactically valid but no selected-room proof
+        ] {
+            assert_eq!(
+                rt.block_on(session.edit_group(invalid, allowed.clone()))["status"],
+                "not_submitted"
+            );
+        }
+        assert!(rt
+            .block_on(session.open_group_management(
+                "room@chatroom",
+                false,
+                Arc::new(AtomicBool::new(false))
+            ))
+            .is_err());
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert!(rt
+            .block_on(session.open_group_management("room@chatroom", false, allowed.clone()))
+            .is_err());
+        assert_eq!(
+            rt.block_on(session.edit_group(change(), allowed))["status"],
+            "not_submitted"
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1); // failed read, not a write
+    }
+
+    #[test]
+    fn group_create_never_skips_authenticated_friend_preflight() {
+        use crate::group_creation::{tests::intent, Intent};
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let allowed = Arc::new(AtomicBool::new(true));
+        for invalid in [
+            Intent {
+                account: "wrong".into(),
+                ..intent()
+            },
+            Intent {
+                members: vec!["alice".into(), "ALICE".into()],
+                ..intent()
+            },
+            Intent {
+                members: vec!["alice".into(), "filehelper".into()],
+                ..intent()
+            },
+            Intent {
+                members: vec!["alice".into(), "room@chatroom".into()],
+                ..intent()
+            },
+        ] {
+            assert_eq!(
+                rt.block_on(session.create_chatroom(invalid, allowed.clone()))["status"],
+                "not_submitted"
+            );
+        }
+        assert_eq!(
+            rt.block_on(session.create_chatroom(intent(), Arc::new(AtomicBool::new(false))))
+                ["status"],
+            "not_submitted"
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.create_chatroom(intent(), allowed.clone()))["status"],
+            "not_submitted"
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1); // only the lookup reached the closed transport
+        assert_eq!(
+            rt.block_on(session.create_chatroom(intent(), allowed))["status"],
+            "not_submitted"
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn contact_removal_never_submits_without_the_exact_fresh_friend() {
+        use crate::contact_remark::fixture_record;
+        use crate::contact_removal::{observe, Intent};
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let view = observe(&fixture_record("peer", "Old", 1, b""), "fixture_account").unwrap();
+        let lease = session.client.account_lease().unwrap();
+        let now = std::time::Instant::now();
+        session
+            .contact_removals
+            .observe("peer", &view.version, &view.member, lease, now);
+        let intent = || Intent {
+            account: "fixture_account".into(),
+            peer: "peer".into(),
+            expected_version: view.version.clone(),
+            operation: "550e8400-e29b-41d4-a716-446655440003".into(),
+        };
+        for invalid in [
+            Intent {
+                peer: "other".into(),
+                ..intent()
+            },
+            Intent {
+                account: "other".into(),
+                ..intent()
+            },
+            Intent {
+                expected_version: "foreign".into(),
+                ..intent()
+            },
+        ] {
+            assert_eq!(
+                rt.block_on(session.submit_contact_removal(invalid, allowed.clone()))["status"],
+                "not_submitted"
+            );
+        }
+        assert_eq!(
+            rt.block_on(session.submit_contact_removal(intent(), Arc::new(AtomicBool::new(false))))
+                ["status"],
+            "not_submitted"
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.submit_contact_removal(intent(), allowed.clone()))["status"],
+            "not_submitted"
+        );
+        assert_eq!(
+            rt.block_on(session.submit_contact_removal(intent(), allowed))["status"],
+            "needs_review"
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1); // preread only
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn privacy_holds_unchanged_readback_and_never_writes_after_failed_preread() {
+        use crate::contact_privacy::{observe, Intent};
+        use crate::contact_remark::fixture_record;
+        use wechat_protocol::ContactPrivacySettings;
+
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let base = observe(&fixture_record("peer", "Old", 1, b""), "fixture_account").unwrap();
+        let lease = session.client.account_lease().unwrap();
+        let now = std::time::Instant::now();
+        let desired = ContactPrivacySettings {
+            chats_only: true,
+            hide_my_posts: true,
+            hide_their_posts: false,
+        };
+        let partial = ContactPrivacySettings {
+            chats_only: true,
+            ..ContactPrivacySettings::default()
+        };
+        session
+            .contact_privacy
+            .hold("peer".into(), desired, Some(partial));
+        session
+            .contact_privacy
+            .observe("peer", &base.version, &base.settings, lease.clone(), now);
+        assert!(session.contact_privacy.is_held("peer"));
+        session
+            .contact_privacy
+            .observe("peer", &base.version, &partial, lease, now);
+        assert!(!session.contact_privacy.is_held("peer"));
+        let intent = || Intent {
+            account: "fixture_account".into(),
+            peer: "peer".into(),
+            expected_version: base.version.clone(),
+            desired,
+            operation: "550e8400-e29b-41d4-a716-446655440003".into(),
+        };
+        let wrong = Intent {
+            peer: "another".into(),
+            ..intent()
+        };
+        assert_eq!(
+            rt.block_on(session.submit_contact_privacy(wrong, allowed.clone()))["status"],
+            "not_submitted"
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.submit_contact_privacy(intent(), allowed.clone()))["status"],
+            "not_submitted"
+        );
+        assert_eq!(
+            rt.block_on(session.submit_contact_privacy(intent(), allowed))["status"],
+            "needs_review"
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn remark_mutation_never_passes_failed_scoped_preread() {
+        use crate::contact_remark::{fixture_record, observe, Intent};
+
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let view = observe(&fixture_record("peer", "Old", 1, b""), "fixture_account").unwrap();
+        let intent = || Intent {
+            account: "fixture_account".into(),
+            peer: "peer".into(),
+            expected_version: view.version.clone(),
+            desired: "New".into(),
+            operation: "550e8400-e29b-41d4-a716-446655440003".into(),
+        };
+        let lease = session.client.account_lease().unwrap();
+        let now = std::time::Instant::now();
+        session.contact_remarks.observe("peer", &view, lease, now);
+        for invalid in [
+            Intent {
+                peer: "elsewhere".into(),
+                ..intent()
+            },
+            Intent {
+                account: "foreign".into(),
+                ..intent()
+            },
+            Intent {
+                expected_version: "old".into(),
+                ..intent()
+            },
+            Intent {
+                desired: " bad".into(),
+                ..intent()
+            },
+        ] {
+            let reply = rt.block_on(session.submit_remark(invalid, allowed.clone()));
+            assert_eq!(reply["status"], "not_submitted");
+        }
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        let disappeared = rt.block_on(session.submit_remark(intent(), allowed.clone()));
+        assert_eq!(disappeared["status"], "not_submitted");
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        let duplicate = rt.block_on(session.submit_remark(intent(), allowed));
+        assert_eq!(duplicate["status"], "needs_review");
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn incoming_friend_acceptance_is_lease_scoped_and_never_replays_uncertain_result() {
+        use crate::friends::Outcome;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let now = session.transport.clock.unix_time_secs().unwrap();
+        let raw = crate::fixture_message_kind(
+            "fmessage",
+            "fixture_account",
+            r#"<msg fromusername="fixture_peer" opcode="2" scene="3" ticket="fixture-private" content="hello"/>"#,
+            63,
+            now,
+            37,
+        );
+        let intent = || crate::friend_inbox::Intent {
+            account: "fixture_account".into(),
+            peer: "fixture_peer".into(),
+            server_id: "63".into(),
+            operation: "550e8400-e29b-41d4-a716-446655440009".into(),
+            packet: STANDARD.encode(&raw),
+            privacy: None,
+        };
+        let rt = runtime();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let wrong = crate::friend_inbox::Intent {
+            peer: "different".into(),
+            ..intent()
+        };
+        assert_eq!(
+            rt.block_on(session.accept_incoming_friend(wrong, allowed.clone())),
+            Outcome::NotSubmitted
+        );
+        assert_eq!(
+            rt.block_on(session.accept_incoming_friend(intent(), Arc::new(AtomicBool::new(false)))),
+            Outcome::NotSubmitted
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.accept_incoming_friend(intent(), allowed.clone())),
+            Outcome::NeedsReview
+        );
+        assert_eq!(
+            rt.block_on(session.accept_incoming_friend(intent(), allowed)),
+            Outcome::NeedsReview
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn friend_discovery_requires_an_explicit_valid_id_and_cannot_submit_on_its_own() {
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let approved = Arc::new(AtomicBool::new(true));
+        for invalid in ["", "peer@chatroom", "two IDs", "https://elsewhere.invalid"] {
+            assert_eq!(
+                rt.block_on(session.discover_friend(invalid, approved.clone())),
+                Err(SessionError::InvalidPage)
+            );
+        }
+        assert_eq!(
+            rt.block_on(session.discover_friend("wxid_peer", Arc::new(AtomicBool::new(false)))),
+            Err(SessionError::Terminal)
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.discover_friend("wxid_peer", approved)),
+            Err(SessionError::TransportUnavailable)
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn friend_request_is_bound_to_private_recent_discovery_and_never_replays() {
+        use crate::friends::{Intent, Outcome};
+        use std::time::Instant;
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let approved = Arc::new(AtomicBool::new(true));
+        let found = || wechat_protocol::ContactSearchResult {
+            query: "fixture_alias".into(),
+            target: wechat_protocol::ContactRequestTarget {
+                username: "fixture_peer@stranger".into(),
+                ticket: "fixture-verification-private".into(),
+                scene: 3,
+            },
+        };
+        let own = "fixture_account";
+        let lease = session.client.account_lease().unwrap();
+        let now = Instant::now();
+        let projection = session
+            .friends
+            .remember(own, found(), lease.clone(), now)
+            .unwrap();
+        assert!(!projection
+            .to_string()
+            .contains("fixture-verification-private"));
+        assert_eq!(projection["validForSeconds"], 600);
+        let reference = projection["reference"].as_str().unwrap().to_owned();
+        let intent = || Intent {
+            account: own.into(),
+            peer: "fixture_peer@stranger".into(),
+            reference: reference.clone(),
+            operation: "550e8400-e29b-41d4-a716-446655440000".into(),
+            greeting: "hello".into(),
+            privacy: None,
+        };
+        assert!(matches!(
+            session
+                .friends
+                .admit(own, intent(), now + Duration::from_secs(600)),
+            Err(Outcome::NotSubmitted)
+        ));
+        for invalid in [
+            Intent {
+                account: "foreign".into(),
+                ..intent()
+            },
+            Intent {
+                peer: "another_peer".into(),
+                ..intent()
+            },
+            Intent {
+                reference: "forged".into(),
+                ..intent()
+            },
+            Intent {
+                greeting: "a\nb".into(),
+                ..intent()
+            },
+        ] {
+            assert_eq!(
+                rt.block_on(session.send_friend_request(invalid, approved.clone())),
+                Outcome::NotSubmitted
+            );
+        }
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.send_friend_request(intent(), approved.clone())),
+            Outcome::NeedsReview
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rt.block_on(session.send_friend_request(intent(), approved)),
+            Outcome::NeedsReview
+        );
+        let fresh = session.friends.remember(own, found(), lease, now).unwrap();
+        assert!(fresh["reference"].is_null());
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn forwarded_download_rejects_foreign_scope_and_revoked_lease_before_network() {
+        let closed = Arc::new(ClosedTransport::default());
+        let session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let enabled = Arc::new(AtomicBool::new(true));
+        let stub = "<msg><appmsg><type>40</type><realinnertype>19</realinnertype></appmsg></msg>";
+        let packet = crate::fixture_message_kind("peer", "fixture_account", stub, 71, 1, 49);
+        assert_eq!(
+            rt.block_on(session.download_forwarded("different", "71", &packet, enabled.clone())),
+            Err(SessionError::InvalidPage)
+        );
+        assert_eq!(
+            rt.block_on(session.download_forwarded(
+                "peer",
+                "71",
+                &packet,
+                Arc::new(AtomicBool::new(false))
+            )),
+            Err(SessionError::Terminal)
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.download_forwarded("peer", "71", &packet, enabled)),
+            Err(SessionError::TransportUnavailable)
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn share_reuses_outbox_scope_and_does_not_retry_an_uncertain_result() {
+        let transport_counter = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(transport_counter.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let operation_id = "550e8400-e29b-41d4-a716-446655440000";
+        let intent = PersistedText {
+            operation_id,
+            client_id: crate::text_send::client_id(operation_id.as_bytes()),
+            created_at: 1_700_000_000,
+            account: "fixture_account",
+            recipient: "peer",
+            confirmed_recipient: "peer",
+            content: "A <title>",
+            mentions: &[],
+        };
+        let valid = || ShareFields {
+            title: intent.content.into(),
+            url: "HTTPS://Example.Invalid?x=1&y=2".into(),
+            summary: Some("plain & text".into()),
+            thumbnail_url: None,
+        };
+        let card = valid();
+        let xml = card.build("fixture_account").unwrap();
+        assert!(xml.contains("<url>https://example.invalid/?x=1&amp;y=2</url>"));
+        assert!(xml.contains("<title>A &lt;title&gt;</title>"));
+        assert!(xml.contains("<des>plain &amp; text</des>"));
+        let wrong = PersistedText {
+            confirmed_recipient: "foreign",
+            ..intent
+        };
+        assert_eq!(
+            rt.block_on(session.submit_share_once(wrong, &card, allowed.clone())),
+            TextOutcome::NotSubmitted
+        );
+        for address in [
+            "javascript:alert(1)",
+            "https://peer.invalid@other.invalid",
+            "https:///other.invalid",
+            "https://other.invalid:0/",
+        ] {
+            let invalid = ShareFields {
+                url: address.into(),
+                ..valid()
+            };
+            assert_eq!(
+                rt.block_on(session.submit_share_once(intent, &invalid, allowed.clone())),
+                TextOutcome::NotSubmitted
+            );
+        }
+        let invalid = ShareFields {
+            thumbnail_url: Some("http://127.0.0.1/test".into()),
+            ..valid()
+        };
+        assert_eq!(
+            rt.block_on(session.submit_share_once(intent, &invalid, allowed.clone())),
+            TextOutcome::NotSubmitted
+        );
+        assert_eq!(transport_counter.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.submit_share_once(intent, &card, allowed.clone())),
+            TextOutcome::NeedsReview
+        );
+        assert_eq!(
+            rt.block_on(session.submit_text_once(intent, allowed)),
+            TextOutcome::NeedsReview
+        );
+        assert_eq!(transport_counter.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn recall_refuses_foreign_targets_and_never_resubmits_uncertain_attempts() {
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let approved = Arc::new(AtomicBool::new(true));
+        let op = "550e8400-e29b-41d4-a716-446655440007";
+        let target = || RecallIntent {
+            account: "fixture_account".into(),
+            recipient: "allowed_peer".into(),
+            confirmed_recipient: "allowed_peer".into(),
+            server_id: "18446744073709551613".into(),
+            source_operation: op.into(),
+            local_id: crate::text_send::client_id(op.as_bytes()),
+            created_at: 1_700_000_000,
+        };
+        for invalid in [
+            RecallIntent {
+                account: "foreign".into(),
+                ..target()
+            },
+            RecallIntent {
+                confirmed_recipient: "foreign".into(),
+                ..target()
+            },
+            RecallIntent {
+                server_id: "018".into(),
+                ..target()
+            },
+            RecallIntent {
+                local_id: 0,
+                ..target()
+            },
+            RecallIntent {
+                created_at: 0,
+                ..target()
+            },
+        ] {
+            assert_eq!(
+                rt.block_on(session.recall_once(invalid, approved.clone())),
+                RecallOutcome::NotSubmitted
+            );
+        }
+        assert_eq!(
+            rt.block_on(session.recall_once(target(), Arc::new(AtomicBool::new(false)))),
+            RecallOutcome::NotSubmitted
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.recall_once(target(), approved.clone())),
+            RecallOutcome::NeedsReview
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rt.block_on(session.recall_once(target(), approved)),
+            RecallOutcome::NeedsReview
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn send_enforces_confirmed_scope_and_does_not_retry_same_id() {
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        let valid = PersistedText {
+            operation_id: id,
+            account: "fixture_account",
+            recipient: "allowed_peer",
+            confirmed_recipient: "allowed_peer",
+            content: "synthetic",
+            mentions: &[],
+            client_id: crate::text_send::client_id(id.as_bytes()),
+            created_at: 1_700_000_000,
+        };
+        let wrong = PersistedText {
+            confirmed_recipient: "other",
+            ..valid
+        };
+        let approval = Arc::new(AtomicBool::new(true));
+        let revoked = Arc::new(AtomicBool::new(false));
+        let rt = runtime();
+        assert_eq!(
+            rt.block_on(session.submit_text_once(wrong, approval.clone())),
+            TextOutcome::NotSubmitted
+        );
+        assert_eq!(
+            rt.block_on(session.submit_text_once(valid, revoked)),
+            TextOutcome::NotSubmitted
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        // No authenticated response exists: do not treat an error as a
+        // receipt or let a second call send again.
+        let first = rt.block_on(session.submit_text_once(valid, approval.clone()));
+        assert!(matches!(
+            first,
+            TextOutcome::NeedsReview | TextOutcome::NotSubmitted
+        ));
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rt.block_on(session.submit_text_once(valid, approval)),
+            TextOutcome::NeedsReview
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn file_rejects_wrong_scope_and_prevents_reuse_across_message_classes() {
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let id = "550e8400-e29b-41d4-a716-446655440002";
+        let intent = PersistedText {
+            operation_id: id,
+            account: "fixture_account",
+            recipient: "peer",
+            confirmed_recipient: "peer",
+            content: "文件",
+            mentions: &[],
+            client_id: crate::text_send::client_id(id.as_bytes()),
+            created_at: 1_700_000_001,
+        };
+        let active = Arc::new(AtomicBool::new(true));
+        let rt = runtime();
+        for (scope, name, contents) in [
+            (
+                PersistedText {
+                    confirmed_recipient: "other",
+                    ..intent
+                },
+                "a.txt",
+                b"fixture".as_slice(),
+            ),
+            (intent, "../a.txt", b"fixture".as_slice()),
+            (intent, "a.txt", b"".as_slice()),
+        ] {
+            assert_eq!(
+                rt.block_on(session.submit_file_once(scope, name, contents, active.clone())),
+                TextOutcome::NotSubmitted,
+            );
+        }
+        assert_eq!(
+            rt.block_on(session.download_file("other", "1013", b"arbitrary", active.clone())),
+            Err(SessionError::InvalidPage),
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.submit_file_once(intent, "a.txt", b"fixture", active.clone())),
+            TextOutcome::NotSubmitted,
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rt.block_on(session.submit_file_once(intent, "a.txt", b"fixture", active.clone())),
+            TextOutcome::NeedsReview,
+        );
+        assert_eq!(
+            rt.block_on(session.submit_text_once(intent, active)),
+            TextOutcome::NeedsReview
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn pack_archive_only_resumes_a_retained_scoped_acquisition() {
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let op = "550e8400-e29b-41d4-a716-446655440008";
+        for (pack, resume, status) in [
+            ("unknown.fixture", false, "not_submitted"),
+            ("unknown.fixture", true, "needs_review"),
+            ("../foreign", false, "not_submitted"),
+        ] {
+            let wire = rt
+                .block_on(session.sticker_pack_archive(
+                    crate::pack_archive::Download {
+                        pack: pack.into(),
+                        operation: op.into(),
+                        resume,
+                    },
+                    allowed.clone(),
+                ))
+                .unwrap();
+            let size = u32::from_le_bytes(wire[4..8].try_into().unwrap()) as usize;
+            let value: serde_json::Value = serde_json::from_slice(&wire[8..8 + size]).unwrap();
+            assert_eq!(value["status"], status);
+            assert_eq!(value["operation"], op);
+            assert_eq!(value["account"], "fixture_account");
+            assert_eq!(wire.len(), 8 + size);
+        }
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn prepared_sticker_save_validates_contents_and_lease_before_reading_saved() {
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let gif = crate::stickers::builtin(0).unwrap();
+        let digest = crate::stickers::digest(gif);
+        let operation = "550e8400-e29b-41d4-a716-446655440009";
+        let approved = Arc::new(AtomicBool::new(true));
+        for (op, id, bytes) in [
+            ("invalid", digest.as_str(), gif),
+            (operation, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", gif),
+            (operation, digest.as_str(), b"not gif".as_slice()),
+        ] {
+            let result = rt
+                .block_on(session.save_prepared_sticker(op, id, bytes, approved.clone()))
+                .unwrap();
+            assert_eq!(result["mutation"], "not_submitted");
+        }
+        assert_eq!(
+            rt.block_on(session.save_prepared_sticker(
+                operation,
+                &digest,
+                gif,
+                Arc::new(AtomicBool::new(false))
+            )),
+            Err(SessionError::Terminal)
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        let result = rt
+            .block_on(session.save_prepared_sticker(operation, &digest, gif, approved))
+            .unwrap();
+        assert_eq!(result["mutation"], "not_submitted");
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn sticker_library_refuses_unknown_pack_and_foreign_asset_without_network() {
+        use crate::sticker_library::{Asset, Command};
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let rt = runtime();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let id = "0123456789abcdef0123456789abcdef";
+        let response = rt
+            .block_on(session.sticker_library(
+                Command::SetPack {
+                    operation: "550e8400-e29b-41d4-a716-446655440006".into(),
+                    pack: "unseen_fixture".into(),
+                    added: true,
+                },
+                allowed.clone(),
+            ))
+            .unwrap();
+        assert_eq!(response["mutation"], "not_submitted");
+        let response = rt
+            .block_on(session.sticker_library(
+                Command::RemoveSaved {
+                    operation: "550e8400-e29b-41d4-a716-446655440006".into(),
+                    id: id.into(),
+                    expected_order: None,
+                },
+                allowed.clone(),
+            ))
+            .unwrap();
+        assert_eq!(response["mutation"], "not_submitted");
+        let asset: Asset =
+            serde_json::from_value(serde_json::json!({"id":id, "pack":"unseen_fixture"})).unwrap();
+        assert_eq!(
+            rt.block_on(session.sticker_library_asset(asset, allowed)),
+            Err(SessionError::MediaUnavailable),
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn sticker_send_does_not_retry_an_unresolved_probe() {
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let operation = "550e8400-e29b-41d4-a716-446655440005";
+        let intent = PersistedText {
+            operation_id: operation,
+            account: "fixture_account",
+            recipient: "peer",
+            confirmed_recipient: "peer",
+            content: "表情",
+            mentions: &[],
+            client_id: crate::text_send::client_id(operation.as_bytes()),
+            created_at: 1_700_000_012,
+        };
+        let active = Arc::new(AtomicBool::new(true));
+        let gif = stickers::builtin(0).unwrap();
+        let rt = runtime();
+        assert_eq!(
+            rt.block_on(session.submit_sticker_once(intent, &gif[..gif.len() - 1], active.clone())),
+            TextOutcome::NotSubmitted
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        let first = rt.block_on(session.submit_sticker_once(intent, gif, active.clone()));
+        assert!(matches!(
+            first,
+            TextOutcome::NotSubmitted | TextOutcome::NeedsReview
+        ));
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rt.block_on(session.submit_sticker_once(intent, gif, active)),
+            TextOutcome::NeedsReview
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn sticker_transfer_cannot_bypass_scope_length_or_digest() {
+        struct StickerFixture {
+            calls: AtomicUsize,
+            bytes: Vec<u8>,
+        }
+
+        impl HttpTransport for StickerFixture {
+            fn send<'a>(
+                &'a self,
+                request: HttpRequest,
+            ) -> TransportFuture<'a, anyhow::Result<HttpResponse>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(request.url.host_str(), Some("wxapp.tc.qq.com"));
+                assert_eq!(request.max_response_bytes, self.bytes.len());
+                Box::pin(async {
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: self.bytes.clone(),
+                    })
+                })
+            }
+        }
+
+        let bytes = stickers::builtin(1).unwrap();
+        let fixture = Arc::new(StickerFixture {
+            calls: AtomicUsize::new(0),
+            bytes: bytes.to_vec(),
+        });
+        let closed = Arc::new(ClosedTransport::default());
+        let proto = ProtocolTransport::new(
+            closed.clone(),
+            fixture.clone(),
+            Arc::new(SystemClock::new()),
+        );
+        let session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            proto,
+            "fixture_account",
+        )
+        .unwrap();
+        let message = |digest: &str| {
+            let xml = format!("<msg><emoji md5='{digest}' len='{}' cdnurl='https://wxapp.tc.qq.com/offline-fixture'/></msg>", bytes.len());
+            crate::fixture_message_kind("peer", "fixture_account", &xml, 61, 1, 47)
+        };
+        let auth = Arc::new(AtomicBool::new(true));
+        let packet = message(&stickers::digest(bytes));
+        let rt = runtime();
+        assert_eq!(
+            rt.block_on(session.download_sticker(
+                "wrong",
+                "61",
+                &packet,
+                auth.clone(),
+                auth.clone(),
+                None
+            )),
+            Err(SessionError::InvalidPage)
+        );
+        assert_eq!(
+            rt.block_on(session.download_sticker(
+                "peer",
+                "61",
+                &packet,
+                auth.clone(),
+                auth.clone(),
+                Some(1)
+            )),
+            Err(SessionError::InvalidPage)
+        );
+        assert_eq!(
+            rt.block_on(session.download_sticker(
+                "peer",
+                "61",
+                &packet,
+                auth.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Some(bytes.len() as u64)
+            )),
+            Err(SessionError::Terminal)
+        );
+        assert_eq!(fixture.calls.load(Ordering::Relaxed), 0);
+        let payload = rt
+            .block_on(session.download_sticker(
+                "peer",
+                "61",
+                &packet,
+                auth.clone(),
+                auth.clone(),
+                Some(bytes.len() as u64),
+            ))
+            .unwrap();
+        assert_eq!(payload, bytes);
+        let wrong_digest = message(&"0".repeat(32));
+        assert_eq!(
+            rt.block_on(session.download_sticker(
+                "peer",
+                "61",
+                &wrong_digest,
+                auth.clone(),
+                auth,
+                None
+            )),
+            Err(SessionError::MediaUnavailable)
+        );
+        assert_eq!(fixture.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn voice_inline_never_contacts_transport_and_outgoing_ids_cannot_be_reused() {
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let encoded = voices::demo_silk().unwrap();
+        let text = format!(
+            "<msg><voicemsg length='{}' voicelength='800' endflag='1'/></msg>",
+            encoded.len()
+        );
+        let packet =
+            crate::fixture_message_with_inline("peer", "fixture_account", &text, 5, 1, 34, encoded);
+        let active = Arc::new(AtomicBool::new(true));
+        let rt = runtime();
+        assert_eq!(
+            rt.block_on(session.download_voice(
+                "other",
+                "5",
+                &packet,
+                active.clone(),
+                active.clone(),
+                voices::DownloadOptions::default(),
+            )),
+            Err(SessionError::InvalidPage)
+        );
+        assert_eq!(
+            rt.block_on(session.download_voice(
+                "peer",
+                "5",
+                &packet,
+                active.clone(),
+                Arc::new(AtomicBool::new(false)),
+                voices::DownloadOptions { reservation: Some(encoded.len() as u64), preserve_encoded: true },
+            )),
+            Err(SessionError::Terminal)
+        );
+        assert_eq!(
+            rt.block_on(session.download_voice(
+                "peer",
+                "5",
+                &packet,
+                active.clone(),
+                active.clone(),
+                voices::DownloadOptions { reservation: Some(2), ..Default::default() },
+            )),
+            Err(SessionError::InvalidPage)
+        );
+        let decoded = rt
+            .block_on(session.download_voice(
+                "peer",
+                "5",
+                &packet,
+                active.clone(),
+                active.clone(),
+                voices::DownloadOptions { reservation: Some(encoded.len() as u64), ..Default::default() },
+            ))
+            .unwrap();
+        assert_eq!(decoded, voices::to_wav(encoded).unwrap());
+        let original = rt
+            .block_on(session.download_voice(
+                "peer",
+                "5",
+                &packet,
+                active.clone(),
+                active.clone(),
+                voices::DownloadOptions { reservation: None, preserve_encoded: true },
+            ))
+            .unwrap();
+        assert_eq!(original, encoded);
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+
+        let id = "550e8400-e29b-41d4-a716-446655440004";
+        let intent = PersistedText {
+            operation_id: id,
+            account: "fixture_account",
+            recipient: "peer",
+            confirmed_recipient: "peer",
+            content: "语音",
+            mentions: &[],
+            client_id: crate::text_send::client_id(id.as_bytes()),
+            created_at: 1_700_000_011,
+        };
+        assert_eq!(
+            rt.block_on(session.submit_voice_once(intent, &decoded[44..48], active.clone())),
+            TextOutcome::NotSubmitted
+        );
+        assert_eq!(
+            rt.block_on(session.submit_voice_once(
+                intent,
+                &decoded[44..],
+                Arc::new(AtomicBool::new(false))
+            )),
+            TextOutcome::NotSubmitted
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        let unresolved =
+            rt.block_on(session.submit_voice_once(intent, &decoded[44..], active.clone()));
+        assert!(matches!(
+            unresolved,
+            TextOutcome::NeedsReview | TextOutcome::NotSubmitted
+        ));
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rt.block_on(session.submit_voice_once(intent, &decoded[44..], active)),
+            TextOutcome::NeedsReview
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn video_submission_checks_duration_recipient_and_the_shared_fence() {
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let id = "550e8400-e29b-41d4-a716-446655440003";
+        let scope = PersistedText {
+            operation_id: id,
+            account: "fixture_account",
+            recipient: "peer",
+            confirmed_recipient: "peer",
+            content: "视频",
+            mentions: &[],
+            client_id: crate::text_send::client_id(id.as_bytes()),
+            created_at: 1_700_000_010,
+        };
+        let pixels = image::RgbImage::from_pixel(72, 48, image::Rgb([42, 98, 76]));
+        let mut poster = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut poster)
+            .encode_image(&pixels)
+            .unwrap();
+        let active = Arc::new(AtomicBool::new(true));
+        let rt = runtime();
+        for (intent, seconds) in [
+            (
+                PersistedText {
+                    confirmed_recipient: "wrong",
+                    ..scope
+                },
+                1,
+            ),
+            (scope, 121),
+        ] {
+            assert_eq!(
+                rt.block_on(session.submit_video_once(
+                    intent,
+                    videos::DEMO_CLIP,
+                    &poster,
+                    seconds,
+                    active.clone()
+                )),
+                TextOutcome::NotSubmitted
+            );
+        }
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.submit_video_once(
+                scope,
+                videos::DEMO_CLIP,
+                &poster,
+                1,
+                active.clone()
+            )),
+            TextOutcome::NotSubmitted
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rt.block_on(session.submit_video_once(scope, videos::DEMO_CLIP, &poster, 1, active)),
+            TextOutcome::NeedsReview
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn original_video_preflight_binds_digest_and_recipient_before_cdn_bootstrap() {
+        use crate::{
+            attachment_sink::tests::Temporary,
+            file_send::{Input, Transfer},
+        };
+        use sha2::{Digest, Sha256};
+        use std::{io::Write, sync::atomic::AtomicU64};
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let id = "550e8400-e29b-41d4-a716-446655440073";
+        let scope = PersistedText {
+            operation_id: id,
+            account: "fixture_account",
+            recipient: "peer",
+            confirmed_recipient: "peer",
+            content: "视频",
+            mentions: &[],
+            client_id: crate::text_send::client_id(id.as_bytes()),
+            created_at: 100,
+        };
+        let pixels = image::RgbImage::from_pixel(72, 48, image::Rgb([42, 98, 76]));
+        let mut poster = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut poster)
+            .encode_image(&pixels)
+            .unwrap();
+        let auth = Arc::new(AtomicBool::new(true));
+        let rt = runtime();
+        let corrupt = vec![0; videos::DEMO_CLIP.len()];
+        for (original, peer, enabled, hash_matches, attempts) in [
+            (videos::DEMO_CLIP, "other", true, true, 0),
+            (videos::DEMO_CLIP, "peer", false, true, 0),
+            (videos::DEMO_CLIP, "peer", true, false, 0),
+            (&corrupt, "peer", true, true, 0),
+            (videos::DEMO_CLIP, "peer", true, true, 1),
+        ] {
+            let (_data, mut source) = Temporary::new();
+            source.write_all(original).unwrap();
+            let (checkpoint, journal) = Temporary::new();
+            let sha = if hash_matches {
+                format!("{:x}", Sha256::digest(original))
+            } else {
+                "a".repeat(64)
+            };
+            let transfer = Transfer {
+                allowed: Arc::new(AtomicBool::new(enabled)),
+                packed_progress: Arc::new(AtomicU64::new(0)),
+            };
+            let actual = rt.block_on(session.submit_video_with_original(
+                PersistedText {
+                    confirmed_recipient: peer,
+                    ..scope
+                },
+                videos::DEMO_CLIP,
+                &poster,
+                1,
+                auth.clone(),
+                Some((
+                    Input {
+                        name: "original.mp4",
+                        length: original.len() as u64,
+                        sha256: &sha,
+                        source,
+                        journal,
+                    },
+                    transfer,
+                )),
+            ));
+            assert_eq!(actual, TextOutcome::NotSubmitted);
+            assert_eq!(checkpoint.size() > 0, attempts == 1);
+            assert_eq!(closed.0.load(Ordering::Relaxed), attempts);
+        }
+        assert_eq!(
+            rt.block_on(session.submit_video_once(scope, videos::DEMO_CLIP, &poster, 1, auth)),
+            TextOutcome::NeedsReview,
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn original_picture_does_not_contact_cdn_until_digest_and_recipient_match() {
+        use crate::{
+            attachment_sink::tests::Temporary,
+            file_send::{Input, Transfer},
+        };
+        use sha2::{Digest, Sha256};
+        use std::{io::Write, sync::atomic::AtomicU64};
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let id = "550e8400-e29b-41d4-a716-446655440075";
+        let scope = PersistedText {
+            operation_id: id,
+            account: "fixture_account",
+            recipient: "peer",
+            confirmed_recipient: "peer",
+            content: "图片",
+            mentions: &[],
+            client_id: crate::text_send::client_id(id.as_bytes()),
+            created_at: 100,
+        };
+        let jpeg = pictures::fixture_preview().unwrap();
+        let good = format!("{:x}", Sha256::digest(&jpeg));
+        let bad = "a".repeat(64);
+        let auth = Arc::new(AtomicBool::new(true));
+        let rt = runtime();
+        let short = &jpeg[..jpeg.len() - 2];
+        let short_sha = format!("{:x}", Sha256::digest(short));
+        for (bytes, sha, peer, enabled, calls) in [
+            (jpeg.as_slice(), &good, "other", true, 0),
+            (jpeg.as_slice(), &good, "peer", false, 0),
+            (jpeg.as_slice(), &bad, "peer", true, 0),
+            (short, &short_sha, "peer", true, 0),
+            (jpeg.as_slice(), &good, "peer", true, 1),
+        ] {
+            let (_file, mut source) = Temporary::new();
+            source.write_all(bytes).unwrap();
+            let (checkpoint, journal) = Temporary::new();
+            let transfer = Transfer {
+                allowed: Arc::new(AtomicBool::new(enabled)),
+                packed_progress: Arc::new(AtomicU64::new(0)),
+            };
+            let result = rt.block_on(session.submit_picture_with_original(
+                PersistedText {
+                    confirmed_recipient: peer,
+                    ..scope
+                },
+                &jpeg,
+                auth.clone(),
+                Some((
+                    Input {
+                        name: "photo.jpg",
+                        length: bytes.len() as u64,
+                        sha256: sha,
+                        source,
+                        journal,
+                    },
+                    transfer,
+                )),
+            ));
+            assert_eq!(result, TextOutcome::NotSubmitted);
+            assert_eq!(closed.0.load(Ordering::Relaxed), calls);
+            assert_eq!(checkpoint.size() > 0, calls == 1);
+        }
+        assert_eq!(
+            rt.block_on(session.submit_picture_once(scope, &jpeg, auth)),
+            TextOutcome::NeedsReview
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn picture_rejects_invalid_inputs_and_reserves_the_shared_send_id() {
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let id = "550e8400-e29b-41d4-a716-446655440001";
+        let valid = PersistedText {
+            operation_id: id,
+            account: "fixture_account",
+            recipient: "allowed_peer",
+            confirmed_recipient: "allowed_peer",
+            content: "图片",
+            mentions: &[],
+            client_id: crate::text_send::client_id(id.as_bytes()),
+            created_at: 1_700_000_000,
+        };
+        let jpeg = pictures::fixture_preview().unwrap();
+        let active = Arc::new(AtomicBool::new(true));
+        let rt = runtime();
+        for (intent, bytes, approved) in [
+            (
+                PersistedText {
+                    account: "other",
+                    ..valid
+                },
+                jpeg.as_slice(),
+                active.clone(),
+            ),
+            (
+                PersistedText {
+                    confirmed_recipient: "other",
+                    ..valid
+                },
+                jpeg.as_slice(),
+                active.clone(),
+            ),
+            (valid, &jpeg[..jpeg.len() - 2], active.clone()),
+            (valid, jpeg.as_slice(), Arc::new(AtomicBool::new(false))),
+        ] {
+            assert_eq!(
+                rt.block_on(session.submit_picture_once(intent, bytes, approved)),
+                TextOutcome::NotSubmitted
+            );
+        }
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.submit_picture_once(valid, &jpeg, active.clone())),
+            TextOutcome::NotSubmitted,
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1); // CDN config only.
+        assert_eq!(
+            rt.block_on(session.submit_picture_once(valid, &jpeg, active.clone())),
+            TextOutcome::NeedsReview,
+        );
+        assert_eq!(
+            rt.block_on(session.submit_text_once(valid, active)),
+            TextOutcome::NeedsReview,
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn group_everyone_permission_requires_fresh_complete_and_unambiguous_role() {
+        use wechat_protocol::protobuf as p;
+        let contact = |room: &str, claims: &[u64]| {
+            let mut fields = vec![p::bytes(1, &p::bytes(1, room.as_bytes()))];
+            fields.extend(claims.iter().map(|value| p::uint(85, *value)));
+            wire::decode_contact_record(&p::message(&fields).unwrap()).unwrap()
+        };
+        let room = "r@chatroom";
+        let joined = contact(room, &[1]);
+        let mut roster = wire::RoomRoster {
+            room_id: room.into(),
+            version: 4,
+            members: vec![],
+            full_member_ids: Some(vec!["self".into(), "other".into()]),
+            owner: Some("self".into()),
+            administrator_ids: None,
+        };
+        assert!(everyone_confirmed(&joined, &roster, room, "self"));
+        assert!(!everyone_confirmed(
+            &contact("other@chatroom", &[1]),
+            &roster,
+            room,
+            "self"
+        ));
+        assert!(!everyone_confirmed(
+            &contact(room, &[2]),
+            &roster,
+            room,
+            "self"
+        ));
+        assert!(!everyone_confirmed(
+            &contact(room, &[1, 2]),
+            &roster,
+            room,
+            "self"
+        ));
+        roster.owner = Some("other".into());
+        assert!(!everyone_confirmed(&joined, &roster, room, "self"));
+        roster.administrator_ids = Some(vec!["self".into()]);
+        assert!(everyone_confirmed(&joined, &roster, room, "self"));
+        roster.administrator_ids = Some(vec!["self".into(), "absent".into()]);
+        assert!(!everyone_confirmed(&joined, &roster, room, "self"));
+        roster.administrator_ids = Some(vec!["self".into()]);
+        roster.full_member_ids = Some(vec!["other".into()]);
+        assert!(!everyone_confirmed(&joined, &roster, room, "self"));
+        roster.full_member_ids = None;
+        assert!(!everyone_confirmed(&joined, &roster, room, "self"));
+    }
+
+    #[test]
+    fn group_everyone_send_does_not_reach_handoff_without_verified_permission() {
+        let boundary = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(boundary.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let operation = "550e8400-e29b-41d4-a716-446655440074";
+        let intent = PersistedText {
+            operation_id: operation,
+            client_id: crate::text_send::client_id(operation.as_bytes()),
+            created_at: 100,
+            account: "fixture_account",
+            recipient: "r@chatroom",
+            confirmed_recipient: "r@chatroom",
+            content: "@all\u{2005}fixture",
+            mentions: &[],
+        };
+        let allowed = Arc::new(AtomicBool::new(true));
+        let rt = runtime();
+        for invalid in [
+            PersistedText {
+                content: "fixture",
+                ..intent
+            },
+            PersistedText {
+                confirmed_recipient: "other@chatroom",
+                ..intent
+            },
+            PersistedText {
+                mentions: &["notify@all".into()],
+                ..intent
+            },
+            PersistedText {
+                mentions: &["member".into()],
+                ..intent
+            },
+        ] {
+            assert_eq!(
+                rt.block_on(session.submit_text_with_everyone(invalid, true, allowed.clone())),
+                TextOutcome::NotSubmitted
+            );
+        }
+        assert_eq!(boundary.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rt.block_on(session.submit_text_with_everyone(intent, true, allowed)),
+            TextOutcome::NotSubmitted
+        );
+        assert!(
+            boundary.0.load(Ordering::Relaxed) > 0,
+            "fresh permission read must be attempted"
+        );
+        assert!(!session.attempted_send.contains(&intent.client_id));
+    }
+
+    #[test]
+    fn group_scope_requires_own_membership_and_every_selected_identity() {
+        let roster = wire::RoomRoster {
+            room_id: "r@chatroom".into(),
+            version: 7,
+            members: vec![],
+            full_member_ids: Some(vec!["self".into(), "present".into()]),
+            owner: None,
+            administrator_ids: None,
+        };
+        assert!(members_confirmed(
+            &roster,
+            "r@chatroom",
+            "self",
+            &["present".into()],
+            Some("present")
+        ));
+        assert!(!members_confirmed(
+            &roster,
+            "other@chatroom",
+            "self",
+            &[],
+            Some("present")
+        ));
+        assert!(!members_confirmed(
+            &roster,
+            "r@chatroom",
+            "another",
+            &[],
+            Some("present")
+        ));
+        assert!(!members_confirmed(
+            &roster,
+            "r@chatroom",
+            "self",
+            &["absent".into()],
+            None
+        ));
+        assert!(!members_confirmed(
+            &wire::RoomRoster {
+                full_member_ids: None,
+                ..roster
+            },
+            "r@chatroom",
+            "self",
+            &[],
+            Some("present")
+        ));
+    }
+
+    #[test]
+    fn quote_send_keeps_recipient_scope_and_shares_the_duplicate_fence() {
+        let closed = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        let id = "550e8400-e29b-41d4-a716-446655440000";
+        let intent = PersistedText {
+            operation_id: id,
+            account: "fixture_account",
+            recipient: "allowed_peer",
+            confirmed_recipient: "allowed_peer",
+            content: "synthetic quote",
+            mentions: &[],
+            client_id: crate::text_send::client_id(id.as_bytes()),
+            created_at: 1_700_000_000,
+        };
+        let target = QuoteOriginal {
+            thread: "allowed_peer",
+            server_id: "104",
+            body: "original text",
+            sent_at: 1_699_999_999,
+            outgoing: false,
+            group_sender: None,
+        };
+        let approval = Arc::new(AtomicBool::new(true));
+        let rt = runtime();
+        let wrong = QuoteOriginal {
+            thread: "foreign_peer",
+            ..target
+        };
+        assert_eq!(
+            rt.block_on(session.submit_quote_once(intent, wrong, approval.clone())),
+            TextOutcome::NotSubmitted
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        let first = rt.block_on(session.submit_quote_once(intent, target, approval.clone()));
+        assert!(matches!(
+            first,
+            TextOutcome::NeedsReview | TextOutcome::NotSubmitted
+        ));
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rt.block_on(session.submit_text_once(intent, approval)),
+            TextOutcome::NeedsReview
+        );
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn native_account_read_refuses_wrong_identity_and_invalid_cursors_before_transport() {
+        let closed = Arc::new(ClosedTransport::default());
+        assert!(matches!(
+            NativeSession::bind(
+                fixture_state(),
+                NativeOptions::default(),
+                transport(closed.clone()),
+                "other_account"
+            ),
+            Err(SessionError::AccountMismatch)
+        ));
+        let mut session = NativeSession::bind(
+            fixture_state(),
+            NativeOptions::default(),
+            transport(closed.clone()),
+            "fixture_account",
+        )
+        .unwrap();
+        assert!(matches!(
+            runtime().block_on(session.sync_json(
+                &[0xff],
+                Arc::new(AtomicBool::new(true)),
+                None,
+                None,
+                None
+            )),
+            Err(SessionError::InvalidPage)
+        ));
+        let rt = runtime();
+        assert!(matches!(
+            rt.block_on(session.sync_json(
+                &[],
+                Arc::new(AtomicBool::new(true)),
+                Some(Arc::new(AtomicBool::new(false))),
+                Some((1, 1)),
+                None
+            )),
+            Err(SessionError::Terminal)
+        ));
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0);
+        let packet = crate::fixture_message("wxid_fixture_sender", "fixture_account", "controlled inbound", 52, 1_700_000_000);
+        let page = rt.block_on(session.sync_json(
+            &[], Arc::new(AtomicBool::new(true)), Some(Arc::new(AtomicBool::new(true))), None,
+            Some(wire::SyncBatch {
+                code: 0, flags: 0, cursor: vec![], continuation: false,
+                commands: vec![wire::SyncCommand { id: 5, payload: packet }],
+            }),
+        )).unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&page).unwrap();
+        assert_eq!(page["messages"][0]["id"], "52");
+        assert_eq!(page["messages"][0]["outgoing"], false);
+        assert_eq!(closed.0.load(Ordering::Relaxed), 0, "do not fetch the same page again over the short link");
+        assert!(matches!(
+            rt.block_on(session.sync_json(&[], Arc::new(AtomicBool::new(true)), None, None, None)),
+            Err(SessionError::TransportUnavailable)
+        ));
+        assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+}

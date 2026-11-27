@@ -44,12 +44,15 @@ pub use account::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use account::{AccountPushConnection, AccountRequest};
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 pub use channels::{ChannelsMedia, ChannelsPage, ChannelsPost, ChannelsTicket};
 pub use logout::LogoutReply;
 pub use revoke::{MessageRecall, MessageRecallReply};
 use serde::{Deserialize, Serialize};
-pub use status_notify::{SessionReadNotification, SessionReadReply};
+pub use status_notify::{
+    parse_remote_thread_entry_read, parse_remote_thread_exit_read, parse_remote_thread_read,
+    RemoteThreadRead, SessionReadNotification, SessionReadReply,
+};
 use std::{fmt, time::Duration};
 use zeroize::Zeroize;
 
@@ -417,15 +420,24 @@ impl LoginAttempt {
     fn locally_expired(&self, now: u32) -> bool {
         // A scanned QR is an approval challenge. Its image expiry must not end
         // that challenge; the operation and this hard bound still limit it.
-        let hard_deadline = self.created_at.saturating_add(900);
         let deadline = if self.qr_png.is_empty()
             || matches!(self.status, LoginStatus::Scanned | LoginStatus::Approved)
         {
-            hard_deadline
+            self.approval_deadline()
         } else {
-            self.expires_at.min(hard_deadline)
+            self.qr_deadline()
         };
         now >= deadline
+    }
+
+    /// Time limit for scanning the unclaimed image, in Unix seconds.
+    pub fn qr_deadline(&self) -> u32 {
+        self.expires_at.min(self.approval_deadline())
+    }
+
+    /// A scanned challenge remains valid independently of image expiry.
+    pub fn approval_deadline(&self) -> u32 {
+        self.created_at.saturating_add(900)
     }
     fn validate_at(&self, now: u32) -> Result<()> {
         ensure!(
@@ -528,6 +540,7 @@ pub fn is_retryable_login_poll_error(error: &anyhow::Error) -> bool {
                 transport,
                 crate::transport::TransportError::Timeout
                     | crate::transport::TransportError::Disconnected
+                    | crate::transport::TransportError::Interrupted
             );
         }
         if let Some(io) = cause.downcast_ref::<std::io::Error>() {
@@ -891,10 +904,70 @@ impl NativeClient {
     /// Asynchronously poll an issued login challenge using this client's
     /// [`crate::transport::ProtocolTransport`].
     ///
-    /// Pluggable async transports cannot open a local LAN TCP listener; if the
-    /// server requests a LAN risk challenge, this fails closed with a
-    /// non-retryable LAN login error (see [`crate::login_lan_error_reason`]).
+    /// With no explicit peer grant this fails closed if LAN confirmation is
+    /// required (see [`crate::login_lan_error_reason`]).
     pub async fn poll_login_async(&self, attempt: &mut LoginAttempt) -> Result<LoginStatus> {
+        let Some(response) = self.pairing_notification_async(attempt, || Ok(())).await? else {
+            return Ok(LoginStatus::Expired);
+        };
+        if response.lan_challenge && matches!(response.status, Some(0..=2)) {
+            clear_lan_pending_credentials(attempt);
+            return Err(crate::lan_login::failure("unsupported_transport"));
+        }
+        apply_ordinary_login_notification(attempt, response);
+        Ok(attempt.status)
+    }
+
+    /// Optionally perform the server-requested LAN challenge for one exact,
+    /// locally confirmed scanner. This neither replaces the signed service
+    /// reply nor grants account access. The caller must revoke on leaving
+    /// the pairing UI or losing the approved network.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn poll_login_with_lan_async(
+        &self,
+        attempt: &mut LoginAttempt,
+        peer: crate::LanLoginPeer,
+        cancelled: impl Fn() -> bool + Send + Sync + Clone + 'static,
+    ) -> Result<LoginStatus> {
+        use crate::lan_login as lan;
+        let guard = || {
+            if cancelled() { return Err(lan::failure("cancelled_or_expired")); }
+            Ok(())
+        };
+        let Some(response) = self.pairing_notification_async(attempt, guard).await? else {
+            return Ok(LoginStatus::Expired);
+        };
+        if !lan_login_required(&response) {
+            return apply_login_notification(attempt, response, |_| Err(lan::failure("unexpected_lan_start")));
+        }
+        if !reserve_lan_login(attempt)? {
+            return Ok(LoginStatus::Scanned);
+        }
+        let remaining = attempt.approval_deadline().saturating_sub(wire::unix_time()?).min(120);
+        let scope = lan::Scope::new(std::time::Instant::now() + Duration::from_secs(u64::from(remaining)), cancelled.clone());
+        let challenge = std::sync::Arc::new(lan::Challenge::bind_peer(peer, scope)?);
+        let random = zeroize::Zeroizing::new(crate::crypto::random::<16>()?);
+        let request = zeroize::Zeroizing::new(challenge.request(&attempt.device, &attempt.identifier, &random)?);
+        let (reply, cookie, _) = self.prelogin_rpc_async_with_guard(
+            self.require_transport()?, &attempt.long_host, &attempt.short_host, lan::CGI, lan::PATH,
+            &request, &attempt.cookie, &[], Some(attempt.key_version), || {
+                guard()?;
+                if !challenge.active() { return Err(lan::failure("cancelled_or_expired")); }
+                Ok(())
+            }
+        ).await.map_err(|_| lan::failure("upload_failed"))?;
+        let reply = zeroize::Zeroizing::new(reply);
+        let token = lan::response(&reply).map_err(|_| lan::failure("upload_rejected_or_invalid"))?;
+        challenge.arm(&token)?;
+        if !cookie.is_empty() { attempt.cookie = cookie; }
+        attempt.lan_challenge = Some(challenge);
+        Ok(LoginStatus::Scanned)
+    }
+
+    async fn pairing_notification_async(
+        &self, attempt: &mut LoginAttempt, guard: impl Fn() -> Result<()>,
+    ) -> Result<Option<wire::PollResponse>> {
+        guard()?;
         ensure!(
             self.account.is_none(),
             "Explicit-state transport cannot use a bound account client"
@@ -906,7 +979,7 @@ impl NativeClient {
         if attempt.locally_expired(now) {
             attempt.stop_lan_login();
             attempt.status = LoginStatus::Expired;
-            return Ok(attempt.status);
+            return Ok(None);
         }
         attempt.validate_at(now)?;
         ensure!(
@@ -928,41 +1001,35 @@ impl NativeClient {
                 &attempt.cookie,
                 &[],
                 Some(attempt.key_version),
-                || Ok(()),
+                guard,
             )
             .await?;
         let response = wire::decode_poll(&reply, &attempt.notify_key)?;
         if !cookie.is_empty() {
             attempt.cookie = cookie;
         }
-        if response.lan_challenge && matches!(response.status, Some(0..=2)) {
-            attempt.credential3.zeroize();
-            attempt.credential4.zeroize();
-            attempt.credential3 = None;
-            attempt.credential4 = None;
-            attempt.status = LoginStatus::Scanned;
-            return Err(crate::lan_login::failure("unsupported_transport"));
-        }
-        apply_ordinary_login_notification(attempt, response);
-        Ok(attempt.status)
+        Ok(Some(response))
     }
 
     /// Asynchronously exchange an approved challenge for secret account
     /// credentials once using this client's [`crate::transport::ProtocolTransport`].
     pub async fn complete_login_async(&self, attempt: &mut LoginAttempt) -> Result<AccountState> {
+        use crate::LoginCompletionStage as Stage;
         ensure!(
             self.account.is_none(),
             "Explicit-state transport cannot use a bound account client"
         );
         let transport = self.require_transport()?;
         attempt.stop_lan_login();
-        attempt.validate_at(transport.clock.unix_time_secs()?)?;
+        attempt.validate_at(transport.clock.unix_time_secs().context(Stage::Challenge)?)
+            .context(Stage::Challenge)?;
         ensure!(
             attempt.status == LoginStatus::Approved,
             "Login has not been approved"
         );
-        let inner = Ecdh::generate_for(Curve::P224)?;
-        let request = attempt.manual_auth_request(&inner.public()?)?;
+        let inner = Ecdh::generate_for(Curve::P224).context(Stage::Request)?;
+        let request = attempt.manual_auth_request(&inner.public().context(Stage::Request)?)
+            .context(Stage::Request)?;
         let mut long_host = attempt.long_host.clone();
         let mut short_host = attempt.short_host.clone();
         let mut cookie = attempt.cookie.clone();
@@ -980,19 +1047,23 @@ impl NativeClient {
                     None,
                     || Ok(()),
                 )
-                .await?;
-            let fields = p::decode(&reply)?;
-            let code = p::base_code(&fields)?;
+                .await
+                .context(if redirected == 0 { Stage::Exchange } else { Stage::RedirectExchange })?;
+            let fields = p::decode(&reply).context(Stage::Response)?;
+            let code = p::base_code(&fields).context(Stage::Response)?;
             if code == -301 && redirected == 0 {
-                (long_host, short_host) = redirect(&fields)?;
+                (long_host, short_host) = redirect(&fields).context(Stage::RedirectMap)?;
+                transport.streams.prepare_authenticated_region(&long_host, &short_host).await
+                    .context(Stage::RedirectExchange)?;
                 cookie = next_cookie;
                 continue;
             }
             ServiceRejected::check(Service::AccountAuthentication, code)?;
-            let mut state = reduce_auth(&reply, None, &inner, &attempt.device, &next_cookie)?;
+            let mut state = reduce_auth(&reply, None, &inner, &attempt.device, &next_cookie)
+                .context(Stage::Account)?;
             state.long_host = long_host;
             state.short_host = short_host;
-            state.validate()?;
+            state.validate().context(Stage::Account)?;
             attempt.status = LoginStatus::Completed;
             attempt.credential3.zeroize();
             attempt.credential4.zeroize();
@@ -2092,33 +2163,45 @@ fn apply_ordinary_login_notification(attempt: &mut LoginAttempt, response: wire:
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn lan_login_required(response: &wire::PollResponse) -> bool {
+    response.lan_challenge && matches!(response.status, Some(0..=2))
+}
+
+fn clear_lan_pending_credentials(attempt: &mut LoginAttempt) {
+    attempt.credential3.zeroize();
+    attempt.credential4.zeroize();
+    attempt.credential3 = None;
+    attempt.credential4 = None;
+    attempt.status = LoginStatus::Scanned;
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reserve_lan_login(attempt: &mut LoginAttempt) -> Result<bool> {
+    clear_lan_pending_credentials(attempt);
+    if let Some(challenge) = &attempt.lan_challenge {
+        if challenge.active() { return Ok(false); }
+        attempt.stop_lan_login();
+        return Err(crate::lan_login::failure("listener_stopped"));
+    }
+    if attempt.lan_upload_attempted {
+        return Err(crate::lan_login::failure("upload_already_attempted"));
+    }
+    attempt.lan_upload_attempted = true;
+    Ok(true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn apply_login_notification(
     attempt: &mut LoginAttempt,
     response: wire::PollResponse,
     start_lan: impl FnOnce(&mut LoginAttempt) -> Result<std::sync::Arc<crate::lan_login::Challenge>>,
 ) -> Result<LoginStatus> {
-    if response.lan_challenge && matches!(response.status, Some(0..=2)) {
+    if lan_login_required(&response) {
         // A risk challenge is not approval, including a notification carrying
         // the ordinary approval status without the final credentials yet.
-        attempt.credential3.zeroize();
-        attempt.credential4.zeroize();
-        attempt.credential3 = None;
-        attempt.credential4 = None;
-        attempt.status = LoginStatus::Scanned;
-        if let Some(challenge) = &attempt.lan_challenge {
-            if challenge.active() {
-                return Ok(attempt.status);
-            }
-            attempt.stop_lan_login();
-            return Err(crate::lan_login::failure("listener_stopped"));
+        if reserve_lan_login(attempt)? {
+            attempt.lan_challenge = Some(start_lan(attempt)?);
         }
-        if attempt.lan_upload_attempted {
-            return Err(crate::lan_login::failure("upload_already_attempted"));
-        }
-        // Record before submission. A lost upload response must not produce an
-        // automatic new nonce/token exchange on the next repeatable QR poll.
-        attempt.lan_upload_attempted = true;
-        attempt.lan_challenge = Some(start_lan(attempt)?);
         return Ok(attempt.status);
     }
     apply_ordinary_login_notification(attempt, response);
@@ -2383,6 +2466,7 @@ mod tests {
         for transport_error in [
             crate::transport::TransportError::Timeout,
             crate::transport::TransportError::Disconnected,
+            crate::transport::TransportError::Interrupted,
         ] {
             assert!(is_retryable_login_poll_error(&anyhow::Error::new(
                 transport_error

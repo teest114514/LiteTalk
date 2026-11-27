@@ -82,6 +82,16 @@ pub struct ConferenceReceiveTrack {
 pub trait ConferenceMediaHost: DirectMediaHost {
     fn receive_tracks(&self, tracks: Vec<ConferenceReceiveTrack>) -> Result<()>;
     fn receive_track_pcm(&self, member: u16, generation: u32, frame: DecodedAudio) -> Result<()>;
+    /// Deliver video with the identity and generation of the authenticated,
+    /// currently admitted receiver. Adapters may fence displayed tracks by both.
+    fn receive_member_video(
+        &self,
+        _identity: &str,
+        _generation: u32,
+        frame: wechat_protocol::calls::video_packet::ReassembledVideoFrame,
+    ) -> Result<()> {
+        self.receive_video(frame)
+    }
     fn submit_generation(
         &self,
         socket: &UdpSocket,
@@ -511,13 +521,16 @@ pub fn run_conference_media_with_video<H: ConferenceMediaHost>(
                                 }
                                 match sender.seal_video(ready_at.elapsed(), 1, true, pkt) {
                                     Ok(datagram) => {
-                                        let _ = host.submit(
+                                        if host.submit_video(
                                             &socket,
                                             selected.endpoint,
                                             &datagram,
-                                            &[],
-                                        )?;
-                                        Ok(VideoTxSendAction::Sent)
+                                            pkt_gen,
+                                        )? {
+                                            Ok(VideoTxSendAction::Sent)
+                                        } else {
+                                            Ok(VideoTxSendAction::StaleGeneration)
+                                        }
                                     }
                                     Err(_) => Ok(VideoTxSendAction::SequenceExhausted),
                                 }
@@ -685,7 +698,13 @@ pub fn run_conference_media_with_video<H: ConferenceMediaHost>(
                                         video_frame.payload.len()
                                     );
                                 }
-                                host.receive_video(video_frame)?;
+                                if bound.active && !bound.receiver.report.identity_quarantined {
+                                    host.receive_member_video(
+                                        &bound.identity,
+                                        bound.generation,
+                                        video_frame,
+                                    )?;
+                                }
                             }
                             if video_trace
                                 && trace_frames_ok > 0

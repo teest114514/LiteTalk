@@ -377,6 +377,17 @@ async fn public_owned_operations_require_account_admission() {
         .contains("no bound account"));
 }
 
+#[tokio::test]
+async fn scoped_renewal_is_not_submitted_when_foreground_scope_ended() {
+    let client = client();
+    let error = client
+        .renew_session_guarded("fixture", || anyhow::bail!("foreground scope ended"))
+        .await
+        .unwrap_err();
+    assert!(error.downcast_ref::<NativeRequestNotSubmitted>().is_some());
+    assert_eq!(client.account_status().unwrap().in_flight, 0);
+}
+
 #[test]
 fn snapshot_bridge_cannot_bypass_the_bound_clients_account_owner() {
     let client = client();
@@ -790,6 +801,440 @@ fn synthetic_short_session() -> crate::mmtls::ShortSession {
             nonce: vec![0x24; 12],
             opaque: vec![0x17; 32],
         },
+    }
+}
+
+#[tokio::test]
+async fn async_reserved_file_send_checks_each_handoff_and_binds_the_receipt() {
+    use crate::{
+        media::{MediaDescriptor, MediaQuality, UploadedMedia},
+        protobuf as p,
+    };
+    let state = client().export_account_state().unwrap();
+    let session = synthetic_short_session();
+    let destination = "synthetic_peer";
+    let progress = "synthetic_peer_1234567_42";
+    let final_id = "synthetic_peer_1234567_42_xwechat_1";
+    let token = "v1_c3ludGhldGlj";
+    let reservation_reply = p::message(&[
+        p::bytes(1, &p::int32(1, 0)),
+        p::bytes(2, token.as_bytes()),
+        p::uint(3, u64::MAX),
+    ])
+    .unwrap();
+    let send_reply = p::message(&[
+        p::bytes(1, &p::int32(1, 0)),
+        p::bytes(3, state.own_username.as_bytes()),
+        p::bytes(4, destination.as_bytes()),
+        p::uint(5, 1),
+        p::bytes(6, final_id.as_bytes()),
+        p::uint(7, 1),
+        p::uint(9, 99),
+        p::bytes(10, b"01010101010101010101010101010101"),
+        p::bytes(13, final_id.as_bytes()),
+    ])
+    .unwrap();
+    let http = Arc::new(ScriptedShortHttp {
+        session: session.clone(),
+        responses: Mutex::new(
+            [
+                Ok(synthetic_business_reply(
+                    &state,
+                    6691,
+                    b"ok",
+                    &reservation_reply,
+                )),
+                Ok(synthetic_business_reply(&state, 222, b"ok", &send_reply)),
+            ]
+            .into(),
+        ),
+        seen_paths: Mutex::new(vec![]),
+        seen_packets: Mutex::new(vec![]),
+    });
+    let transport = crate::transport::ProtocolTransport::new(
+        Arc::new(UnusedStreamTransport),
+        http.clone(),
+        Arc::new(MockClock(AtomicU64::new(100))),
+    );
+    let native = NativeClient::from_account_with_transport(
+        state.clone(),
+        NativeOptions::default(),
+        transport,
+    )
+    .unwrap();
+    native
+        .owned_account()
+        .unwrap()
+        .short_link
+        .put_at_ms("long.weixin.qq.com", session, 100);
+    let refused =
+        || Err(anyhow::anyhow!("synthetic scope ended").context(NativeRequestNotSubmitted));
+    let bytes = 32 * 1024 * 1024;
+    let md5 = "a".repeat(32);
+    let err = native
+        .reserve_file_upload_guarded(destination, progress, "archive.zip", bytes, &md5, refused)
+        .await
+        .unwrap_err();
+    assert!(err.is::<NativeRequestNotSubmitted>());
+    let reserved = native
+        .reserve_file_upload_guarded(destination, progress, "archive.zip", bytes, &md5, || Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(reserved.overwrite_newmsgid, u64::MAX);
+    let upload = UploadedMedia {
+        descriptor: MediaDescriptor {
+            file_id: "synthetic_object".into(),
+            aes_key: vec![1; 16],
+            quality: MediaQuality::LargeFile,
+            expected_bytes: Some(bytes as u64),
+            expected_md5: Some(md5.clone()),
+            strict_size: true,
+            expires_at: None,
+        },
+        plaintext_bytes: bytes as u32,
+        md5,
+        sha256: "b".repeat(64),
+        file_name: "archive.zip".into(),
+        width: None,
+        height: None,
+    };
+    let err = native
+        .send_reserved_file_guarded(
+            destination,
+            final_id,
+            1_234_567,
+            &upload,
+            &reserved,
+            refused,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.is::<NativeRequestNotSubmitted>());
+    assert_eq!(http.seen_packets.lock().unwrap().len(), 1);
+    let result = native
+        .send_reserved_file_guarded(destination, final_id, 1_234_567, &upload, &reserved, || {
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.status,
+        crate::media_send::SendStatus::ServerAccepted
+    ));
+    assert_eq!(result.server_message_id.as_deref(), Some("99"));
+    assert_eq!(
+        http.seen_paths.lock().unwrap().as_slice(),
+        [
+            "/cgi-bin/micromsg-bin/sendfileuploadmsg",
+            "/cgi-bin/micromsg-bin/sendappmsg"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn async_read_notification_checks_guard_and_uses_the_frozen_boundary() {
+    use crate::protobuf as p;
+    let initial = client().export_account_state().unwrap();
+    let short_session = synthetic_short_session();
+    let raw = p::bytes(1, &p::int32(1, 0));
+    let http = Arc::new(ScriptedShortHttp {
+        session: short_session.clone(),
+        responses: Mutex::new([Ok(synthetic_business_reply(&initial, 251, b"ok", &raw))].into()),
+        seen_paths: Mutex::new(vec![]),
+        seen_packets: Mutex::new(vec![]),
+    });
+    let transport = crate::transport::ProtocolTransport::new(
+        Arc::new(UnusedStreamTransport),
+        http.clone(),
+        Arc::new(MockClock(AtomicU64::new(100))),
+    );
+    let client = NativeClient::from_account_with_transport(
+        initial.clone(),
+        NativeOptions::default(),
+        transport,
+    )
+    .unwrap();
+    client
+        .owned_account()
+        .unwrap()
+        .short_link
+        .put_at_ms("long.weixin.qq.com", short_session, 100);
+    let note = crate::SessionReadNotification {
+        peer_username: "synthetic@chatroom".into(),
+        last_message_server_id: u64::MAX.to_string(),
+        last_message_create_time: 1_700_000_001,
+        client_message_id: "550e8400-e29b-41d4-a716-446655440101".into(),
+    };
+    let refused = client
+        .notify_read_session_guarded(&note, || {
+            Err(anyhow::anyhow!("synthetic scope changed").context(NativeRequestNotSubmitted))
+        })
+        .await
+        .unwrap_err();
+    assert!(refused.is::<NativeRequestNotSubmitted>());
+    assert!(http.seen_packets.lock().unwrap().is_empty());
+    let result = client
+        .notify_read_session_guarded(&note, || Ok(()))
+        .await
+        .unwrap();
+    assert!(result.accepted);
+    let paths = http.seen_paths.lock().unwrap();
+    assert_eq!(paths.as_slice(), ["/cgi-bin/micromsg-bin/statusnotify"]);
+    let packets = http.seen_packets.lock().unwrap();
+    assert_eq!(packets.len(), 1);
+    let envelope = crate::business::split(&packets[0]).unwrap();
+    let body = crate::crypto::envelope_open(&envelope.payload, &initial.request_key, b"").unwrap();
+    let fields = p::decode(&body).unwrap();
+    assert_eq!(
+        p::data(&fields, 3).unwrap(),
+        initial.own_username.as_bytes()
+    );
+    assert_eq!(p::data(&fields, 4).unwrap(), note.peer_username.as_bytes());
+    assert_eq!(
+        p::data(&fields, 5).unwrap(),
+        note.client_message_id.as_bytes()
+    );
+    let extra = p::decode(p::data(&fields, 8).unwrap()).unwrap();
+    let arg: serde_json::Value = serde_json::from_slice(p::data(&extra, 2).unwrap()).unwrap();
+    assert_eq!(arg["messageSvrId"], note.last_message_server_id);
+    assert_eq!(
+        arg["MsgCreateTime"],
+        note.last_message_create_time.to_string()
+    );
+}
+
+#[tokio::test]
+async fn async_thread_preference_uses_original_wire_and_marks_partial_ambiguous() {
+    use crate::protobuf as p;
+    fn record(id: &str, primary: u32, notify: Option<u32>) -> crate::wire::ContactRecord {
+        let sk = |v: &str| p::bytes(1, v.as_bytes());
+        let mut fields = vec![
+            p::bytes(1, &sk(id)),
+            p::uint(7, u32::MAX.into()),
+            p::uint(8, primary.into()),
+            p::uint(82, u64::MAX),
+            p::uint(83, 0),
+        ];
+        for n in [2, 3, 4, 10, 11, 12] {
+            fields.push(p::bytes(n, &sk("")));
+        }
+        for n in [5, 9, 13, 14] {
+            fields.push(p::uint(n, 0));
+        }
+        fields.push(p::bytes(6, &p::buffer(b"")));
+        if let Some(notify) = notify {
+            fields.push(p::uint(17, notify.into()));
+        }
+        crate::wire::decode_contact_record(&p::message(&fields).unwrap()).unwrap()
+    }
+
+    let room = "synthetic@chatroom";
+    let peer = "synthetic_peer";
+    let boxed = record(room, 0x10000002, Some(0));
+    let direct = record(peer, 0x801, None);
+    assert_eq!(
+        crate::thread_preference_flags(&boxed).unwrap(),
+        crate::ThreadPreferenceFlags {
+            muted: Some(true),
+            pinned: Some(false),
+            group_folded: Some(true)
+        }
+    );
+    assert_eq!(
+        crate::thread_preference_flags(&direct).unwrap(),
+        crate::ThreadPreferenceFlags {
+            muted: Some(false),
+            pinned: Some(true),
+            group_folded: None
+        }
+    );
+    let pin = || crate::GroupMutation::Pin {
+        thread_id: room.into(),
+        pinned: true,
+    };
+    let mute = || crate::GroupMutation::Mute {
+        thread_id: peer.into(),
+        muted: true,
+    };
+    let unmute = || crate::GroupMutation::Mute {
+        thread_id: room.into(),
+        muted: false,
+    };
+    for (record, action, codes, expected_ops, success) in [
+        (&direct, mute(), vec![0], vec![2], true),
+        (&boxed, unmute(), vec![0, 0], vec![20, 74], true),
+        (&boxed, pin(), vec![0, 0], vec![74, 2], true),
+        (&boxed, pin(), vec![0, -4], vec![74, 2], false),
+        (&boxed, mute(), vec![0], vec![], false),
+    ] {
+        let initial = client().export_account_state().unwrap();
+        let short_session = synthetic_short_session();
+        let replies = codes
+            .into_iter()
+            .map(|code| {
+                let body = p::message(&[
+                    p::int32(1, 0),
+                    p::bytes(
+                        2,
+                        &p::message(&[p::uint(1, 1), p::bytes(2, &p::varint(code as i64 as u64))])
+                            .unwrap(),
+                    ),
+                ])
+                .unwrap();
+                Ok(synthetic_business_reply(&initial, 681, b"ok", &body))
+            })
+            .collect();
+        let http = Arc::new(ScriptedShortHttp {
+            session: short_session.clone(),
+            responses: Mutex::new(replies),
+            seen_paths: Mutex::new(vec![]),
+            seen_packets: Mutex::new(vec![]),
+        });
+        let transport = crate::transport::ProtocolTransport::new(
+            Arc::new(UnusedStreamTransport),
+            http.clone(),
+            Arc::new(MockClock(AtomicU64::new(100))),
+        );
+        let client = NativeClient::from_account_with_transport(
+            initial.clone(),
+            NativeOptions::default(),
+            transport,
+        )
+        .unwrap();
+        client.owned_account().unwrap().short_link.put_at_ms(
+            "long.weixin.qq.com",
+            short_session,
+            100,
+        );
+        let result = client
+            .set_thread_preference_guarded(record, &action, || Ok(()))
+            .await;
+        if success {
+            assert!(result.unwrap().accepted);
+        } else {
+            assert_eq!(
+                result.err().unwrap().is::<NativeRequestNotSubmitted>(),
+                expected_ops.is_empty()
+            );
+        }
+        let packets = http.seen_packets.lock().unwrap();
+        assert_eq!(packets.len(), expected_ops.len());
+        for (packet, opcode) in packets.iter().zip(expected_ops) {
+            let outbound = crate::business::split(packet).unwrap();
+            let body =
+                crate::crypto::envelope_open(&outbound.payload, &initial.request_key, b"").unwrap();
+            let fields = p::decode(&body).unwrap();
+            let list = p::decode(p::data(&fields, 1).unwrap()).unwrap();
+            let entry = p::decode(p::data(&list, 2).unwrap()).unwrap();
+            assert_eq!(p::scalar(&entry, 1).unwrap(), opcode);
+            if opcode == 2 {
+                let contact =
+                    p::decode(&p::unbuffer(p::data(&entry, 2).unwrap()).unwrap()).unwrap();
+                let flags = p::scalar(&contact, 8).unwrap();
+                if record.username == peer {
+                    assert_eq!(flags, 0xa01);
+                } else {
+                    assert_eq!(flags, 0x802);
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn async_room_departure_uses_ordered_quit_and_never_advances_after_uncertainty() {
+    use crate::protobuf as p;
+    use std::sync::atomic::AtomicUsize;
+
+    let room = "synthetic@chatroom";
+    for (codes, stop_guard, expected_ops, final_result) in [
+        (vec![-4, 0, 0], None, vec![4, 7, 16], Some((true, false, 0))),
+        (vec![-433, 0, 0], None, vec![4], Some((false, true, -433))),
+        (vec![-13, 0, 0], None, vec![4], Some((false, false, -13))),
+        (vec![0, 0, 0], Some(1), vec![4], None),
+    ] {
+        let initial = client().export_account_state().unwrap();
+        let short_session = synthetic_short_session();
+        let replies = codes
+            .into_iter()
+            .map(|code| {
+                let raw = p::message(&[
+                    p::int32(1, 0),
+                    p::bytes(
+                        2,
+                        &p::message(&[p::uint(1, 1), p::bytes(2, &p::varint(code as i64 as u64))])
+                            .unwrap(),
+                    ),
+                ])
+                .unwrap();
+                Ok(synthetic_business_reply(&initial, 681, b"ok", &raw))
+            })
+            .collect();
+        let http = Arc::new(ScriptedShortHttp {
+            session: short_session.clone(),
+            responses: Mutex::new(replies),
+            seen_paths: Mutex::new(vec![]),
+            seen_packets: Mutex::new(vec![]),
+        });
+        let transport = crate::transport::ProtocolTransport::new(
+            Arc::new(UnusedStreamTransport),
+            http.clone(),
+            Arc::new(MockClock(AtomicU64::new(100))),
+        );
+        let client = NativeClient::from_account_with_transport(
+            initial.clone(),
+            NativeOptions::default(),
+            transport,
+        )
+        .unwrap();
+        client.owned_account().unwrap().short_link.put_at_ms(
+            "long.weixin.qq.com",
+            short_session,
+            100,
+        );
+        let count = Arc::new(AtomicUsize::new(0));
+        let calls = count.clone();
+        let result = client
+            .leave_chatroom_guarded(room, move || {
+                let idx = calls.fetch_add(1, Ordering::SeqCst);
+                if Some(idx) == stop_guard {
+                    return Err(
+                        anyhow::anyhow!("synthetic guard ended").context(NativeRequestNotSubmitted)
+                    );
+                }
+                Ok(())
+            })
+            .await;
+        if let Some((accepted, uncertain, code)) = final_result {
+            let result = result.unwrap();
+            assert_eq!((result.accepted, result.uncertain), (accepted, uncertain));
+            assert_eq!(result.command_results, [code]);
+        } else {
+            let err = result.err().unwrap();
+            assert!(!err.is::<NativeRequestNotSubmitted>());
+        }
+        let packets = http.seen_packets.lock().unwrap();
+        assert_eq!(packets.len(), expected_ops.len());
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            expected_ops.len() + usize::from(stop_guard.is_some())
+        );
+        for (packet, opcode) in packets.iter().zip(expected_ops) {
+            let envelope = crate::business::split(packet).unwrap();
+            let body =
+                crate::crypto::envelope_open(&envelope.payload, &initial.request_key, b"").unwrap();
+            let fields = p::decode(&body).unwrap();
+            let list = p::decode(p::data(&fields, 1).unwrap()).unwrap();
+            let entry = p::decode(p::data(&list, 2).unwrap()).unwrap();
+            assert_eq!(p::scalar(&entry, 1).unwrap(), opcode);
+            let command = p::decode(&p::unbuffer(p::data(&entry, 2).unwrap()).unwrap()).unwrap();
+            let nested_room = p::decode(p::data(&command, 1).unwrap()).unwrap();
+            assert_eq!(p::data(&nested_room, 1).unwrap(), room.as_bytes());
+            if opcode == 16 {
+                let own = p::decode(p::data(&command, 2).unwrap()).unwrap();
+                assert_eq!(p::data(&own, 1).unwrap(), initial.own_username.as_bytes());
+            }
+        }
     }
 }
 

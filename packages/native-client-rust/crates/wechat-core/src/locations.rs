@@ -53,64 +53,15 @@ impl LocationCard {
 }
 
 pub(crate) fn parse(content: &str) -> Option<LocationCard> {
-    if content.len() > 256 * 1024
-        || content.to_ascii_uppercase().contains("<!DOCTYPE")
-        || content.to_ascii_uppercase().contains("<!ENTITY")
-    {
-        return None;
-    }
-    let doc = roxmltree::Document::parse_with_options(
-        content,
-        roxmltree::ParsingOptions {
-            allow_dtd: false,
-            nodes_limit: 4096,
-            ..Default::default()
-        },
-    )
-    .ok()?;
-    if doc
-        .descendants()
-        .any(|n| n.ancestors().take(34).count() > 32)
-    {
-        return None;
-    }
-    let root = doc.root_element();
-    if root.tag_name().name() != "msg" || root.tag_name().namespace().is_some() {
-        return None;
-    }
-    let pin = crate::quotes::child(root, "location")?;
-    if pin.children().any(|n| n.is_element()) || pin.attributes().any(|a| a.namespace().is_some()) {
-        return None;
-    }
-    let latitude = pin.attribute("x")?.parse::<f64>().ok()?;
-    let longitude = pin.attribute("y")?.parse::<f64>().ok()?;
-    if !latitude.is_finite()
-        || !longitude.is_finite()
-        || !(-90.0..=90.0).contains(&latitude)
-        || !(-180.0..=180.0).contains(&longitude)
-    {
-        return None;
-    }
-    let text = |key, max| -> Option<Option<String>> {
-        let value = pin.attribute(key).unwrap_or("").trim();
-        if value.len() > max || value.chars().any(char::is_control) {
-            return None;
-        }
-        Some((!value.is_empty()).then(|| value.to_owned()))
-    };
+    let pin = wechat_media::message_cards::parse_static_location(content)?;
     Some(LocationCard {
-        latitude,
-        longitude,
-        name: text("poiname", 4096)?,
-        address: text("label", 4096)?,
-        scale: pin
-            .attribute("scale")
-            .filter(|s| !s.is_empty())
-            .map(str::parse)
-            .transpose()
-            .ok()?,
-        map_type: text("maptype", 1024)?,
-        poi_id: text("poiid", 1024)?,
+        latitude: pin.latitude,
+        longitude: pin.longitude,
+        name: pin.name,
+        address: pin.address,
+        scale: pin.scale,
+        map_type: pin.map_type,
+        poi_id: pin.poi_id,
         coordinate_system: LocationCoordinateSystem::Unknown,
     })
 }

@@ -38,51 +38,10 @@ pub(crate) fn leaf(node: roxmltree::Node<'_, '_>) -> Option<String> {
 
 /// A small readable view of the supported attribute-only shared-contact form.
 pub(crate) fn contact_card_text(content: &str) -> Option<String> {
-    if content.len() > 128 * 1024
-        || content.to_ascii_uppercase().contains("<!DOCTYPE")
-        || content.to_ascii_uppercase().contains("<!ENTITY")
-    {
-        return None;
-    }
-    let doc = roxmltree::Document::parse_with_options(
-        content,
-        roxmltree::ParsingOptions {
-            allow_dtd: false,
-            nodes_limit: 4096,
-            ..Default::default()
-        },
-    )
-    .ok()?;
-    let root = doc.root_element();
-    if root.tag_name().name() != "msg"
-        || root.tag_name().namespace().is_some()
-        || root
-            .children()
-            .any(|n| n.is_element() || n.text().is_some_and(|s| !s.trim().is_empty()))
-        || root.attributes().any(|a| a.namespace().is_some())
-    {
-        return None;
-    }
-    let username = root.attribute("username")?;
-    if username.is_empty()
-        || username.len() > 256
-        || username
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace())
-    {
-        return None;
-    }
-    let nickname = root.attribute("nickname").unwrap_or("");
-    if nickname.len() > 4096 || nickname.chars().any(char::is_control) {
-        return None;
-    }
+    let card = wechat_media::message_cards::parse_shared_contact(content)?;
     Some(format!(
         "[Shared contact]\n{}",
-        if nickname.trim().is_empty() {
-            username
-        } else {
-            nickname
-        }
+        card.nickname.as_deref().unwrap_or(&card.username)
     ))
 }
 
@@ -608,7 +567,7 @@ mod tests {
             &format!("INSERT INTO {table} VALUES(17,17,?1,17,3,?2,'',0,0)"),
             rusqlite::params![
                 (19i64 << 32) | 49,
-                include_str!("../tests/fixtures/merged-forward.xml")
+                include_str!("../../wechat-media/tests/fixtures/merged-forward.xml")
             ],
         )
         .unwrap();

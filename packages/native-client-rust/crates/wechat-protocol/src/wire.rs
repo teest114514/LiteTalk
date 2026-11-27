@@ -731,6 +731,25 @@ pub struct ContactLookup {
     pub contacts: Vec<ContactRecord>,
     pub results: Vec<i32>,
 }
+/// Decode the identity in an authenticated DelContact (sync command 4).
+pub fn decode_deleted_contact(payload: &[u8]) -> Result<String> {
+    let fields = p::decode(payload)?;
+    let nested = p::decode(p::data(&fields, 1)?)?;
+    let username = std::str::from_utf8(p::data(&nested, 1)?)?.to_string();
+    ensure!(
+        !username.is_empty() && username.len() <= 512 && !username.chars().any(char::is_control),
+        "invalid_message_identity"
+    );
+    for number in [2, 3] {
+        if let Some(value) = p::optional(&fields, number)? {
+            let p::Value::Varint(value) = value else {
+                bail!("invalid_delete_contact_metadata")
+            };
+            u32::try_from(*value)?;
+        }
+    }
+    Ok(username)
+}
 fn contact_result_code(value: u64) -> Result<i32> {
     let signed = value as u32 as i32;
     ensure!(
@@ -1283,6 +1302,18 @@ pub fn decode_app_attach(input: &[u8], request: &AppAttachRequest) -> Result<App
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deleted_contact_parser_requires_unique_typed_identity_and_optional_metadata() {
+        let identity = p::bytes(1, &p::bytes(1, b"ordinary-peer"));
+        let known = p::message(&[identity.clone(), p::uint(2, 1), p::uint(3, 0)]).unwrap();
+        assert_eq!(decode_deleted_contact(&known).unwrap(), "ordinary-peer");
+        let ambiguous = p::message(&[identity.clone(), identity.clone()]).unwrap();
+        assert!(decode_deleted_contact(&ambiguous).is_err());
+        let invalid = p::message(&[identity, p::bytes(3, b"not a number")]).unwrap();
+        assert!(decode_deleted_contact(&invalid).is_err());
+        assert!(decode_deleted_contact(&p::bytes(1, &p::bytes(1, b"bad\0name"))).is_err());
+    }
+
     #[test]
     fn room_delta_count_is_independent_of_complete_identity_list() {
         let member = p::message(&[

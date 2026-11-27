@@ -37,9 +37,22 @@ impl NativeClient {
     }
 
     pub async fn sync_scene(&self, cursor: &[u8], scene: u32) -> Result<crate::SyncBatch> {
+        self.sync_scene_guarded(cursor, scene, || Ok(())).await
+    }
+
+    /// Fetch one page with an app scope fence at the transport handoff.
+    pub async fn sync_scene_guarded<F>(
+        &self,
+        cursor: &[u8],
+        scene: u32,
+        before_submit: F,
+    ) -> Result<crate::SyncBatch>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let cursor_req = cursor.to_vec();
         let cursor_dec = cursor.to_vec();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 ensure!([6, 7].contains(&scene), "Unsupported sync scene");
                 let wire_cursor = if cursor_req.is_empty() {
@@ -54,14 +67,27 @@ impl NativeClient {
                 ))
             },
             move |_, reply| crate::wire::decode_sync(&reply, &cursor_dec),
+            before_submit,
         )
         .await
     }
 
     pub async fn lookup_contacts(&self, usernames: &[String]) -> Result<crate::ContactLookup> {
+        self.lookup_contacts_guarded(usernames, || Ok(())).await
+    }
+
+    /// Check the caller's authority immediately before the contact request is submitted.
+    pub async fn lookup_contacts_guarded<F>(
+        &self,
+        usernames: &[String],
+        before_submit: F,
+    ) -> Result<crate::ContactLookup>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let usernames_req = usernames.to_vec();
         let usernames_dec = usernames.to_vec();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     182,
@@ -70,14 +96,28 @@ impl NativeClient {
                 ))
             },
             move |_, reply| crate::wire::decode_contacts(&reply, &usernames_dec),
+            before_submit,
         )
         .await
     }
 
     pub async fn lookup_room(&self, room_id: &str, version: u32) -> Result<crate::RoomRoster> {
+        self.lookup_room_guarded(room_id, version, || Ok(())).await
+    }
+
+    /// Look up a room while the selected-account scope remains current.
+    pub async fn lookup_room_guarded<F>(
+        &self,
+        room_id: &str,
+        version: u32,
+        before_submit: F,
+    ) -> Result<crate::RoomRoster>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let room_req = room_id.to_owned();
         let room_dec = room_id.to_owned();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     551,
@@ -86,6 +126,7 @@ impl NativeClient {
                 ))
             },
             move |_, reply| crate::wire::decode_room(&reply, &room_dec),
+            before_submit,
         )
         .await
     }
@@ -95,7 +136,20 @@ impl NativeClient {
         contact_sequence: u32,
         room_sequence: u32,
     ) -> Result<crate::InitContactPage> {
-        self.account_single_rpc(
+        self.init_contacts_guarded(contact_sequence, room_sequence, || Ok(())).await
+    }
+
+    /// Fetch a contact inventory page while the caller's account scope is current.
+    pub async fn init_contacts_guarded<F>(
+        &self,
+        contact_sequence: u32,
+        room_sequence: u32,
+        before_submit: F,
+    ) -> Result<crate::InitContactPage>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     851,
@@ -117,6 +171,7 @@ impl NativeClient {
                 );
                 Ok(page)
             },
+            before_submit,
         )
         .await
     }
@@ -143,7 +198,22 @@ impl NativeClient {
         total_length: u32,
         offset: u32,
     ) -> Result<crate::VoiceChunk> {
-        self.account_single_rpc(
+        self.download_voice_chunk_guarded(server_message_id, total_length, offset, || Ok(()))
+            .await
+    }
+
+    /// Read only while the embedding client owns the selected voice transfer.
+    pub async fn download_voice_chunk_guarded<F>(
+        &self,
+        server_message_id: u64,
+        total_length: u32,
+        offset: u32,
+        before_submit: F,
+    ) -> Result<crate::VoiceChunk>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     128,
@@ -154,6 +224,7 @@ impl NativeClient {
             move |_, reply| {
                 crate::wire::decode_voice(&reply, server_message_id, total_length, offset)
             },
+            before_submit,
         )
         .await
     }
@@ -163,9 +234,22 @@ impl NativeClient {
         &self,
         request: &crate::AppAttachRequest,
     ) -> Result<crate::AppAttachChunk> {
+        self.download_app_attach_chunk_guarded(request, || Ok(()))
+            .await
+    }
+
+    /// Read only while the caller owns the lease for the selected message.
+    pub async fn download_app_attach_chunk_guarded<F>(
+        &self,
+        request: &crate::AppAttachRequest,
+        before_submit: F,
+    ) -> Result<crate::AppAttachChunk>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let req_build = request.clone();
         let req_dec = request.clone();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     221,
@@ -174,12 +258,21 @@ impl NativeClient {
                 ))
             },
             move |_, reply| crate::wire::decode_app_attach(&reply, &req_dec),
+            before_submit,
         )
         .await
     }
 
     pub async fn cdn_config(&self) -> Result<crate::media::CdnConfig> {
-        self.account_single_rpc(
+        self.cdn_config_guarded(|| Ok(())).await
+    }
+
+    /// Obtain ordinary CDN download configuration while this read is still authorized.
+    pub async fn cdn_config_guarded<F>(&self, before_submit: F) -> Result<crate::media::CdnConfig>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.account_single_rpc_guarded(
             |state| {
                 Ok((
                     379,
@@ -191,6 +284,7 @@ impl NativeClient {
                 ))
             },
             |state, reply| crate::media::decode_cdn_config(&reply, state),
+            before_submit,
         )
         .await
     }
@@ -199,7 +293,19 @@ impl NativeClient {
         &self,
         route: crate::media::LargeCdnRoute,
     ) -> Result<crate::media::CdnConfig> {
-        self.account_single_rpc(
+        self.large_cdn_config_guarded(route, || Ok(())).await
+    }
+
+    /// Obtain a large-object route only while the exact caller read is authorized.
+    pub async fn large_cdn_config_guarded<F>(
+        &self,
+        route: crate::media::LargeCdnRoute,
+        before_submit: F,
+    ) -> Result<crate::media::CdnConfig>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.account_single_rpc_guarded(
             |state| {
                 Ok((
                     379,
@@ -211,6 +317,7 @@ impl NativeClient {
                 ))
             },
             move |state, reply| crate::media::decode_large_cdn_config(&reply, state, route),
+            before_submit,
         )
         .await
     }
@@ -359,8 +466,15 @@ impl NativeClient {
     }
 
     pub async fn group_detail_raw(&self, group_id: &str) -> Result<Vec<u8>> {
+        self.group_detail_raw_guarded(group_id, || Ok(())).await
+    }
+
+    async fn group_detail_raw_guarded<F>(&self, group_id: &str, before_submit: F) -> Result<Vec<u8>>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let group_id = group_id.to_owned();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     223,
@@ -369,8 +483,29 @@ impl NativeClient {
                 ))
             },
             |_, raw| Ok(raw),
+            before_submit,
         )
         .await
+    }
+
+    /// Read group detail using the existing scope-bound request and decoder.
+    pub async fn group_detail_guarded<F>(
+        &self,
+        group_id: &str,
+        before_submit: F,
+    ) -> Result<crate::GroupDetail>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        let raw = self
+            .group_detail_raw_guarded(group_id, before_submit)
+            .await?;
+        let fields = crate::protobuf::decode(&raw)?;
+        crate::ServiceRejected::check(
+            crate::Service::GroupMetadata,
+            crate::protobuf::base_code(&fields)?,
+        )?;
+        crate::decode_group_detail(&raw, group_id)
     }
 
     pub async fn group_mutation_raw(&self, request: &crate::GroupRpc) -> Result<Vec<u8>> {
@@ -385,12 +520,289 @@ impl NativeClient {
         .await
     }
 
+    /// Reuse the ordinary create command against the current account snapshot.
+    /// The caller must journal admission and must not retry an unknown outcome.
+    pub async fn create_chatroom_guarded<F>(
+        &self,
+        members: &[String],
+        name: Option<&str>,
+        before_submit: F,
+    ) -> Result<crate::GroupMutationReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        let requested = members.to_vec();
+        let action = crate::GroupMutation::Create {
+            members: requested.clone(),
+            name: name.map(str::to_owned),
+        };
+        self.account_single_rpc_guarded(
+            move |state| {
+                let mut requests = crate::group_mutation_requests(state, &action, false)?;
+                anyhow::ensure!(requests.len() == 1, "invalid_group_creation_request_count");
+                let request = requests.remove(0);
+                super::super::group_mutation::validate_group_rpc(&request)?;
+                Ok((request.cgi, Cow::Owned(request.path), request.body))
+            },
+            move |_, raw| super::super::group_mutation::decode_group_creation(&raw, &requested),
+            before_submit,
+        )
+        .await
+    }
+
+    /// Submit exactly one ordinary room edit (rename, members, own name or
+    /// clear announcement) using the
+    /// existing account-bound builder and decoder. The caller proves room and
+    /// participant scope and must reconcile uncertain results without replay.
+    pub async fn edit_chatroom_guarded<F>(
+        &self,
+        action: &crate::GroupMutation,
+        before_submit: F,
+    ) -> Result<crate::GroupMutationReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        use super::super::group_mutation::{edit_room_reply_shape, validate_group_rpc};
+        let (shape, requested) = edit_room_reply_shape(action)
+            .map_err(|error| error.context(NativeRequestNotSubmitted))?;
+        let expected_cgi = shape.cgi;
+        let action = action.clone();
+        self.account_single_rpc_guarded(
+            move |state| {
+                (|| {
+                    let mut requests = crate::group_mutation_requests(state, &action, false)?;
+                    anyhow::ensure!(requests.len() == 1, "invalid_room_edit_request_count");
+                    let rpc = requests.remove(0);
+                    anyhow::ensure!(rpc.cgi == expected_cgi, "invalid_room_edit_shape");
+                    validate_group_rpc(&rpc)?;
+                    Ok((rpc.cgi, Cow::Owned(rpc.path), rpc.body))
+                })()
+                .map_err(|error: anyhow::Error| error.context(NativeRequestNotSubmitted))
+            },
+            move |_, raw| crate::decode_group_mutation(&shape, &raw, &requested),
+            before_submit,
+        )
+        .await
+    }
+
+    /// Execute the existing ordinary room departure in order. A known
+    /// cleanup rejection does not preclude Quit; any unknown result, ended
+    /// authorization or lost fence stops progression. The caller journals the
+    /// whole operation before entry, then never replays an ambiguous departure.
+    pub async fn leave_chatroom_guarded<F>(
+        &self,
+        room: &str,
+        before_step: F,
+    ) -> Result<crate::GroupMutationReply>
+    where
+        F: Fn() -> Result<()> + Clone + MaybeSend + 'static,
+    {
+        use super::super::group_mutation::{validate_group_rpc, LEAVE_ROOM_OPCODES};
+        for (step, opcode) in LEAVE_ROOM_OPCODES.into_iter().enumerate() {
+            let action = crate::GroupMutation::Leave {
+                group_id: room.to_owned(),
+            };
+            let guard = before_step.clone();
+            let reply_shape = crate::GroupRpc {
+                cgi: 681,
+                opcode: Some(opcode),
+                path: String::new(),
+                body: vec![],
+            };
+            let result = self
+                .account_single_rpc_guarded(
+                    move |state| {
+                        (|| {
+                            let requests = crate::group_mutation_requests(state, &action, false)?;
+                            ensure!(
+                                requests.len() == LEAVE_ROOM_OPCODES.len(),
+                                "invalid_room_departure_request_count"
+                            );
+                            let request = requests
+                                .into_iter()
+                                .nth(step)
+                                .context("missing_room_departure_step")?;
+                            ensure!(
+                                request.cgi == 681 && request.opcode == Some(opcode),
+                                "invalid_room_departure_step"
+                            );
+                            validate_group_rpc(&request)?;
+                            Ok((request.cgi, Cow::Owned(request.path), request.body))
+                        })()
+                        .map_err(|error: anyhow::Error| error.context(NativeRequestNotSubmitted))
+                    },
+                    move |_, raw| crate::decode_group_mutation(&reply_shape, &raw, &[]),
+                    guard,
+                )
+                .await;
+            match result {
+                Ok(reply)
+                    if reply.uncertain
+                        || reply.service_code == crate::ServiceRejected::SESSION_REJECTED
+                        || reply
+                            .command_results
+                            .contains(&crate::ServiceRejected::SESSION_REJECTED)
+                        || step + 1 == LEAVE_ROOM_OPCODES.len() =>
+                {
+                    return Ok(reply)
+                }
+                Ok(_) => {}
+                Err(error) if step == 0 || crate::is_session_rejected(&error) => return Err(error),
+                // Earlier commands may have settled. Do not let a local
+                // failure of a later step classify the operation as unsent.
+                Err(_) => anyhow::bail!("room_departure_outcome_unknown"),
+            }
+        }
+        unreachable!("room departure has three protocol steps")
+    }
+
+    /// Apply one upstream mute or pin change against the caller's fresh contact
+    /// proof. A folded room may require an additional verified oplog command.
+    /// Never retry an ambiguous request or represent a partial write as unsent.
+    pub async fn set_thread_preference_guarded<F>(
+        &self,
+        record: &crate::wire::ContactRecord,
+        action: &crate::GroupMutation,
+        before_step: F,
+    ) -> Result<crate::GroupMutationReply>
+    where
+        F: Fn() -> Result<()> + Clone + MaybeSend + 'static,
+    {
+        use super::super::group_mutation::validate_group_rpc;
+        let prepare = || {
+            ensure!(
+                action.target() == Some(record.username.as_str()),
+                "thread_preference_target_mismatch"
+            );
+            let flags = crate::thread_preference_flags(record)?;
+            let group = record.username.ends_with("@chatroom");
+            let folded = if group {
+                flags.group_folded.context("thread_fold_state_unknown")?
+            } else {
+                false
+            };
+            let (opcodes, saved_requests) = match action {
+                crate::GroupMutation::Pin { pinned, .. } => {
+                    ensure!(flags.pinned.is_some(), "thread_pin_state_unknown");
+                    let requests = crate::contact_pinning_requests(record, *pinned)?;
+                    let opcodes = if group && *pinned && folded {
+                        vec![74, 2]
+                    } else {
+                        vec![2]
+                    };
+                    (opcodes, Some(requests))
+                }
+                crate::GroupMutation::Mute { muted, .. } => {
+                    ensure!(flags.muted.is_some(), "thread_mute_state_unknown");
+                    if group {
+                        (
+                            if !*muted && folded {
+                                vec![20, 74]
+                            } else {
+                                vec![20]
+                            },
+                            None,
+                        )
+                    } else {
+                        (
+                            vec![2],
+                            Some(vec![crate::contact_notification_request(record, *muted)?]),
+                        )
+                    }
+                }
+                _ => anyhow::bail!("unsupported_thread_preference"),
+            };
+            ensure!(
+                saved_requests
+                    .as_ref()
+                    .is_none_or(|requests| requests.len() == opcodes.len()),
+                "invalid_thread_preference_request_count"
+            );
+            Ok((opcodes, saved_requests, folded))
+        };
+        let (opcodes, saved_requests, folded) =
+            prepare().map_err(|error: anyhow::Error| error.context(NativeRequestNotSubmitted))?;
+        let total = opcodes.len();
+        for (step, opcode) in opcodes.into_iter().enumerate() {
+            let guard = before_step.clone();
+            let saved = saved_requests.as_ref().and_then(|r| r.get(step)).cloned();
+            let action = action.clone();
+            let shape = crate::GroupRpc {
+                cgi: 681,
+                opcode: Some(opcode),
+                path: String::new(),
+                body: vec![],
+            };
+            let result = self
+                .account_single_rpc_guarded(
+                    move |state| {
+                        (|| {
+                            action.validate(&state.own_username)?;
+                            let rpc = if let Some(rpc) = saved {
+                                rpc
+                            } else {
+                                let requests =
+                                    crate::group_mutation_requests(state, &action, folded)?;
+                                ensure!(
+                                    requests.len() == total,
+                                    "invalid_thread_preference_request_count"
+                                );
+                                requests
+                                    .into_iter()
+                                    .nth(step)
+                                    .context("missing_thread_preference_step")?
+                            };
+                            ensure!(
+                                rpc.cgi == 681 && rpc.opcode == Some(opcode),
+                                "invalid_thread_preference_step"
+                            );
+                            validate_group_rpc(&rpc)?;
+                            Ok((rpc.cgi, Cow::Owned(rpc.path), rpc.body))
+                        })()
+                        .map_err(|error: anyhow::Error| error.context(NativeRequestNotSubmitted))
+                    },
+                    move |_, raw| crate::decode_group_mutation(&shape, &raw, &[]),
+                    guard,
+                )
+                .await;
+            match result {
+                Ok(reply)
+                    if step == 0 && !reply.accepted
+                        || reply.uncertain
+                        || reply.service_code == crate::ServiceRejected::SESSION_REJECTED
+                        || reply
+                            .command_results
+                            .contains(&crate::ServiceRejected::SESSION_REJECTED) =>
+                {
+                    return Ok(reply)
+                }
+                Ok(reply) if step + 1 == total && reply.accepted => return Ok(reply),
+                Ok(_) if step + 1 < total => {}
+                Err(error) if step == 0 || crate::is_session_rejected(&error) => return Err(error),
+                _ => anyhow::bail!("thread_preference_partial_or_unknown"),
+            }
+        }
+        unreachable!("supported thread preference has at least one command")
+    }
+
     pub async fn recall_message(
         &self,
         request: &crate::MessageRecall,
     ) -> Result<crate::MessageRecallReply> {
+        self.recall_message_guarded(request, || Ok(())).await
+    }
+
+    /// Submit the existing recall command once while the caller owns its lease.
+    pub async fn recall_message_guarded<F>(
+        &self,
+        request: &crate::MessageRecall,
+        before_submit: F,
+    ) -> Result<crate::MessageRecallReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let request = request.clone();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     super::super::revoke::CGI,
@@ -399,6 +811,7 @@ impl NativeClient {
                 ))
             },
             |_, raw| super::super::revoke::response(&raw),
+            before_submit,
         )
         .await
     }
@@ -407,16 +820,32 @@ impl NativeClient {
         &self,
         notification: &crate::SessionReadNotification,
     ) -> Result<crate::SessionReadReply> {
+        self.notify_read_session_guarded(notification, || Ok(()))
+            .await
+    }
+
+    /// Notify WeChat about this exact conversation boundary once. The caller
+    /// journals admission and rechecks its selected account at handoff.
+    pub async fn notify_read_session_guarded<F>(
+        &self,
+        notification: &crate::SessionReadNotification,
+        before_submit: F,
+    ) -> Result<crate::SessionReadReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let notification = notification.clone();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     super::super::status_notify::CGI,
                     Cow::Borrowed(super::super::status_notify::PATH),
-                    super::super::status_notify::request(state, &notification)?,
+                    super::super::status_notify::request(state, &notification)
+                        .map_err(|error| error.context(NativeRequestNotSubmitted))?,
                 ))
             },
             |_, raw| super::super::status_notify::response(&raw),
+            before_submit,
         )
         .await
     }
@@ -427,9 +856,24 @@ impl NativeClient {
         message_cursor: &[u8],
         continuation: bool,
     ) -> Result<crate::contact_sync::ContactSyncBatch> {
+        self.contact_sync_guarded(cursor, message_cursor, continuation, || Ok(()))
+            .await
+    }
+
+    /// Read one page of the independent contact cursor under a caller-owned fence.
+    pub async fn contact_sync_guarded<F>(
+        &self,
+        cursor: &[u8],
+        message_cursor: &[u8],
+        continuation: bool,
+        before_submit: F,
+    ) -> Result<crate::contact_sync::ContactSyncBatch>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let cursor = cursor.to_vec();
         let message_cursor = message_cursor.to_vec();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     8674,
@@ -438,6 +882,7 @@ impl NativeClient {
                 ))
             },
             |_, raw| crate::contact_sync::decode(&raw),
+            before_submit,
         )
         .await
     }
@@ -449,13 +894,29 @@ impl NativeClient {
         created_at: u32,
         content: &str,
     ) -> Result<crate::media_send::MediaSendResult> {
+        self.send_share_guarded(destination, client_id, created_at, content, || Ok(()))
+            .await
+    }
+
+    /// Send existing link-card XML after checking the caller's current account lease.
+    pub async fn send_share_guarded<F>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        created_at: u32,
+        content: &str,
+        before_submit: F,
+    ) -> Result<crate::media_send::MediaSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let (destination, client_id_req, client_id_dec, content) = (
             destination.to_owned(),
             client_id.to_owned(),
             client_id.to_owned(),
             content.to_owned(),
         );
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     222,
@@ -470,6 +931,7 @@ impl NativeClient {
                 ))
             },
             move |_, raw| crate::media_send::decode_file_send(&raw, &client_id_dec),
+            before_submit,
         )
         .await
     }
@@ -482,6 +944,26 @@ impl NativeClient {
         content: &str,
         source: Option<&str>,
     ) -> Result<crate::media_send::MediaSendResult> {
+        self.send_quote_guarded(destination, client_id, created_at, content, source, || {
+            Ok(())
+        })
+        .await
+    }
+
+    /// Submit a quote with a final authorization check immediately before
+    /// transport handoff. No automatic renewal or retry is performed.
+    pub async fn send_quote_guarded<F>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        created_at: u32,
+        content: &str,
+        source: Option<&str>,
+        before_submit: F,
+    ) -> Result<crate::media_send::MediaSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let (destination, client_id_req, client_id_dec, content) = (
             destination.to_owned(),
             client_id.to_owned(),
@@ -489,7 +971,7 @@ impl NativeClient {
             content.to_owned(),
         );
         let source = source.map(str::to_owned);
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     222,
@@ -505,6 +987,7 @@ impl NativeClient {
                 ))
             },
             move |_, raw| crate::media_send::decode_file_send(&raw, &client_id_dec),
+            before_submit,
         )
         .await
     }
@@ -517,13 +1000,38 @@ impl NativeClient {
         plaintext_bytes: usize,
         md5: &str,
     ) -> Result<crate::file_upload::FileUploadReservation> {
+        self.reserve_file_upload_guarded(
+            destination,
+            progress_client_id,
+            file_name,
+            plaintext_bytes,
+            md5,
+            || Ok(()),
+        )
+        .await
+    }
+
+    /// Reserve this file once. Recheck the caller's scope at handoff.
+    /// An unknown outcome is not authorization to submit again.
+    pub async fn reserve_file_upload_guarded<F>(
+        &self,
+        destination: &str,
+        progress_client_id: &str,
+        file_name: &str,
+        plaintext_bytes: usize,
+        md5: &str,
+        before_submit: F,
+    ) -> Result<crate::file_upload::FileUploadReservation>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let (destination, progress_client_id, file_name, md5) = (
             destination.to_owned(),
             progress_client_id.to_owned(),
             file_name.to_owned(),
             md5.to_owned(),
         );
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     6691,
@@ -535,10 +1043,12 @@ impl NativeClient {
                         &file_name,
                         plaintext_bytes,
                         &md5,
-                    )?,
+                    )
+                    .map_err(|error| error.context(NativeRequestNotSubmitted))?,
                 ))
             },
-            |_, raw| crate::file_upload::decode_file_upload_reservation(&raw),
+            |_, raw| crate::file_upload::decode_file_upload_reservation(&Zeroizing::new(raw)),
+            before_submit,
         )
         .await
     }
@@ -593,6 +1103,108 @@ impl NativeClient {
         .await
     }
 
+    /// Submit an ordinary CDN file without a reservation. Check the caller's
+    /// authorization at handoff, and require the full scoped receipt rather
+    /// than treating an uncorrelated service response as delivery.
+    pub async fn send_ordinary_file_guarded<F>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        created_at: u32,
+        upload: &crate::media::UploadedMedia,
+        before_submit: F,
+    ) -> Result<crate::media_send::MediaSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.send_correlated_file_guarded(
+            destination,
+            client_id,
+            created_at,
+            upload,
+            None,
+            before_submit,
+        )
+        .await
+    }
+
+    /// Submit a verified file to the exact reserved conversation, using the
+    /// correlated upstream receipt and the caller's before-handoff fence.
+    pub async fn send_reserved_file_guarded<F>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        created_at: u32,
+        upload: &crate::media::UploadedMedia,
+        reservation: &crate::file_upload::FileUploadReservation,
+        before_submit: F,
+    ) -> Result<crate::media_send::MediaSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.send_correlated_file_guarded(
+            destination,
+            client_id,
+            created_at,
+            upload,
+            Some(reservation),
+            before_submit,
+        )
+        .await
+    }
+
+    async fn send_correlated_file_guarded<F>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        created_at: u32,
+        upload: &crate::media::UploadedMedia,
+        reservation: Option<&crate::file_upload::FileUploadReservation>,
+        before_submit: F,
+    ) -> Result<crate::media_send::MediaSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        let recipient = destination.to_owned();
+        let recipient_reply = recipient.clone();
+        let client = client_id.to_owned();
+        let client_reply = client.clone();
+        let key = zeroize::Zeroizing::new(upload.descriptor.aes_key.clone());
+        let upload = upload.clone();
+        let reservation = reservation.cloned();
+        self.account_single_rpc_guarded(
+            move |state| {
+                Ok((
+                    222,
+                    Cow::Borrowed("/cgi-bin/micromsg-bin/sendappmsg"),
+                    crate::media_send::file_send_request_with_reservation(
+                        state,
+                        &recipient,
+                        &client,
+                        created_at,
+                        &upload,
+                        reservation.as_ref(),
+                    )
+                    .map_err(|error| error.context(NativeRequestNotSubmitted))?,
+                ))
+            },
+            // The upload key is secret, including when the exchange fails.
+            {
+                move |state, raw| {
+                    crate::media_send::decode_file_send_correlated(
+                        &raw,
+                        &client_reply,
+                        &state.own_username,
+                        &recipient_reply,
+                        &key,
+                    )
+                }
+            },
+            before_submit,
+        )
+        .await
+    }
+
     /// Submit the uploaded standard and thumbnail copies, including an original when present.
     pub async fn send_image(
         &self,
@@ -600,6 +1212,22 @@ impl NativeClient {
         client_id: &str,
         upload: &crate::media::UploadedImage,
     ) -> Result<crate::media_send::MediaSendResult> {
+        self.send_image_guarded(destination, client_id, upload, || Ok(()))
+            .await
+    }
+
+    /// Submit a CDN image only if the caller still authorizes at RPC handoff.
+    /// No retry is performed.
+    pub async fn send_image_guarded<F>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        upload: &crate::media::UploadedImage,
+        before_submit: F,
+    ) -> Result<crate::media_send::MediaSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let (destination_req, destination_dec, client_id_req, client_id_dec) = (
             destination.to_owned(),
             destination.to_owned(),
@@ -607,7 +1235,7 @@ impl NativeClient {
             client_id.to_owned(),
         );
         let upload = upload.clone();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     110,
@@ -628,6 +1256,7 @@ impl NativeClient {
                     &destination_dec,
                 )
             },
+            before_submit,
         )
         .await
     }
@@ -639,13 +1268,29 @@ impl NativeClient {
         upload: &crate::media::UploadedVideo,
         play_seconds: u32,
     ) -> Result<crate::media_send::MediaSendResult> {
+        self.send_video_guarded(destination, client_id, upload, play_seconds, || Ok(()))
+            .await
+    }
+
+    /// Check the caller's authorization before the final video RPC handoff.
+    pub async fn send_video_guarded<F>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        upload: &crate::media::UploadedVideo,
+        play_seconds: u32,
+        before_submit: F,
+    ) -> Result<crate::media_send::MediaSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let (destination, client_id_req, client_id_dec) = (
             destination.to_owned(),
             client_id.to_owned(),
             client_id.to_owned(),
         );
         let upload = upload.clone();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     149,
@@ -660,6 +1305,7 @@ impl NativeClient {
                 ))
             },
             move |_, raw| crate::media_send::decode_video_send(&raw, &client_id_dec),
+            before_submit,
         )
         .await
     }
@@ -672,49 +1318,17 @@ impl NativeClient {
         duration_ms: u32,
         encoded: &[u8],
     ) -> Result<crate::media_send::MediaSendResult> {
-        if let Some(transport) = self.transport.clone() {
-            let owner = self.owned_account()?.clone();
-            let (exchange, mut state) = owner
-                .begin()
-                .map_err(|error| error.context(NativeRequestNotSubmitted))?;
-            let options = self.options.clone();
-            let (destination, client_id) = (destination.to_owned(), client_id.to_owned());
-            let encoded = encoded.to_vec();
-            return run_detached_exchange(&transport.clone(), move |cancellation| async move {
-                let mut prior_admission = false;
-                let result = async {
-                    let mut upload = crate::media_send::VoiceUpload::new(
-                        &destination,
-                        &client_id,
-                        created_at,
-                        duration_ms,
-                        &encoded,
-                    )?;
-                    loop {
-                        let request = Zeroizing::new(upload.request(&state)?);
-                        let reply = Self::async_authenticated_rpc_step(
-                            &options,
-                            &transport,
-                            &owner.short_link,
-                            &exchange,
-                            &cancellation,
-                            &mut state,
-                            &mut prior_admission,
-                            127,
-                            "/cgi-bin/micromsg-bin/uploadvoice",
-                            &request,
-                            || Ok(()),
-                        )
-                        .await?;
-                        if let Some(done) = upload.accept_reply(&reply)? {
-                            return Ok(done);
-                        }
-                    }
-                }
+        if self.transport.is_some() {
+            return self
+                .send_voice_guarded(
+                    destination,
+                    client_id,
+                    created_at,
+                    duration_ms,
+                    encoded,
+                    || Ok(()),
+                )
                 .await;
-                finish_account_exchange(exchange, &state, result)
-            })
-            .await;
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -739,10 +1353,93 @@ impl NativeClient {
         }
     }
 
+    /// Submit the note ranges using the existing correlated uploader.
+    /// Recheck authorization before each range; do not retry an uncertain send.
+    pub async fn send_voice_guarded<F>(
+        &self,
+        destination: &str,
+        client_id: &str,
+        created_at: u32,
+        duration_ms: u32,
+        encoded: &[u8],
+        mut before_submit: F,
+    ) -> Result<crate::media_send::MediaSendResult>
+    where
+        F: FnMut() -> Result<()> + MaybeSend + 'static,
+    {
+        let transport = self
+            .transport
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("Native client has no async transport configured"))?;
+        let owner = self.owned_account()?.clone();
+        let (exchange, mut state) = owner
+            .begin()
+            .map_err(|error| error.context(NativeRequestNotSubmitted))?;
+        let options = self.options.clone();
+        let (destination, client_id) = (destination.to_owned(), client_id.to_owned());
+        let encoded = Zeroizing::new(encoded.to_vec());
+        run_detached_exchange(&transport.clone(), move |cancellation| async move {
+            let mut prior_admission = false;
+            let mut handed_off = false;
+            let result = async {
+                let mut upload = crate::media_send::VoiceUpload::new(
+                    &destination,
+                    &client_id,
+                    created_at,
+                    duration_ms,
+                    &encoded,
+                )?;
+                loop {
+                    let request = Zeroizing::new(upload.request(&state)?);
+                    let reply = Self::async_authenticated_rpc_step(
+                        &options,
+                        &transport,
+                        &owner.short_link,
+                        &exchange,
+                        &cancellation,
+                        &mut state,
+                        &mut prior_admission,
+                        127,
+                        "/cgi-bin/micromsg-bin/uploadvoice",
+                        &request,
+                        || {
+                            before_submit().map_err(|error| {
+                                if handed_off {
+                                    error
+                                } else {
+                                    error.context(NativeRequestNotSubmitted)
+                                }
+                            })?;
+                            handed_off = true;
+                            Ok(())
+                        },
+                    )
+                    .await?;
+                    if let Some(done) = upload.accept_reply(&reply)? {
+                        return Ok(done);
+                    }
+                }
+            }
+            .await;
+            finish_account_exchange(exchange, &state, result)
+        })
+        .await
+    }
+
     /// Explicitly renew this account once. Concurrent requests from the prior
     /// credential generation cannot submit or adopt responses after acceptance.
     /// There is no QR fallback and no retry after an uncertain auth outcome.
     pub async fn renew_session(&self, computer_name: &str) -> Result<()> {
+        self.renew_session_guarded(computer_name, || Ok(())).await
+    }
+
+    /// Renew once, with an embedding-app fence checked immediately before
+    /// every authentication handoff and before adopting accepted credentials.
+    pub async fn renew_session_guarded<F>(&self, computer_name: &str, allowed: F) -> Result<()>
+    where
+        F: Fn() -> Result<()> + MaybeSend + MaybeSync + 'static,
+    {
+        allowed().map_err(|error| error.context(NativeRequestNotSubmitted))?;
         let (exchange, state) = self.owned_account()?.begin()?;
         if let Some(transport) = self.transport.clone() {
             let options = self.options.clone();
@@ -759,6 +1456,11 @@ impl NativeClient {
                 let mut short = state.short_host.clone();
                 let mut cookie = state.cookie.clone();
                 for redirected in 0..=1 {
+                    if redirected == 0 {
+                        allowed().map_err(|error| error.context(NativeRequestNotSubmitted))?;
+                    } else {
+                        allowed()?;
+                    }
                     let (reply, next_cookie, _) = Self::prelogin_rpc_async_options(
                         &options,
                         &transport,
@@ -776,6 +1478,7 @@ impl NativeClient {
                                     !cancellation.load(Ordering::Acquire),
                                     "Account authentication cancelled before submission"
                                 );
+                                allowed()?;
                                 exchange.check()
                             })();
                             if redirected == 0 {
@@ -790,6 +1493,10 @@ impl NativeClient {
                     let code = crate::protobuf::base_code(&fields)?;
                     if code == -301 && redirected == 0 {
                         (long, short) = super::super::redirect(&fields)?;
+                        allowed()?;
+                        exchange.check()?;
+                        ensure!(!cancellation.load(Ordering::Acquire), "Account authentication cancelled");
+                        transport.streams.prepare_authenticated_region(&long, &short).await?;
                         cookie = next_cookie;
                         continue;
                     }
@@ -807,6 +1514,7 @@ impl NativeClient {
                     next.long_host = long;
                     next.short_host = short;
                     next.validate()?;
+                    allowed()?;
                     return exchange.accept_credentials(next);
                 }
                 anyhow::bail!("AutoAuth redirect limit reached");
@@ -823,14 +1531,18 @@ impl NativeClient {
             tokio::task::spawn_blocking(move || {
                 let mut transport = NativeClient::new(options)?;
                 let submission_exchange = exchange.clone();
+                let allowed = Arc::new(allowed);
+                let before_submit = allowed.clone();
                 transport.submission_guard = Some(Arc::new(move || {
                     ensure!(
                         !cancellation.load(Ordering::Acquire),
                         "Account authentication cancelled before submission"
                     );
+                    before_submit()?;
                     submission_exchange.check()
                 }));
                 let returned = transport.renew_session_snapshot(&state, &computer_name)?;
+                allowed()?;
                 exchange.accept_credentials(returned)
             })
             .await
@@ -1361,6 +2073,108 @@ impl NativeClient {
 }
 
 impl NativeClient {
+    /// Send one verified original GIF using the same type-2 probe and
+    /// continuations as the journaled native path. A failed or cancelled
+    /// handoff is not retried on either link.
+    pub async fn send_sticker_guarded<F>(
+        &self,
+        recipient: &str,
+        client_id: &str,
+        gif: &[u8],
+        mut before_submit: F,
+    ) -> Result<String>
+    where
+        F: FnMut() -> Result<()> + MaybeSend + 'static,
+    {
+        use crate::sticker_send::{
+            decode_sticker_send_acknowledgement, sticker_send_request, StickerSendChunk,
+        };
+        let prepared = || -> Result<_> {
+            ensure!(
+                wechat_media::inspect_image(gif)?.content_type == "image/gif",
+                "Expected an original GIF sticker"
+            );
+            let transport = self
+                .transport
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("No async sticker transport"))?;
+            let owner = self.owned_account()?.clone();
+            let owned = owner.begin()?;
+            Ok((transport, owner, owned))
+        };
+        let (transport, owner, (exchange, mut state)) =
+            prepared().map_err(|e| e.context(NativeRequestNotSubmitted))?;
+        let digest = hex::encode(crate::crypto::md5(gif));
+        let gif = gif.to_vec();
+        let options = self.options.clone();
+        let (recipient, client_id) = (recipient.to_owned(), client_id.to_owned());
+        run_detached_exchange(&transport.clone(), move |cancellation| async move {
+            let mut admitted = false;
+            let mut handoff = false;
+            let result = async {
+                let mut offset = 0;
+                let mut probe = true;
+                let mut known_id: Option<String> = None;
+                // Allow short acknowledgements, but never an unbounded sequence.
+                let budget = gif.len().div_ceil(crate::sticker_send::STICKER_SEND_CHUNK) * 2 + 2;
+                for _ in 0..budget {
+                    let chunk = StickerSendChunk {
+                        id: &digest,
+                        recipient: &recipient,
+                        client_id: &client_id,
+                        source: &gif,
+                        offset,
+                        probe,
+                    };
+                    let request = Zeroizing::new(sticker_send_request(&state, &chunk)?);
+                    let raw = Self::async_authenticated_rpc_step(
+                        &options,
+                        &transport,
+                        &owner.short_link,
+                        &exchange,
+                        &cancellation,
+                        &mut state,
+                        &mut admitted,
+                        175,
+                        "/cgi-bin/micromsg-bin/sendemoji",
+                        &request,
+                        || {
+                            before_submit().map_err(|e| {
+                                if handoff {
+                                    e
+                                } else {
+                                    e.context(NativeRequestNotSubmitted)
+                                }
+                            })?;
+                            handoff = true;
+                            Ok(())
+                        },
+                    )
+                    .await?;
+                    let receipt = decode_sticker_send_acknowledgement(&raw, &chunk)?;
+                    if let Some(ref confirmed) = receipt.server_id {
+                        ensure!(
+                            known_id.as_ref().is_none_or(|old| old == confirmed),
+                            "Sticker server ID changed"
+                        );
+                        known_id = Some(confirmed.clone());
+                    }
+                    offset = receipt.next_offset;
+                    probe = false;
+                    if offset as usize == gif.len() {
+                        return receipt
+                            .server_id
+                            .ok_or_else(|| anyhow::anyhow!("Missing final sticker server ID"));
+                    }
+                }
+                anyhow::bail!("Sticker acknowledgement budget exhausted")
+            }
+            .await;
+            finish_account_exchange(exchange, &state, result)
+        })
+        .await
+    }
+
     /// Upload one direct custom-sticker chunk. Journal before submission and
     /// retain the receipt; failure does not authorize an automatic resend.
     pub async fn upload_sticker_chunk(
@@ -1368,10 +2182,25 @@ impl NativeClient {
         source: &[u8],
         offset: u32,
     ) -> Result<crate::sticker_upload::StickerUploadAcknowledgement> {
+        self.upload_sticker_chunk_guarded(source, offset, || Ok(()))
+            .await
+    }
+
+    /// Upload a prepared sticker chunk only while its journaled Saved
+    /// operation still owns the account lease.
+    pub async fn upload_sticker_chunk_guarded<F>(
+        &self,
+        source: &[u8],
+        offset: u32,
+        before_submit: F,
+    ) -> Result<crate::sticker_upload::StickerUploadAcknowledgement>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let source_req = source.to_vec();
         let source_len = u32::try_from(source.len())?;
         let source_md5 = hex::encode(crate::crypto::md5(source));
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |_| {
                 Ok((
                     703,
@@ -1387,6 +2216,7 @@ impl NativeClient {
                     &source_md5,
                 )
             },
+            before_submit,
         )
         .await
     }
@@ -1397,8 +2227,22 @@ impl NativeClient {
         index: u32,
         data: &[u8],
     ) -> Result<crate::custom_stickers::CustomStickerPage> {
+        self.custom_sticker_page_guarded(index, data, || Ok(()))
+            .await
+    }
+
+    /// Read one Saved page while a caller still owns the same account lease.
+    pub async fn custom_sticker_page_guarded<F>(
+        &self,
+        index: u32,
+        data: &[u8],
+        before_submit: F,
+    ) -> Result<crate::custom_stickers::CustomStickerPage>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let request = crate::custom_stickers::custom_sticker_list_request(index, data)?;
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |_| {
                 Ok((
                     697,
@@ -1407,6 +2251,7 @@ impl NativeClient {
                 ))
             },
             |_, raw| crate::custom_stickers::decode_custom_stickers(&raw),
+            before_submit,
         )
         .await
     }
@@ -1436,8 +2281,22 @@ impl NativeClient {
         id: &str,
         action: &crate::custom_stickers::CustomStickerMutation,
     ) -> Result<Vec<u8>> {
+        self.mutate_custom_sticker_guarded(id, action, || Ok(()))
+            .await
+    }
+
+    /// Saved mutation with authorization revalidated immediately before handoff.
+    pub async fn mutate_custom_sticker_guarded<F>(
+        &self,
+        id: &str,
+        action: &crate::custom_stickers::CustomStickerMutation,
+        before_submit: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let request = crate::custom_stickers::custom_sticker_mutation_request(id, action)?;
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |_| {
                 Ok((
                     698,
@@ -1446,6 +2305,7 @@ impl NativeClient {
                 ))
             },
             |_, raw| Ok(raw),
+            before_submit,
         )
         .await
     }
@@ -1507,8 +2367,22 @@ impl NativeClient {
     /// Submit a single journaled eligible-free membership intent and retain the
     /// raw acknowledgement before interpreting acceptance. No automatic retry.
     pub async fn set_sticker_pack_membership_raw(&self, id: &str, added: bool) -> Result<Vec<u8>> {
+        self.set_sticker_pack_membership_guarded(id, added, || Ok(()))
+            .await
+    }
+
+    /// Apply one confirmed pack membership intent while the caller's lease is valid.
+    pub async fn set_sticker_pack_membership_guarded<F>(
+        &self,
+        id: &str,
+        added: bool,
+        before_submit: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let id = id.to_owned();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 let path = crate::sticker_packs::sticker_pack_rpc_path(413)?;
                 let request =
@@ -1516,6 +2390,30 @@ impl NativeClient {
                 Ok((413, Cow::Borrowed(path), request))
             },
             |_, raw| Ok(raw),
+            before_submit,
+        )
+        .await
+    }
+
+    /// Activate one free eligible pack without downloading its archive. A
+    /// caller must verify current eligibility and check its separate membership.
+    pub async fn acquire_sticker_pack_guarded<F>(
+        &self,
+        id: &str,
+        before_submit: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        let id = id.to_owned();
+        self.account_single_rpc_guarded(
+            move |state| {
+                let path = crate::sticker_packs::sticker_pack_rpc_path(423)?;
+                let request = crate::sticker_packs::sticker_pack_acquisition_request(state, &id)?;
+                Ok((423, Cow::Borrowed(path), request))
+            },
+            |_, raw| Ok(raw),
+            before_submit,
         )
         .await
     }
@@ -1524,15 +2422,28 @@ impl NativeClient {
 impl NativeClient {
     /// Discover a contact without saving or requesting friendship.
     pub async fn search_contact(&self, query: &str) -> Result<crate::ContactSearchResult> {
+        self.search_contact_guarded(query, || Ok(())).await
+    }
+
+    /// Apply the caller's account-lease check immediately before handing off this request.
+    pub async fn search_contact_guarded<F>(
+        &self,
+        query: &str,
+        before_submit: F,
+    ) -> Result<crate::ContactSearchResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let query_req = query.to_owned();
         let query_dec = query.to_owned();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 let rpc = crate::contact_search_request(state, &query_req)?;
                 super::super::contact_requests::validate_contact_rpc(&rpc)?;
                 Ok((rpc.cgi, Cow::Owned(rpc.path), rpc.body))
             },
             move |_, raw| crate::decode_contact_search(&raw, &query_dec),
+            before_submit,
         )
         .await
     }
@@ -1541,14 +2452,27 @@ impl NativeClient {
         &self,
         input: &crate::SendContactRequest,
     ) -> Result<crate::ContactRequestReply> {
+        self.send_contact_request_guarded(input, || Ok(())).await
+    }
+
+    /// Apply the caller's account-lease check immediately before handing off this request.
+    pub async fn send_contact_request_guarded<F>(
+        &self,
+        input: &crate::SendContactRequest,
+        before_submit: F,
+    ) -> Result<crate::ContactRequestReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let input = input.clone();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 let rpc = crate::send_contact_request_rpc(state, &input)?;
                 super::super::contact_requests::validate_contact_rpc(&rpc)?;
                 Ok((rpc.cgi, Cow::Owned(rpc.path), rpc.body))
             },
             |_, raw| crate::decode_contact_request(&raw),
+            before_submit,
         )
         .await
     }
@@ -1557,19 +2481,45 @@ impl NativeClient {
         &self,
         input: &crate::AcceptContactRequest,
     ) -> Result<crate::ContactRequestReply> {
+        self.accept_contact_request_guarded(input, || Ok(())).await
+    }
+
+    /// Submit the acceptance only if the embedding caller's selected-account lease is still valid.
+    pub async fn accept_contact_request_guarded<F>(
+        &self,
+        input: &crate::AcceptContactRequest,
+        before_submit: F,
+    ) -> Result<crate::ContactRequestReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let input = input.clone();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 let rpc = crate::accept_contact_request_rpc(state, &input)?;
                 super::super::contact_requests::validate_contact_rpc(&rpc)?;
                 Ok((rpc.cgi, Cow::Owned(rpc.path), rpc.body))
             },
             |_, raw| crate::decode_contact_request(&raw),
+            before_submit,
         )
         .await
     }
     /// Remove this account's relationship, preserving remote and local chat history.
     pub async fn remove_contact(&self, username: &str) -> Result<crate::GroupMutationReply> {
+        self.remove_contact_guarded(username, || Ok(())).await
+    }
+
+    /// Submit the existing single-contact removal with an account-lease
+    /// recheck before handoff. No retry and no history deletion are performed.
+    pub async fn remove_contact_guarded<F>(
+        &self,
+        username: &str,
+        before_submit: F,
+    ) -> Result<crate::GroupMutationReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let rpc = crate::remove_contact_request(username)?;
         let group_rpc = crate::GroupRpc {
             cgi: rpc.cgi,
@@ -1577,24 +2527,69 @@ impl NativeClient {
             opcode: Some(4),
             body: rpc.body.clone(),
         };
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |_| {
                 super::super::contact_requests::validate_contact_rpc(&rpc)?;
                 Ok((rpc.cgi, Cow::Owned(rpc.path), rpc.body))
             },
             move |_, raw| crate::decode_group_mutation(&group_rpc, &raw, &[]),
+            before_submit,
         )
         .await
     }
+    /// Submit only the changed privacy masks, and validate the service's
+    /// echoed recipient/mask/action for each result. No automatic retry.
+    pub async fn update_contact_privacy_guarded<F>(
+        &self,
+        username: &str,
+        before: crate::ContactPrivacySettings,
+        after: crate::ContactPrivacySettings,
+        before_submit: F,
+    ) -> Result<crate::ContactPrivacyReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        let user = username.to_owned();
+        let reply_user = user.clone();
+        self.account_single_rpc_guarded(
+            move |state| {
+                let rpc = crate::contact_privacy_request(state, &user, &before, &after)?;
+                super::super::contact_requests::validate_contact_rpc(&rpc)?;
+                Ok((rpc.cgi, Cow::Owned(rpc.path), rpc.body))
+            },
+            move |state, reply| {
+                // The shared decoder correlates the echoed changes; the base
+                // account fields are not part of the comparator.
+                let rpc = crate::contact_privacy_request(state, &reply_user, &before, &after)?;
+                crate::decode_contact_privacy_reply(&rpc, &reply)
+            },
+            before_submit,
+        )
+        .await
+    }
+
     /// Return authenticated contact reply bytes for protected caller-owned receipt storage.
     pub async fn contact_rpc_raw(&self, request: &crate::ContactRpc) -> Result<Vec<u8>> {
+        self.contact_rpc_raw_guarded(request, || Ok(())).await
+    }
+
+    /// Check the caller's authority immediately before the contact request is submitted.
+    pub async fn contact_rpc_raw_guarded<F>(
+        &self,
+        request: &crate::ContactRpc,
+        before_submit: F,
+    ) -> Result<Vec<u8>>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let request = request.clone();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |_| {
                 super::super::contact_requests::validate_contact_rpc(&request)?;
                 Ok((request.cgi, Cow::Owned(request.path), request.body))
             },
             |_, raw| Ok(raw),
+            before_submit,
         )
         .await
     }
@@ -1619,8 +2614,17 @@ impl NativeClient {
         room: Option<&str>,
         ticket: Option<&str>,
     ) -> Result<Vec<u8>> {
+        self.lookup_openim_contact_raw_guarded(username, room, ticket, || Ok(())).await
+    }
+
+    /// Return an authenticated OpenIM reply after checking the caller's read scope.
+    pub async fn lookup_openim_contact_raw_guarded<F>(
+        &self, username: &str, room: Option<&str>, ticket: Option<&str>, before_submit: F,
+    ) -> Result<Vec<u8>>
+    where F: FnOnce() -> Result<()> + MaybeSend + 'static
+    {
         let mut request = Zeroizing::new(crate::openim::request(username, room, ticket)?);
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |_| {
                 Ok((
                     crate::openim::CGI,
@@ -1629,13 +2633,25 @@ impl NativeClient {
                 ))
             },
             |_, raw| Ok(raw),
+            before_submit,
         )
         .await
     }
 
     /// Request a new H5 ticket for Channels post lookups. Submitted once, without renewal or retry.
     pub async fn channels_ticket(&self) -> Result<crate::ChannelsTicket> {
-        self.account_single_rpc(
+        self.channels_ticket_guarded(|| Ok(())).await
+    }
+
+    /// Fetch a fresh ticket once, rechecking the caller's read scope before handoff.
+    pub async fn channels_ticket_guarded<F>(
+        &self,
+        before_submit: F,
+    ) -> Result<crate::ChannelsTicket>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.account_single_rpc_guarded(
             |state| {
                 Ok((
                     super::super::channels::H5_AUTH_CGI,
@@ -1643,15 +2659,28 @@ impl NativeClient {
                     super::super::channels::h5_auth_request(state)?,
                 ))
             },
-            |_, raw| super::super::channels::h5_auth_response(&raw),
+            |_, raw| super::super::channels::h5_auth_response(&Zeroizing::new(raw)),
+            before_submit,
         )
         .await
     }
 
     /// Request the authenticated page address for a Channels post. Submitted once.
     pub async fn channels_page(&self, post: &crate::ChannelsPost) -> Result<crate::ChannelsPage> {
+        self.channels_page_guarded(post, || Ok(())).await
+    }
+
+    /// Resolve the authenticated post page once, scoped to the caller's active read.
+    pub async fn channels_page_guarded<F>(
+        &self,
+        post: &crate::ChannelsPost,
+        before_submit: F,
+    ) -> Result<crate::ChannelsPage>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let post = post.clone();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     super::super::channels::PAGE_CGI,
@@ -1659,7 +2688,8 @@ impl NativeClient {
                     super::super::channels::page_request(state, &post)?,
                 ))
             },
-            |_, raw| super::super::channels::page_response(&raw),
+            |_, raw| super::super::channels::page_response(&Zeroizing::new(raw)),
+            before_submit,
         )
         .await
     }
@@ -1672,6 +2702,22 @@ impl NativeClient {
         ticket: &crate::ChannelsTicket,
         page: &crate::ChannelsPage,
     ) -> Result<crate::ChannelsMedia> {
+        self.channels_media_guarded(post, ticket, page, || Ok(()))
+            .await
+    }
+
+    /// Resolve one video's playback material, with an immediate caller fence
+    /// before the authenticated transfer request is handed off.
+    pub async fn channels_media_guarded<F>(
+        &self,
+        post: &crate::ChannelsPost,
+        ticket: &crate::ChannelsTicket,
+        page: &crate::ChannelsPage,
+        before_submit: F,
+    ) -> Result<crate::ChannelsMedia>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let millis = if let Some(transport) = &self.transport {
             transport.clock.unix_time_ms()?
         } else {
@@ -1691,7 +2737,7 @@ impl NativeClient {
         let post_dec = post.clone();
         let ticket = ticket.clone();
         let page = page.clone_inner();
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 let json =
                     Zeroizing::new(super::super::channels::detail_json_at(&post_req, millis)?);
@@ -1707,6 +2753,7 @@ impl NativeClient {
                 let reply = super::super::channels::transfer_response(&Zeroizing::new(raw))?;
                 super::super::channels::parse_detail(&reply, &post_dec)
             },
+            before_submit,
         )
         .await
     }

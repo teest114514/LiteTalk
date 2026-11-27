@@ -92,6 +92,21 @@ pub trait DirectMediaHost {
     fn video_generation(&self) -> u32 {
         0
     }
+    /// A paced camera datagram carries its original generation through final
+    /// handoff. Hosts with a revocable camera serialize this check with the
+    /// operating system send, not merely with packet construction.
+    fn submit_video(
+        &self,
+        socket: &UdpSocket,
+        endpoint: SocketAddr,
+        packet: &[u8],
+        generation: u32,
+    ) -> Result<bool> {
+        if generation == 0 || self.video_generation() != generation {
+            return Ok(false);
+        }
+        self.submit(socket, endpoint, packet, &[])
+    }
     /// Deliver one reassembled inbound video frame.
     fn receive_video(&self, _frame: ReassembledVideoFrame) -> Result<()> {
         Ok(())

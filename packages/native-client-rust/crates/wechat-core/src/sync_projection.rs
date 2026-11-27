@@ -216,22 +216,6 @@ fn message_blocker(message: &AddMessage) -> ProjectionBlocked {
     result
 }
 
-fn deleted_contact_username(payload: &[u8]) -> Result<String> {
-    use wechat_protocol::protobuf as p;
-    let fields = p::decode(payload)?;
-    let nested = p::decode(p::data(&fields, 1)?)?;
-    let username = std::str::from_utf8(p::data(&nested, 1)?)?.to_string();
-    identity(&username)?;
-    for number in [2, 3] {
-        if let Some(value) = p::optional(&fields, number)? {
-            let p::Value::Varint(value) = value else {
-                bail!("invalid_delete_contact_metadata")
-            };
-            u32::try_from(*value)?;
-        }
-    }
-    Ok(username)
-}
 fn contact_absent(reader: &wechat_profile::ProfileReader, username: &str) -> Result<bool> {
     // A hidden catalog entry still exists. Check the retained identity across
     // all categories before treating a deletion command as an absent-row no-op.
@@ -590,7 +574,7 @@ impl Core {
             // Ordinary existing rows use the supported membership/category transition.
             // Other deletion paths remain blocked until their writer is supported.
             self.account_state(account)?;
-            let username = deleted_contact_username(&command.payload)?;
+            let username = wechat_protocol::wire::decode_deleted_contact(&command.payload)?;
             if self.apply_received_contact_removal(account, &username, receipt, origin)? {
                 return Ok(());
             }
@@ -1485,8 +1469,13 @@ mod tests {
             p::uint(3, 1),
         ])
         .unwrap();
-        assert_eq!(deleted_contact_username(&payload).unwrap(), "synthetic");
-        assert!(deleted_contact_username(&p::bytes(1, b"not nested")).is_err());
+        assert_eq!(
+            wechat_protocol::wire::decode_deleted_contact(&payload).unwrap(),
+            "synthetic"
+        );
+        assert!(
+            wechat_protocol::wire::decode_deleted_contact(&p::bytes(1, b"not nested")).is_err()
+        );
     }
     #[test]
     fn control_ignored_policy_seals_raw_once_and_never_extends_to_other_commands() {

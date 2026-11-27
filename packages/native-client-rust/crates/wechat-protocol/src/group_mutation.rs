@@ -3,6 +3,9 @@
 use super::*;
 use std::collections::HashSet;
 
+const CREATE_CHATROOM: u16 = 119;
+const CREATE_CHATROOM_PATH: &str = "/cgi-bin/micromsg-bin/createchatroom";
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "action",
@@ -189,6 +192,67 @@ fn oplog(opcode: u32, payload: Vec<u8>) -> Result<GroupRpc> {
         body: p::bytes(1, &p::message(&[p::uint(1, 1), p::bytes(2, &item)])?),
     })
 }
+/// Flags explicitly present in an authenticated ordinary conversation record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadPreferenceFlags {
+    /// True when the thread is pinned by WeChat.
+    pub pinned: Option<bool>,
+    /// True when the thread is muted by WeChat.
+    pub muted: Option<bool>,
+    /// The verified group message-box state; not a direct-chat setting.
+    pub group_folded: Option<bool>,
+}
+
+/// Read known conversation flags without interpreting omitted or controlled fields as false.
+pub fn thread_preference_flags(record: &ContactRecord) -> Result<ThreadPreferenceFlags> {
+    ordinary_identity(&record.username)?;
+    let group = record.username.ends_with("@chatroom");
+    ensure!(
+        group || !record.username.contains('@'),
+        "ordinary_contact_required"
+    );
+    ensure!(
+        wire::decode_contact_record(&record.raw)?.username == record.username,
+        "contact_identity_mismatch"
+    );
+    let fields = p::decode(&record.raw)?;
+    let controlled = controlled_contact_fields(&record.raw)?;
+    let value = |number| match p::optional(&fields, number)? {
+        Some(p::Value::Varint(value)) => Ok(Some(u32::try_from(*value)?)),
+        _ => Ok::<Option<u32>, anyhow::Error>(None),
+    };
+    let mask = value(7)?;
+    let primary = if controlled.contains(&8) {
+        None
+    } else {
+        value(8)?
+    };
+    let pinned = if matches!(mask, Some(u32::MAX | 0x800)) || (!group && mask == Some(0xa00)) {
+        primary.map(|flag| flag & 0x800 != 0)
+    } else {
+        None
+    };
+    let muted = if group {
+        match value(17)?.filter(|_| !controlled.contains(&17)) {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        }
+    } else if matches!(mask, Some(u32::MAX | 0xa00 | 0x200)) {
+        primary.map(|flag| flag & 0x200 != 0)
+    } else {
+        None
+    };
+    let group_folded = (group && mask == Some(u32::MAX))
+        .then(|| primary.map(|flag| flag & 0x10000000 != 0))
+        .flatten();
+    Ok(ThreadPreferenceFlags {
+        pinned,
+        muted,
+        group_folded,
+    })
+}
+
 /// Direct contact writes use the official full-contact oplog shape. Fetch a
 /// current record first; change only the mute bit and preserve all other bytes.
 pub fn contact_notification_request(record: &ContactRecord, muted: bool) -> Result<GroupRpc> {
@@ -353,8 +417,8 @@ pub fn group_mutation_requests(
             ];
             fields.extend(members.iter().map(|m| p::bytes(4, &p::bytes(1, &sk(m)))));
             vec![rpc(
-                119,
-                "/cgi-bin/micromsg-bin/createchatroom",
+                CREATE_CHATROOM,
+                CREATE_CHATROOM_PATH,
                 p::message(&fields)?,
             )]
         }
@@ -389,10 +453,10 @@ pub fn group_mutation_requests(
             p::message(&[p::bytes(1, &sk(target)), p::bytes(2, &sk(name))])?,
         )?],
         GroupMutation::Leave { .. } => vec![
-            oplog(4, p::bytes(1, &sk(target)))?,
-            oplog(7, p::bytes(1, &sk(target)))?,
+            oplog(LEAVE_ROOM_OPCODES[0], p::bytes(1, &sk(target)))?,
+            oplog(LEAVE_ROOM_OPCODES[1], p::bytes(1, &sk(target)))?,
             oplog(
-                16,
+                LEAVE_ROOM_OPCODES[2],
                 p::message(&[
                     p::bytes(1, &sk(target)),
                     p::bytes(2, &sk(&state.own_username)),
@@ -493,7 +557,7 @@ pub fn decode_group_mutation(
         return Ok(out);
     }
     out.service_code = p::base_code(&f)?;
-    if rpc.cgi == 119 {
+    if rpc.cgi == CREATE_CHATROOM {
         out.group_id = observed_created_group(raw);
     }
     if out.service_code != 0 {
@@ -504,7 +568,7 @@ pub fn decode_group_mutation(
         out.accepted = true;
         return Ok(out);
     }
-    let create = rpc.cgi == 119;
+    let create = rpc.cgi == CREATE_CHATROOM;
     let remove = rpc.cgi == 179;
     ensure!(create || remove || rpc.cgi == 120, "invalid_group_rpc");
     out.declared_count = Some(u32_field(&f, if create { 5 } else { 2 })?);
@@ -547,6 +611,45 @@ pub fn decode_group_mutation(
     out.accepted = true;
     Ok(out)
 }
+pub(crate) fn decode_group_creation(
+    raw: &[u8],
+    requested: &[String],
+) -> Result<GroupMutationReply> {
+    decode_group_mutation(
+        &GroupRpc {
+            cgi: CREATE_CHATROOM,
+            path: CREATE_CHATROOM_PATH.into(),
+            opcode: None,
+            body: vec![],
+        },
+        raw,
+        requested,
+    )
+}
+
+pub(crate) fn edit_room_reply_shape(action: &GroupMutation) -> Result<(GroupRpc, Vec<String>)> {
+    let (cgi, opcode, requested) = match action {
+        GroupMutation::Rename { .. } => (681, Some(27), vec![]),
+        GroupMutation::MyName { .. } => (681, Some(48), vec![]),
+        GroupMutation::ClearAnnouncement { .. } => (993, None, vec![]),
+        GroupMutation::AddMembers { members, .. } => (120, None, members.clone()),
+        GroupMutation::RemoveMembers { members, .. } => (179, None, members.clone()),
+        _ => bail!("unsupported_room_edit"),
+    };
+    // The response decoder switches only on the authenticated request's CGI.
+    Ok((
+        GroupRpc {
+            cgi,
+            opcode,
+            path: String::new(),
+            body: vec![],
+        },
+        requested,
+    ))
+}
+
+pub(super) const LEAVE_ROOM_OPCODES: [u32; 3] = [4, 7, 16];
+
 pub(crate) fn validate_group_rpc(request: &GroupRpc) -> Result<()> {
     ensure!(
         matches!(request.cgi, 119 | 120 | 179 | 681 | 993),
@@ -593,6 +696,42 @@ mod tests {
         }
         p::message(&f).unwrap()
     }
+    #[test]
+    fn room_edit_decoder_accepts_only_supported_operations_with_the_original_recipients() {
+        let room = "test@chatroom".to_owned();
+        let rename = GroupMutation::Rename {
+            group_id: room.clone(),
+            name: "Next".into(),
+        };
+        let add = GroupMutation::AddMembers {
+            group_id: room.clone(),
+            members: vec!["alice".into()],
+        };
+        let remove = GroupMutation::RemoveMembers {
+            group_id: room.clone(),
+            members: vec!["bob".into()],
+        };
+        let own_name = GroupMutation::MyName {
+            group_id: room.clone(),
+            display_name: "".into(),
+        };
+        let clear = GroupMutation::ClearAnnouncement {
+            group_id: room.clone(),
+        };
+        for (action, cgi, opcode, recipients) in [
+            (rename, 681, Some(27), vec![]),
+            (add, 120, None, vec!["alice"]),
+            (remove, 179, None, vec!["bob"]),
+            (own_name, 681, Some(48), vec![]),
+            (clear, 993, None, vec![]),
+        ] {
+            let (shape, requested) = edit_room_reply_shape(&action).unwrap();
+            assert_eq!((shape.cgi, shape.opcode), (cgi, opcode));
+            assert_eq!(requested, recipients);
+        }
+        assert!(edit_room_reply_shape(&GroupMutation::Leave { group_id: room }).is_err());
+    }
+
     #[test]
     fn pinning_full_contact_preserves_unknown_fields_and_uses_u64_secondary_mask() {
         fn record(name: &str, flag: u32, secondary: u32) -> ContactRecord {

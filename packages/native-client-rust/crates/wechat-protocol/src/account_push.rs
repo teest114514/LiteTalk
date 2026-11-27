@@ -113,13 +113,28 @@ impl AsyncPushConnection {
     /// Send a long-link heartbeat (CGI 518 / command 238) and associate the
     /// authenticated account with this persistent connection.
     pub async fn heartbeat(&mut self, cursor: &[u8]) -> Result<wire::Heartbeat> {
+        self.heartbeat_guarded(cursor, || Ok(())).await
+    }
+
+    /// Associate or check this connection under a foreground scope.
+    pub async fn heartbeat_guarded<F>(
+        &mut self,
+        cursor: &[u8],
+        allowed: F,
+    ) -> Result<wire::Heartbeat>
+    where
+        F: Fn() -> Result<()>,
+    {
+        allowed().map_err(|error| error.context(NativeRequestNotSubmitted))?;
         let (exchange, mut state) = begin_push_request(&self.client, self.credential_generation)?;
         let result = self
             .connection
             .heartbeat_guarded(&mut state, cursor, || {
-                exchange
-                    .check()
-                    .map_err(|error| error.context(NativeRequestNotSubmitted))
+                (|| {
+                    allowed()?;
+                    exchange.check()
+                })()
+                .map_err(|error| error.context(NativeRequestNotSubmitted))
             })
             .await;
         finish_push_exchange(exchange, &state, result)
@@ -145,13 +160,23 @@ impl AsyncPushConnection {
 
     /// Fetch one NewSync page over this long-link connection (CGI 138 / command 121).
     pub async fn sync(&mut self, cursor: &[u8], scene: u32) -> Result<wire::SyncBatch> {
+        self.sync_guarded(cursor, scene, || Ok(())).await
+    }
+
+    /// Fetch one NewSync page and check the caller's scope at submission.
+    pub async fn sync_guarded<F>(&mut self, cursor: &[u8], scene: u32, allowed: F) -> Result<wire::SyncBatch>
+    where
+        F: Fn() -> Result<()>,
+    {
+        allowed().map_err(|error| error.context(NativeRequestNotSubmitted))?;
         let (exchange, mut state) = begin_push_request(&self.client, self.credential_generation)?;
         let result = self
             .connection
             .sync_guarded(&mut state, cursor, scene, || {
-                exchange
-                    .check()
-                    .map_err(|error| error.context(NativeRequestNotSubmitted))
+                (|| {
+                    allowed()?;
+                    exchange.check()
+                })().map_err(|error| error.context(NativeRequestNotSubmitted))
             })
             .await;
         finish_push_exchange(exchange, &state, result)

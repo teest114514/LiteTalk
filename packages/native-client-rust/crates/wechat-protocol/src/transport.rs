@@ -50,6 +50,9 @@ pub enum TransportError {
     Timeout,
     /// Connection attempt failed or the peer closed the connection unexpectedly.
     Disconnected,
+    /// An established HTTP connection closed or failed before the exchange completed.
+    /// The request may already have reached the peer.
+    Interrupted,
     /// The HTTP response body exceeded `HttpRequest::max_response_bytes`.
     ResponseTooLarge,
 }
@@ -59,6 +62,7 @@ impl fmt::Display for TransportError {
         match self {
             Self::Timeout => f.write_str("Transport operation timed out"),
             Self::Disconnected => f.write_str("Transport disconnected"),
+            Self::Interrupted => f.write_str("Transport connection interrupted"),
             Self::ResponseTooLarge => f.write_str("HTTP response body exceeds receive budget"),
         }
     }
@@ -231,6 +235,15 @@ pub trait StreamTransport: MaybeSend + MaybeSync {
         port: u16,
         timeout: Duration,
     ) -> TransportFuture<'a, Result<Box<dyn AsyncByteStream>>>;
+
+    /// Prepare the exact pair from a verified login redirect or a bound
+    /// saved account. A transport with a static policy can leave it unchanged.
+    /// This hook is not called for ordinary DNS, HTTP redirects, or media.
+    fn prepare_authenticated_region<'a>(
+        &'a self, _long_host: &'a str, _short_host: &'a str,
+    ) -> TransportFuture<'a, Result<()>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
 }
 
 impl<T: StreamTransport + ?Sized> StreamTransport for Arc<T> {
@@ -241,6 +254,12 @@ impl<T: StreamTransport + ?Sized> StreamTransport for Arc<T> {
         timeout: Duration,
     ) -> TransportFuture<'a, Result<Box<dyn AsyncByteStream>>> {
         (**self).connect(host, port, timeout)
+    }
+
+    fn prepare_authenticated_region<'a>(
+        &'a self, long_host: &'a str, short_host: &'a str,
+    ) -> TransportFuture<'a, Result<()>> {
+        (**self).prepare_authenticated_region(long_host, short_host)
     }
 }
 
@@ -337,6 +356,59 @@ impl HttpResponse {
     }
 }
 
+/// Status and headers of an HTTP response whose body is delivered separately
+/// to an [`HttpBodySink`].
+#[derive(Clone, Debug)]
+pub struct HttpResponseHead {
+    /// Numeric HTTP status code (`100..=599`).
+    pub status: u16,
+    /// Response headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+}
+
+impl HttpResponseHead {
+    /// Return the first header value matching `name` (ASCII case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Return all header values matching `name` (ASCII case-insensitive), in
+    /// wire order.
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    /// Parse and validate `Content-Length` if present, rejecting malformed
+    /// values and conflicting duplicates.
+    pub(crate) fn content_length(&self) -> Result<Option<u64>> {
+        HttpResponse {
+            status: self.status,
+            headers: self.headers.clone(),
+            body: Vec::new(),
+        }
+        .content_length()
+    }
+}
+
+/// Receives an HTTP response streamed by [`HttpTransport::send_streaming`].
+pub trait HttpBodySink: MaybeSend {
+    /// Inspect the status and headers before any body bytes arrive. An error
+    /// stops the transfer and is returned to the caller unchanged.
+    fn head(&mut self, head: &HttpResponseHead) -> Result<()>;
+
+    /// Accept the next piece of the body, in order. Never called with an
+    /// empty slice. An error stops the transfer and is returned to the caller
+    /// unchanged.
+    fn chunk(&mut self, bytes: &[u8]) -> Result<()>;
+}
+
 /// Asynchronous HTTP request/response transport.
 ///
 /// Implementations must disable automatic redirects and honor
@@ -351,11 +423,46 @@ impl HttpResponse {
 pub trait HttpTransport: MaybeSend + MaybeSync {
     /// Execute a single bounded HTTP request without automatic redirects.
     fn send<'a>(&'a self, request: HttpRequest) -> TransportFuture<'a, Result<HttpResponse>>;
+
+    /// Execute a request like [`Self::send`], delivering the head and then
+    /// the body in pieces to `sink` as they arrive, so a caller can report
+    /// progress or stop a long download early. The whole body is still
+    /// bounded by `request.max_response_bytes` and `request.timeout`.
+    ///
+    /// The default implementation buffers the response with [`Self::send`]
+    /// and delivers the body in one piece; transports that can stream should
+    /// override it.
+    fn send_streaming<'a>(
+        &'a self,
+        request: HttpRequest,
+        sink: &'a mut dyn HttpBodySink,
+    ) -> TransportFuture<'a, Result<HttpResponseHead>> {
+        Box::pin(async move {
+            let response = self.send(request).await?;
+            let head = HttpResponseHead {
+                status: response.status,
+                headers: response.headers,
+            };
+            sink.head(&head)?;
+            if !response.body.is_empty() {
+                sink.chunk(&response.body)?;
+            }
+            Ok(head)
+        })
+    }
 }
 
 impl<T: HttpTransport + ?Sized> HttpTransport for Arc<T> {
     fn send<'a>(&'a self, request: HttpRequest) -> TransportFuture<'a, Result<HttpResponse>> {
         (**self).send(request)
+    }
+
+    fn send_streaming<'a>(
+        &'a self,
+        request: HttpRequest,
+        sink: &'a mut dyn HttpBodySink,
+    ) -> TransportFuture<'a, Result<HttpResponseHead>> {
+        (**self).send_streaming(request, sink)
     }
 }
 
@@ -891,7 +998,13 @@ impl<S: StreamTransport> HttpTransport for HttpOverStream<S> {
             }
             .await;
             let _ = stream.close().await;
-            response
+            response.map_err(|error| {
+                if find_transport_error(&error) == Some(TransportError::Disconnected) {
+                    TransportError::Interrupted.into()
+                } else {
+                    error
+                }
+            })
         })
     }
 }
@@ -934,6 +1047,7 @@ mod tests {
         Data(Vec<u8>),
         Eof,
         TimedOut,
+        Disconnected,
     }
     impl AsyncByteStream for ScriptedStream {
         fn read<'a>(
@@ -957,6 +1071,7 @@ mod tests {
                     }
                     ReadOutcomeOrBytes::Eof => Ok(ReadOutcome::Eof),
                     ReadOutcomeOrBytes::TimedOut => Ok(ReadOutcome::TimedOut),
+                    ReadOutcomeOrBytes::Disconnected => Err(TransportError::Disconnected.into()),
                 }
             })
         }
@@ -979,6 +1094,7 @@ mod tests {
     }
 
     struct SingleStreamTransport {
+        connect_error: Option<TransportError>,
         expected: Mutex<Option<(String, u16)>>,
         reads: Mutex<Vec<ReadOutcomeOrBytes>>,
         written: Arc<Mutex<Vec<u8>>>,
@@ -987,6 +1103,7 @@ mod tests {
     impl SingleStreamTransport {
         fn new(host: &str, port: u16, reads: Vec<ReadOutcomeOrBytes>) -> Self {
             Self {
+                connect_error: None,
                 expected: Mutex::new(Some((host.to_string(), port))),
                 reads: Mutex::new(reads),
                 written: Arc::new(Mutex::new(Vec::new())),
@@ -1006,6 +1123,9 @@ mod tests {
                 if let Some((eh, ep)) = self.expected.lock().unwrap().as_ref() {
                     ensure!(host == *eh && port == *ep, "unexpected connect target");
                 }
+                if let Some(error) = self.connect_error {
+                    return Err(error.into());
+                }
                 let reads = std::mem::take(&mut *self.reads.lock().unwrap());
                 Ok(Box::new(ScriptedStream {
                     reads,
@@ -1013,6 +1133,48 @@ mod tests {
                     closed: self.closed.clone(),
                 }) as Box<dyn AsyncByteStream>)
             })
+        }
+    }
+
+    #[tokio::test]
+    async fn http_over_stream_distinguishes_connect_failure_from_interrupted_reply() {
+        let address = "203.0.113.10";
+        let request = || HttpRequest {
+            method: HttpMethod::Post,
+            url: Url::parse("http://203.0.113.10:443/download").unwrap(),
+            headers: vec![],
+            body: b"request".to_vec(),
+            timeout: Duration::from_secs(5),
+            max_response_bytes: 64,
+        };
+        let clock = Arc::new(FakeClock::new(1_700_000_000_000));
+        let mut refused = SingleStreamTransport::new(address, 443, vec![]);
+        refused.connect_error = Some(TransportError::Disconnected);
+        let refused = Arc::new(refused);
+        let error = HttpOverStream::new(refused.clone(), clock.clone())
+            .send(request())
+            .await
+            .unwrap_err();
+        assert_eq!(find_transport_error(&error), Some(TransportError::Disconnected));
+        assert!(refused.written.lock().unwrap().is_empty());
+
+        for reads in [
+            vec![ReadOutcomeOrBytes::Eof],
+            vec![
+                ReadOutcomeOrBytes::Data(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe".to_vec(),
+                ),
+                ReadOutcomeOrBytes::Disconnected,
+            ],
+        ] {
+            let interrupted = Arc::new(SingleStreamTransport::new(address, 443, reads));
+            let error = HttpOverStream::new(interrupted.clone(), clock.clone())
+                .send(request())
+                .await
+                .unwrap_err();
+            assert_eq!(find_transport_error(&error), Some(TransportError::Interrupted));
+            assert!(interrupted.written.lock().unwrap().ends_with(b"request"));
+            assert!(*interrupted.closed.lock().unwrap());
         }
     }
 
@@ -1314,7 +1476,7 @@ mod tests {
             );
         }
 
-        // Truncated Content-Length EOF classifies as TransportError::Disconnected and closes stream.
+        // Truncated Content-Length EOF is an interruption on the established stream.
         let s_eof = Arc::new(SingleStreamTransport::new(
             "short.weixin.qq.com",
             80,
@@ -1338,7 +1500,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err.downcast_ref::<TransportError>(),
-            Some(&TransportError::Disconnected)
+            Some(&TransportError::Interrupted)
         );
         assert!(*s_eof.closed.lock().unwrap());
 

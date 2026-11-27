@@ -189,11 +189,6 @@ pub(crate) fn parse(app: roxmltree::Node<'_, '_>, subtype: i32) -> Option<Parsed
     })
 }
 
-fn canonical_u64(value: &str) -> Option<u64> {
-    let number = value.parse::<u64>().ok()?;
-    (number != 0 && number.to_string() == value).then_some(number)
-}
-
 /// A Channels card's own `title` and `url` hold WeChat's upgrade notice for clients that cannot
 /// render the post, so the card is built from `finderFeed` instead.
 fn parse_channels(app: roxmltree::Node<'_, '_>) -> Option<ParsedLink> {
@@ -213,20 +208,10 @@ fn parse_channels(app: roxmltree::Node<'_, '_>) -> Option<ParsedLink> {
         source_name: text(finder, "nickname", 1024),
         duration_seconds,
     };
-    let video = (|| {
-        let object_id = canonical_u64(&text(finder, "objectId", 20)?)?;
-        let nonce = text(finder, "objectNonceId", 256)?;
-        let prefix = nonce.split('_').next()?;
-        if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        prefix.parse::<u64>().ok()?;
-        let media = media?;
-        let video_shape = number(finder, "feedType") == Some(4)
-            && number(finder, "mediaCount") == Some(1)
-            && number(media, "mediaType") == Some(4);
-        video_shape.then_some(ChannelsVideo { object_id, nonce })
-    })();
+    let video = wechat_protocol::ChannelsPost::from_video_feed(finder).map(|post| ChannelsVideo {
+        object_id: post.object_id,
+        nonce: post.nonce,
+    });
     if card.description.is_none() && card.source_name.is_none() && video.is_none() {
         return None;
     }

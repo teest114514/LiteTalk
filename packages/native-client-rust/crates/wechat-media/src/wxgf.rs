@@ -48,10 +48,12 @@ fn nal_type(bytes: &[u8]) -> Option<u8> {
     Some((first >> 1) & 0x3f)
 }
 
-fn validate_hevc(bytes: &[u8]) -> Result<()> {
+fn hevc_units<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(u8, &'a [u8]) -> Result<()>,
+) -> Result<()> {
     let mut position = 0;
     let mut count = 0;
-    let (mut vps, mut sps, mut pps, mut picture) = (false, false, false, false);
     while position < bytes.len() {
         let code = start_code_length(bytes, position);
         ensure!(code != 0, "wxgf_invalid");
@@ -60,7 +62,19 @@ fn validate_hevc(bytes: &[u8]) -> Result<()> {
         while end < bytes.len() && start_code_length(bytes, end) == 0 {
             end += 1;
         }
-        let kind = nal_type(&bytes[payload..end]).ok_or_else(|| anyhow::anyhow!("wxgf_invalid"))?;
+        let nal = &bytes[payload..end];
+        let kind = nal_type(nal).ok_or_else(|| anyhow::anyhow!("wxgf_invalid"))?;
+        count += 1;
+        ensure!(count <= MAX_NAL_UNITS, "wxgf_partition_limit");
+        visit(kind, nal)?;
+        position = end;
+    }
+    Ok(())
+}
+
+fn validate_hevc(bytes: &[u8]) -> Result<()> {
+    let (mut vps, mut sps, mut pps, mut picture) = (false, false, false, false);
+    hevc_units(bytes, |kind, _| {
         match kind {
             0..=31 => picture = true,
             32 => vps = true,
@@ -69,10 +83,8 @@ fn validate_hevc(bytes: &[u8]) -> Result<()> {
             35..=40 => {}
             _ => bail!("wxgf_invalid"),
         }
-        count += 1;
-        ensure!(count <= MAX_NAL_UNITS, "wxgf_partition_limit");
-        position = end;
-    }
+        Ok(())
+    })?;
     ensure!(vps && sps && pps && picture, "wxgf_invalid");
     Ok(())
 }
@@ -141,6 +153,75 @@ fn partition(bytes: &[u8]) -> Result<WxgfPartition> {
         width,
         height,
     })
+}
+
+/// Validate the supported WXGF container and HEVC framing without a decoder.
+/// Useful when retaining the exact source on platforms without a subprocess.
+pub fn validate_wxgf_container(bytes: &[u8]) -> Result<()> {
+    partition(bytes).map(|_| ())
+}
+
+/// One independently decodable HEVC picture from the representative partition.
+/// Parameter sets and slices borrow the original; start codes are excluded.
+pub struct WxgfHevcStill<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub parameter_sets: Vec<&'a [u8]>,
+    pub slices: Vec<&'a [u8]>,
+}
+
+/// Select the first complete random-access picture, retaining all its slices.
+/// This does not attempt to reconstruct alpha, timing, or later frames.
+pub fn wxgf_hevc_still(bytes: &[u8]) -> Result<WxgfHevcStill<'_>> {
+    let WxgfPartition {
+        range,
+        width,
+        height,
+    } = partition(bytes)?;
+    let mut still = WxgfHevcStill {
+        width,
+        height,
+        parameter_sets: Vec::new(),
+        slices: Vec::new(),
+    };
+    let mut types = 0u8;
+    let mut picture_kind = None;
+    let mut complete = false;
+    hevc_units(&bytes[range], |kind, nal| {
+        if complete {
+            return Ok(());
+        }
+        match kind {
+            32..=34 if picture_kind.is_none() => {
+                ensure!(nal.len() <= 64 * 1024, "wxgf_partition_limit");
+                types |= 1 << (kind - 32);
+                if !still.parameter_sets.contains(&nal) {
+                    ensure!(still.parameter_sets.len() < 32, "wxgf_partition_limit");
+                    still.parameter_sets.push(nal);
+                }
+            }
+            0..=31 => {
+                let first = *nal.get(2).ok_or_else(|| anyhow::anyhow!("wxgf_invalid"))? & 0x80 != 0;
+                if let Some(previous) = picture_kind {
+                    if first {
+                        complete = true;
+                    } else {
+                        ensure!(kind == previous, "wxgf_invalid");
+                        still.slices.push(nal);
+                    }
+                } else if first && (16..=21).contains(&kind) {
+                    ensure!(types == 7, "wxgf_invalid");
+                    picture_kind = Some(kind);
+                    still.slices.push(nal);
+                }
+            }
+            32..=37 | 39 if picture_kind.is_some() => complete = true,
+            _ => {}
+        }
+        Ok(())
+    })?;
+    ensure!(!still.slices.is_empty(), "wxgf_key_picture_missing");
+    Ok(still)
 }
 
 /// Decode one representative JPEG without changing the WXGF source. This is a

@@ -44,6 +44,24 @@ const MAX_TOKEN: usize = 4096;
 #[cfg(not(target_arch = "wasm32"))]
 const TICK: Duration = Duration::from_millis(20);
 
+/// Exact addresses consented to for a single, local QR attempt. An IP
+/// address is a routing constraint, not proof of the scanner's identity.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LanLoginPeer {
+    local: Ipv4Addr,
+    scanner: Ipv4Addr,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LanLoginPeer {
+    pub fn new(local: Ipv4Addr, scanner: Ipv4Addr) -> Result<Self> {
+        ensure!(local.is_private() && scanner.is_private() && local != scanner,
+                "LAN pairing requires distinct private IPv4 addresses");
+        Ok(Self { local, scanner })
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(crate) struct Scope {
@@ -84,6 +102,7 @@ pub(crate) struct Challenge {
     addresses: Vec<Ipv4Addr>,
     port: u16,
     state: Arc<State>,
+    single_peer: bool,
     token: Mutex<Option<mpsc::SyncSender<Zeroizing<Vec<u8>>>>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -104,6 +123,23 @@ impl Challenge {
         listener: TcpListener,
         addresses: Vec<Ipv4Addr>,
         scope: Scope,
+    ) -> Result<Self> {
+        Self::from_scoped_listener(listener, addresses, scope, None)
+    }
+
+    pub(crate) fn bind_peer(peer: LanLoginPeer, scope: Scope) -> Result<Self> {
+        if !scope.active() {
+            return Err(failure("cancelled_or_expired"));
+        }
+        let listener = bind_on(peer.local, 8050..=8100)?;
+        Self::from_scoped_listener(listener, vec![peer.local], scope, Some(peer.scanner))
+    }
+
+    pub(crate) fn from_scoped_listener(
+        listener: TcpListener,
+        addresses: Vec<Ipv4Addr>,
+        scope: Scope,
+        scanner: Option<Ipv4Addr>,
     ) -> Result<Self> {
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
@@ -136,9 +172,12 @@ impl Challenge {
                 };
                 while shared.active() {
                     match listener.accept() {
-                        Ok((mut stream, _peer)) => {
-                            if write_frame(&mut stream, &frame, &shared).is_ok() {
+                        Ok((mut stream, peer)) => {
+                            if scanner.is_none_or(|allowed| peer.ip() == allowed)
+                                && write_frame(&mut stream, &frame, &shared).is_ok()
+                            {
                                 shared.sent.store(true, Ordering::Release);
+                                if scanner.is_some() { break; }
                             }
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -153,6 +192,7 @@ impl Challenge {
             addresses,
             port,
             state,
+            single_peer: scanner.is_some(),
             token: Mutex::new(Some(token)),
             worker: Some(worker),
         })
@@ -179,7 +219,8 @@ impl Challenge {
             .map_err(|_| failure("listener_unavailable"))
     }
     pub(crate) fn active(&self) -> bool {
-        self.state.active() && !self.state.done.load(Ordering::Acquire)
+        self.state.active() && (!self.state.done.load(Ordering::Acquire)
+            || (self.single_peer && self.state.sent.load(Ordering::Acquire)))
     }
     pub(crate) fn status(&self) -> &'static str {
         if !self.active() {
@@ -205,8 +246,13 @@ impl Drop for Challenge {
 }
 #[cfg(not(target_arch = "wasm32"))]
 fn bind_ports(ports: impl IntoIterator<Item = u16>) -> Result<TcpListener> {
+    bind_on(Ipv4Addr::UNSPECIFIED, ports)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bind_on(address: Ipv4Addr, ports: impl IntoIterator<Item = u16>) -> Result<TcpListener> {
     for port in ports {
-        match TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)) {
+        match TcpListener::bind((address, port)) {
             Ok(listener) => return Ok(listener),
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
             Err(_) => return Err(failure("listener_unavailable")),

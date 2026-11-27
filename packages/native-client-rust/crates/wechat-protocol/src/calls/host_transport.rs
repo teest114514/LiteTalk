@@ -97,7 +97,8 @@ impl CallHostRpcError {
         } else if let Some(transport) = cause.downcast_ref::<crate::transport::TransportError>() {
             result.code = match transport {
                 crate::transport::TransportError::Timeout => "timeout",
-                crate::transport::TransportError::Disconnected => "connection_closed",
+                crate::transport::TransportError::Disconnected
+                | crate::transport::TransportError::Interrupted => "connection_closed",
                 crate::transport::TransportError::ResponseTooLarge => "response_too_large",
             };
         } else if let Some((code, value)) = classify_reqwest_error(cause) {
