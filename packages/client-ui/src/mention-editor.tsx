@@ -1,11 +1,11 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { NativeGroupMember } from "@agent-wechat/shared";
-import { isNativeTombstone } from "@agent-wechat/shared";
 import type { Connection } from "./connection.ts";
 import { HubAvatar } from "./avatars.tsx";
 import { t } from "./i18n.ts";
 import { Icon } from "./ui.tsx";
-import { readableError } from "./session.ts";
+import { matchesPeerQuery } from "./peer-search.ts";
+import { inventory, readableError } from "./session.ts";
 import { mentionQuery, validMentionTokens, type MentionToken } from "./mentions.ts";
 import { editorDraft, editorSelection, focusEditor, insertEditorText, insertMention, readEditor, restoreEditor } from "./mention-editor-dom.ts";
 
@@ -31,9 +31,9 @@ export function MentionEditor({ connection, account, thread, inputRef, value, to
   const props = useRef({ onChange, onSend, onFocus, onEscape, disabled, allowMentions, canMentionAll });
   props.current = { onChange, onSend, onFocus, onEscape, disabled, allowMentions, canMentionAll };
   const [picker, setPicker] = useState(false), [query, setQuery] = useState("");
-  const [members, setMembers] = useState<NativeGroupMember[]>([]), [next, setNext] = useState<string | null>(null);
+  const [members, setMembers] = useState<NativeGroupMember[]>([]), [limit, setLimit] = useState(50);
+  const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false), [error, setError] = useState("");
-  const [loadedQuery, setLoadedQuery] = useState<string | null>(null);
   const [active, setActive] = useState(0), [retry, setRetry] = useState(0);
   const [announcement, announce] = useState("");
   const search = useRef<HTMLInputElement>(null), popup = useRef<HTMLDivElement>(null);
@@ -43,19 +43,30 @@ export function MentionEditor({ connection, account, thread, inputRef, value, to
   const dismissed = useRef<number | null>(null), emitted = useRef("");
   const history = useRef<{ values: Draft[]; index: number }>({ values: [], index: -1 });
   const listId = useId();
-  const firstOpen = useRef(openRequest), request = useRef(0), lifetime = useRef<AbortController | null>(null);
+  const firstOpen = useRef(openRequest), lifetime = useRef<AbortController | null>(null);
   const hasAll = tokens.some(token => token.userId === null);
-  const choices: Choice[] = hasAll || loadedQuery !== query ? [] : members.map(member => ({
-    id: member.username,
-    // A private contact remark may help identify a person, but is never sent.
-    label: member.mentionName || member.roomDisplayName || member.username,
-    secondary: member.displayName && member.displayName !== (member.mentionName || member.roomDisplayName || member.username) ? member.displayName : undefined,
-  }));
-  if (canMentionAll && loadedQuery === query && !tokens.length && (!query || "everyone all 所有人 全体".includes(query.toLocaleLowerCase()))) choices.push({ id: null, label: t("mentionEditor.all"), secondary: t("mentionEditor.everyoneGroup") });
+  const session = connection.session;
+  const state = session.snapshot();
+  const contacts = useMemo(() => new Map(
+    state.account === account ? state.contacts.map((contact) => [contact.id, contact]) : [],
+  ), [account, state.account, state.contacts]);
+  const matches = useMemo(() => hasAll ? [] : members.flatMap((member) => {
+    const contact = contacts.get(member.username);
+    // Private remarks help identify a person but are never sent.
+    const label = member.mentionName || member.roomDisplayName || member.username;
+    const fields = [member.displayName, member.roomDisplayName, member.nickname, member.alias, contact?.remark, contact?.nickname, contact?.alias];
+    if (!matchesPeerQuery([label, member.username, ...fields], query)) return [];
+    const secondary = [...new Set(fields)].filter((value) => value && value !== label && value !== member.username).join(" · ");
+    return [{ id: member.username, label, secondary }];
+  }), [hasAll, members, contacts, query]);
+  const choices: Choice[] = matches.slice(0, limit);
+  if (loaded && canMentionAll && !tokens.length && matchesPeerQuery(["everyone all 所有人 全体"], query)) {
+    choices.push({ id: null, label: t("mentionEditor.all"), secondary: t("mentionEditor.everyoneGroup") });
+  }
   const current = choices[Math.min(active, Math.max(0, choices.length - 1))];
   function close() {
-    setPicker(false); setLoadedQuery(null); queryRange.current = null;
-    lifetime.current?.abort(); request.current++;
+    setPicker(false); setMembers([]); setLoaded(false); queryRange.current = null;
+    lifetime.current?.abort();
   }
   function record(draft: Draft) {
     const stack = history.current;
@@ -133,7 +144,7 @@ export function MentionEditor({ connection, account, thread, inputRef, value, to
   }, []);
   function open(searchText = "", fromButton = false) {
     if (!props.current.allowMentions || props.current.disabled) return;
-    setError(""); setQuery(searchText); setActive(0); setPicker(true);
+    setError(""); setQuery(searchText); setLimit(50); setActive(0); setPicker(true);
     if (fromButton) { focusSearch.current = true; search.current?.focus({ preventScroll: true }); }
   }
   useLayoutEffect(() => {
@@ -159,29 +170,22 @@ export function MentionEditor({ connection, account, thread, inputRef, value, to
   }
   useEffect(() => {
     if (!picker) return;
-    const controller = new AbortController(), number = ++request.current;
+    const controller = new AbortController();
     lifetime.current?.abort(); lifetime.current = controller;
-    setMembers([]); setNext(null); setLoadedQuery(null); setLoading(true); setError("");
-    const timer = setTimeout(() => {
-      void connection.session.client.groupMembers(account, thread, { limit: 50, query }, controller.signal).then(page => {
-        if (controller.signal.aborted || request.current !== number) return;
-        setMembers(page.items.filter((member): member is NativeGroupMember => !isNativeTombstone(member))); setNext(page.nextCursor); setLoadedQuery(query);
-      }).catch(error => { if (!controller.signal.aborted && request.current === number) setError(readableError(error)); })
-        .finally(() => { if (!controller.signal.aborted && request.current === number) setLoading(false); });
-    }, 120);
-    return () => { clearTimeout(timer); controller.abort(); };
-  }, [connection, account, thread, picker, query, retry]);
-  async function more() {
-    if (!next || loading) return;
-    const number = request.current, signal = lifetime.current?.signal;
-    setLoading(true);
-    try {
-      const page = await connection.session.client.groupMembers(account, thread, { limit: 50, query, cursor: next }, signal);
-      if (signal?.aborted || request.current !== number) return;
-      setMembers(values => [...new Map([...values, ...page.items.filter((member): member is NativeGroupMember => !isNativeTombstone(member))].map(member => [member.username, member])).values()]); setNext(page.nextCursor);
-    } catch (error) { if (!signal?.aborted && request.current === number) setError(readableError(error)); }
-    finally { if (!signal?.aborted && request.current === number) setLoading(false); }
-  }
+    setMembers([]); setLoaded(false); setLoading(true); setError("");
+    // Member aliases and room-specific names are not in the hub's member
+    // search index. Read the roster once per opening and search it locally.
+    void inventory((cursor) =>
+      session.client.groupMembers(account, thread, { limit: 200, cursor }, controller.signal),
+    ).then((page) => {
+      if (!controller.signal.aborted) { setMembers(page.items); setLoaded(true); }
+    }).catch((error) => {
+      if (!controller.signal.aborted) setError(readableError(error));
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoading(false);
+    });
+    return () => controller.abort();
+  }, [session, account, thread, picker, retry]);
   useEffect(() => {
     if (!picker) return;
     const outside = (event: PointerEvent) => {
@@ -252,7 +256,7 @@ export function MentionEditor({ connection, account, thread, inputRef, value, to
       }
     }}>
       <div className="mention-picker-heading"><span>{t("mentionEditor.mentionSomeone")}</span><button type="button" className="icon-btn" aria-label={t("mentionEditor.closeMentions")} onClick={dismiss}><Icon name="close" /></button></div>
-      <label className="mention-search"><Icon name="search" /><input ref={search} role="combobox" aria-expanded={picker} aria-controls={listId} aria-activedescendant={current ? `${listId}-${Math.min(active, choices.length - 1)}` : undefined} aria-label={t("mentionEditor.searchGroupMembers")} value={query} placeholder={t("mentionEditor.findGroupMember")} onChange={event => { setQuery(event.target.value); setActive(0); }} onKeyDown={keyboard} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} /></label>
+      <label className="mention-search"><Icon name="search" /><input ref={search} role="combobox" aria-expanded={picker} aria-controls={listId} aria-activedescendant={current ? `${listId}-${Math.min(active, choices.length - 1)}` : undefined} aria-label={t("mentionEditor.searchGroupMembers")} value={query} placeholder={t("mentionEditor.findGroupMember")} onChange={event => { setQuery(event.target.value); setLimit(50); setActive(0); }} onKeyDown={keyboard} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} /></label>
       <div id={listId} className="mention-options" role="listbox" aria-label={t("mentionEditor.groupMembers")} aria-busy={loading}>
         {choices.map((choice, index) => <button type="button" role="option" id={`${listId}-${index}`} key={choice.id ?? "@all"} aria-selected={current === choice} className={`mention-option ${current === choice ? "active" : ""} ${choice.id === null ? "all" : ""}`} onPointerDown={event => event.preventDefault()} onPointerEnter={() => setActive(index)} onClick={() => choose(choice)}>
           {choice.id ? <HubAvatar connection={connection} account={account} username={choice.id} name={choice.label} /> : <span className="mention-everyone" aria-hidden="true">@</span>}
@@ -260,7 +264,7 @@ export function MentionEditor({ connection, account, thread, inputRef, value, to
         </button>)}
         {loading && <span className="mention-loading" role="status"><Icon name="refresh" /><span className="sr-only">{t("mentionEditor.loadingGroupMembers")}</span></span>}
         {!loading && !error && !choices.length && <p className="mention-empty">{hasAll ? t("mentionEditor.alreadyMentioningEveryone") : t("mentionEditor.noMatchingMembers")}</p>}
-        {next && <button type="button" className="mention-more" disabled={loading} onClick={() => void more()}>{t("mentionEditor.moreMembers")}</button>}
+        {matches.length > limit && <button type="button" className="mention-more" onClick={() => setLimit((count) => count + 50)}>{t("mentionEditor.moreMembers")}</button>}
       </div>
       {error && <p className="mention-error" role="alert">{error} <button type="button" onClick={() => setRetry(value => value + 1)}>{t("mentionEditor.retry")}</button></p>}
     </div>}

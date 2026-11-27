@@ -40,6 +40,13 @@ pub use quote_send::QuoteSendReference;
 pub use sticker_types::*;
 mod recall_evidence;
 mod recalls;
+mod chatlog_features;
+pub use chatlog_features::{
+    decode_sticker_bytes, StickerFetchRequest, WcdbRemoteCdnCandidate, WcdbRemoteMediaRequest,
+    WcdbRemoteMediaResult,
+};
+mod push_summary;
+pub use push_summary::{evaluate_keyword_push_match, split_rule_items};
 mod thread_summaries;
 pub use media_types::*;
 mod runtime;

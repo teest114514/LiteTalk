@@ -249,7 +249,10 @@ fn identity(value: &str) -> Result<()> {
     Ok(())
 }
 fn envelope(message: &AddMessage) -> Result<(String, &[u8])> {
-    if is_group_chat_id(&message.from) && !message.outgoing && message.message_type != 10000 {
+    if is_group_chat_id(&message.from)
+        && !message.outgoing
+        && !matches!(message.message_type, 10000 | 11000)
+    {
         let end = message
             .content
             .windows(2)
@@ -331,7 +334,10 @@ fn fields(message: &AddMessage, body: &[u8], sort: i64) -> Result<(RawFields, St
     if message.content.len() > 4 * 1024 * 1024 {
         bail!("message_content_too_large")
     }
-    if ![1, 3, 34, 43, 47, 48, 49, 10000].contains(&message.message_type) {
+    if !matches!(
+        message.message_type,
+        1 | 3 | 34 | 42 | 43 | 47 | 48 | 49 | 50 | 62 | 66 | 10000 | 11000
+    ) {
         bail!("unsupported_message_projection_type")
     }
     if message.message_type == 48 && crate::locations::parse(std::str::from_utf8(body)?).is_none() {
@@ -348,7 +354,14 @@ fn fields(message: &AddMessage, body: &[u8], sort: i64) -> Result<(RawFields, St
         ("local_type", local_type as i64),
         ("sort_seq", sort),
         ("create_time", message.created_at as i64),
-        ("status", if message.message_type == 10000 { 4 } else { 3 }),
+        (
+            "status",
+            if matches!(message.message_type, 10000 | 11000) {
+                4
+            } else {
+                3
+            },
+        ),
         ("upload_status", 0),
         (
             "download_status",
@@ -393,8 +406,16 @@ fn fields(message: &AddMessage, body: &[u8], sort: i64) -> Result<(RawFields, St
     );
     fields.insert("compress_content".into(), SqlValue::Text(String::new()));
     let summary = match message.message_type {
-        1 | 10000 => std::str::from_utf8(body)?.to_string(),
+        1 | 10000 | 11000 => std::str::from_utf8(body)?.to_string(),
+        42 | 66 => std::str::from_utf8(body)
+            .ok()
+            .and_then(crate::quotes::contact_card_text)
+            .unwrap_or_default(),
         49 => title.unwrap_or_default(),
+        50 => std::str::from_utf8(body)
+            .ok()
+            .and_then(crate::profile::voip_call_text)
+            .unwrap_or_else(|| "[语音/视频通话]".to_owned()),
         _ => String::new(),
     };
     Ok((fields, summary))
@@ -736,7 +757,10 @@ impl Core {
                 self.store.put_runtime(account, receipt, b"1")?;
                 return Ok(());
             }
-            if ![1, 3, 34, 43, 47, 48, 49, 10000].contains(&message.message_type) {
+            if !matches!(
+                message.message_type,
+                1 | 3 | 34 | 42 | 43 | 47 | 48 | 49 | 50 | 62 | 66 | 10000 | 11000
+            ) {
                 // Skipped as handled; see `SKIPPED_BLOCKERS`.
                 return Err(message_blocker(&message).into());
             }
@@ -1410,6 +1434,52 @@ impl Core {
             self.store.clear_runtime(account, &key)?;
         }
         Ok(settled)
+    }
+
+    /// Replay previously skipped `AddMsg` sync commands whose message types are now
+    /// supported by this build (such as VoIP calls type 50, contact cards 42/66,
+    /// micro-videos 62, and system notices 11000). Raw bytes were sealed under
+    /// `sync-control:{receipt}` when originally skipped.
+    pub(crate) fn replay_skipped_supported_messages(&self, account: &str) -> Result<usize> {
+        let skipped = self.store.runtime_prefix(account, "skipped-control:", 500)?;
+        let mut replayed = 0usize;
+        for (key, raw_label) in skipped {
+            let Some(receipt) = key.strip_prefix("skipped-control:") else {
+                continue;
+            };
+            let Ok(label) = serde_json::from_slice::<Value>(&raw_label) else {
+                continue;
+            };
+            if label["commandId"].as_i64() != Some(5) {
+                continue;
+            }
+            let Some(msg_type) = label["messageType"].as_i64() else {
+                continue;
+            };
+            if !matches!(msg_type, 42 | 50 | 62 | 66 | 11000) {
+                continue;
+            }
+            let raw_key = format!("sync-control:{receipt}");
+            let Some(sealed) = self.store.runtime(account, &raw_key)? else {
+                continue;
+            };
+            let Ok(payload) = self.vault.open_record(account, &raw_key, &sealed) else {
+                continue;
+            };
+            let command = SyncCommand {
+                id: 5,
+                payload: payload.to_vec(),
+            };
+            let _ = self.store.clear_runtime(account, receipt);
+            let _ = self.store.clear_runtime(account, &key);
+            if self
+                .apply_sync_command(account, &command, receipt, "catchup")
+                .is_ok()
+            {
+                replayed += 1;
+            }
+        }
+        Ok(replayed)
     }
 }
 
@@ -2750,9 +2820,9 @@ mod encrypted_roundtrip {
                 id: 9999,
                 payload: vec![8, 1],
             },
-            // A contact card: the profile writer doesn't support type 42.
+            // An unknown message type: the profile writer doesn't support type 999.
             add(
-                42,
+                999,
                 "peer",
                 "synthetic_self",
                 br#"<msg username="private-card-user" nickname="private-card-name"/>"#,

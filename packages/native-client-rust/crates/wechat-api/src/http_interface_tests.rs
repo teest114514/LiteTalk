@@ -41,6 +41,13 @@ macro_rules! payloads {
 }
 
 payloads! {
+    "McpTestRequest" => crate::mcp::McpTestRequest,
+    "McpTestResult" => crate::mcp::McpTestResult,
+    "SummaryLlmTestRequest" => crate::chatlog_routes::SummaryLlmTestRequest,
+    "SummaryRunRequest" => crate::chatlog_routes::SummaryRunRequest,
+    "SummarySendRequest" => crate::chatlog_routes::SummarySendRequest,
+    "SummaryClearQuery" => crate::chatlog_routes::SummaryClearQuery,
+    "SummaryJobQuery" => wechat_store::SummaryJobQuery,
     "AddCustomStickerRequest" => wechat_core::AddCustomStickerRequest,
     "MoveCustomStickerRequest" => wechat_core::MoveCustomStickerRequest,
     "StickerDownloadRequest" => wechat_core::StickerDownloadRequest,
@@ -270,6 +277,7 @@ fn param_doc(path: &str, name: &str) -> String {
         "a" => "Account ID or alias.",
         "room" => "Group ID.",
         "thread" => "Chat ID.",
+        "server" => "Message server ID of the retained recall snapshot.",
         "consumer" => "Name that identifies the event consumer.",
         "username" => "Contact ID of the group member.",
         "call" => "Call ID.",
@@ -286,6 +294,8 @@ fn param_doc(path: &str, name: &str) -> String {
                 "avatars" | "contacts" => "Contact ID.",
                 "sends" => "Send ID.",
                 "media" => "Media asset ID.",
+                "rules" => "Scheduled summary rule ID.",
+                "jobs" if path.contains("/scheduled-summaries/") => "Scheduled summary job ID.",
                 "jobs" => "Job ID.",
                 "groups" => "Group ID.",
                 "sticker-packs" => "Official product identity.",
@@ -481,6 +491,12 @@ fn operation(components: &Components, route: &Route) -> Value {
 }
 
 const TAGS: &[(&str, &str)] = &[
+    ("automation", "Keyword push and scheduled summaries."),
+    (
+        "mcp",
+        "Model Context Protocol endpoints and account settings.",
+    ),
+    ("wcdb", "Local database synchronization."),
     (
         "accounts",
         "Accounts, their settings and background operations.",

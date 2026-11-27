@@ -1,13 +1,13 @@
 import { OmniSearch, FriendRequests, ContactDetails, ContactDetailDialog, contactSelectionKey, useContactRequests, type RequestSelection } from "./contact-requests.tsx";
 import "./contact-requests.css";
 import { ConversationRow } from "./conversation-row.tsx";
+import { VirtualizedContactList } from "./virtual-contact-list.tsx";
 import { ConversationFilterBar } from "./conversation-filter-bar.tsx";
 import { conversationCategory, conversationUnreadCounts, savedConversationCategories } from "./conversation-filters.ts";
 import { ThreadPinSwitch, useThreadPinPreview } from "./thread-pinning.tsx";
 import { ThreadNotifications } from "./thread-notifications.tsx";
 import { emojiText } from "./emoji-text.ts";
-import { formatLocale, richText, t, useLanguage } from "./i18n.ts";
-import { DesktopUpdates } from "./desktop-updates.tsx";
+import { currentLanguage, formatLocale, richText, t, useLanguage } from "./i18n.ts";
 import {
   SupportPrompt,
   SupportSettingsLinks,
@@ -21,7 +21,9 @@ import { GroupSettings } from "./group-settings.tsx";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import {
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -33,6 +35,7 @@ import {
   NativeApiError,
   type NativeMessage,
   type NativeOperation,
+  type NativeThread,
   isNativeTombstone,
 } from "@agent-wechat/shared";
 import {
@@ -45,6 +48,7 @@ import {
   type Connection,
 } from "./connection.ts";
 import {
+  accountDisplayName,
   readableError,
   pause,
   type Account,
@@ -113,7 +117,28 @@ import { LocationMessage } from "./location-message.tsx";
 import { SystemNotice } from "./system-notice.tsx";
 import { MentionEditor } from "./mention-editor.tsx";
 import { allMentionProblem, canMentionAll, removeAllMentions, validMentionTokens, type MentionToken } from "./mentions.ts";
+import type {
+  ForwardRecord,
+  MessageSyncDiff,
+  NativeWcdbMessage,
+  RecalledSnapshot,
+  StickerOverlay,
+  ThreadWcdbOverlay,
+} from "@agent-wechat/shared";
+import { WcdbSyncPanel } from "./wcdb-sync-panel.tsx";
+import { buildPeerCatalog, matchesPeerQuery, peerSearchFields } from "./peer-search.ts";
+import { MentionsPanel } from "./mentions-panel.tsx";
+import { ChatlogAutomationPanel } from "./chatlog-automation-panel.tsx";
+import {
+  ForwardRecordCard,
+  NativeMediaBubble,
+  RecalledSnapshotBox,
+  WcdbDiffBadge,
+  WcdbLegendBar,
+  wcdbDiffClassName,
+} from "./wcdb-diff-helpers.tsx";
 const EMPTY_MENTIONS: MentionToken[] = [];
+const EMPTY_THREADS: NativeThread[] = [];
 
 function date(value: string | null): Date {
   return new Date(
@@ -660,10 +685,10 @@ function Client({
                   connection={connection}
                   account={a.id}
                   username={a.ownUsername}
-                  name={a.alias || a.id}
+                  name={accountDisplayName(a)}
                 />
                 <span>
-                  <strong>{a.alias || a.id}</strong>
+                  <strong>{accountDisplayName(a)}</strong>
                   <small>
                     {a.authenticated
                       ? t("main.openChats")
@@ -674,7 +699,7 @@ function Client({
               </button>
               <button
                 className="profile-manage"
-                aria-label={t("main.manage", { value: a.alias || a.id })}
+                aria-label={t("main.manage", { value: accountDisplayName(a) })}
                 title={t("main.manageProfile")}
                 disabled={busy}
                 onClick={() => setManaged(a.id)}
@@ -1150,6 +1175,7 @@ function Chats({
     state = useSyncExternalStore(session.subscribe, session.snapshot);
   const savedView = state.account ? connection.cache.view(state.account) : {};
   const [query] = useState("");
+  const chatListRef = useRef<HTMLDivElement | null>(null);
   const [omniScope,setOmniScope]=useState<string|null>(null);
   const [requestSelection,setRequestSelection]=useState<RequestSelection|null>(null);
   const requests=useContactRequests(connection,state.account!);
@@ -1175,6 +1201,237 @@ function Chats({
     savedConversationCategories(state.account ? connection.cache.view(state.account) : {}),
   );
   const [accountMenu, setAccountMenu] = useState(false);
+  const [mentionsOpen, setMentionsOpen] = useState(false);
+  const [wcdbOpen, setWcdbOpen] = useState(false);
+  const [automationOpen, setAutomationOpen] = useState(false);
+  const [wcdbRefreshTick, setWcdbRefreshTick] = useState(0);
+  const [wcdbOverlay, setWcdbOverlay] = useState<ThreadWcdbOverlay | null>(null);
+  const [olderNativePages, setOlderNativePages] = useState<ThreadWcdbOverlay[]>([]);
+  const nativeTail = olderNativePages.at(-1) ?? wcdbOverlay;
+  const nativeHasMore = !!nativeTail?.hasMoreNative;
+  const nativeNextCursor = nativeTail?.oldestNativeCursor ?? null;
+  const [loadingOlderNative, setLoadingOlderNative] = useState(false);
+  // Async paging reads the same history that is published to React, even
+  // before React renders it. Replacing the scope fences old responses.
+  type WcdbHistory = {
+    account: string;
+    thread: string;
+    head: ThreadWcdbOverlay | null;
+    older: ThreadWcdbOverlay[];
+  };
+  const wcdbHistory = useRef<WcdbHistory | null>(null);
+  useLayoutEffect(() => {
+    wcdbHistory.current = state.account && state.selected
+      ? { account: state.account, thread: state.selected, head: null, older: [] }
+      : null;
+    setWcdbOverlay(null);
+    setOlderNativePages([]);
+    setLoadingOlderNative(false);
+    return () => { wcdbHistory.current = null; };
+  }, [connection, state.account, state.selected]);
+
+  useEffect(() => {
+    const account = state.account;
+    if (!account) return;
+    const stopEvents = session.onEvent((event, eventAccount) => {
+      if (eventAccount === account && event.kind === "wcdb.synced") {
+        setWcdbRefreshTick((n) => n + 1);
+      }
+    });
+    const stopGaps = session.onEventGap((eventAccount) => {
+      if (eventAccount === account) setWcdbRefreshTick((n) => n + 1);
+    });
+    return () => {
+      stopEvents();
+      stopGaps();
+    };
+  }, [session, state.account]);
+
+  function isCurrentWcdbHistory(history: WcdbHistory, signal?: AbortSignal) {
+    const current = session.snapshot();
+    return !signal?.aborted && wcdbHistory.current === history &&
+      current.account === history.account && current.selected === history.thread;
+  }
+  function publishWcdbHead(history: WcdbHistory, overlay: ThreadWcdbOverlay) {
+    history.head = overlay;
+    setWcdbOverlay(overlay);
+  }
+  useEffect(() => {
+    const history = wcdbHistory.current;
+    if (!history) return;
+    const controller = new AbortController();
+    const limit = Math.min(500, Math.max(200, state.messages.length + 100));
+    const timer = setTimeout(() => {
+      void connection.chatlog
+        .getThreadWcdbOverlay(history.account, history.thread, controller.signal, {
+          limit,
+        })
+        .then((overlay) => {
+          if (isCurrentWcdbHistory(history, controller.signal)) {
+            publishWcdbHead(history, overlay);
+          }
+        })
+        .catch(() => {
+          /* Keep the last successful overlay if refresh fails. */
+        });
+    }, 120);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [connection, state.account, state.selected, state.messages.length, wcdbRefreshTick]);
+
+  function wcdbPageCursor(history: WcdbHistory) {
+    const tail = history.older.at(-1) ?? history.head;
+    return tail?.hasMoreNative ? tail.oldestNativeCursor : null;
+  }
+  async function appendOlderWcdbPage(
+    history: WcdbHistory,
+    cursor: NonNullable<ThreadWcdbOverlay["oldestNativeCursor"]>,
+    signal?: AbortSignal,
+  ) {
+    const page = await connection.chatlog.getThreadWcdbOverlay(
+      history.account, history.thread, signal, { limit: 200, ...cursor },
+    );
+    if (!isCurrentWcdbHistory(history, signal)) return;
+    const currentCursor = wcdbPageCursor(history);
+    if (currentCursor?.beforeTs !== cursor.beforeTs ||
+        currentCursor.beforeLocalId !== cursor.beforeLocalId) return;
+    history.older = [...history.older, page];
+    setOlderNativePages(history.older);
+  }
+  async function loadOlderNative() {
+    const history = wcdbHistory.current;
+    if (!history || !isCurrentWcdbHistory(history) || loadingOlderNative) return;
+    const cursor = wcdbPageCursor(history);
+    if (!cursor) return;
+    setLoadingOlderNative(true);
+    try {
+      await appendOlderWcdbPage(history, cursor);
+    } catch {
+      /* Keep existing history if older page fails */
+    } finally {
+      if (isCurrentWcdbHistory(history)) setLoadingOlderNative(false);
+    }
+  }
+  async function revealExternal(id: string, signal: AbortSignal) {
+    const separator = id.lastIndexOf(":");
+    if (!id.startsWith("wcdb:") || separator <= 5 || separator === id.length - 1) return false;
+    const threadId = id.slice(5, separator);
+    const serverId = id.slice(separator + 1);
+    const history = wcdbHistory.current;
+    if (!history || !state.account || history.account !== state.account ||
+        state.selected !== threadId || history.thread !== threadId) return false;
+    const current = () => isCurrentWcdbHistory(history, signal);
+    const containsMessage = (overlay: ThreadWcdbOverlay | null) =>
+      overlay?.nativeOnlyMessages.some((message) => message.serverId === serverId);
+    const found = () =>
+      containsMessage(history.head) || history.older.some(containsMessage);
+
+    if (!current()) return false;
+    if (found()) return true;
+    if (!history.head) {
+      const head = await connection.chatlog.getThreadWcdbOverlay(
+        history.account, threadId, signal, { limit: 200 },
+      );
+      if (!current()) return false;
+      if (!history.head) publishWcdbHead(history, head);
+      if (found()) return true;
+    }
+    for (let page = 0; page < 5 && current(); page++) {
+      const cursor = wcdbPageCursor(history);
+      if (!cursor) break;
+      await appendOlderWcdbPage(history, cursor, signal);
+      if (!current()) return false;
+      if (found()) return true;
+      const next = wcdbPageCursor(history);
+      if (next?.beforeTs === cursor.beforeTs && next.beforeLocalId === cursor.beforeLocalId) break;
+    }
+    return false;
+  }
+  const allWcdbOverlays = useMemo(
+    () => (wcdbOverlay ? [wcdbOverlay, ...olderNativePages] : olderNativePages),
+    [wcdbOverlay, olderNativePages],
+  );
+  const diffByServerId = useMemo(() => {
+    const map = new Map<string, MessageSyncDiff>();
+    for (const ov of allWcdbOverlays) {
+      for (const d of ov.diffs ?? []) {
+        if (!map.has(d.serverId)) map.set(d.serverId, d);
+      }
+    }
+    return map;
+  }, [allWcdbOverlays]);
+  const snapshotByServerId = useMemo(() => {
+    const map = new Map<string, RecalledSnapshot>();
+    for (const ov of allWcdbOverlays) {
+      for (const s of ov.recalledSnapshots ?? []) map.set(s.serverId, s);
+    }
+    return map;
+  }, [allWcdbOverlays]);
+  const stickersByServerId = useMemo(() => {
+    const map: Record<string, StickerOverlay> = {};
+    for (const ov of allWcdbOverlays) {
+      if (ov.stickersByServerId) Object.assign(map, ov.stickersByServerId);
+    }
+    return map;
+  }, [allWcdbOverlays]);
+  const forwardsByServerId = useMemo(() => {
+    const map: Record<string, ForwardRecord> = {};
+    for (const ov of allWcdbOverlays) {
+      if (ov.forwardsByServerId) Object.assign(map, ov.forwardsByServerId);
+    }
+    return map;
+  }, [allWcdbOverlays]);
+  const hasWcdbHighlights = useMemo(
+    () =>
+      allWcdbOverlays.some(
+        (ov) =>
+          (ov.diffs?.some(
+            (d) =>
+              d.kind === "native_only" ||
+              d.kind === "agent_only" ||
+              d.nativeRecalled ||
+              d.agentRecalled,
+          ) ?? false) ||
+          (ov.nativeOnlyMessages?.length ?? 0) > 0 ||
+          (ov.recalledSnapshots?.length ?? 0) > 0,
+      ),
+    [allWcdbOverlays],
+  );
+  const mergedTimeline = useMemo(() => {
+    type TimelineEntry =
+      | { kind: "agent"; ts: number; order: number; createdAt: string | null; message: NativeMessage }
+      | { kind: "native"; ts: number; order: number; createdAt: string; message: NativeWcdbMessage };
+    const entries: TimelineEntry[] = [];
+    state.messages.forEach((m, idx) => {
+      entries.push({
+        kind: "agent",
+        ts: date(m.createdAt).getTime(),
+        order: idx,
+        createdAt: m.createdAt,
+        message: m,
+      });
+    });
+    const seenServerIds = new Set(
+      state.messages.map((m) => m.serverId).filter(Boolean),
+    );
+    for (const ov of allWcdbOverlays) {
+      for (const nm of ov.nativeOnlyMessages ?? []) {
+        if (seenServerIds.has(nm.serverId)) continue;
+        seenServerIds.add(nm.serverId);
+        entries.push({
+          kind: "native",
+          ts: nm.createdAt * 1000,
+          order: nm.localId,
+          createdAt: String(nm.createdAt),
+          message: nm,
+        });
+      }
+    }
+    entries.sort((a, b) => a.ts - b.ts || a.order - b.order);
+    return entries;
+  }, [state.messages, allWcdbOverlays]);
   // What is on screen follows the address. A dialog (settings, new chat) shows
   // over the view that was open before it.
   const here = { server: connection.serverId, account: state.account! };
@@ -1238,7 +1495,9 @@ function Chats({
   const messageInput = useRef<HTMLTextAreaElement>(null);
   const composerInput = useRef<HTMLDivElement>(null);
   const mentionInput = useRef<HTMLDivElement>(null);
-  function focusMessage() { (mentionInput.current ?? messageInput.current)?.focus({ preventScroll: true }); }
+  const focusMessage = useCallback(() => {
+    (mentionInput.current ?? messageInput.current)?.focus({ preventScroll: true });
+  }, []);
   const composing = useRef(false);
   const [simBody, setSimBody] = useState("Hello from the simulated phone."),
     [simStatus, setSimStatus] = useState("");
@@ -1249,7 +1508,7 @@ function Chats({
     setFind(false);
   }, [state.account, state.selected]);
   const account = state.accounts.find((a) => a.id === state.account);
-  const name = (id: string) => {
+  const name = useCallback((id: string) => {
     const thread = state.threads.find((item) => item.id === id);
     return conversationName(
       id,
@@ -1257,7 +1516,7 @@ function Chats({
       thread?.avatarMembers,
       account?.ownUsername,
     );
-  };
+  }, [state.threads, state.contacts, account?.ownUsername]);
   const selectedName = state.selected ? name(state.selected) : "";
   const draftKey = `${state.account}:${state.selected}`,
     draft = drafts[draftKey] ?? "";
@@ -1538,27 +1797,50 @@ function Chats({
     });
     focusMessage();
   }
-  function select(id: string, mode: "push" | "replace" = "push") {
+  const select = useCallback((id: string, mode: "push" | "replace" = "push") => {
     // Commit the selected composer within the click gesture, including on mobile.
     // History continues loading without delaying focus or stealing it later.
     flushSync(() => {
       setInChat("");
       void session.select(id);
       // The details panel stays open while switching conversations, as it did before routes.
-      router[mode](view.name === "info" ? { name: "info", ...here, thread: id } : chatRoute(id));
+      router[mode]({
+        name: view.name === "info" ? "info" : "chat",
+        server: connection.serverId,
+        account: state.account!,
+        thread: id,
+      });
     });
     focusMessage();
-  }
+  }, [session, view.name, connection.serverId, state.account, focusMessage]);
+  const showContactDetails = useCallback((contact: { id: string; displayName: string }) => {
+    setRequestSelection({ contact });
+  }, []);
   const unreadCounts = useMemo(() => conversationUnreadCounts(state.threads), [state.threads]);
-  const search = query.toLowerCase();
-  const threads = orderThreads(useThreadPinPreview(connection, state.account!, state.threads)).filter((thread) => {
-    if (categories.length) {
-      const category = conversationCategory(thread);
-      if (!category || !categories.includes(category)) return false;
-    }
-    return name(thread.id).toLowerCase().includes(search) ||
-      (thread.id.endsWith("@chatroom") && thread.id.toLowerCase().includes(search));
-  });
+  const threadPreview = useThreadPinPreview(
+    connection, state.account!, section === "chats" ? state.threads : EMPTY_THREADS,
+  );
+  const language = currentLanguage();
+  const threads = useMemo(() => {
+    if (section !== "chats") return [];
+    const searchPeers = query.trim() ? new Map(
+      buildPeerCatalog(state.contacts, state.threads).map((peer) => [peer.id, peer]),
+    ) : null;
+    return orderThreads(threadPreview).filter((thread) => {
+      if (categories.length) {
+        const category = conversationCategory(thread);
+        if (!category || !categories.includes(category)) return false;
+      }
+      return !searchPeers ||
+        matchesPeerQuery([name(thread.id), ...peerSearchFields(searchPeers.get(thread.id))], query);
+    });
+  }, [section, threadPreview, categories, name, query, language, state.contacts, state.threads]);
+  const visibleContacts = useMemo(() => section === "contacts"
+    ? state.contacts.filter((c) =>
+        c.relation === "friend" &&
+        matchesPeerQuery([c.displayName, c.remark, c.nickname, c.alias, c.username, c.id], query),
+      )
+    : [], [section, state.contacts, query]);
   const firstPinned = threads.find((thread) => thread.pinned === true)?.id;
   return (
     <div className={`shell ${mobile ? "mobile-chat" : ""}`}>
@@ -1581,6 +1863,42 @@ function Chats({
           <Icon name="people" />
           {requests.count>0 && <span className="contact-request-badge" aria-label={t("contactsUi.needsReview",{count:requests.count})}>{requests.count}</span>}
         </button>
+        <button
+          className={`nav-btn ${mentionsOpen ? "active" : ""}`}
+          aria-label={t("mentionHistory.title")}
+          title={t("mentionHistory.title")}
+          onClick={() => {
+            setWcdbOpen(false);
+            setAutomationOpen(false);
+            setMentionsOpen((v) => !v);
+          }}
+        >
+          <Icon name="mention" />
+        </button>
+        <button
+          className={`nav-btn ${wcdbOpen ? "active" : ""}`}
+          aria-label="macOS WCDB 4.x 实时同步"
+          title="macOS WCDB 4.x 实时同步"
+          onClick={() => {
+            setMentionsOpen(false);
+            setAutomationOpen(false);
+            setWcdbOpen((v) => !v);
+          }}
+        >
+          <Icon name="server" />
+        </button>
+        <button
+          className={`nav-btn ${automationOpen ? "active" : ""}`}
+          aria-label={t("automation.title")}
+          title={t("automation.title")}
+          onClick={() => {
+            setMentionsOpen(false);
+            setWcdbOpen(false);
+            setAutomationOpen((v) => !v);
+          }}
+        >
+          <Icon name="send" />
+        </button>
         <div className="rail-spacer" />
         <button
           className="nav-btn"
@@ -1599,13 +1917,13 @@ function Chats({
             connection={connection}
             account={state.account!}
             username={account?.ownUsername}
-            name={account?.alias || state.account || "?"}
+            name={accountDisplayName(account, state.account || "?")}
           />
         </button>
       </nav>
       <aside className="sidebar">
         <div className="side-head">
-          <div className="eyebrow">{account?.alias || "AgentWechat"}</div>
+          <div className="eyebrow">{accountDisplayName(account, "AgentWechat")}</div>
           <div className="title-row">
             <h1>
               {section === "chats"
@@ -1634,7 +1952,7 @@ function Chats({
           </div>
         )}
         {section==="contacts" && <button className="friend-request-link" onClick={()=>router.push({name:"friend-requests",...here})}><span>{t("contactsUi.requests")}</span>{requests.count>0&&<span className="contact-request-badge">{requests.count}</span>}</button>}
-        <div className="chat-list">
+        <div className="chat-list" ref={chatListRef}>
           {section === "chats"
             ? threads.map((t, index) => {
                 const liveCall =
@@ -1662,27 +1980,18 @@ function Chats({
                   />
                 );
               })
-            : state.contacts
-                .filter((c) =>
-                  c.relation === "friend" && (c.displayName || c.id)
-                    .toLowerCase()
-                    .includes(query.toLowerCase()),
-                )
-                .map((c) => (
-                  <div key={c.id} className="contact-list-row">
-                    <button className="chat-row contact-list-main" onClick={() => select(c.id)}>
-                      <HubAvatar connection={connection} account={state.account!} username={c.id} name={c.displayName || c.id} />
-                      <div className="chat-copy"><strong>{c.displayName || c.id}</strong><p className="preview">{c.username}</p></div>
-                    </button>
-                    <button className="contact-list-details icon-btn"
-                      aria-label={t("contactsUi.detailsFor", { name: c.displayName || c.id })}
-                      onClick={() => setRequestSelection({ contact: { id: c.id, displayName: c.displayName || c.id } })}>
-                      <Icon name="panel" />
-                    </button>
-                  </div>
-                ))}
+            : (
+                <VirtualizedContactList
+                  contacts={visibleContacts}
+                  scrollContainerRef={chatListRef}
+                  connection={connection}
+                  account={state.account!}
+                  onSelect={select}
+                  onDetails={showContactDetails}
+                />
+              )}
           {!state.loading &&
-            (section === "chats" ? threads.length : state.contacts.length) ===
+            (section === "chats" ? threads.length : visibleContacts.length) ===
               0 && (
               <p className="no-results">
                 {query
@@ -1918,6 +2227,7 @@ function Chats({
           key={`${state.account}:${state.selected}`}
           session={session}
           closeSearch={() => setInChat("")}
+          revealExternal={revealExternal}
         >
           <ReplyContext.Provider
             value={{
@@ -1972,6 +2282,7 @@ function Chats({
                   className="conversation"
                   aria-label={t("main.conversation")}
                 >
+                  {hasWcdbHighlights && <WcdbLegendBar />}
                   <ConversationScroll
                     key={`${state.account}:${state.selected}:${!!(
                       find && inChat.trim()
@@ -1987,13 +2298,20 @@ function Chats({
                         : undefined
                     }
                     history={{
-                      hasMore: !!state.nextMessages,
-                      loading: state.loading,
-                      load: () => session.older(),
+                      hasMore: !!state.nextMessages || nativeHasMore,
+                      loading: state.loading || loadingOlderNative,
+                      load: async () => {
+                        const tasks: Promise<unknown>[] = [];
+                        if (state.nextMessages) tasks.push(session.older());
+                        if (nativeHasMore && nativeNextCursor && !loadingOlderNative) {
+                          tasks.push(loadOlderNative());
+                        }
+                        await Promise.all(tasks);
+                      },
                     }}
                     leading={
-                      state.messages[0] ? (
-                        <MessageDate value={state.messages[0].createdAt} />
+                      mergedTimeline[0] ? (
+                        <MessageDate value={mergedTimeline[0].createdAt} />
                       ) : null
                     }
                   >
@@ -2012,24 +2330,53 @@ function Chats({
                       />
                     ) : (
                       <>
-                        {state.messages.map((m, index) => (
-                          <ConversationItem key={m.id} messageId={m.id}>
-                            <Message
-                              message={m}
-                              connection={connection}
-                              name={name}
-                            />
-                            {state.messages[index + 1] &&
-                              date(m.createdAt).toDateString() !==
-                                date(
-                                  state.messages[index + 1].createdAt,
-                                ).toDateString() && (
-                                <MessageDate
-                                  value={state.messages[index + 1].createdAt}
+                        {mergedTimeline.map((entry, index) => {
+                          const nextEntry = mergedTimeline[index + 1];
+                          const showNextDate =
+                            nextEntry &&
+                            date(entry.createdAt).toDateString() !==
+                              date(nextEntry.createdAt).toDateString();
+                          if (entry.kind === "agent") {
+                            const m = entry.message;
+                            return (
+                              <ConversationItem key={m.id} messageId={m.id}>
+                                <Message
+                                  message={m}
+                                  connection={connection}
+                                  name={name}
+                                  diff={m.serverId ? diffByServerId.get(m.serverId) : undefined}
+                                  recalledSnapshot={m.serverId ? snapshotByServerId.get(m.serverId) : undefined}
+                                  wcdbSticker={m.serverId ? stickersByServerId[m.serverId] : undefined}
+                                  wcdbForward={m.serverId ? forwardsByServerId[m.serverId] : undefined}
                                 />
+                                {showNextDate && (
+                                  <MessageDate value={nextEntry.createdAt} />
+                                )}
+                              </ConversationItem>
+                            );
+                          }
+                          const nm = entry.message;
+                          const id = `wcdb:${nm.threadId}:${nm.serverId}`;
+                          return (
+                            <ConversationItem
+                              key={id}
+                              messageId={id}
+                            >
+                              <NativeOnlyMessage
+                                message={nm}
+                                connection={connection}
+                                accountId={state.account!}
+                                ownUsername={account?.ownUsername}
+                                name={name}
+                                diff={diffByServerId.get(nm.serverId)}
+                                recalledSnapshot={snapshotByServerId.get(nm.serverId)}
+                              />
+                              {showNextDate && (
+                                <MessageDate value={nextEntry.createdAt} />
                               )}
-                          </ConversationItem>
-                        ))}
+                            </ConversationItem>
+                          );
+                        })}
                         {state.sends
                           .filter(
                             (s) =>
@@ -2056,11 +2403,12 @@ function Chats({
                               account={state.account}
                               threadId={state.selected}
                               messages={state.messages}
+                              loading={state.loading}
                             />
                           )}
                           {!state.loading &&
                             state.selected &&
-                            state.messages.length === 0 && (
+                            mergedTimeline.length === 0 && (
                               <p className="empty-chat">
                                 {t("main.startConversation")}
                               </p>
@@ -2242,10 +2590,10 @@ function Chats({
                 connection={connection}
                 account={a.id}
                 username={a.ownUsername}
-                name={a.alias || a.id}
+                name={accountDisplayName(a)}
               />
               <span>
-                <strong>{a.alias || a.id}</strong>
+                <strong>{accountDisplayName(a)}</strong>
                 <small>
                   {a.authenticated
                     ? t("main.signed")
@@ -2362,7 +2710,121 @@ function Chats({
                   }}
                 />
               )}
+              {state.account && (
+                <WcdbSyncPanel
+                  client={connection.chatlog}
+                  accountId={state.account}
+                />
+              )}
               <SupportSettingsLinks issueUrl={supportIssueUrl} />
+            </div>
+          </section>
+        </div>
+      )}
+      {mentionsOpen && state.account && (
+        <div className="overlay-backdrop" onClick={() => setMentionsOpen(false)}>
+          <section
+            className="modal settings-modal automation-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("mentionHistory.title")}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <h2>{t("mentionHistory.title")}</h2>
+              <Button
+                icon="close"
+                label={t("contactsUi.close")}
+                onClick={() => setMentionsOpen(false)}
+              />
+            </div>
+            <div className="modal-body">
+              <MentionsPanel
+                key={state.account}
+                contacts={state.contacts}
+                threads={state.threads}
+                client={connection.chatlog}
+                accountId={state.account}
+                onJumpToMessage={(threadId, messageId) => {
+                  setMentionsOpen(false);
+                  if (messageId) {
+                    router.push({
+                      name: "message",
+                      ...here,
+                      thread: threadId,
+                      message: messageId,
+                    });
+                  } else {
+                    select(threadId);
+                  }
+                }}
+              />
+            </div>
+          </section>
+        </div>
+      )}
+      {wcdbOpen && state.account && (
+        <div
+          className="overlay-backdrop"
+          onClick={() => {
+            setWcdbOpen(false);
+            setWcdbRefreshTick((n) => n + 1);
+          }}
+        >
+          <section
+            className="modal settings-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="macOS WCDB 4.x 实时同步"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <h2>macOS WCDB 4.x 实时同步</h2>
+              <Button
+                icon="close"
+                label="关闭"
+                onClick={() => {
+                  setWcdbOpen(false);
+                  setWcdbRefreshTick((n) => n + 1);
+                }}
+              />
+            </div>
+            <div className="modal-body">
+              <WcdbSyncPanel
+                client={connection.chatlog}
+                accountId={state.account}
+              />
+            </div>
+          </section>
+        </div>
+      )}
+      {automationOpen && state.account && (
+        <div
+          className="overlay-backdrop"
+          onClick={() => setAutomationOpen(false)}
+        >
+          <section
+            className="modal settings-modal automation-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={t("automation.title")}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-head">
+              <h2>{t("automation.title")}</h2>
+              <Button
+                icon="close"
+                label={t("contactsUi.close")}
+                onClick={() => setAutomationOpen(false)}
+              />
+            </div>
+            <div className="modal-body">
+              <ChatlogAutomationPanel
+                key={state.account}
+                connection={connection}
+                client={connection.chatlog}
+                accountId={state.account}
+              />
             </div>
           </section>
         </div>
@@ -2596,19 +3058,275 @@ function MessageDate({ value }: { value: string | null }) {
     </div>
   );
 }
+function NativeStickerImage({
+  connection,
+  accountId,
+  messageId,
+  threadId,
+  serverId,
+  cdnUrl,
+  thumbUrl,
+  width,
+  height,
+}: {
+  connection: Connection;
+  accountId: string;
+  messageId?: string;
+  threadId?: string | null;
+  serverId?: string | null;
+  cdnUrl?: string | null;
+  thumbUrl?: string | null;
+  width?: number | null;
+  height?: number | null;
+}) {
+  const candidates = useMemo(
+    () => [cdnUrl, thumbUrl].filter((u): u is string => !!u && u.length > 0),
+    [cdnUrl, thumbUrl],
+  );
+  const [src, setSrc] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [retryTick, setRetryTick] = useState(0);
+  useEffect(() => {
+    if (candidates.length === 0 && !messageId && !serverId) {
+      setFailed(true);
+      return;
+    }
+    const controller = new AbortController();
+    let objectUrl: string | null = null;
+    setFailed(false);
+    setSrc(null);
+    void (async () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          try {
+            await pause(600, controller.signal);
+          } catch {
+            return;
+          }
+          if (controller.signal.aborted) return;
+        }
+        if (serverId) {
+          try {
+            const blob = await connection.chatlog.fetchWcdbStickerBlob(
+              accountId,
+              cdnUrl ?? "",
+              controller.signal,
+              { threadId, serverId },
+            );
+            if (controller.signal.aborted) return;
+            objectUrl = URL.createObjectURL(blob);
+            setSrc(objectUrl);
+            return;
+          } catch {
+            if (controller.signal.aborted) return;
+          }
+        }
+        for (const candidate of candidates) {
+          try {
+            const blob = await connection.chatlog.fetchWcdbStickerBlob(
+              accountId,
+              candidate,
+              controller.signal,
+              { threadId, serverId },
+            );
+            if (controller.signal.aborted) return;
+            objectUrl = URL.createObjectURL(blob);
+            setSrc(objectUrl);
+            return;
+          } catch {
+            if (controller.signal.aborted) return;
+          }
+        }
+        if (messageId) {
+          try {
+            const blob = await connection.chatlog.fetchMessageStickerFallbackBlob(
+              accountId,
+              messageId,
+              controller.signal,
+            );
+            if (controller.signal.aborted) return;
+            objectUrl = URL.createObjectURL(blob);
+            setSrc(objectUrl);
+            return;
+          } catch {
+            if (controller.signal.aborted) return;
+          }
+        }
+      }
+      if (!controller.signal.aborted) setFailed(true);
+    })();
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [connection, accountId, messageId, threadId, serverId, cdnUrl, candidates, retryTick]);
+  if (src) {
+    return (
+      <img
+        className="wcdb-native-sticker"
+        src={src}
+        alt="动画表情"
+        width={width ?? undefined}
+        height={height ?? undefined}
+        loading="lazy"
+      />
+    );
+  }
+  if (failed) {
+    return (
+      <p
+        onClick={() => setRetryTick((n) => n + 1)}
+        title="点击重试加载表情"
+        style={{ cursor: "pointer" }}
+      >
+        [动画表情]
+      </p>
+    );
+  }
+  return <p>[正在加载表情…]</p>;
+}
+function NativeOnlyMessage({
+  message: nm,
+  connection,
+  accountId,
+  ownUsername,
+  name,
+  diff,
+  recalledSnapshot,
+}: {
+  message: NativeWcdbMessage;
+  connection: Connection;
+  accountId: string;
+  ownUsername?: string | null;
+  name: (id: string) => string;
+  diff?: MessageSyncDiff;
+  recalledSnapshot?: RecalledSnapshot;
+}) {
+  const navigation = useConversationNavigation();
+  const id = `wcdb:${nm.threadId}:${nm.serverId}`;
+  const own = !!ownUsername && !!nm.senderId && nm.senderId === ownUsername;
+  const sender = own
+    ? t("main.you")
+    : nm.senderId
+      ? name(nm.senderId)
+      : name(nm.threadId);
+  const ts = String(nm.createdAt);
+  const isRecalled = nm.isRecalled || !!recalledSnapshot || diff?.nativeRecalled === true;
+  const diffClass = wcdbDiffClassName("native_only", isRecalled);
+  const effectiveDiff: MessageSyncDiff = diff ?? {
+    threadId: nm.threadId,
+    serverId: nm.serverId,
+    kind: "native_only",
+    reason: "present_in_native_wcdb_only",
+    nativeRecalled: nm.isRecalled,
+    agentRecalled: false,
+    updatedAt: nm.syncedAt,
+  };
+  const hasSticker = nm.type === 47;
+  return (
+    <article
+      className={`message ${own ? "own" : ""} ${diffClass}${
+        navigation?.target?.id === id ? " quote-target" : ""
+      }`}
+      data-message-id={id}
+    >
+      <HubAvatar
+        connection={connection}
+        account={accountId}
+        username={nm.senderId || (!own ? nm.threadId : null)}
+        name={sender}
+      />
+      <div className="message-body">
+        <div className="message-meta">
+          {!own && <b>{sender}</b>}
+          <WcdbDiffBadge diff={effectiveDiff} recalled={isRecalled} />
+        </div>
+        <div className="message-line">
+          <div className="message-content">
+            <div className={`bubble${isRecalled ? " recalled" : ""}`}>
+              {hasSticker ? (
+                <NativeStickerImage
+                  connection={connection}
+                  accountId={accountId}
+                  threadId={nm.threadId}
+                  serverId={nm.serverId}
+                  cdnUrl={nm.stickerCdnUrl}
+                  thumbUrl={nm.stickerThumbUrl}
+                  width={nm.stickerWidth}
+                  height={nm.stickerHeight}
+                />
+              ) : nm.forwardRecord ? (
+                <ForwardRecordCard
+                  record={nm.forwardRecord}
+                  connection={connection}
+                  accountId={accountId}
+                  threadId={nm.threadId}
+                  serverId={nm.serverId}
+                />
+              ) : nm.media ? (
+                <NativeMediaBubble
+                  connection={connection}
+                  accountId={accountId}
+                  threadId={nm.threadId}
+                  serverId={nm.serverId}
+                  media={nm.media}
+                  fallbackBody={nm.body}
+                />
+              ) : (
+                <p style={{ whiteSpace: "pre-wrap" }}>
+                  {emojiText(nm.body || "[原生微信非文本消息]")}
+                </p>
+              )}
+              {isRecalled && <RecalledSnapshotBox snapshot={recalledSnapshot} />}
+            </div>
+          </div>
+          <time className="message-time" dateTime={date(ts).toISOString()}>
+            {time(ts)}
+          </time>
+        </div>
+      </div>
+    </article>
+  );
+}
 function Message({
   message: m,
   connection,
   name,
+  diff,
+  recalledSnapshot,
+  wcdbSticker,
+  wcdbForward,
 }: {
   message: NativeMessage;
   connection: Connection;
   name: (id: string) => string;
+  diff?: MessageSyncDiff;
+  recalledSnapshot?: RecalledSnapshot;
+  wcdbSticker?: StickerOverlay;
+  wcdbForward?: ForwardRecord;
 }) {
   const navigation = useConversationNavigation();
   const own = m.direction === "outgoing";
   const presentation = messagePresentation(m);
   const textLink = textMessageLink(m);
+  const isRecalled =
+    presentation === "recalled" ||
+    !!recalledSnapshot ||
+    diff?.nativeRecalled === true ||
+    diff?.agentRecalled === true;
+  const diffClass = wcdbDiffClassName(diff?.kind, isRecalled);
+  const recalledFallbackBody =
+    !recalledSnapshot?.originalBody && isRecalled
+      ? diff?.agentRecalled && !diff?.nativeRecalled
+        ? diff?.nativeBody
+        : diff?.nativeRecalled && !diff?.agentRecalled
+          ? diff?.agentBody
+          : null
+      : null;
+  const showBadge =
+    isRecalled ||
+    diff?.kind === "native_only" ||
+    diff?.kind === "agent_only";
   if (presentation === "system") {
     return <SystemNotice messageId={m.id} text={m.body?.trim() || t("main.systemMessage")}
       timestamp={time(m.createdAt)} dateTime={date(m.createdAt).toISOString()} />;
@@ -2618,9 +3336,10 @@ function Message({
     (!m.senderId || !["incoming", "outgoing"].includes(m.direction ?? ""))
   )
     return (
-      <article className="message recall-notice" data-message-id={m.id}>
+      <article className={`message recall-notice ${diffClass}`} data-message-id={m.id}>
         <div className="message-line">
           <span className="recalled">{recallText(m)}</span>
+          <WcdbDiffBadge diff={diff} recalled={isRecalled} />
           <time
             className="message-time"
             dateTime={date(m.createdAt).toISOString()}
@@ -2628,11 +3347,15 @@ function Message({
             {time(m.createdAt)}
           </time>
         </div>
+        <RecalledSnapshotBox
+          snapshot={recalledSnapshot}
+          fallbackBody={recalledFallbackBody}
+        />
       </article>
     );
   return (
     <article
-      className={`message ${own ? "own" : ""}${
+      className={`message ${own ? "own" : ""} ${diffClass}${
         navigation?.target?.id === m.id ? " quote-target" : ""
       }`}
       data-message-id={m.id}
@@ -2645,16 +3368,23 @@ function Message({
         name={own ? t("main.you") : name(m.senderId || m.threadId)}
       />
       <div className="message-body">
-        {!own && (
+        {(!own || showBadge) && (
           <div className="message-meta">
-            <b>{name(m.senderId || m.threadId)}</b>
+            {!own && <b>{name(m.senderId || m.threadId)}</b>}
+            <WcdbDiffBadge diff={diff} recalled={isRecalled} />
           </div>
         )}
         <div className="message-line">
           <div className="message-content">
             <MessageActions message={m} connection={connection} />
             {presentation === "recalled" ? (
-              <div className="bubble recalled">{recallText(m)}</div>
+              <div className="bubble recalled">
+                <div>{recallText(m)}</div>
+                <RecalledSnapshotBox
+                  snapshot={recalledSnapshot}
+                  fallbackBody={recalledFallbackBody}
+                />
+              </div>
             ) : presentation === "text" ? (
               <div className="bubble">
                 <p>
@@ -2664,6 +3394,18 @@ function Message({
                     </a>
                   ) : emojiText(m.body || (m.type >= 10000 ? t("main.systemMessage") : ""))}
                 </p>
+              </div>
+            ) : (presentation === "forwarded" ||
+                (m.type === 49 && (m.appMessageType === 19 || m.appMessageType === 24))) &&
+              wcdbForward ? (
+              <div className="bubble forwarded-message">
+                <ForwardRecordCard
+                  record={wcdbForward}
+                  connection={connection}
+                  accountId={m.accountId}
+                  threadId={m.threadId}
+                  serverId={m.serverId ?? undefined}
+                />
               </div>
             ) : presentation === "reply" || presentation === "forwarded" ? (
               <div className={`bubble ${presentation}-message`}>
@@ -2691,7 +3433,25 @@ function Message({
             ) : presentation === "location" && m.location ? (
               <LocationMessage location={m.location} />
             ) : presentation === "media" ? (
-              <MediaCard message={m} connection={connection} />
+              <MediaCard
+                message={m}
+                connection={connection}
+                fallbackStickerNode={
+                  m.type === 47 || (m.type === 49 && m.appMessageType === 8) ? (
+                    <NativeStickerImage
+                      connection={connection}
+                      accountId={m.accountId}
+                      messageId={m.id}
+                      threadId={m.threadId}
+                      serverId={m.serverId}
+                      cdnUrl={wcdbSticker?.cdnUrl}
+                      thumbUrl={wcdbSticker?.thumbUrl}
+                      width={wcdbSticker?.width}
+                      height={wcdbSticker?.height}
+                    />
+                  ) : undefined
+                }
+              />
             ) : (
               <div className="bubble unsupported-message">
                 <p>
@@ -2789,6 +3549,6 @@ function Details({
 
 function Root() {
   useLanguage();
-  return <><App />{desktop && <DesktopUpdates notice />}</>;
+  return <App />;
 }
 createRoot(document.getElementById("root")!).render(<Root />);

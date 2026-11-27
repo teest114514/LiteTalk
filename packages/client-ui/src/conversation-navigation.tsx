@@ -22,10 +22,12 @@ export const useConversationNavigation = () => useContext(Navigation);
 export function ConversationNavigation({
   session,
   closeSearch,
+  revealExternal,
   children,
 }: {
   session: HubSession;
   closeSearch: () => void;
+  revealExternal?: (id: string, signal: AbortSignal) => Promise<boolean>;
   children: ReactNode;
 }) {
   const [target, setTarget] = useState<{ id: string; sequence: number } | null>(
@@ -56,10 +58,14 @@ export function ConversationNavigation({
       return false;
     }
   }
+  async function resolveMessage(id: string, signal: AbortSignal) {
+    const found = id.startsWith("wcdb:") && revealExternal
+      ? await revealExternal(id, signal)
+      : await session.revealMessage(id, signal);
+    return found ? id : undefined;
+  }
   const jump = (message: NativeMessage) =>
-    navigate(message, async (signal) =>
-      (await session.revealMessage(message.id, signal)) ? message.id : undefined
-    );
+    navigate(message, (signal) => resolveMessage(message.id, signal));
   const jumpQuote = (message: NativeMessage) =>
     navigate(
       message,
@@ -69,7 +75,7 @@ export function ConversationNavigation({
     const { account, selected } = session.snapshot();
     return navigate(
       { accountId: account ?? "", threadId: selected ?? "" },
-      async (signal) => ((await session.revealMessage(id, signal)) ? id : undefined)
+      (signal) => resolveMessage(id, signal)
     );
   };
   return (

@@ -23,7 +23,7 @@ async function previewTransfer<T>(action: () => Promise<T>, signal: AbortSignal)
 }
 
 /** Authenticated bytes become a local image URL, never a token-bearing URL. */
-export function StickerImage({ client, account, asset, label, acquire = false }: { client: NativeWeChatClient; account: string; asset?: MediaAsset | null; label: string; acquire?: boolean }) {
+export function StickerImage({ client, account, asset, label, acquire = false, onPreviewError }: { client: NativeWeChatClient; account: string; asset?: MediaAsset | null; label: string; acquire?: boolean; onPreviewError?: () => void }) {
   const [url, setUrl] = useState("");
   const element = useRef<HTMLElement | null>(null);
   const [visible, setVisible] = useState(false);
@@ -53,7 +53,9 @@ export function StickerImage({ client, account, asset, label, acquire = false }:
       const content=await client.mediaContent(account, current.id, { maxBytes: 16 * 1024 * 1024, signal: abort.signal, representation: preview && current.preview ? "preview" : "original" });
       abort.signal.throwIfAborted();
       owned = URL.createObjectURL(new Blob([new Uint8Array(content.bytes)], { type: content.contentType })); setUrl(owned);
-    })().catch(()=>{});
+    })().catch(() => {
+      if (!abort.signal.aborted && asset?.id.startsWith("sticker_preview_")) onPreviewError?.();
+    });
     return () => { abort.abort(); if (owned) URL.revokeObjectURL(owned); };
   }, [client, account, asset?.id, asset?.sha256, asset?.state, acquire, visible]);
   return url ? <img ref={node => { element.current = node; }} src={url} alt={label} draggable={false} /> : <span ref={node => { element.current = node; }} className="sticker-unloaded" aria-label={label}><Icon name="smile" /></span>;
@@ -64,6 +66,7 @@ function StickerTileImage({ client, account, item, pack }: { client: NativeWeCha
   const root = useRef<HTMLSpanElement>(null);
   const [visible, setVisible] = useState(false);
   const [asset, setAsset] = useState<MediaAsset | null | undefined>(item.original);
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [error, setError] = useState("");
   useEffect(() => {
     const observer = new IntersectionObserver(entries => {
@@ -79,7 +82,7 @@ function StickerTileImage({ client, account, item, pack }: { client: NativeWeCha
       let current: CustomSticker | StickerPackSticker = pack ? item : await client.customSticker(account, item.id, abort.signal);
       let media = current.original;
       // Pack thumbnails are much smaller than the full animation archive.
-      if (media?.state !== "available" && pack && (current as StickerPackSticker).thumbnail) {
+      if (media?.state !== "available" && pack && !previewFailed && (current as StickerPackSticker).thumbnail) {
         media = (current as StickerPackSticker).thumbnail;
       } else if (media?.state !== "available") {
         await waitStickerJob(client, account, await client.downloadSticker(account,
@@ -92,9 +95,16 @@ function StickerTileImage({ client, account, item, pack }: { client: NativeWeCha
       setAsset(media);
     }, abort.signal).catch(error => { if (!abort.signal.aborted) setError(readableError(error)); });
     return () => abort.abort();
-  }, [client, account, item.id, pack, visible]);
+  }, [client, account, item.id, pack, visible, previewFailed]);
   return <span ref={root} className="sticker-tile-image" title={error || undefined}>
-    <StickerImage client={client} account={account} asset={visible ? asset : null} label={item.caption || t("stickers.sticker")} acquire={visible} />
+    <StickerImage
+      client={client}
+      account={account}
+      asset={visible ? asset : null}
+      label={item.caption || t("stickers.sticker")}
+      acquire={visible}
+      onPreviewError={pack && !previewFailed ? () => setPreviewFailed(true) : undefined}
+    />
   </span>;
 }
 

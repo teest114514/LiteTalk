@@ -99,6 +99,99 @@ async function prepareContactScenes({ page }) {
   await page.route("**/v1/accounts/*/search/contacts", route => route.fulfill({ json: { displayName: "avery.example", recipientRef: "scene-only-reference", expiresAt: 1700001400, source: "wechat", request: null, contactId: null } }));
 }
 
+const automationTitle = "MCP, keyword forwarding and scheduled summaries";
+const openAutomation = async (page) => {
+  await page.getByRole("button", { name: automationTitle }).click();
+  return page.getByRole("dialog", { name: automationTitle });
+};
+
+async function prepareAutomation({ page, world }) {
+  const routes = "**/v1/accounts/*";
+  const emptyPage = (items) => ({ items, nextCursor: null, asOfEventCursor: "0" });
+  const rule = {
+    id: "weekly-report", name: "Trip report", enabled: true, timezone: "Asia/Shanghai",
+    schedule: "weekly", timeHhmm: "21:00", weekday: 2, hours: 24, windowKind: "previous_cycle",
+    autoSend: false, sources: [world.group], recipients: ["filehelper"], focus: "Travel plans",
+    combined: true, nextAt: 0, updatedAt: "",
+  };
+  const job = {
+    id: "summary-preview", ruleId: rule.id, ruleName: rule.name, state: "completed", preview: true,
+    windowStart: 1700000000, windowEnd: 1700000900, messageCount: 3,
+    summaryText: "Mei can take her car on Saturday.", deliveryStatus: "none",
+    createdAt: 1700000900, updatedAt: "", deliveries: [],
+  };
+  let recent = [job];
+  const model = { baseUrl: "https://model.example.test", model: "scene-model", apiKeySet: true, updatedAt: "" };
+  await page.route(`${routes}/mcp/settings`, (route) => route.fulfill({ json: {
+    accountId: ACCOUNT.id, enabled: true, writesEnabled: false, remoteEnabled: true,
+    localToken: "scene-local-token", localEndpoint: "http://127.0.0.1:3000/mcp",
+    remoteToken: "scene-remote-token", remoteOrigin: "https://mcp.example.test",
+    remoteEndpoint: "https://mcp.example.test/mcp", tools: [{ name: "wechat_threads", description: "List chats" }],
+  } }));
+  await page.route(`${routes}/mcp/test`, (route) => {
+    const { target, remoteOrigin } = route.request().postDataJSON();
+    return route.fulfill({ json: {
+      ok: true, target, endpoint: target === "remote" ? `${remoteOrigin}/mcp` : "http://127.0.0.1:3000/mcp",
+      latencyMs: 18, ...(target === "remote" ? { httpStatus: 200 } : {}), protocolVersion: "2025-06-18",
+      toolCount: 1, writesEnabled: false, steps: [{ name: "initialize", ok: true, detail: "2025-06-18" }],
+    } });
+  });
+  await page.route(`${routes}/contacts?*`, (route) =>
+    new URL(route.request().url()).searchParams.get("query") === "remote_alias"
+      ? route.fulfill({ json: emptyPage([{
+          id: "scene_remote", username: "scene_remote", displayName: "Book club", remark: "Book club",
+          nickname: "Remote Nickname", alias: "remote_alias", relation: "friend",
+        }]) }) : route.continue());
+  await page.route(`${routes}/keyword-push/config`, (route) => route.fulfill({ json: { config: {
+    paused: true, keywords: "trip", keywordMode: "text", notifyMode: "native_wechat", nativeTargets: "filehelper",
+    postUrl: "", beforeCount: 0, afterCount: 0, forwardAll: false, forwardContacts: "", forwardChatrooms: "",
+    effectiveAt: 0, updatedAt: "",
+  }, chatlogHasHook: false } }));
+  await page.route(`${routes}/keyword-push/logs?*`, (route) => route.fulfill({ json: { items: [] } }));
+  await page.route(`${routes}/scheduled-summaries?*`, (route) => route.fulfill({ json: {
+    llm: model, rules: [rule], jobs: recent,
+  } }));
+  await page.route(`${routes}/scheduled-summaries/llm/test`, (route) => route.fulfill({ json: {
+    ok: true, latencyMs: 22, endpoint: model.baseUrl + "/chat/completions", model: model.model, replyPreview: "OK",
+  } }));
+  await page.route(`${routes}/scheduled-summaries/jobs?*`, (route) => {
+    const { searchParams } = new URL(route.request().url());
+    if (route.request().method() === "DELETE") {
+      const status = searchParams.get("deliveryStatus");
+      const before = recent.length;
+      recent = recent.filter((entry) => entry.deliveryStatus !== status);
+      return route.fulfill({ json: { deletedCount: before - recent.length } });
+    }
+    const status = searchParams.get("deliveryStatus");
+    return route.fulfill({ json: { items: recent.filter((entry) =>
+      (!status || status === entry.deliveryStatus || (status === "sent" && entry.deliveryStatus === "submitted"))
+      && (!searchParams.get("query") || entry.summaryText.includes(searchParams.get("query"))),
+    ) } });
+  });
+  await page.route(`${routes}/scheduled-summaries/jobs/summary-test/send`, (route) => {
+    const { recipients, isTest } = route.request().postDataJSON();
+    const existing = recent[0];
+    const result = { ...existing, deliveries: [
+      ...(recipients ?? rule.recipients).map((recipientId, index) => ({
+        id: existing.deliveries.length + index + 1, recipientId, isTest, status: "submitted", sentAt: 1700000900,
+      })), ...existing.deliveries,
+    ] };
+    recent = [result, ...recent.slice(1)];
+    return route.fulfill({ json: { job: result } });
+  });
+  await page.route(`${routes}/scheduled-summaries/rules/${rule.id}/run`, (route) => {
+    const { preview, sendNow, recipients, isTest } = route.request().postDataJSON();
+    const result = {
+      ...job, id: "summary-test", preview, deliveryStatus: sendNow ? "submitted" : "none",
+      deliveries: sendNow ? recipients.map((recipientId, index) => ({
+        id: index + 1, recipientId, isTest, status: "submitted", sentAt: 1700000900,
+      })) : [],
+    };
+    recent = [result, job];
+    return route.fulfill({ json: { job: result } });
+  });
+}
+
 export const scenes = [
   {
     name: "login-qr",
@@ -1352,6 +1445,171 @@ export const scenes = [
     },
     ready: async ({ page, expect }) => {
       await expect(page.getByRole("dialog", { name: "New chat" })).toBeVisible();
+    },
+  },
+  {
+    name: "automation-mcp",
+    route: "chats",
+    description: "Separate local and remote MCP configuration with a connection test result.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    prepare: prepareAutomation,
+    ready: async ({ page, expect }) => {
+      const dialog = await openAutomation(page);
+      await expect(dialog.getByRole("group", { name: /Local MCP/ })).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      const dialog = page.getByRole("dialog", { name: automationTitle });
+      const local = dialog.getByRole("group", { name: /Local MCP/ });
+      const remote = dialog.getByRole("group", { name: /Remote MCP/ });
+      await local.getByRole("button", { name: "Test local connection" }).click();
+      await expect(local.getByRole("status")).toContainText("18 ms");
+      await remote.getByLabel("Remote HTTPS origin").fill("https://alternate.example.test");
+      await remote.getByRole("button", { name: "Test remote connection" }).click();
+      await expect(remote.getByRole("status")).toContainText("HTTP 200");
+      await expect(remote.getByRole("status")).toContainText("https://alternate.example.test/mcp");
+      await remote.getByText("Show client JSON (includes token)").click();
+      await expect(remote.locator("pre")).toContainText('"Authorization": "Bearer scene-remote-token"');
+    },
+  },
+  {
+    name: "automation-forwarding-picker",
+    route: "chats",
+    description: "Keyword forwarding with a contact found by a remote alias search and a group picker open.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    prepare: prepareAutomation,
+    ready: async ({ page, expect }) => {
+      const dialog = await openAutomation(page);
+      await dialog.getByRole("button", { name: "Keyword forwarding" }).click();
+      await expect(dialog.getByLabel("Specific contacts")).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      const dialog = page.getByRole("dialog", { name: automationTitle });
+      const contact = dialog.getByLabel("Specific contacts");
+      await contact.fill("remote_alias");
+      await dialog.getByRole("checkbox", { name: /Book club/ }).check();
+      await expect(dialog.getByRole("button", { name: "Remove Book club (scene_remote)" })).toBeVisible();
+      await contact.press("Escape");
+      await expect(dialog.getByRole("group", { name: "Matching conversations" })).toHaveCount(0);
+      await expect(dialog).toBeVisible();
+      await contact.click();
+      await page.mouse.click(2, 2);
+      await expect(dialog.getByRole("group", { name: "Matching conversations" })).toHaveCount(0);
+      await expect(dialog).toBeVisible();
+      await dialog.getByLabel("Specific groups").fill("weekend");
+      await expect(dialog.getByRole("checkbox", { name: /Weekend trip/ })).toBeVisible();
+    },
+  },
+  {
+    name: "automation-summary-history",
+    route: "chats",
+    description: "A scheduled summary preview and a test delivery to File Transfer, with history filters.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    prepare: prepareAutomation,
+    ready: async ({ page, expect }) => {
+      const dialog = await openAutomation(page);
+      await dialog.getByRole("button", { name: "Scheduled summaries" }).click();
+      await expect(dialog.getByLabel("Rule name")).toBeVisible();
+    },
+    actions: async ({ page, expect }) => {
+      const dialog = page.getByRole("dialog", { name: automationTitle });
+      await dialog.getByRole("button", { name: "Test model connection" }).click();
+      await expect(dialog.getByRole("status")).toContainText("22 ms");
+      await dialog.getByRole("button", { name: "Edit", exact: true }).click();
+      await expect(dialog.getByLabel("Rule name")).toHaveValue("Trip report");
+      await expect(dialog.getByLabel("Day of week")).toHaveValue("2");
+      await dialog.locator("select:has(option[value=interval])").selectOption("interval", { timeout: 5000 });
+      await expect(dialog.getByLabel("Hours between runs (1–168)")).toHaveValue("24");
+      await dialog.getByRole("button", { name: "Cancel editing" }).click();
+      await dialog.getByRole("button", { name: "Test send", exact: true }).click();
+      const request = page.waitForRequest((req) => req.url().includes("/weekly-report/run") && req.method() === "POST");
+      await dialog.getByRole("button", { name: "Confirm test send" }).click();
+      expect((await request).postDataJSON()).toEqual({ preview: false, sendNow: true, recipients: ["filehelper"], isTest: true });
+      await expect(dialog.getByText("Delivery attempts")).toBeVisible();
+      const job = dialog.locator("article").filter({ hasText: "Delivery attempts" });
+      await expect(job.getByText("Submitted", { exact: true }).first()).toBeVisible();
+      await expect(job.getByText("文件传输助手", { exact: true })).toBeVisible();
+      await expect(job.getByText("Mei can take her car on Saturday.", { exact: true })).toBeVisible();
+      await dialog.getByLabel("Search history").fill("文件传输助手");
+      await dialog.getByRole("button", { name: "Search / refresh" }).click();
+      await expect(dialog.getByText("Delivery attempts")).toBeVisible();
+      await expect(dialog.locator("article")).toHaveCount(1);
+      await expect(dialog.getByRole("button", { name: "Clear history" })).toBeDisabled();
+
+      await job.getByRole("button", { name: "Send to selected destinations…" }).click();
+      const resend = page.waitForRequest((req) => req.url().endsWith("/summary-test/send") && req.method() === "POST");
+      await job.getByRole("button", { name: "Confirm test send" }).click();
+      expect((await resend).postDataJSON()).toEqual({ recipients: ["filehelper"], isTest: true });
+      await expect(job.getByText("Test", { exact: true })).toHaveCount(2);
+
+      const status = dialog.locator("select:has(option[value=sent])");
+      await status.selectOption("none");
+      await dialog.getByRole("button", { name: "Clear history" }).click();
+      await expect(dialog.getByText(/Delete all history matching the selected rule/)).toBeVisible();
+      const clear = page.waitForRequest((req) => req.method() === "DELETE" && req.url().includes("/scheduled-summaries/jobs?"));
+      await dialog.getByRole("button", { name: "Confirm deletion" }).click();
+      expect(new URL((await clear).url()).searchParams.get("deliveryStatus")).toBe("none");
+      await expect(dialog.getByText("No matching history.")).toBeVisible();
+      await status.selectOption("");
+      await expect(job.getByText("Delivery attempts")).toBeVisible();
+    },
+  },
+  {
+    name: "composer-mention-picker",
+    route: "chat",
+    description: "A group member found by room name and WeChat alias in the composer mention picker.",
+    viewports: ["desktop"],
+    setup: standardWorld,
+    target: (world) => ({ account: ACCOUNT.id, thread: world.group }),
+    prepare: async ({ page, world }) => {
+      await page.route(`**/v1/accounts/*/groups/${world.group.replace("@", "%40")}/members?*`, (route) =>
+        route.fulfill({ json: { nextCursor: null, items: [{
+          id: "sim_mei", username: "sim_mei", displayName: "Mei Chen", mentionName: "Mei Chen",
+          roomDisplayName: "Trip coordinator", nickname: "Mei Chen", alias: "mei_trips",
+        }] } }));
+    },
+    ready: async ({ page, expect }) => {
+      await expect(page.getByRole("button", { name: "Mention someone" })).toBeEnabled();
+    },
+    actions: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Mention someone" }).click();
+      await page.getByRole("combobox", { name: "Search group members" }).fill("coordinator mei_trips");
+      await expect(page.getByRole("option", { name: /Mei Chen.*Trip coordinator/ })).toBeVisible();
+    },
+  },
+  {
+    name: "group-mention-history",
+    route: "chats",
+    description: "Group mention history found by friendly group name and showing the sender’s name.",
+    viewports: ["desktop", "narrow"],
+    setup: standardWorld,
+    target: () => ({ account: ACCOUNT.id }),
+    prepare: async ({ page, world }) => {
+      await page.route("**/v1/accounts/*/mentions?*", (route) => {
+        const { searchParams } = new URL(route.request().url());
+        const items = searchParams.has("query") ? [] : [{
+          id: 1, threadId: world.group, senderId: "sim_mei", serverId: "1", mentionKind: "direct",
+          summary: "Are you driving on Saturday?", createdAt: 1700000800, source: "agent",
+        }];
+        return route.fulfill({ json: { items, total: items.length, nextCursor: null } });
+      });
+    },
+    ready: async ({ page, expect }) => {
+      await page.getByRole("button", { name: "Group mention history" }).click();
+      await expect(page.getByRole("dialog", { name: "Group mention history" }).getByText("From Mei Chen")).toBeVisible();
+    },
+    actions: async ({ page, expect, world }) => {
+      const dialog = page.getByRole("dialog", { name: "Group mention history" });
+      const request = page.waitForRequest((req) => new URL(req.url()).searchParams.get("threadId") === world.group);
+      await dialog.getByPlaceholder("Group, sender, ID or message").fill("Weekend trip");
+      await dialog.getByRole("button", { name: "Search", exact: true }).click();
+      await request;
+      await expect(dialog.locator("article").getByText("Weekend trip")).toBeVisible();
     },
   },
   {

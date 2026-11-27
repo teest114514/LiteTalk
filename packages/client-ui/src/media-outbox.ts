@@ -1,7 +1,9 @@
 import {
+  NativeApiError,
   type ImageSendQuality,
   type MediaJob,
   type MediaKind,
+  type NativeMessage,
   type NativeWeChatClient,
   type VideoSendQuality,
 } from "@agent-wechat/shared";
@@ -36,6 +38,9 @@ type FileSource = {
   arrayBuffer(): Promise<ArrayBuffer>;
 };
 type Storage = { read(): PendingMedia[]; write(value: PendingMedia[]): void };
+export type MediaOutboxHooks = {
+  onMessageCommitted?: (messageId: string) => void;
+};
 /** `original` also offers an image's full-resolution copy or a video's unchanged file. */
 export type SendQuality = "normal" | "original";
 /** Image sends name a quality only for originals, so standard requests stay as before. */
@@ -53,20 +58,49 @@ const ended = new Set([
   "partial",
 ]);
 
+function pendingMediaMessageIds(job: MediaJob | undefined): string[] {
+  const ids = (job?.result as { messageIds?: unknown } | undefined)?.messageIds;
+  return Array.isArray(ids)
+    ? ids.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+}
+
+export function isPendingMediaCommitted(
+  item: PendingMedia,
+  messages: readonly Pick<NativeMessage, "id" | "serverId">[],
+): boolean {
+  if (item.job?.state !== "accepted") return false;
+  const ids = pendingMediaMessageIds(item.job);
+  return ids.length > 0
+    ? ids.every((id) => messages.some((message) => message.id === id))
+    : !!item.job.serverMessageId &&
+        messages.some(
+          (message) => message.serverId === item.job!.serverMessageId,
+        );
+}
+
 /** One account owns each queue. Checking an uncertain submission never sends it again. */
 export class MediaOutbox {
   private client: NativeWeChatClient;
   private account: string;
   private storage: Storage;
+  private hooks?: MediaOutboxHooks;
   private value: PendingMedia[];
   private listeners = new Set<() => void>();
   private controller = new AbortController();
   private uploads = new Map<string, AbortController>();
   private watching = new Set<string>();
-  constructor(client: NativeWeChatClient, account: string, storage: Storage) {
+  private committedIds = new Set<string>();
+  constructor(
+    client: NativeWeChatClient,
+    account: string,
+    storage: Storage,
+    hooks?: MediaOutboxHooks,
+  ) {
     this.client = client;
     this.account = account;
     this.storage = storage;
+    this.hooks = hooks;
     this.value = storage.read().map((item) =>
       item.stage === "uploading"
         ? {
@@ -170,6 +204,31 @@ export class MediaOutbox {
       this.uploads.delete(key);
     }
   }
+  reconcileMessages(
+    messages: readonly Pick<NativeMessage, "id" | "serverId">[],
+  ): void {
+    if (this.controller.signal.aborted || !messages.length) return;
+    const next = this.value.filter(
+      (item) => !isPendingMediaCommitted(item, messages),
+    );
+    if (next.length === this.value.length) return;
+    this.value = next;
+    this.storage.write(this.value);
+    for (const listener of this.listeners) listener();
+  }
+  markMessageCommitted(messageId: string): void {
+    if (this.controller.signal.aborted || !messageId) return;
+    this.committedIds.add(messageId);
+    const next = this.value.filter((item) => {
+      if (item.job?.state !== "accepted") return true;
+      const ids = pendingMediaMessageIds(item.job);
+      return !(ids.length > 0 && ids.every((id) => this.committedIds.has(id)));
+    });
+    if (next.length === this.value.length) return;
+    this.value = next;
+    this.storage.write(this.value);
+    for (const listener of this.listeners) listener();
+  }
   private accept(key: string, job: MediaJob): void {
     if (
       !job ||
@@ -178,6 +237,15 @@ export class MediaOutbox {
       !job.id
     )
       throw new Error("Attachment receipt belongs to another account.");
+    const ids = pendingMediaMessageIds(job);
+    if (
+      job.state === "accepted" &&
+      ids.length > 0 &&
+      ids.every((id) => this.committedIds.has(id))
+    ) {
+      this.dismiss(key);
+      return;
+    }
     this.update(key, {
       job,
       stage: "job",
@@ -190,6 +258,48 @@ export class MediaOutbox {
             : undefined
         : undefined,
     });
+  }
+  private async pruneIfProjected(key: string, job: MediaJob): Promise<boolean> {
+    if (job.state !== "accepted" || this.controller.signal.aborted)
+      return false;
+    const result = job.result as
+      | { profileProjection?: unknown; messageIds?: unknown }
+      | undefined;
+    const projected = result?.profileProjection === "complete";
+    const ids = pendingMediaMessageIds(job);
+    if (ids.length > 0 && typeof this.client.message === "function") {
+      let allSettled = true;
+      for (const id of ids) {
+        try {
+          await this.client.message(this.account, id);
+          this.hooks?.onMessageCommitted?.(id);
+        } catch (error) {
+          if (
+            projected &&
+            error instanceof NativeApiError &&
+            (error.status === 404 || error.code === "not_found")
+          ) {
+            continue;
+          }
+          allSettled = false;
+          break;
+        }
+      }
+      if (allSettled && !this.controller.signal.aborted) {
+        for (const id of ids) this.committedIds.add(id);
+        this.dismiss(key);
+        return true;
+      }
+      return false;
+    }
+    if (projected && job.serverMessageId && job.updatedAt) {
+      const updated = Date.parse(job.updatedAt);
+      if (Number.isFinite(updated) && Date.now() - updated > 60_000) {
+        this.dismiss(key);
+        return true;
+      }
+    }
+    return false;
   }
   async check(key: string): Promise<void> {
     const item = this.value.find((item) => item.key === key);
@@ -204,8 +314,23 @@ export class MediaOutbox {
         : await this.client.sendByKey(this.account, key);
       if (!("phase" in job)) throw new Error("Expected an attachment receipt.");
       this.accept(key, job);
+      if (job.state === "accepted") {
+        await this.pruneIfProjected(key, job);
+        return;
+      }
       void this.watch(key);
     } catch (error) {
+      if (
+        item.job?.state === "accepted" &&
+        error instanceof NativeApiError &&
+        (error.status === 404 ||
+          error.code === "not_found" ||
+          error.code === "media_job_not_found" ||
+          error.code === "media_job_expired")
+      ) {
+        this.dismiss(key);
+        return;
+      }
       this.update(key, { error: readableError(error) });
     }
   }
@@ -215,7 +340,14 @@ export class MediaOutbox {
     try {
       while (!this.controller.signal.aborted) {
         const item = this.value.find((item) => item.key === key);
-        if (!item?.job || ended.has(item.job.state)) return;
+        if (!item?.job || ended.has(item.job.state)) {
+          if (item?.job?.state === "accepted") {
+            for (const id of pendingMediaMessageIds(item.job)) {
+              this.hooks?.onMessageCommitted?.(id);
+            }
+          }
+          return;
+        }
         await pause(800, this.controller.signal);
         if (this.controller.signal.aborted) return;
         const job = await this.client.job(

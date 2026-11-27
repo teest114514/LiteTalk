@@ -3223,6 +3223,7 @@ dependencies = [
  "async-stream",
  "axum",
  "base64 0.22.1",
+ "chrono",
  "futures-util",
  "http-body-util",
  "libc",
@@ -3237,11 +3238,14 @@ dependencies = [
  "tokio-tungstenite",
  "tower",
  "ts-rs",
+ "uuid",
  "wechat-calls",
  "wechat-core",
  "wechat-platform",
  "wechat-profile",
+ "wechat-protocol",
  "wechat-store",
+ "wechat-wcdb-sync",
 ]
 
 [[package]]
@@ -3325,6 +3329,7 @@ dependencies = [
  "wechat-profile",
  "wechat-protocol",
  "wechat-store",
+ "wechat-wcdb-sync",
  "zeroize",
  "zstd",
 ]
@@ -3472,6 +3477,31 @@ dependencies = [
  "wechat-media",
  "wechat-platform",
  "zeroize",
+]
+
+[[package]]
+name = "wechat-wcdb-sync"
+version = "3.1.1"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "hex",
+ "hmac",
+ "libc",
+ "openssl",
+ "pbkdf2",
+ "rusqlite",
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "ts-rs",
+ "wechat-platform",
+ "wechat-store",
+ "zeroize",
+ "zstd",
 ]
 
 [[package]]

@@ -161,8 +161,13 @@ impl Core {
                     })
                 })?;
                 let detail = wire::decode_sticker_pack_detail(&raw, &plan.pack)?;
+                let already_added = self
+                    .profile_reader_owned(account)?
+                    .installed_sticker_packs()?
+                    .iter()
+                    .any(|p| p.id == plan.pack);
                 ensure!(
-                    super::sticker_catalog::eligible_pack(&detail.summary),
+                    already_added || super::sticker_catalog::eligible_pack(&detail.summary),
                     "sticker_pack_not_eligible"
                 );
                 ensure!(

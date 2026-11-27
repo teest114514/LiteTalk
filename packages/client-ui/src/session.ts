@@ -27,9 +27,21 @@ export type Account = {
   id: string;
   alias?: string;
   ownUsername?: string | null;
+  ownNickname?: string | null;
   authenticated?: boolean;
   connection?: string;
 };
+export function accountDisplayName(
+  account: Account | undefined,
+  fallback = "",
+): string {
+  if (!account) return fallback;
+  const nickname = account.ownNickname?.trim();
+  if (nickname) return nickname;
+  const wxid = account.ownUsername?.trim();
+  if (wxid) return wxid;
+  return account.alias || account.id || fallback;
+}
 export type PendingSend = {
   key: string;
   text: string;

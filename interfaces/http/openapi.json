@@ -1327,6 +1327,126 @@
           }
         ]
       },
+      "McpTestRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "remoteOrigin": {
+            "description": "Override the saved remote HTTPS origin for this test.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "$ref": "#/components/schemas/McpTestTarget",
+            "default": "local",
+            "description": "Test the local dispatcher (default) or the configured HTTPS endpoint."
+          }
+        },
+        "type": "object"
+      },
+      "McpTestResult": {
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "httpStatus": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "latencyMs": {
+            "format": "uint128",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "protocolVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "serverName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "serverVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/McpTestStep"
+            },
+            "type": "array"
+          },
+          "target": {
+            "$ref": "#/components/schemas/McpTestTarget"
+          },
+          "toolCount": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "writesEnabled": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "target",
+          "endpoint",
+          "latencyMs",
+          "protocolVersion",
+          "toolCount",
+          "writesEnabled",
+          "steps"
+        ],
+        "type": "object"
+      },
+      "McpTestStep": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "ok",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "McpTestTarget": {
+        "enum": [
+          "local",
+          "remote"
+        ],
+        "type": "string"
+      },
       "MediaAsset": {
         "description": "One copy of a message's attachment, and whether its bytes have been downloaded and checked.",
         "properties": {
@@ -4967,6 +5087,150 @@
           }
         ]
       },
+      "SummaryClearQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "deliveryStatus": {
+            "description": "Only delete jobs with this delivery status; sent includes submitted and partial.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ruleId": {
+            "description": "Only delete jobs for this rule.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SummaryJobQuery": {
+        "additionalProperties": false,
+        "description": "Optional filters for account-local summary job history.",
+        "properties": {
+          "deliveryStatus": {
+            "description": "Filter by delivery status; sent includes submitted and partial.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "description": "Maximum number of jobs to return (1–200, defaults to 30).",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "query": {
+            "description": "Case-insensitive substring in the rule name, summary, error or recipient ID.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ruleId": {
+            "description": "Only list jobs for this rule.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SummaryLlmTestRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "apiKey": {
+            "description": "Override the saved API key without storing it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "baseUrl": {
+            "description": "Override the saved API base URL.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "description": "Override the saved model.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SummaryRunRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "isTest": {
+            "description": "Record any submissions as test attempts.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "preview": {
+            "description": "Mark this run as a preview.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "recipients": {
+            "description": "Override the configured recipient IDs when non-empty.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "sendNow": {
+            "description": "Submit the resulting summary now; requires send scope.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SummarySendRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "isTest": {
+            "description": "Record these submissions as test attempts.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "recipients": {
+            "description": "Override the configured recipient IDs when non-empty.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "TextMentionPosition": {
         "additionalProperties": false,
         "description": "UTF-16 offsets into the submitted text, with an exclusive end.",
@@ -5141,6 +5405,92 @@
         "tags": [
           "system"
         ]
+      }
+    },
+    "/mcp": {
+      "get": {
+        "description": "Scope: Requires a bearer token.",
+        "operationId": "mcpGet",
+        "responses": {
+          "405": {
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Report that the MCP stream endpoint does not support GET.",
+        "tags": [
+          "mcp"
+        ],
+        "x-agent-wechat-scope": "depends on the request"
+      },
+      "options": {
+        "operationId": "mcpOptions",
+        "responses": {
+          "204": {
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [],
+        "summary": "Return MCP cross-origin preflight headers.",
+        "tags": [
+          "mcp"
+        ]
+      },
+      "post": {
+        "description": "Scope: Requires a bearer token; individual tools enforce their account scopes.",
+        "operationId": "mcpRpc",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {},
+              "x-agent-wechat-untyped": true
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Dispatch MCP JSON-RPC using the authenticated token scopes.",
+        "tags": [
+          "mcp"
+        ],
+        "x-agent-wechat-scope": "depends on the request"
       }
     },
     "/v1/access-tokens": {
@@ -8964,6 +9314,233 @@
         ]
       }
     },
+    "/v1/accounts/{a}/keyword-push/config": {
+      "get": {
+        "operationId": "keywordPushConfig",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read keyword push configuration.",
+        "tags": [
+          "automation"
+        ]
+      },
+      "put": {
+        "operationId": "updateKeywordPushConfig",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {},
+              "x-agent-wechat-untyped": true
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Save keyword push configuration.",
+        "tags": [
+          "automation"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/keyword-push/import-chatlog": {
+      "post": {
+        "operationId": "importKeywordPushConfig",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Import keyword push configuration from local Chatlog settings.",
+        "tags": [
+          "automation"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/keyword-push/logs": {
+      "get": {
+        "operationId": "keywordPushLogs",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "List account keyword push attempts.",
+        "tags": [
+          "automation"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/keyword-push/test": {
+      "post": {
+        "operationId": "testKeywordPush",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Test configured keyword push delivery.",
+        "tags": [
+          "automation"
+        ]
+      }
+    },
     "/v1/accounts/{a}/login-attempts": {
       "post": {
         "operationId": "createLoginAttempt",
@@ -9340,6 +9917,207 @@
         ]
       }
     },
+    "/v1/accounts/{a}/mcp/import-chatlog": {
+      "post": {
+        "operationId": "importMcpSettings",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Import account MCP configuration from local Chatlog settings.",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/mcp/settings": {
+      "get": {
+        "operationId": "mcpSettings",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read account MCP configuration.",
+        "tags": [
+          "mcp"
+        ]
+      },
+      "put": {
+        "operationId": "updateMcpSettings",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {},
+              "x-agent-wechat-untyped": true
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Save account MCP configuration.",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/mcp/test": {
+      "post": {
+        "description": "Scope: Remote HTTPS requests also require admin.",
+        "operationId": "testMcpConnection",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpTestRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpTestResult"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Test MCP authentication and JSON-RPC connectivity.",
+        "tags": [
+          "mcp"
+        ],
+        "x-agent-wechat-scope": "depends on the request",
+        "x-agent-wechat-sdk-response": [
+          {
+            "$ref": "#/components/schemas/McpTestResult"
+          }
+        ]
+      }
+    },
     "/v1/accounts/{a}/media-writeback/repair": {
       "post": {
         "operationId": "repairMediaWriteback",
@@ -9578,6 +10356,94 @@
         "summary": "Get the cached bytes of a media asset. It supports Range and If-None-Match, and never starts a download.",
         "tags": [
           "media"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/mentions": {
+      "get": {
+        "operationId": "mentions",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "List saved account mentions.",
+        "tags": [
+          "messages"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/mentions/backfill": {
+      "post": {
+        "operationId": "backfillMentions",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Index mentions from local history.",
+        "tags": [
+          "messages"
         ]
       }
     },
@@ -9976,6 +10842,59 @@
         ]
       }
     },
+    "/v1/accounts/{a}/messages/{id}/sticker-fallback": {
+      "get": {
+        "operationId": "messageStickerFallback",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Message ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Resolve fallback sticker metadata for a message.",
+        "tags": [
+          "messages"
+        ]
+      }
+    },
     "/v1/accounts/{a}/operations/{id}": {
       "delete": {
         "description": "Scope: Needs read, login, media or send to look the operation up, then its kind decides: login, logout and forget_credentials need login; media-writeback needs media; message_recall needs send; sync and metadata need read; every other kind needs admin.",
@@ -10199,6 +11118,757 @@
         "tags": [
           "accounts"
         ]
+      }
+    },
+    "/v1/accounts/{a}/recalls/snapshots": {
+      "get": {
+        "operationId": "recallSnapshots",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "List retained recall snapshots.",
+        "tags": [
+          "messages"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/recalls/snapshots/{thread}/{server}": {
+      "get": {
+        "operationId": "recallSnapshot",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Chat ID.",
+            "in": "path",
+            "name": "thread",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Message server ID of the retained recall snapshot.",
+            "in": "path",
+            "name": "server",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read a retained recall snapshot.",
+        "tags": [
+          "messages"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/scheduled-summaries": {
+      "get": {
+        "operationId": "scheduledSummaries",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "List summary settings, rules and recent jobs.",
+        "tags": [
+          "automation"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/scheduled-summaries/import-chatlog": {
+      "post": {
+        "operationId": "importSummarySettings",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Import the summary provider settings from local Chatlog settings.",
+        "tags": [
+          "automation"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/scheduled-summaries/jobs": {
+      "delete": {
+        "operationId": "clearSummaryJobs",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The fields of this object are separate query parameters.",
+            "explode": true,
+            "in": "query",
+            "name": "summaryClearQuery",
+            "schema": {
+              "$ref": "#/components/schemas/SummaryClearQuery"
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Clear matching summary jobs and their delivery attempts.",
+        "tags": [
+          "automation"
+        ]
+      },
+      "get": {
+        "operationId": "listSummaryJobs",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The fields of this object are separate query parameters.",
+            "explode": true,
+            "in": "query",
+            "name": "summaryJobQuery",
+            "schema": {
+              "$ref": "#/components/schemas/SummaryJobQuery"
+            },
+            "style": "form"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "List filtered summary jobs with retained per-recipient attempts.",
+        "tags": [
+          "automation"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/scheduled-summaries/jobs/{id}": {
+      "delete": {
+        "operationId": "deleteSummaryJob",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Scheduled summary job ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Delete a summary job and its delivery attempts.",
+        "tags": [
+          "automation"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/scheduled-summaries/jobs/{id}/send": {
+      "post": {
+        "operationId": "sendSummaryJob",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Scheduled summary job ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SummarySendRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "send"
+            ]
+          }
+        ],
+        "summary": "Submit a new delivery attempt for a completed summary job.",
+        "tags": [
+          "automation"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/scheduled-summaries/llm": {
+      "put": {
+        "description": "Scope: Changing the base URL requires admin.",
+        "operationId": "updateSummaryLlm",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {},
+              "x-agent-wechat-untyped": true
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Save summary provider configuration.",
+        "tags": [
+          "automation"
+        ],
+        "x-agent-wechat-scope": "depends on the request"
+      }
+    },
+    "/v1/accounts/{a}/scheduled-summaries/llm/test": {
+      "post": {
+        "description": "Scope: A different base URL requires admin.",
+        "operationId": "testSummaryLlm",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SummaryLlmTestRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Probe a summary provider without sharing chat history.",
+        "tags": [
+          "automation"
+        ],
+        "x-agent-wechat-scope": "depends on the request"
+      }
+    },
+    "/v1/accounts/{a}/scheduled-summaries/rules": {
+      "post": {
+        "description": "Scope: An auto-send rule requires send.",
+        "operationId": "upsertSummaryRuleLegacy",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {},
+              "x-agent-wechat-untyped": true
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Create or update a scheduled summary rule using the legacy method.",
+        "tags": [
+          "automation"
+        ],
+        "x-agent-wechat-scope": "depends on the request"
+      },
+      "put": {
+        "description": "Scope: An auto-send rule requires send.",
+        "operationId": "upsertSummaryRule",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {},
+              "x-agent-wechat-untyped": true
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Create or update a scheduled summary rule.",
+        "tags": [
+          "automation"
+        ],
+        "x-agent-wechat-scope": "depends on the request"
+      }
+    },
+    "/v1/accounts/{a}/scheduled-summaries/rules/{id}": {
+      "delete": {
+        "operationId": "deleteSummaryRule",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Scheduled summary rule ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Remove a scheduled summary rule without deleting its history.",
+        "tags": [
+          "automation"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/scheduled-summaries/rules/{id}/run": {
+      "post": {
+        "description": "Scope: Send scope for immediate submission; read scope otherwise.",
+        "operationId": "runSummaryRule",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Scheduled summary rule ID.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SummaryRunRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Generate a summary and optionally submit it.",
+        "tags": [
+          "automation"
+        ],
+        "x-agent-wechat-scope": "depends on the request"
       }
     },
     "/v1/accounts/{a}/schema": {
@@ -11898,6 +13568,59 @@
         ]
       }
     },
+    "/v1/accounts/{a}/threads/{thread}/wcdb-overlay": {
+      "get": {
+        "operationId": "threadWcdbOverlay",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Chat ID.",
+            "in": "path",
+            "name": "thread",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read local database overlay data for a chat.",
+        "tags": [
+          "threads"
+        ]
+      }
+    },
     "/v1/accounts/{a}/uploads": {
       "post": {
         "operationId": "uploadSource",
@@ -12023,6 +13746,433 @@
           {
             "$ref": "#/components/schemas/NativeUploadRelease"
           }
+        ]
+      }
+    },
+    "/v1/accounts/{a}/wcdb-sync/config": {
+      "put": {
+        "operationId": "configureWcdbSync",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {},
+              "x-agent-wechat-untyped": true
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Configure the local database sync source.",
+        "tags": [
+          "wcdb"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/wcdb-sync/diffs": {
+      "get": {
+        "operationId": "wcdbSyncDiffs",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "List recorded local database differences.",
+        "tags": [
+          "wcdb"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/wcdb-sync/discover": {
+      "get": {
+        "operationId": "discoverWcdbSync",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Discover local database sync sources.",
+        "tags": [
+          "wcdb"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/wcdb-sync/extract-keys": {
+      "post": {
+        "operationId": "extractWcdbKeys",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {},
+              "x-agent-wechat-untyped": true
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "admin"
+            ]
+          }
+        ],
+        "summary": "Request local macOS database key extraction.",
+        "tags": [
+          "wcdb"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/wcdb-sync/import-chatlog": {
+      "post": {
+        "operationId": "importWcdbSync",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {},
+              "x-agent-wechat-untyped": true
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Import local database sync settings from Chatlog.",
+        "tags": [
+          "wcdb"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/wcdb-sync/media": {
+      "get": {
+        "operationId": "wcdbSyncMedia",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read media through the local sync source.",
+        "tags": [
+          "wcdb"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/wcdb-sync/run": {
+      "post": {
+        "operationId": "runWcdbSync",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Run local database sync.",
+        "tags": [
+          "wcdb"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/wcdb-sync/status": {
+      "get": {
+        "operationId": "wcdbSyncStatus",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {},
+                "x-agent-wechat-untyped": true
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read local database sync configuration and status.",
+        "tags": [
+          "wcdb"
+        ]
+      }
+    },
+    "/v1/accounts/{a}/wcdb-sync/sticker": {
+      "get": {
+        "operationId": "wcdbSyncSticker",
+        "parameters": [
+          {
+            "description": "Account ID or alias.",
+            "in": "path",
+            "name": "a",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": [
+              "read"
+            ]
+          }
+        ],
+        "summary": "Read a sticker through the local sync source.",
+        "tags": [
+          "wcdb"
         ]
       }
     },
@@ -12287,6 +14437,18 @@
     }
   ],
   "tags": [
+    {
+      "description": "Keyword push and scheduled summaries.",
+      "name": "automation"
+    },
+    {
+      "description": "Model Context Protocol endpoints and account settings.",
+      "name": "mcp"
+    },
+    {
+      "description": "Local database synchronization.",
+      "name": "wcdb"
+    },
     {
       "description": "Accounts, their settings and background operations.",
       "name": "accounts"

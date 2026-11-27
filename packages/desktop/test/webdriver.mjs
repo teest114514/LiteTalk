@@ -43,26 +43,6 @@ async function invokeNative(command, args = {}) {
   if (result.error) throw new Error(result.error);
   return result.value;
 }
-async function updatePreferences(expected) {
-  for (let attempt = 0; attempt < 100; attempt++) {
-    const value = await invokeNative("updates_status");
-    if (
-      value.automatic === expected.automatic &&
-      value.prereleases === expected.prereleases &&
-      await script(`
-        const automatic = document.querySelector('#automatic-updates');
-        const prereleases = document.querySelector('#prerelease-updates');
-        if (!automatic && !prereleases) return true;
-        return automatic?.checked === ${expected.automatic} &&
-          prereleases?.checked === ${expected.prereleases} &&
-          !automatic.disabled && !prereleases.disabled;
-      `)
-    )
-      return value;
-    await pause(100);
-  }
-  throw new Error("Update preferences were not saved");
-}
 async function health(expected) {
   const deadline = Date.now() + 40000;
   while (Date.now() < deadline) {
@@ -142,30 +122,12 @@ try {
   await until("return document.body.innerText", (value) =>
     value.includes("Export key for CLI")
   );
-  await until("return document.body.innerText", (value) =>
-    value.includes("App updates")
-  );
   const soundToggle = `document.querySelector('input[aria-label="Notification sound"]')`;
   for (const enabled of [false, true]) {
     await script(`${soundToggle}.click(); return true`);
     await until(`return ${soundToggle}.disabled`, value => !value);
     assert.equal((await invokeNative("desktop_settings")).notificationSoundEnabled, enabled);
   }
-  const updates = await invokeNative("updates_status");
-  assert.equal(updates.automatic, true);
-  assert.equal(updates.prereleases, updates.currentVersion.includes("-"));
-  await script(
-    "document.querySelector('#automatic-updates').click(); return true"
-  );
-  await updatePreferences({
-    automatic: false,
-    prereleases: updates.prereleases,
-  });
-  if (updates.prereleases)
-    await script(
-      "document.querySelector('#prerelease-updates').click(); return true"
-    );
-  await updatePreferences({ automatic: false, prereleases: false });
   // A key appears only after a deliberate reveal action in this isolated fixture.
   assert.equal(
     await script(
@@ -270,17 +232,10 @@ try {
     40000
   );
   await health(true);
-  await updatePreferences({ automatic: false, prereleases: false });
-  await invokeNative("updates_preferences", {
-    preferences: { automatic: true, prereleases: true },
-  });
   if (process.platform === "linux") {
     assert.equal((await invokeNative("desktop_settings")).notificationSoundEnabled, false);
     await invokeNative("notifications_sound_enabled", { enabled: true });
   }
-  console.log(
-    "Native update settings and release channel persist across restart"
-  );
   await interfaceAcceptance({
     script,
     invoke: invokeNative,

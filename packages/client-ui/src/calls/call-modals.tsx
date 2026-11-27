@@ -1,3 +1,4 @@
+import { matchesPeerQuery } from "../peer-search.ts";
 import {
   useEffect,
   useMemo,
@@ -633,18 +634,19 @@ export function GroupCallPickerModal({
   }, [session.client, account, groupId]);
 
   const candidates = useMemo(() => {
-    const contactNames = new Map(
-      sessionState.contacts.map((c) => [c.id, c.displayName || c.username || c.id]),
-    );
-    return members
-      .filter((m) => !excluded.has(m.username))
-      .map((m) => ({
-        id: m.username,
-        label: m.displayName || contactNames.get(m.username) || m.username,
-      }))
-      .filter((item) =>
-        `${item.label} ${item.id}`.toLowerCase().includes(query.trim().toLowerCase()),
-      );
+    const contacts = new Map(sessionState.contacts.map((contact) => [contact.id, contact]));
+    return members.flatMap((member) => {
+      if (excluded.has(member.username)) return [];
+      const contact = contacts.get(member.username);
+      const label = member.displayName || member.roomDisplayName || contact?.displayName || member.username;
+      if (!matchesPeerQuery([
+        label, member.roomDisplayName, member.nickname, member.alias,
+        contact?.remark, contact?.nickname, contact?.alias, member.username,
+      ], query)) return [];
+      const secondary = [...new Set([contact?.remark, member.nickname || contact?.nickname, member.roomDisplayName])]
+        .filter((name) => name && name !== label).join(" · ");
+      return [{ id: member.username, label, secondary }];
+    });
   }, [members, excluded, sessionState.contacts, query]);
 
   const toggle = (id: string) => {
@@ -747,7 +749,7 @@ export function GroupCallPickerModal({
                     username={member.id}
                     name={member.label}
                   />
-                  <span>{member.label}</span>
+                  <span>{member.label}{member.secondary && <small className="peer-secondary">{member.secondary}</small>}</span>
                   <input
                     type="checkbox"
                     aria-label={t("calls.selectMember", { name: member.label })}

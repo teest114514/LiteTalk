@@ -14,7 +14,7 @@ pub(crate) fn migrate(db: &mut Connection) -> Result<()> {
     Ok(())
 }
 /// The account `control.sqlite` schema version after every migration.
-pub(crate) const ACCOUNT_SCHEMA_VERSION: i64 = 15;
+pub(crate) const ACCOUNT_SCHEMA_VERSION: i64 = 18;
 pub fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -39,6 +39,64 @@ fn event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
         created_at: r.get(3)?,
     })
 }
+
+fn control_file_identity(metadata: &fs::Metadata) -> FileIdentity {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+}
+
+impl ControlFileStamp {
+    fn new(metadata: &fs::Metadata) -> Result<Self> {
+        Ok(Self {
+            identity: control_file_identity(metadata),
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.ctime(), metadata.ctime_nsec())
+            },
+        })
+    }
+}
+
+impl CachedControl {
+    fn stamp_family(path: &Path, main: &fs::Metadata) -> Result<[Option<ControlFileStamp>; 4]> {
+        let mut family = [Some(ControlFileStamp::new(main)?), None, None, None];
+        for (slot, name) in family[1..].iter_mut().zip([
+            "control.sqlite-wal",
+            "control.sqlite-shm",
+            "control.sqlite-journal",
+        ]) {
+            match fs::symlink_metadata(path.with_file_name(name)) {
+                Ok(metadata) => *slot = Some(ControlFileStamp::new(&metadata)?),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(family)
+    }
+
+    fn data_version(conn: &Connection) -> rusqlite::Result<i64> {
+        conn.pragma_query_value(None, "data_version", |r| r.get(0))
+    }
+
+    fn prevent_close_checkpoint(&self) -> rusqlite::Result<()> {
+        // Re-admit externally changed files before SQLite can checkpoint or
+        // remove their companions on last close.
+        self.conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )?;
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Operation {
@@ -248,16 +306,78 @@ impl Store {
             .admitted
             .lock()
             .map_err(|_| anyhow::anyhow!("database admission lock poisoned"))?;
-        let (mut db, ()) = crate::admission::open_prepared(
-            &path,
-            Some(&admitted),
-            ACCOUNT_SCHEMA_VERSION,
-            Self::prepare_account,
-        )?;
-        let result = f(&mut db);
-        db.close().map_err(|(_, error)| error)?;
-        if result.is_ok() {
-            crate::admission::remember(&mut admitted, &path)?;
+        let identity = control_file_identity(&m);
+        if let Some(entry) = admitted.control_conns.get(id) {
+            // Check the family before even a PRAGMA: direct file edits and
+            // newly installed journals need not change SQLite's data_version.
+            let reusable = entry.path == path
+                && entry.identity == identity
+                && CachedControl::stamp_family(&path, &m)
+                    .is_ok_and(|family| family == entry.family)
+                && CachedControl::data_version(&entry.conn).is_ok_and(|v| v == entry.data_version);
+            if !reusable {
+                entry.prevent_close_checkpoint()?;
+                admitted.control_conns.remove(id);
+            }
+        }
+        if !admitted.control_conns.contains_key(id) {
+            let (conn, ()) = crate::admission::open_prepared(
+                &path,
+                Some(&admitted.admission),
+                ACCOUNT_SCHEMA_VERSION,
+                Self::prepare_account,
+            )?;
+            let data_version = CachedControl::data_version(&conn)?;
+            let family = CachedControl::stamp_family(&path, &fs::symlink_metadata(&path)?)?;
+            crate::admission::remember(&mut admitted.admission, &path)?;
+            admitted.control_conns.insert(
+                id.to_owned(),
+                CachedControl {
+                    path: path.clone(),
+                    identity,
+                    data_version,
+                    family,
+                    conn,
+                },
+            );
+        }
+        let entry = admitted
+            .control_conns
+            .get_mut(id)
+            .expect("control connection cached");
+        let before_changes = entry.conn.total_changes();
+        let result = f(&mut entry.conn);
+        let after_changes = entry.conn.total_changes();
+        let version = CachedControl::data_version(&entry.conn);
+        let external_change = !version.as_ref().is_ok_and(|v| *v == entry.data_version);
+        if let Ok(version) = version {
+            entry.data_version = version;
+        }
+        let family = fs::symlink_metadata(&path)
+            .map_err(anyhow::Error::from)
+            .and_then(|m| CachedControl::stamp_family(&path, &m));
+        if external_change || family.is_err() {
+            // Do not turn an already committed write into a reported failure.
+            let _ = entry.prevent_close_checkpoint();
+            admitted.control_conns.remove(id);
+        } else if result.is_err()
+            || !entry.conn.is_autocommit()
+            || (family.as_ref().is_ok_and(|family| family != &entry.family)
+                && !entry
+                    .conn
+                    .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                    .is_ok_and(|version| version == ACCOUNT_SCHEMA_VERSION))
+        {
+            admitted.control_conns.remove(id);
+        } else if let Ok(family) = family {
+            entry.family = family;
+        }
+        if after_changes > before_changes {
+            admitted.bump_epoch(id);
+            let listeners = admitted.change_listeners.clone();
+            drop(admitted);
+            drop(guard);
+            Self::notify_control_change(&listeners, id);
         }
         result
     }
@@ -351,6 +471,27 @@ impl Store {
         if version < 15 {
             let tx = db.transaction()?;
             tx.execute_batch(include_str!("../migrations/account/V015__retired_keys.sql"))?;
+            tx.commit()?;
+        }
+        if version < 16 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!(
+                "../migrations/account/V016__chatlog_features.sql"
+            ))?;
+            tx.commit()?;
+        }
+        if version < 17 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!(
+                "../migrations/account/V017__push_and_summary.sql"
+            ))?;
+            tx.commit()?;
+        }
+        if version < 18 {
+            let tx = db.transaction()?;
+            tx.execute_batch(include_str!(
+                "../migrations/account/V018__summary_delivery_history.sql"
+            ))?;
             tx.commit()?;
         }
         Ok(())
@@ -941,6 +1082,91 @@ mod tests {
         store.create_account("test").unwrap();
         (t, store)
     }
+    #[test]
+    fn event_reads_reuse_control_connection_and_writes_notify_until_unsubscribed() {
+        let (_temp, store) = setup();
+        let store = Arc::new(store);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let subscribe = || {
+            let store_ref = Arc::downgrade(&store);
+            let calls = calls.clone();
+            store.subscribe_control_changes(Arc::new(move |id| {
+                let store = store_ref.upgrade().unwrap();
+                // Reenter Store under notification, including after removal.
+                let registered = store.events(id, 0, 100).is_ok();
+                calls
+                    .lock()
+                    .unwrap()
+                    .push((store.control_epoch(id), registered));
+            }))
+        };
+        let sub = subscribe();
+        store
+            .control("test", |db| {
+                Ok(db.pragma_update(None, "journal_mode", "WAL")?)
+            })
+            .unwrap();
+        store
+            .control("test", |db| {
+                db.execute_batch("CREATE TEMP TABLE cache_probe(value INTEGER);")?;
+                Ok(())
+            })
+            .unwrap();
+        for _ in 0..3 {
+            assert!(store.events("test", 0, 100).unwrap().is_empty());
+        }
+        // The temporary table would disappear if any read reopened the connection.
+        store
+            .control("test", |db| {
+                db.query_row("SELECT count(*) FROM cache_probe", [], |_| Ok(()))?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.control_epoch("test"), 0);
+
+        store.append_event("test", "first", &Value::Null).unwrap();
+        assert_eq!(store.control_epoch("test"), 1);
+        assert_eq!(*calls.lock().unwrap(), [(1, true)]);
+        drop(sub);
+        store.append_event("test", "second", &Value::Null).unwrap();
+        assert_eq!(store.control_epoch("test"), 2);
+        assert_eq!(*calls.lock().unwrap(), [(1, true)]);
+
+        let _sub = subscribe();
+        store.remove_account("test").unwrap();
+        assert_eq!(store.control_epoch("test"), 3);
+        assert_eq!(*calls.lock().unwrap(), [(1, true), (3, false)]);
+        assert!(!store
+            .admitted
+            .lock()
+            .unwrap()
+            .control_conns
+            .contains_key("test"));
+        assert!(store
+            .account_dir("test")
+            .unwrap()
+            .join("agent/control.sqlite")
+            .is_file());
+    }
+
+    #[test]
+    fn unfinished_control_transaction_is_rolled_back_before_reuse() {
+        let (_temp, store) = setup();
+        store
+            .control("test", |db| {
+                db.execute_batch("BEGIN; INSERT INTO runtime VALUES('unfinished',x'01');")?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!store
+            .admitted
+            .lock()
+            .unwrap()
+            .control_conns
+            .contains_key("test"));
+        assert_eq!(store.runtime("test", "unfinished").unwrap(), None);
+    }
+
     #[test]
     fn durable_outbox_deduplicates_and_fences_uncertain_submissions() {
         let (_t, store) = setup();

@@ -77,6 +77,16 @@ fn search_clause(columns: &[&str], terms: &[String], params: &mut Vec<Value>) ->
     clause
 }
 
+struct PeerSearch<'a>(&'a Connection);
+
+impl Drop for PeerSearch<'_> {
+    fn drop(&mut self) {
+        // Owned snapshots may reuse the connection; do not retain the matched
+        // contact IDs or query on it after the statement is dropped.
+        let _ = self.0.remove_function("wechat_peer_matches", 1);
+    }
+}
+
 pub struct ProfileReader {
     pub(crate) snapshot: Snapshot,
     pub(crate) schemas: Vec<SchemaReport>,
@@ -513,6 +523,60 @@ impl ProfileReader {
             |row| row.get(0),
         )?)
     }
+    // The contact and session databases have independent keys. Search contacts in
+    // their own snapshot connection, then filter the ordered session/room query
+    // before applying its page limit.
+    fn register_peer_search<'a>(
+        &self,
+        connection: &'a Connection,
+        terms: &[String],
+    ) -> Result<Option<PeerSearch<'a>>> {
+        if terms.is_empty() {
+            return Ok(None);
+        }
+        let mut matches = BTreeSet::new();
+        if let Ok(rel) = self.role("contact.db", "contacts") {
+            let contacts = self.snapshot.open(rel)?;
+            register_search_lower(&contacts)?;
+            let mut values = Vec::new();
+            let clause = search_clause(
+                &["username", "nick_name", "remark", "alias"],
+                terms,
+                &mut values,
+            );
+            let mut statement = contacts.prepare(&format!(
+                "SELECT username FROM contact WHERE username IS NOT NULL{clause} LIMIT 1000001"
+            ))?;
+            let rows = statement.query_map(rusqlite::params_from_iter(&values), |row| {
+                row.get::<_, String>(0)
+            })?;
+            for (index, row) in rows.enumerate() {
+                if index == 1_000_000 {
+                    return Err(ProfileError::ResourceLimit);
+                }
+                matches.insert(row?);
+            }
+        }
+        let terms = terms.to_vec();
+        connection.create_scalar_function(
+            "wechat_peer_matches",
+            1,
+            FunctionFlags::SQLITE_UTF8
+                | FunctionFlags::SQLITE_DETERMINISTIC
+                | FunctionFlags::SQLITE_INNOCUOUS,
+            move |context| {
+                let Some(username) = context.get::<Option<String>>(0)? else {
+                    return Ok(false);
+                };
+                Ok(matches.contains(&username) || {
+                    let name = username.to_lowercase();
+                    terms.iter().all(|term| name.contains(term))
+                })
+            },
+        )?;
+        Ok(Some(PeerSearch(connection)))
+    }
+
     pub fn threads(&self, q: &ListQuery) -> Result<Page<Thread>> {
         let n = limit(q.limit)?;
         let hash = query_hash("threads", &q.search)?;
@@ -522,13 +586,20 @@ impl ProfileReader {
             _ => return Err(ProfileError::InvalidCursor),
         };
         let c = self.snapshot.open(self.role("session.db", "threads")?)?;
-        let mut s=c.prepare("SELECT * FROM SessionTable WHERE (?1 IS NULL OR coalesce(sort_timestamp,0)<?1 OR (coalesce(sort_timestamp,0)=?1 AND username>?2)) AND (?3 IS NULL OR instr(username,?3)>0) ORDER BY coalesce(sort_timestamp,0) DESC,username ASC LIMIT ?4")?;
+        let search = self.register_peer_search(&c, &search_terms(q.search.as_deref()))?;
+        let filter = if search.is_some() {
+            " AND wechat_peer_matches(username)"
+        } else {
+            ""
+        };
+        let mut s = c.prepare(&format!(
+            "SELECT * FROM SessionTable WHERE (?1 IS NULL OR coalesce(sort_timestamp,0)<?1 OR (coalesce(sort_timestamp,0)=?1 AND username>?2)){filter} ORDER BY coalesce(sort_timestamp,0) DESC,username ASC LIMIT ?3"
+        ))?;
         let records = s
             .query_map(
                 params![
                     after.as_ref().map(|a| a.0),
                     after.as_ref().map(|a| &a.1),
-                    q.search,
                     n + 1
                 ],
                 raw,
@@ -1331,9 +1402,17 @@ impl ProfileReader {
             _ => return Err(ProfileError::InvalidCursor),
         };
         let c = self.snapshot.open(self.role("contact.db", "groups")?)?;
-        let mut s=c.prepare("SELECT * FROM chat_room WHERE username>?1 AND (?2 IS NULL OR instr(username,?2)>0) ORDER BY username LIMIT ?3")?;
+        let search = self.register_peer_search(&c, &search_terms(q.search.as_deref()))?;
+        let filter = if search.is_some() {
+            " AND wechat_peer_matches(username)"
+        } else {
+            ""
+        };
+        let mut s = c.prepare(&format!(
+            "SELECT * FROM chat_room WHERE username>?1{filter} ORDER BY username LIMIT ?2"
+        ))?;
         let records = s
-            .query_map(params![after, q.search, n + 1], raw)?
+            .query_map(params![after, n + 1], raw)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         let labels = self.labels()?;
         let mut items = Vec::new();

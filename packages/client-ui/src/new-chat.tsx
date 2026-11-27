@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Connection } from "./connection.ts";
 import { HubAvatar } from "./avatars.tsx";
+import { matchesPeerQuery } from "./peer-search.ts";
 import { t } from "./i18n.ts";
 import { Button } from "./ui.tsx";
 import { groupEnded } from "./group-creation.ts";
@@ -47,9 +48,7 @@ export function NewChat({
       !contact.id.endsWith("@chatroom"),
   );
   const visible = contacts.filter((contact) =>
-    `${contact.displayName ?? ""} ${contact.username ?? contact.id}`
-      .toLowerCase()
-      .includes(query.toLowerCase()),
+    matchesPeerQuery([contact.displayName, contact.remark, contact.nickname, contact.alias, contact.username, contact.id], query),
   );
   const operation = result.receipt?.operation;
   const roomId = (operation?.result as { groupId?: string })?.groupId;
@@ -224,7 +223,11 @@ export function NewChat({
                       username={contact.id}
                       name={contact.displayName || contact.id}
                     />
-                    <span>{contact.displayName || contact.id}</span>
+                    <span>
+                      {contact.displayName || contact.id}
+                      {contact.remark && contact.nickname && contact.remark !== contact.nickname &&
+                        <small className="peer-secondary">{t("contactsUi.nicknameValue", { name: contact.nickname })}</small>}
+                    </span>
                     <input
                       type="checkbox"
                       aria-label={t("newChat.select", { value: contact.displayName || contact.id })}
@@ -253,7 +256,11 @@ export function NewChat({
                       username={contact.id}
                       name={contact.displayName || contact.id}
                     />
-                    <span>{contact.displayName || contact.id}</span>
+                    <span>
+                      {contact.displayName || contact.id}
+                      {contact.remark && contact.nickname && contact.remark !== contact.nickname &&
+                        <small className="peer-secondary">{t("contactsUi.nicknameValue", { name: contact.nickname })}</small>}
+                    </span>
                   </button>
                 ),
               )}

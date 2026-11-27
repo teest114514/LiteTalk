@@ -160,7 +160,17 @@ impl Core {
                 false
             }
         };
-        if !has_cached && record.cdn_url.is_empty() {
+        let best_url = [
+            record.cdn_url.as_str(),
+            record.extern_url.as_str(),
+            record.encrypt_url.as_str(),
+            record.thumb_url.as_str(),
+        ]
+        .into_iter()
+        .find(|u| !u.trim().is_empty())
+        .unwrap_or("")
+        .to_owned();
+        if !has_cached && best_url.is_empty() {
             asset.state = "unavailable".into();
             asset.reason = Some("sticker_source_unavailable".into());
             asset.retryable = false;
@@ -172,7 +182,7 @@ impl Core {
                 identity: None,
                 plan: DownloadPlan::SavedSticker {
                     id: id.into(),
-                    url: record.cdn_url,
+                    url: best_url,
                 },
             })?,
         )?;

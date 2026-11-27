@@ -42,8 +42,6 @@ wechat-call-contracts = { path = "../../native-client-rust/crates/wechat-call-co
 wechat-calls = { path = "../../native-client-rust/crates/wechat-calls", default-features = false }
 wechat-platform = { path = "../../native-client-rust/crates/wechat-platform" }
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
-tauri-plugin-updater = "2.14"
-semver = "1"
 notify-rust = "4.18"
 
 [target.'cfg(unix)'.dependencies]

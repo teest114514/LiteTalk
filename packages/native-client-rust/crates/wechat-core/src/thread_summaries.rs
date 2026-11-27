@@ -112,9 +112,11 @@ fn message_summary(message: &Value, sender_name: Option<&str>) -> Value {
             }
             (3, _) => "Photo",
             (34, _) => "Voice message",
+            (42 | 66, _) => message["body"].as_str().unwrap_or("Contact card"),
             (43 | 62, _) => "Video",
             (47, _) | (49, Some(8)) => "Sticker",
             (48, _) => "Location",
+            (50, _) => message["body"].as_str().unwrap_or("[语音/视频通话]"),
             (49, Some(6)) => "File",
             (49, Some(19)) => "Chat history",
             (49, Some(40))
@@ -129,7 +131,7 @@ fn message_summary(message: &Value, sender_name: Option<&str>) -> Value {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Shared link"),
             (49, _) => "Shared content",
-            (10000, _) => message["body"]
+            (10000 | 11000, _) => message["body"]
                 .as_str()
                 .and_then(crate::profile::plain_system_notice)
                 .unwrap_or("System message"),

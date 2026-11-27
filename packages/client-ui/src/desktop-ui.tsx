@@ -1,4 +1,3 @@
-import { DesktopUpdates } from "./desktop-updates.tsx";
 import { useEffect, useState, type FormEvent } from "react";
 import {
   desktopConnect,
@@ -354,7 +353,6 @@ export function DesktopPreferences({
     : settings?.active;
   return (
     <div className="desktop-preferences">
-      <DesktopUpdates />
       <div className="setting">
         <span>
           {t("desktopUi.messageNotifications")}

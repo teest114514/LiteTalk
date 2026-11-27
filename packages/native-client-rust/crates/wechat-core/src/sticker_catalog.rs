@@ -313,6 +313,12 @@ impl Core {
                             pack,
                             &item.id,
                             &item.thumbnail_url,
+                        )?)
+                        .or(self.advertised_sticker_preview(
+                            account,
+                            pack,
+                            &item.id,
+                            &item.original_url,
                         )?),
                 })
             })

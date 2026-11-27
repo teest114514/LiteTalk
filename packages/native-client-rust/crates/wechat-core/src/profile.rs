@@ -287,6 +287,44 @@ pub(crate) fn plain_system_notice(text: &str) -> Option<&str> {
     .then_some(text)
 }
 
+/// Extract a human-readable VoIP call bubble summary from type-50 XML
+/// (`<voipmsg><voipbubblemsg><msg>...</msg></voipbubblemsg></voipmsg>` or `<msg>...</msg>`).
+pub(crate) fn voip_call_text(content: &str) -> Option<String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 * 1024 {
+        return None;
+    }
+    let extract = |tag: &str| -> Option<String> {
+        let open = format!("<{tag}");
+        let start = trimmed.find(&open)?;
+        let gt = trimmed[start..].find('>')? + start;
+        let close = format!("</{tag}>");
+        let end = trimmed[gt + 1..].find(&close)? + gt + 1;
+        let raw = trimmed[gt + 1..end].trim();
+        let raw = raw
+            .strip_prefix("<![CDATA[")
+            .and_then(|s| s.strip_suffix("]]>"))
+            .unwrap_or(raw);
+        let mut out = String::with_capacity(raw.len());
+        let mut in_tag = false;
+        for ch in raw.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' => in_tag = false,
+                _ if !in_tag => out.push(ch),
+                _ => {}
+            }
+        }
+        let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!cleaned.is_empty()).then_some(cleaned)
+    };
+    let detail = extract("msg").or_else(|| extract("voipbubblemsg"));
+    Some(match detail {
+        Some(m) => format!("[语音/视频通话] {m}"),
+        None => "[语音/视频通话]".to_owned(),
+    })
+}
+
 pub(crate) fn normalized_message(
     account: &str,
     msg: wechat_profile::Message,
@@ -294,10 +332,10 @@ pub(crate) fn normalized_message(
     generation: &str,
 ) -> Result<Value> {
     let thread = msg.peer.clone();
-    let system = matches!(msg.message_type, 10000 | 10002);
+    let system = matches!(msg.message_type, 10000 | 10002 | 11000);
     let mut text = if msg.message_type == 1 {
         msg.content.text.clone()
-    } else if msg.message_type == 10000 {
+    } else if matches!(msg.message_type, 10000 | 11000) {
         msg.content
             .text
             .as_deref()
@@ -316,7 +354,7 @@ pub(crate) fn normalized_message(
     let created = chrono::DateTime::from_timestamp(msg.create_time, 0).map(|d| d.to_rfc3339());
     let app = crate::quotes::message_app(&msg);
     let location = crate::locations::message_location(&msg);
-    if msg.message_type == 42 {
+    if matches!(msg.message_type, 42 | 66) {
         let content = msg.content.text.as_deref().unwrap_or("");
         let content = if thread.as_deref().is_some_and(|s| s.ends_with("@chatroom")) {
             msg.sender
@@ -327,6 +365,17 @@ pub(crate) fn normalized_message(
             content
         };
         text = crate::quotes::contact_card_text(content);
+    } else if msg.message_type == 50 {
+        let content = msg.content.text.as_deref().unwrap_or("");
+        let content = if thread.as_deref().is_some_and(|s| s.ends_with("@chatroom")) {
+            msg.sender
+                .as_ref()
+                .and_then(|sender| content.strip_prefix(&format!("{sender}:\n")))
+                .unwrap_or(content)
+        } else {
+            content
+        };
+        text = voip_call_text(content);
     }
     if let Some(location) = &location {
         text = Some(location.body());

@@ -37,7 +37,7 @@ pub struct Config {
     pub notification_disabled_accounts: Vec<NotificationAccount>,
     #[serde(default = "enabled")]
     pub notification_sound_enabled: bool,
-    #[serde(default = "enabled")]
+    #[serde(default)]
     pub automatic_updates: bool,
     #[serde(default)]
     pub update_prereleases: Option<bool>,
@@ -66,7 +66,7 @@ impl Default for Config {
             notifications_enabled: true,
             notification_disabled_accounts: Vec::new(),
             notification_sound_enabled: true,
-            automatic_updates: true,
+            automatic_updates: false,
             update_prereleases: None,
             language: None,
             keep_local_hub_running: false,

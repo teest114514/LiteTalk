@@ -321,6 +321,8 @@ pub(super) struct OwnedAccount {
 
 struct AccountData {
     state: Option<AccountState>,
+    // Paired with state; cookie-only updates leave this unchanged.
+    non_cookie_digest: Option<[u8; 32]>,
     revision: u64,
     credential_generation: u64,
     lifecycle: AccountLifecycle,
@@ -400,10 +402,15 @@ where
 
 impl OwnedAccount {
     #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
-    fn new(state: AccountState, persistence: Option<Arc<dyn AccountPersistence>>) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(
+        state: AccountState,
+        persistence: Option<Arc<dyn AccountPersistence>>,
+    ) -> Result<Arc<Self>> {
+        let non_cookie_digest = non_cookie_digest(&state)?;
+        Ok(Arc::new(Self {
             data: Mutex::new(AccountData {
                 state: Some(state),
+                non_cookie_digest: Some(non_cookie_digest),
                 revision: 0,
                 credential_generation: 0,
                 lifecycle: AccountLifecycle::Active,
@@ -420,7 +427,7 @@ impl OwnedAccount {
             #[cfg(not(target_arch = "wasm32"))]
             components: components::AccountComponents::default(),
             short_link: Arc::default(),
-        })
+        }))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, AccountData>> {
@@ -447,7 +454,7 @@ impl OwnedAccount {
         }
         data.ensure_active("Account is stopped")?;
         let state = data.state.as_ref().ok_or_else(transferred)?.clone();
-        let non_cookie = non_cookie_digest(&state)?;
+        let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
         data.in_flight = data
             .in_flight
             .checked_add(1)
@@ -542,10 +549,10 @@ impl Exchange {
             data.lifecycle == AccountLifecycle::Stopped && data.in_flight == 1,
             "Logout is not the exclusive account operation"
         );
-        let current = data.state.as_ref().ok_or_else(transferred)?;
+        let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
         ensure!(
             data.credential_generation == self.credential_generation
-                && non_cookie_digest(current)? == self.non_cookie,
+                && non_cookie == self.non_cookie,
             "Account authentication superseded logout"
         );
         Ok(())
@@ -555,9 +562,9 @@ impl Exchange {
     fn check(&self) -> Result<()> {
         let data = self.account.lock()?;
         data.ensure_active("Account stopped during request")?;
-        let current = data.state.as_ref().ok_or_else(transferred)?;
+        let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
         if data.credential_generation != self.credential_generation
-            || non_cookie_digest(current)? != self.non_cookie
+            || non_cookie != self.non_cookie
         {
             return Err(AccountInterrupted::CredentialsSuperseded
                 .because("Account credentials changed during request"));
@@ -574,8 +581,9 @@ impl Exchange {
         let mut data = self.account.lock()?;
         data.ensure_active("Account stopped during request")?;
         let current = data.state.as_ref().ok_or_else(transferred)?;
+        let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
         if data.credential_generation != self.credential_generation
-            || non_cookie_digest(current)? != self.non_cookie
+            || non_cookie != self.non_cookie
         {
             return Err(AccountInterrupted::CredentialsSuperseded
                 .because("Account credentials changed during request"));
@@ -607,8 +615,9 @@ impl Exchange {
         let mut data = self.account.lock()?;
         data.ensure_active("Account stopped during authentication")?;
         let current = data.state.as_ref().ok_or_else(transferred)?;
+        let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
         if data.credential_generation != self.credential_generation
-            || non_cookie_digest(current)? != self.non_cookie
+            || non_cookie != self.non_cookie
         {
             return Err(AccountInterrupted::CredentialsSuperseded
                 .because("Account authentication superseded"));
@@ -629,12 +638,14 @@ impl Exchange {
             .credential_generation
             .checked_add(1)
             .context("Account credential generation exhausted")?;
+        let non_cookie_digest = non_cookie_digest(&returned)?;
         if let Some(storage) = &data.persistence {
             storage
                 .persist(current, &returned)
                 .map_err(|error| error.context(AccountPersistenceFailed))?;
         }
         data.state = Some(returned);
+        data.non_cookie_digest = Some(non_cookie_digest);
         data.revision = revision;
         data.credential_generation = generation;
         self.account
@@ -696,7 +707,7 @@ impl NativeClient {
     pub fn from_account(state: AccountState, options: NativeOptions) -> Result<Self> {
         state.validate()?;
         let mut client = Self::new(options)?;
-        client.account = Some(OwnedAccount::new(state, None));
+        client.account = Some(OwnedAccount::new(state, None)?);
         Ok(client)
     }
 
@@ -726,7 +737,7 @@ impl NativeClient {
     ) -> Result<Self> {
         state.validate()?;
         let mut client = Self::with_transport(options, transport)?;
-        client.account = Some(OwnedAccount::new(state, None));
+        client.account = Some(OwnedAccount::new(state, None)?);
         Ok(client)
     }
 
@@ -741,7 +752,7 @@ impl NativeClient {
     ) -> Result<Self> {
         state.validate()?;
         let mut client = Self::with_transport(options, transport)?;
-        client.account = Some(OwnedAccount::new(state, Some(persistence)));
+        client.account = Some(OwnedAccount::new(state, Some(persistence))?);
         Ok(client)
     }
 
@@ -847,6 +858,7 @@ impl NativeClient {
             .state
             .take()
             .context("Account state already transferred")?;
+        data.non_cookie_digest = None;
         data.lifecycle = AccountLifecycle::Transferred;
         Ok(state)
     }
@@ -1178,3 +1190,40 @@ where
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "account_tests.rs"]
 mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn account_digest_cache_tracks_credentials_not_cookies() {
+    let client = tests::client();
+    let account = client.owned_account().unwrap();
+    let (old, mut returned) = account.begin().unwrap();
+    let initial_digest = non_cookie_digest(&returned).unwrap();
+    assert_eq!(account.lock().unwrap().non_cookie_digest, Some(initial_digest));
+
+    returned.cookie = vec![7];
+    old.accept_cookie(&returned).unwrap();
+    assert_eq!(client.export_account_state().unwrap().cookie, vec![7]);
+    assert_eq!(account.lock().unwrap().non_cookie_digest, Some(initial_digest));
+    old.check().unwrap();
+
+    let (renewal, mut renewed) = account.begin().unwrap();
+    renewed.session_key = vec![9; 16];
+    let renewed_digest = non_cookie_digest(&renewed).unwrap();
+    assert_ne!(renewed_digest, initial_digest);
+    renewal.accept_credentials(renewed).unwrap();
+    assert_eq!(account.lock().unwrap().non_cookie_digest, Some(renewed_digest));
+
+    for error in [
+        old.check().unwrap_err(),
+        old.accept_cookie(&returned).unwrap_err(),
+        old.accept_credentials(returned).unwrap_err(),
+    ] {
+        assert_eq!(
+            AccountInterrupted::find(&error),
+            Some(AccountInterrupted::CredentialsSuperseded)
+        );
+    }
+    let (next, _) = account.begin().unwrap();
+    assert_eq!(next.non_cookie, renewed_digest);
+    next.check().unwrap();
+}

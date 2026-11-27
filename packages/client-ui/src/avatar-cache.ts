@@ -21,6 +21,7 @@ export class AvatarCache {
   private reads: (() => void)[] = [];
   private generations = new Map<string, number>();
   private listeners = new Set<() => void>();
+  private keyListeners = new Map<string, Set<() => void>>();
   private controller = new AbortController();
   constructor(
     client: NativeWeChatClient,
@@ -58,6 +59,25 @@ export class AvatarCache {
       this.listeners.delete(listener);
     };
   };
+  subscribeKey = (
+    account: string,
+    username: string,
+    listener: () => void,
+  ): (() => void) => {
+    const key = this.key(account, username);
+    const listeners = this.keyListeners.get(key) ?? new Set<() => void>();
+    this.keyListeners.set(key, listeners);
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size && this.keyListeners.get(key) === listeners)
+        this.keyListeners.delete(key);
+    };
+  };
+  private notifyKey(key: string): void {
+    this.keyListeners.get(key)?.forEach((listener) => listener());
+    this.listeners.forEach((listener) => listener());
+  }
   get = (account: string, username: string): string =>
     this.values.get(this.key(account, username)) ?? "";
   async load(
@@ -117,7 +137,7 @@ export class AvatarCache {
             etag: content?.etag,
           });
         this.missing.delete(key);
-        for (const listener of this.listeners) listener();
+        this.notifyKey(key);
       } catch (error) {
         if (
           !this.controller.signal.aborted &&
@@ -268,6 +288,9 @@ export class AvatarCache {
         this.refreshedAt.delete(key);
         this.generations.set(key, (this.generations.get(key) ?? 0) + 1);
       }
+    for (const [key, listeners] of this.keyListeners)
+      if ((JSON.parse(key) as string[])[0] === account)
+        listeners.forEach((listener) => listener());
     for (const listener of this.listeners) listener();
   }
   close(): void {
@@ -278,5 +301,6 @@ export class AvatarCache {
     for (const url of this.values.values()) URL.revokeObjectURL(url);
     this.values.clear();
     this.listeners.clear();
+    this.keyListeners.clear();
   }
 }

@@ -21,12 +21,15 @@ export function recallText(message: NativeMessage) {
 // Files and shared stickers use the validated attachment download flow.
 export function messagePresentation(message: NativeMessage) {
   if (message.recall) return "recalled";
-  if ([10000, 10002].includes(message.type)) return "system";
+  if ([10000, 10002, 11000].includes(message.type)) return "system";
   if (message.type === 1) return "text";
+  if ([42, 50, 66].includes(message.type) && message.body?.trim()) return "text";
   if (message.type === 48 && message.location && message.body?.trim()) return "location";
   if (message.type === 49) {
     if (
-      [1, 17, 74, 87].includes(message.appMessageType ?? 0) &&
+      [1, 17, 24, 33, 36, 51, 62, 63, 74, 87, 92, 2000, 2001, 2003].includes(
+        message.appMessageType ?? 0,
+      ) &&
       message.body?.trim()
     )
       return "text";

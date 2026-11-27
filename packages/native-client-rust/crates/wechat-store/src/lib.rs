@@ -4,6 +4,10 @@ mod admission;
 mod authorization;
 mod call_actions;
 pub use call_actions::{CallActionRecord, CallLocalEndReason, CallSessionStatus};
+mod chatlog_features;
+pub use chatlog_features::*;
+mod push_summary;
+pub use push_summary::*;
 mod checkpoint;
 mod contact_mutations;
 pub mod copy;
@@ -53,9 +57,13 @@ pub(crate) fn trim_events(db: &Connection) -> rusqlite::Result<usize> {
 }
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+    },
 };
 
 pub struct Lease(Vec<File>);
@@ -168,16 +176,122 @@ pub struct Account {
 /// The `registry.sqlite` schema version after every migration.
 const REGISTRY_SCHEMA_VERSION: i64 = 4;
 
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(not(unix))]
+type FileIdentity = ();
+
+#[derive(PartialEq, Eq)]
+struct ControlFileStamp {
+    identity: FileIdentity,
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+struct CachedControl {
+    path: PathBuf,
+    identity: FileIdentity,
+    data_version: i64,
+    family: [Option<ControlFileStamp>; 4],
+    conn: Connection,
+}
+
+type ControlChangeListener = Arc<dyn Fn(&str) + Send + Sync>;
+type ControlChangeListeners = Mutex<BTreeMap<u64, ControlChangeListener>>;
+
+// The snapshot constructor also uses Default here, giving it independent,
+// empty connection and notification state without changing its fast path.
+#[derive(Default)]
+struct ControlState {
+    admission: admission::AdmissionCache,
+    control_conns: BTreeMap<String, CachedControl>,
+    control_epochs: BTreeMap<String, Arc<AtomicU64>>,
+    change_listeners: Arc<ControlChangeListeners>,
+    next_listener_id: AtomicU64,
+}
+
+impl ControlState {
+    fn bump_epoch(&mut self, account: &str) {
+        self.control_epochs
+            .entry(account.to_owned())
+            .or_default()
+            .fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// A control-change listener registration. Dropping it unregisters the listener.
+pub struct ControlChangeSubscription {
+    listeners: Weak<ControlChangeListeners>,
+    id: u64,
+}
+
+impl Drop for ControlChangeSubscription {
+    fn drop(&mut self) {
+        if let Some(listeners) = self.listeners.upgrade() {
+            let removed = listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&self.id);
+            drop(removed);
+        }
+    }
+}
+
 pub struct Store {
     pub root: PathBuf,
     pub server_id: String,
     db: Mutex<Connection>,
-    admitted: Mutex<admission::AdmissionCache>,
+    admitted: Mutex<ControlState>,
     _lease: Arc<Lease>,
     snapshot: Option<(String, Mutex<Connection>)>,
 }
 
 impl Store {
+    /// Return this store's control write epoch for the account, or zero before its first write.
+    pub fn control_epoch(&self, account: &str) -> u64 {
+        self.admitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .control_epochs
+            .get(account)
+            .map_or(0, |epoch| epoch.load(Ordering::Acquire))
+    }
+
+    /// Subscribe to account control writes and removals until the returned guard is dropped.
+    pub fn subscribe_control_changes(
+        &self,
+        listener: ControlChangeListener,
+    ) -> ControlChangeSubscription {
+        let state = self
+            .admitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let id = state.next_listener_id.fetch_add(1, Ordering::Relaxed);
+        state
+            .change_listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, listener);
+        ControlChangeSubscription {
+            listeners: Arc::downgrade(&state.change_listeners),
+            id,
+        }
+    }
+
+    fn notify_control_change(listeners: &ControlChangeListeners, account: &str) {
+        let callbacks: Vec<_> = listeners
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for callback in callbacks {
+            callback(account);
+        }
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         Self::open_inner(root, true)
     }

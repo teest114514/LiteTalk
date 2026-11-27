@@ -2,6 +2,8 @@
 use crate::notifications::{CallActionTarget, Target};
 use anyhow::Result;
 
+#[cfg(target_os = "macos")]
+use std::sync::{OnceLock, mpsc};
 #[cfg(windows)]
 use tauri_plugin_notification::NotificationExt;
 
@@ -157,12 +159,12 @@ fn show_group(
     Ok(())
 }
 
-/// Shows the alert and opens `target` when it is clicked.
+/// Shows a message alert. In the bundled app, clicking it opens `target`.
 ///
 /// The bundled app posts through the UserNotifications framework: alerts are grouped
 /// by chat, a click works even after the app restarted, and a quotable message offers
 /// an inline Reply (see `macos_notifications`). Without a bundle, such as under
-/// `tauri dev`, it falls back to `mac-notification-sys`.
+/// `tauri dev`, the fallback delivers the alert without handling clicks.
 #[cfg(target_os = "macos")]
 pub async fn show(
     app: &tauri::AppHandle,
@@ -198,10 +200,10 @@ pub async fn show(
         });
         return Ok(());
     }
-    show_fallback(app, title, subtitle, body, target, sound)
+    show_fallback(app, title, subtitle, body, sound.then_some(SOUND_NAME))
 }
 
-/// Shows an incoming-call alert using the bundled ringtone and Answer/Decline actions.
+/// Shows an incoming-call alert; Answer/Decline actions require the bundled app.
 #[cfg(target_os = "macos")]
 pub async fn show_call(
     app: &tauri::AppHandle,
@@ -228,87 +230,83 @@ pub async fn show_call(
             request_id: Some(request_id.to_owned()),
         });
     }
-    let _ = mac_notification_sys::set_application(if tauri::is_dev() {
-        "com.apple.Terminal"
-    } else {
-        &app.config().identifier
-    });
-    let (title, body) = (title.to_owned(), body.to_owned());
-    let clicked = app.clone();
-    std::thread::Builder::new()
-        .name("call-notification".into())
-        .spawn(move || {
-            let mut notification = mac_notification_sys::Notification::new();
-            notification
-                .title(&title)
-                .message(&body)
-                .wait_for_click(true);
-            if sound {
-                notification.sound(RING_SOUND_NAME);
-            }
-            if opens_target(&notification.send()) {
-                crate::notifications::open_call_action(clicked, target);
-            }
-        })?;
+    show_fallback(app, title, None, body, sound.then_some(RING_SOUND_NAME))?;
     Ok(ActiveCallAlert { request_id: None })
 }
 
-/// Shows the alert outside a bundle and opens `target` on a click, including one
-/// later in Notification Center.
+#[cfg(target_os = "macos")]
+struct FallbackAlert {
+    title: String,
+    subtitle: Option<String>,
+    body: String,
+    sound: Option<&'static str>,
+}
+
+#[cfg(target_os = "macos")]
+impl FallbackAlert {
+    fn enqueue(self, sender: &mpsc::SyncSender<Self>) -> Result<()> {
+        match sender.try_send(self) {
+            // Drop new alerts when full instead of blocking or growing the queue.
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                anyhow::bail!("macOS fallback notification worker stopped")
+            }
+        }
+    }
+
+    fn deliver(self) {
+        let mut notification = mac_notification_sys::Notification::new();
+        notification
+            .title(&self.title)
+            .maybe_subtitle(self.subtitle.as_deref())
+            .message(&self.body);
+        if let Some(sound) = self.sound {
+            notification.sound(sound);
+        }
+        // Do not request a response: the legacy API polls indefinitely for clicks.
+        let _ = notification.send();
+    }
+}
+
+/// Queues a best-effort alert outside a bundle without handling clicks.
 #[cfg(target_os = "macos")]
 fn show_fallback(
     app: &tauri::AppHandle,
     title: &str,
     subtitle: Option<&str>,
     body: &str,
-    target: Option<Target>,
-    sound: bool,
+    sound: Option<&'static str>,
 ) -> Result<()> {
-    // The first call sets the identity for the life of the process.
-    let _ = mac_notification_sys::set_application(if tauri::is_dev() {
-        "com.apple.Terminal"
-    } else {
-        &app.config().identifier
-    });
-    let (title, subtitle, body) = (
-        title.to_owned(),
-        subtitle.map(str::to_owned),
-        body.to_owned(),
-    );
-    let clicked = app.clone();
-    std::thread::Builder::new()
-        .name("notification".into())
-        .spawn(move || {
-            let mut notification = mac_notification_sys::Notification::new();
-            notification
-                .title(&title)
-                .maybe_subtitle(subtitle.as_deref())
-                .message(&body)
-                .wait_for_click(true);
-            if sound {
-                notification.sound(SOUND_NAME);
-            }
-            if opens_target(&notification.send()) {
-                if let Some(target) = target {
-                    crate::notifications::open_target(clicked, target);
-                }
-            }
+    static WORKER: OnceLock<std::io::Result<mpsc::SyncSender<FallbackAlert>>> = OnceLock::new();
+    let sender = WORKER
+        .get_or_init(|| {
+            let application = if tauri::is_dev() {
+                "com.apple.Terminal".to_owned()
+            } else {
+                app.config().identifier.clone()
+            };
+            let (sender, receiver) = mpsc::sync_channel::<FallbackAlert>(32);
+            std::thread::Builder::new()
+                .name("notification".into())
+                .spawn(move || {
+                    let _ = mac_notification_sys::set_application(&application);
+                    for alert in receiver {
+                        alert.deliver();
+                    }
+                })?;
+            Ok(sender)
+        })
+        .as_ref()
+        .map_err(|error| {
+            anyhow::anyhow!("could not start macOS fallback notification worker: {error}")
         })?;
-    Ok(())
-}
-
-/// Only a click on the alert itself opens its conversation; a dismissal, an alert
-/// that could not be delivered or one removed without a click opens nothing.
-#[cfg(target_os = "macos")]
-fn opens_target(
-    response: &mac_notification_sys::error::NotificationResult<
-        mac_notification_sys::NotificationResponse,
-    >,
-) -> bool {
-    matches!(
-        response,
-        Ok(mac_notification_sys::NotificationResponse::Click)
-    )
+    FallbackAlert {
+        title: title.to_owned(),
+        subtitle: subtitle.map(str::to_owned),
+        body: body.to_owned(),
+        sound,
+    }
+    .enqueue(sender)
 }
 
 #[cfg(target_os = "linux")]
@@ -523,16 +521,17 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_opens_the_conversation_only_for_a_click() {
-        use mac_notification_sys::NotificationResponse;
-        assert!(super::opens_target(&Ok(NotificationResponse::Click)));
-        for response in [
-            NotificationResponse::None,
-            NotificationResponse::CloseButton("Close".into()),
-            NotificationResponse::ActionButton("Reply".into()),
-            NotificationResponse::Reply("Hi".into()),
-        ] {
-            assert!(!super::opens_target(&Ok(response)));
-        }
+    fn macos_fallback_drops_new_alerts_when_the_queue_is_full() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let alert = |title: &str| super::FallbackAlert {
+            title: title.to_owned(),
+            subtitle: None,
+            body: "Hello".into(),
+            sound: None,
+        };
+        alert("first").enqueue(&sender).unwrap();
+        alert("overflow").enqueue(&sender).unwrap();
+        assert_eq!(receiver.try_recv().unwrap().title, "first");
+        assert!(receiver.try_recv().is_err());
     }
 }

@@ -19,12 +19,16 @@ serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true
 base64.workspace = true
+chrono.workspace = true
+uuid.workspace = true
 sha2.workspace = true
 subtle = "2"
 rand = "0.8"
 libc.workspace = true
 wechat-store = { path = "../wechat-store" }
 wechat-core = { path = "../wechat-core" }
+wechat-protocol = { path = "../wechat-protocol" }
+wechat-wcdb-sync = { path = "../wechat-wcdb-sync" }
 wechat-calls = { path = "../wechat-calls" }
 wechat-profile = { path = "../wechat-profile" }
 futures-util = "0.3"

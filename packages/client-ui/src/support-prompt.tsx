@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { ArrowUpRight, Check, CircleAlert, MessageSquare, Star, X } from "lucide-react";
 import type { NativeIdentity } from "@agent-wechat/shared";
-import { desktop, desktopInvoke } from "./desktop.ts";
+import { desktop } from "./desktop.ts";
 import { t } from "./i18n.ts";
 import {
   buildIssueUrl,
@@ -11,43 +11,10 @@ import {
 } from "./support-prompt.ts";
 import "./support-prompt.css";
 
-let cachedDesktopVersion: string | null | undefined;
-let desktopVersionRequest: Promise<string | null> | null = null;
-
-function loadDesktopVersion(): Promise<string | null> {
-  if (!desktop) return Promise.resolve(null);
-  if (cachedDesktopVersion !== undefined) return Promise.resolve(cachedDesktopVersion);
-  if (!desktopVersionRequest) {
-    desktopVersionRequest = desktopInvoke<{ currentVersion?: string }>("updates_status")
-      .then((value) => {
-        cachedDesktopVersion = typeof value?.currentVersion === "string" ? value.currentVersion : null;
-        return cachedDesktopVersion;
-      })
-      .catch(() => {
-        desktopVersionRequest = null;
-        return null;
-      });
-  }
-  return desktopVersionRequest;
-}
-
 export function useSupportIssueUrl(hubVersion?: Pick<NativeIdentity, "version" | "target"> | null): string {
-  const [desktopVersion, setDesktopVersion] = useState<string | null>(
-    desktop && cachedDesktopVersion !== undefined ? cachedDesktopVersion : null,
-  );
-  useEffect(() => {
-    if (!desktop || cachedDesktopVersion !== undefined) return;
-    let cancelled = false;
-    void loadDesktopVersion().then((value) => {
-      if (!cancelled) setDesktopVersion(value);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
   return useMemo(
-    () => buildIssueUrl({ desktop, desktopVersion, hubVersion }),
-    [desktopVersion, hubVersion],
+    () => buildIssueUrl({ desktop, desktopVersion: null, hubVersion }),
+    [hubVersion],
   );
 }
 

@@ -245,3 +245,60 @@ test("image preparation failures explain the error without resending", async (t)
     assert.equal(submissions, 1);
   }
 });
+
+test("committed media receipts are permanently pruned from outbox and storage", async (t) => {
+  const saved = storage();
+  const outbox = new MediaOutbox(
+    {
+      upload: async () => ({ id: "source-1" }),
+      sendMedia: async () => ({
+        ...job("accepted"),
+        serverMessageId: "srv-42",
+        result: { profileProjection: "complete", messageIds: ["msg-42"] },
+      }),
+    },
+    "a",
+    saved,
+  );
+  t.after(() => outbox.close());
+  await outbox.send("mei", new File(["img"], "photo.png", { type: "image/png" }), "image");
+  assert.equal(outbox.snapshot().length, 1);
+  outbox.reconcileMessages([{ id: "msg-42", serverId: "srv-42" }]);
+  assert.equal(outbox.snapshot().length, 0);
+  assert.equal(saved.read().length, 0);
+});
+
+test("reloaded accepted media receipts with projected messages are pruned on check", async (t) => {
+  const saved = storage();
+  const committed = [];
+  const acceptedJob = {
+    ...job("accepted"),
+    serverMessageId: "srv-99",
+    result: { profileProjection: "complete", messageIds: ["msg-99"] },
+  };
+  saved.write([
+    {
+      key: "old-key",
+      threadId: "mei",
+      name: "old.png",
+      kind: "image",
+      size: 1024,
+      stage: "job",
+      sourceId: "source-99",
+      job: acceptedJob,
+    },
+  ]);
+  const outbox = new MediaOutbox(
+    {
+      job: async () => acceptedJob,
+      message: async () => ({ id: "msg-99", serverId: "srv-99" }),
+    },
+    "a",
+    saved,
+    { onMessageCommitted: (id) => committed.push(id) },
+  );
+  t.after(() => outbox.close());
+  await eventually(() => outbox.snapshot().length === 0);
+  assert.equal(saved.read().length, 0);
+  assert.deepEqual(committed, ["msg-99"]);
+});

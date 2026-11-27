@@ -1,4 +1,5 @@
 import {
+  ChatlogExtensionsClient,
   NativeWeChatClient,
   type NativeCallWebSocketFactory,
   type NativeIdentity,
@@ -31,6 +32,7 @@ export type ConnectOptions = {
 export type Connection = {
   desktopId?: string;
   session: HubSession;
+  chatlog: ChatlogExtensionsClient;
   cache: BrowserCache;
   clearCache: (account: string) => Promise<void>;
   simulator: boolean;
@@ -71,6 +73,7 @@ export async function connect(
       return transport(input, init);
     },
   });
+  const chatlog = new ChatlogExtensionsClient(endpoint, token, transport);
   const status = initialStatus ?? (await client.status());
   if (simulator && status.version.backend !== "simulator")
     throw new Error("Expected a simulator");
@@ -187,6 +190,7 @@ export async function connect(
   globalThis.document?.addEventListener("visibilitychange", resume);
   const logins = new Map<string, SavedLogin>();
   const media = new Map<string, MediaOutbox>();
+  const mediaCleanups = new Map<string, () => void>();
   const attachmentDrafts = new AttachmentDrafts();
   const avatars = new AvatarCache(
     client,
@@ -216,6 +220,8 @@ export async function connect(
     attachmentDrafts.clear(account);
     incomingMedia.clear(account);
     avatars.clear(account);
+    mediaCleanups.get(account)?.();
+    mediaCleanups.delete(account);
     media.get(account)?.close();
     media.delete(account);
     callControllers.get(account)?.close();
@@ -286,6 +292,7 @@ export async function connect(
   }
   return {
     session,
+    chatlog,
     cache: persistent,
     attachmentDrafts,
     async clearCache(account) {
@@ -306,6 +313,8 @@ export async function connect(
       session.close();
       attachmentDrafts.clear();
       void persistent.close();
+      for (const stop of mediaCleanups.values()) stop();
+      mediaCleanups.clear();
       for (const queue of media.values()) queue.close();
       avatars.close();
       stopMedia();
@@ -433,32 +442,65 @@ export async function connect(
       let outbox = media.get(account);
       if (!outbox) {
         const key = `agentwechat-media:${status.serverId}:${account}`;
-        outbox = new MediaOutbox(client, account, {
-          read() {
-            try {
-              const items = JSON.parse(storage(account).getItem(key) ?? "[]");
-              return Array.isArray(items)
-                ? items
-                    .filter(
-                      (item: PendingMedia) =>
-                        typeof item.key === "string" &&
-                        typeof item.threadId === "string" &&
-                        typeof item.name === "string" &&
-                        ["file", "image", "voice", "video"].includes(item.kind),
-                    )
-                    .slice(-50)
-                : [];
-            } catch {
-              return [];
-            }
+        outbox = new MediaOutbox(
+          client,
+          account,
+          {
+            read() {
+              try {
+                const items = JSON.parse(storage(account).getItem(key) ?? "[]");
+                return Array.isArray(items)
+                  ? items
+                      .filter(
+                        (item: PendingMedia) =>
+                          typeof item.key === "string" &&
+                          typeof item.threadId === "string" &&
+                          typeof item.name === "string" &&
+                          ["file", "image", "voice", "video"].includes(item.kind),
+                      )
+                      .slice(-50)
+                  : [];
+              } catch {
+                return [];
+              }
+            },
+            write(items) {
+              try {
+                storage(account).setItem(key, JSON.stringify(items));
+              } catch {
+                /* Optional receipt storage. */
+              }
+            },
           },
-          write(items) {
-            try {
-              storage(account).setItem(key, JSON.stringify(items));
-            } catch {
-              /* Optional receipt storage. */
-            }
+          {
+            onMessageCommitted: (messageId) => {
+              void session.refreshMessage(account, messageId).catch(() => {});
+            },
           },
+        );
+        const current = session.snapshot();
+        if (current.account === account && current.messages.length > 0) {
+          outbox.reconcileMessages(current.messages);
+        }
+        const stopMessages = session.subscribe(() => {
+          const snap = session.snapshot();
+          if (snap.account === account && snap.messages.length > 0) {
+            outbox!.reconcileMessages(snap.messages);
+          }
+        });
+        const stopEvents = session.onEvent((event, eventAccount) => {
+          if (
+            eventAccount === account &&
+            (event.kind === "message.committed" ||
+              event.kind === "message.updated") &&
+            typeof event.data.messageId === "string"
+          ) {
+            outbox!.markMessageCommitted(event.data.messageId);
+          }
+        });
+        mediaCleanups.set(account, () => {
+          stopMessages();
+          stopEvents();
         });
         media.set(account, outbox);
       }

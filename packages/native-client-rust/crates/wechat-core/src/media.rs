@@ -2172,7 +2172,20 @@ impl Core {
                     .map(|_| self.media_authorization_fence(account))
                     .transpose()?;
                 let bytes = cdn_transfer(permit.as_deref_mut(), self, account, || {
-                    wechat_protocol::media::fetch_link_thumbnail(&url, progress)
+                    let mut progress = progress;
+                    match wechat_protocol::media::fetch_link_thumbnail(&url, &mut progress) {
+                        Ok(bytes) => Ok(bytes),
+                        Err(err) if asset_id.starts_with("sticker_preview_") => {
+                            let req = crate::chatlog_features::StickerFetchRequest {
+                                plain_urls: vec![url.clone()],
+                                ..Default::default()
+                            };
+                            self.fetch_and_decode_sticker(account, &req)
+                                .map(|(_, decoded)| decoded)
+                                .ok_or(err)
+                        }
+                        Err(err) => Err(err),
+                    }
                 })?;
                 if let Some(fence) = fence {
                     self.resume_media_state(account, id, &fence)?;
@@ -2258,10 +2271,48 @@ impl Core {
             }
             DownloadPlan::SavedSticker { id: sticker, url } => {
                 let fence = self.media_authorization_fence(account)?;
-                let (bytes, inspection) =
-                    cdn_transfer(permit.as_deref_mut(), self, account, || {
-                        wechat_protocol::media::fetch_sticker_original(&url, &sticker, &progress)
-                    })?;
+                let fallback_record = self
+                    .profile_reader_owned(account)
+                    .ok()
+                    .and_then(|reader| reader.saved_sticker_record(&sticker).ok());
+                let bytes = cdn_transfer(permit.as_deref_mut(), self, account, || {
+                    match wechat_protocol::media::fetch_sticker_original(&url, &sticker, &progress) {
+                        Ok((bytes, _)) => Ok(bytes),
+                        Err(err) => {
+                            let mut plain_urls = Vec::new();
+                            let mut encrypt_url = None;
+                            let mut aes_key_hex = None;
+                            if let Some(ref rec) = fallback_record {
+                                for candidate in [&rec.cdn_url, &rec.extern_url, &rec.thumb_url] {
+                                    if !candidate.trim().is_empty()
+                                        && !plain_urls.iter().any(|u| u == candidate)
+                                    {
+                                        plain_urls.push(candidate.clone());
+                                    }
+                                }
+                                if !rec.encrypt_url.trim().is_empty() {
+                                    encrypt_url = Some(rec.encrypt_url.clone());
+                                }
+                                if !rec.aes_key.trim().is_empty() {
+                                    aes_key_hex = Some(rec.aes_key.clone());
+                                }
+                            }
+                            if !url.trim().is_empty() && !plain_urls.iter().any(|u| u == &url) {
+                                plain_urls.push(url.clone());
+                            }
+                            let req = crate::chatlog_features::StickerFetchRequest {
+                                md5: Some(sticker.clone()),
+                                plain_urls,
+                                encrypt_url,
+                                aes_key_hex,
+                                ..Default::default()
+                            };
+                            self.fetch_and_decode_sticker(account, &req)
+                                .map(|(_, decoded)| decoded)
+                                .ok_or(err)
+                        }
+                    }
+                })?;
                 self.resume_media_state(account, id, &fence)?;
                 self.write_saved_cache(account, id, &sticker, &bytes)?;
                 let refreshed = self
@@ -2270,7 +2321,6 @@ impl Core {
                     .context("sticker_source_unavailable")?;
                 ensure!(refreshed.state == "available", "sticker_cache_unreadable");
                 // The official cache is canonical. No second payload is installed.
-                let _ = inspection;
                 return self.complete_download(account, id, &refreshed);
             }
             DownloadPlan::Voice {

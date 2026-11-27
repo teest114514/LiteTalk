@@ -30,7 +30,7 @@ impl Core {
             .context("profile_identity_unavailable")?;
         self.read_bound_identity(account, &binding)
     }
-    pub(crate) fn profile_username(&self, account: &str) -> Result<Option<String>> {
+    pub fn profile_username(&self, account: &str) -> Result<Option<String>> {
         if let Some(binding) = self.identity_binding(account)? {
             return Ok(Some(self.read_bound_identity(account, &binding)?.username));
         }
@@ -38,6 +38,61 @@ impl Core {
             .state_unfenced(account)
             .ok()
             .map(|state| state.own_username.clone()))
+    }
+    pub fn profile_nickname(&self, account: &str, own_username: Option<&str>) -> Option<String> {
+        if let Some(own) = own_username.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(reader) = self.profile_reader_owned(account) {
+                if let Ok(contact) = reader.contact(own) {
+                    if let Some(nick) = contact
+                        .nickname
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let _ = self.store.put_runtime(account, "own-nickname", nick.as_bytes());
+                        return Some(nick.to_owned());
+                    }
+                }
+            }
+        }
+        self.store
+            .runtime(account, "own-nickname")
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+    pub(crate) fn spawn_refresh_own_nickname(
+        self: &Arc<Self>,
+        account: String,
+        own_username: String,
+    ) {
+        if own_username.trim().is_empty() {
+            return;
+        }
+        let core = self.clone();
+        tokio::spawn(async move {
+            if core.profile_nickname(&account, Some(&own_username)).is_some() {
+                return;
+            }
+            if let Ok(result) = core.lookup_contacts(&account, vec![own_username.clone()]).await {
+                let nick = result["items"]
+                    .as_array()
+                    .and_then(|items| items.first())
+                    .and_then(|item| item["displayName"].as_str())
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty() && *name != own_username.as_str());
+                if let Some(nick) = nick {
+                    let _ = core.store.put_runtime(&account, "own-nickname", nick.as_bytes());
+                    let _ = core.store.append_event(
+                        &account,
+                        "account.updated",
+                        &json!({"accountId": account, "ownNickname": nick}),
+                    );
+                }
+            }
+        });
     }
     pub(super) fn populated_profile(&self, account: &str) -> Result<bool> {
         Ok(

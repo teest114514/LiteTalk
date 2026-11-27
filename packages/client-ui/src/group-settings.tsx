@@ -17,6 +17,7 @@ import {
   groupEnded,
   type GroupAction,
 } from "./group-creation.ts";
+import { matchesPeerQuery } from "./peer-search.ts";
 import { HubAvatar } from "./avatars.tsx";
 import { richText, t } from "./i18n.ts";
 import { Button } from "./ui.tsx";
@@ -313,25 +314,24 @@ export function GroupSettings({
     else input = { action: mode, groupId };
     await model.run(input);
   }
-  const choices =
-    mode === "remove_members"
-      ? members.map((member) => ({
-          id: member.id,
-          displayName:
-            member.roomDisplayName || member.displayName || member.id,
-        }))
-      : state.contacts.filter(
-          (contact) =>
-            contact.id !== "filehelper" &&
-            !contact.id.endsWith("@chatroom") &&
-            !members.some((member) => member.id === contact.id),
-        );
-  const visible = choices.filter(
-    (item) =>
-      item.id !== own &&
-      `${item.displayName} ${item.id}`
-        .toLowerCase()
-        .includes(query.toLowerCase()),
+  const contactsById = new Map(state.contacts.map((contact) => [contact.id, contact]));
+  const memberIds = new Set(members.map((member) => member.id));
+  const choices = mode === "remove_members"
+    ? members.map((member) => {
+        const contact = contactsById.get(member.id);
+        return {
+          ...member,
+          displayName: member.roomDisplayName || member.displayName || contact?.displayName || member.id,
+          remark: contact?.remark,
+          nickname: member.nickname || contact?.nickname,
+          alias: member.alias || contact?.alias,
+        };
+      })
+    : state.contacts.filter((contact) =>
+        contact.id !== "filehelper" && !contact.id.endsWith("@chatroom") && !memberIds.has(contact.id),
+      ).map((contact) => ({ ...contact, roomDisplayName: null }));
+  const visible = choices.filter((item) => item.id !== own &&
+    matchesPeerQuery([item.displayName, item.roomDisplayName, item.remark, item.nickname, item.alias, item.username, item.id], query),
   );
   const textMode = mode === "rename" || mode === "my_name";
   const memberMode = mode === "add_members" || mode === "remove_members";
@@ -589,7 +589,12 @@ export function GroupSettings({
                             username={item.id}
                             name={item.displayName || item.id}
                           />
-                          <span>{item.displayName || item.id}</span>
+                          <span>
+                            {item.displayName || item.id}
+                            {[...new Set([item.remark, item.nickname])]
+                              .filter((name) => name && name !== item.displayName)
+                              .map((name) => <small className="peer-secondary" key={name}>{name}</small>)}
+                          </span>
                           <input
                             type="checkbox"
                             aria-label={t("groupSettings.select", { value: item.displayName || item.id })}

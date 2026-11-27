@@ -19,7 +19,7 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("database admission lock poisoned"))?;
         let (control, ()) = admission::open_prepared(
             &path,
-            Some(&admitted),
+            Some(&admitted.admission),
             operations::ACCOUNT_SCHEMA_VERSION,
             Self::prepare_account,
         )?;
@@ -32,7 +32,6 @@ impl Store {
             bail!("operation_in_progress");
         }
         control.close().map_err(|(_, error)| error)?;
-        admission::remember(&mut admitted, &path)?;
         let tx = registry.transaction()?;
         // Retain profile paths, key references and IDs for recovery and prevent reuse
         // by an old account-scoped token. Only its display alias becomes available.
@@ -45,6 +44,13 @@ impl Store {
             [account],
         )?;
         tx.commit()?;
+        drop(admitted.control_conns.remove(account));
+        admitted.admission.remove(&path);
+        admitted.bump_epoch(account);
+        let listeners = admitted.change_listeners.clone();
+        drop(admitted);
+        drop(registry);
+        Self::notify_control_change(&listeners, account);
         Ok(())
     }
 }

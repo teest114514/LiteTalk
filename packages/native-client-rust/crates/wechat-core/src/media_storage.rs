@@ -476,6 +476,11 @@ impl Core {
                     .guarded_storage_step(&id, |core, id| core.finish_media_storage(id))
                     .await;
                 core.retry_blocked_projection(&id).await;
+                let _ = core
+                    .guarded_storage_step(&id, |core, id| {
+                        core.replay_skipped_supported_messages(id)
+                    })
+                    .await;
                 core.guarded_plan_compaction(&id).await;
                 core.guarded_retention(&id).await;
             }

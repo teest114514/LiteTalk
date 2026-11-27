@@ -1368,3 +1368,88 @@ fn multi_term_profile_search_keeps_pagination_and_literal_matching() {
         .items
         .is_empty());
 }
+
+#[test]
+fn group_and_thread_search_matches_names_and_ids_before_paging() {
+    let d = fixture();
+    let c = Connection::open(d.path().join("account/db_storage/contact/contact.db")).unwrap();
+    c.execute_batch(
+        "UPDATE contact SET nick_name='Élodie',remark='Work Partner',alias='peer_alias' WHERE username='peer';
+         UPDATE contact SET nick_name='中文 Project',remark='Team Notes',alias='room_alias' WHERE username='room@chatroom';
+         INSERT INTO contact VALUES(4,'z@chatroom','中文 Project',NULL,NULL,2);
+         INSERT INTO chat_room VALUES(4,'z@chatroom','peer',NULL);",
+    ).unwrap();
+    drop(c);
+    let c = Connection::open(d.path().join("account/db_storage/session/session.db")).unwrap();
+    c.execute_batch("INSERT INTO SessionTable VALUES('z@chatroom',0,0,99,90);")
+        .unwrap();
+    drop(c);
+    let r = reader(d.path());
+    let query = |search: &str| ListQuery {
+        search: Some(search.into()),
+        ..Default::default()
+    };
+    for search in [
+        "中文 PROJECT ROOM@",
+        "TEAM notes",
+        "ROOM_ALIAS",
+        "ROOM@CHATROOM",
+    ] {
+        let groups = r.groups(&query(search)).unwrap().items;
+        assert_eq!(groups.len(), 1, "{search}");
+        assert_eq!(groups[0].username, "room@chatroom");
+        let threads = r.threads(&query(search)).unwrap().items;
+        assert_eq!(threads.len(), 1, "{search}");
+        assert_eq!(threads[0].username, "room@chatroom");
+    }
+    for search in [
+        "WORK partner",
+        "ÉLODIE",
+        "PEER_ALIAS",
+        "PEER",
+        "work élodie alias",
+    ] {
+        let items = r.threads(&query(search)).unwrap().items;
+        assert_eq!(items.len(), 1, "{search}");
+        assert_eq!(items[0].username, "peer");
+    }
+    let q = ListQuery {
+        limit: Some(1),
+        ..query(" 中文 PROJECT ")
+    };
+    let groups = r.groups(&q).unwrap();
+    let threads = r.threads(&q).unwrap();
+    assert_eq!(groups.items[0].username, "room@chatroom");
+    assert_eq!(threads.items[0].username, "room@chatroom");
+    let groups = r
+        .groups(&ListQuery {
+            cursor: groups.next_cursor,
+            ..q.clone()
+        })
+        .unwrap();
+    let threads = r
+        .threads(&ListQuery {
+            cursor: threads.next_cursor,
+            ..q
+        })
+        .unwrap();
+    assert_eq!(groups.items[0].username, "z@chatroom");
+    assert_eq!(threads.items[0].username, "z@chatroom");
+    assert!(groups.next_cursor.is_none() && threads.next_cursor.is_none());
+    assert_eq!(r.groups(&query(" ")).unwrap().items.len(), 2);
+    assert_eq!(r.threads(&query(" ")).unwrap().items.len(), 3);
+}
+
+#[test]
+fn thread_id_search_works_without_contact_db() {
+    let d = fixture();
+    fs::remove_file(d.path().join("account/db_storage/contact/contact.db")).unwrap();
+    let page = reader(d.path())
+        .threads(&ListQuery {
+            search: Some("ROOM CHATROOM".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].label, "room@chatroom");
+}

@@ -11,7 +11,6 @@ mod macos_notifications;
 mod notification_sound;
 mod notifications;
 mod transport;
-mod updates;
 
 use anyhow::{bail, Context, Result};
 use config::{Config, Connection};
@@ -61,7 +60,6 @@ pub struct Desktop {
     hub_pid: AtomicU32,
     notifications: notifications::Notifications,
     calls: calls::CallManager,
-    updates: updates::Updates,
 }
 /// How long an ending app waits for its hub to stop.
 #[cfg(unix)]
@@ -776,7 +774,6 @@ fn main() {
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_autostart::Builder::new().build())
@@ -809,10 +806,8 @@ fn main() {
                 hub_pid: AtomicU32::new(0),
                 notifications: notifications::Notifications::default(),
                 calls: calls::CallManager::default(),
-                updates: updates::Updates::default(),
             });
             notifications::start(app.handle().clone())?;
-            updates::start(app.handle().clone());
             let show = tauri::menu::MenuItem::with_id(
                 app,
                 MENU_SHOW,
@@ -913,10 +908,6 @@ fn main() {
             calls::call_stop_media,
             calls::call_video_ack,
             calls::call_set_fullscreen,
-            updates::updates_status,
-            updates::updates_preferences,
-            updates::updates_check,
-            updates::updates_install,
             files::desktop_save_file,
             files::desktop_export_key,
             transport::http_body_begin,
@@ -968,7 +959,6 @@ mod tests {
             hub_pid: AtomicU32::new(0),
             notifications: notifications::Notifications::default(),
             calls: calls::CallManager::default(),
-            updates: updates::Updates::default(),
         }
     }
 
@@ -1077,7 +1067,6 @@ mod tests {
                 hub_pid: AtomicU32::new(0),
                 notifications: notifications::Notifications::default(),
                 calls: calls::CallManager::default(),
-                updates: updates::Updates::default(),
             };
             let mut inner = desktop.inner.lock().await;
             assert!(desktop
@@ -1138,7 +1127,6 @@ mod tests {
             hub_pid: AtomicU32::new(0),
             notifications: notifications::Notifications::default(),
             calls: calls::CallManager::default(),
-            updates: updates::Updates::default(),
         };
         // Off by default: the local hub runs only while it is selected.
         desktop.resume_local().await.unwrap();

@@ -5,6 +5,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from "react";
 import {
   type MediaAsset,
@@ -17,6 +18,7 @@ import { mediaPreviewIdentity } from "./media-preview-cache.ts";
 import { readableError } from "./session.ts";
 import { Avatar, Button, Icon } from "./ui.tsx";
 import type { PendingMedia } from "./media-outbox.ts";
+import { isPendingMediaCommitted } from "./media-outbox.ts";
 import {
   standardImage,
   imagePreview,
@@ -51,19 +53,27 @@ export function PendingAttachments({
   account,
   threadId,
   messages,
+  loading = false,
 }: {
   connection: Connection;
   account: string;
   threadId: string | null;
   messages: NativeMessage[];
+  loading?: boolean;
 }) {
   const outbox = connection.mediaOutbox(account);
   const pending = useSyncExternalStore(outbox.subscribe, outbox.snapshot);
+  useEffect(() => {
+    if (messages.length > 0) outbox.reconcileMessages(messages);
+  }, [outbox, messages]);
   return (
     <>
       {pending
         .filter(
-          (item) => item.threadId === threadId && !committed(item, messages),
+          (item) =>
+            item.threadId === threadId &&
+            !(loading && item.job?.state === "accepted") &&
+            !isPendingMediaCommitted(item, messages),
         )
         .map((item) => {
           const job = item.job;
@@ -182,27 +192,19 @@ export function PendingAttachments({
     </>
   );
 }
-function committed(item: PendingMedia, messages: NativeMessage[]): boolean {
-  if (item.job?.state !== "accepted") return false;
-  const ids = (item.job.result as { messageIds?: string[] })?.messageIds;
-  return Array.isArray(ids) && ids.length > 0
-    ? ids.every((id) => messages.some((message) => message.id === id))
-    : !!item.job.serverMessageId &&
-        messages.some(
-          (message) => message.serverId === item.job!.serverMessageId,
-        );
-}
 
 export function MediaCard({
   message,
   connection,
   previewOnly = false,
   viewer = false,
+  fallbackStickerNode,
 }: {
   message: NativeMessage;
   connection: Connection;
   previewOnly?: boolean;
   viewer?: boolean;
+  fallbackStickerNode?: ReactNode;
 }) {
   const { element, visible } = useVisible<HTMLDivElement>();
   const opening = useSyncExternalStore(
@@ -268,6 +270,12 @@ export function MediaCard({
     video,
   ]);
   const available = asset && cachedVariant(asset);
+  const useFallbackSticker =
+    sticker &&
+    (state.loaded || !!state.error) &&
+    !available &&
+    !!fallbackStickerNode &&
+    (!working || (!!asset && !canRetrieve(asset)));
   return (
     <div
       ref={element}
@@ -303,6 +311,8 @@ export function MediaCard({
               : undefined
           }
         />
+      ) : useFallbackSticker ? (
+        fallbackStickerNode
       ) : visual || voice ? (
         <div
           className="media-placeholder"
@@ -333,7 +343,7 @@ export function MediaCard({
           ) : null}
         </div>
       ) : null}
-      {!previewOnly && !voice && !image && !video && state.loaded && (
+      {!previewOnly && !voice && !image && !video && !sticker && state.loaded && (
         <MediaDownload
           model={model}
           connection={connection}

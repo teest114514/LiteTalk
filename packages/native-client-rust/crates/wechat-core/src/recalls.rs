@@ -515,6 +515,9 @@ impl Core {
         receipt: &str,
         transient_notice: Option<&str>,
     ) -> Result<()> {
+        // Capture original message content into local recall retention before
+        // projection clears the official profile row.
+        let _ = self.capture_recalled_snapshot(account, &marker.thread_id, &marker.server_id);
         self.store
             .begin_recall_projection(account, &marker.thread_id, &marker.server_id)?;
         let notice = self.recall_projection_notice(account, marker)?;

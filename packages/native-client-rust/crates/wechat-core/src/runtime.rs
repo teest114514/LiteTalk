@@ -155,6 +155,7 @@ pub struct CoreShared {
     pub(crate) bootstrap_leases: Mutex<std::collections::BTreeSet<String>>,
     pub(crate) startup_profiles_recovered: AtomicBool,
     pub(crate) media_storage_maintained: AtomicBool,
+    pub(crate) automation_workers_started: AtomicBool,
     pub(crate) gates: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     text_send_gates: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     operation_gates: Mutex<OperationGates>,
@@ -399,6 +400,7 @@ impl Core {
                 bootstrap_leases: Mutex::new(bootstrap_leases),
                 startup_profiles_recovered: AtomicBool::new(false),
                 media_storage_maintained: AtomicBool::new(false),
+                automation_workers_started: AtomicBool::new(false),
                 ownership_generation: uuid::Uuid::new_v4().to_string(),
                 gates: Mutex::new(BTreeMap::new()),
                 media_gates: Mutex::new(BTreeMap::new()),
@@ -802,8 +804,10 @@ impl Core {
         } else {
             "disconnected"
         };
+        let own_username = self.profile_username(account)?;
+        let own_nickname = self.profile_nickname(account, own_username.as_deref());
         Ok(
-            json!({"id":record.id,"ownUsername":self.profile_username(account)?,"storageMode":record.storage_mode,"schemaCompatibility":record.schema_compatibility,"authenticated":auth,"connection":if auth&&desired==b"connected"{"online"}else if saved&&auto_connect&&desired==b"connected"{"reconnecting"}else{"disconnected"},"incomingTransport":incoming,"contactSyncReady":self.push_connected(account)&&(self.upstream.kind()==crate::upstream::UpstreamKind::Simulator||self.store.runtime(account,"contact-sync-ready")?.as_deref()==Some(self.ownership_generation.as_bytes())),"pendingProjectionBatches":self.store.pending_sync_count(account)?,"pendingCursorProjection":self.store.pending_cursor_projection(account)?,"pendingReadProjections":self.store.pending_reads(account)?,"pendingRecallProjections":self.store.pending_recall_projections(account)?,"pendingMessageRecalls":self.store.pending_message_recalls(account)?,"pendingSavedLoginProjection":self.store.runtime(account,"saved-login-projection-needed")?.is_some()||self.store.runtime(account,"saved-login-publication")?.is_some(),"profileRecoveryPending":self.store.runtime(account,"profile-recovery-pending")?.is_some(),"nativeRuntime":true,"alias":self.store.account_alias(account)?,"autoConnect":auto_connect}),
+            json!({"id":record.id,"ownUsername":own_username,"ownNickname":own_nickname,"storageMode":record.storage_mode,"schemaCompatibility":record.schema_compatibility,"authenticated":auth,"connection":if auth&&desired==b"connected"{"online"}else if saved&&auto_connect&&desired==b"connected"{"reconnecting"}else{"disconnected"},"incomingTransport":incoming,"contactSyncReady":self.push_connected(account)&&(self.upstream.kind()==crate::upstream::UpstreamKind::Simulator||self.store.runtime(account,"contact-sync-ready")?.as_deref()==Some(self.ownership_generation.as_bytes())),"pendingProjectionBatches":self.store.pending_sync_count(account)?,"pendingCursorProjection":self.store.pending_cursor_projection(account)?,"pendingReadProjections":self.store.pending_reads(account)?,"pendingRecallProjections":self.store.pending_recall_projections(account)?,"pendingMessageRecalls":self.store.pending_message_recalls(account)?,"pendingSavedLoginProjection":self.store.runtime(account,"saved-login-projection-needed")?.is_some()||self.store.runtime(account,"saved-login-publication")?.is_some(),"profileRecoveryPending":self.store.runtime(account,"profile-recovery-pending")?.is_some(),"nativeRuntime":true,"alias":self.store.account_alias(account)?,"autoConnect":auto_connect}),
         )
     }
     pub fn disconnect(&self, account: &str) -> Result<()> {
@@ -1061,6 +1065,7 @@ impl Core {
                         json!({"method":"active_or_renewed","profile":profile}),
                     )?;
                     self.start_workers()?;
+                    self.spawn_refresh_own_nickname(account.clone(), state.own_username.clone());
                     return Ok(());
                 }
                 Err(error) if !auth_rejected(&error) => return Err(error),
@@ -1276,6 +1281,7 @@ impl Core {
                         json!({"method":"approved_login","profile":profile}),
                     )?;
                     self.start_workers()?;
+                    self.spawn_refresh_own_nickname(account.clone(), state.own_username.clone());
                     return Ok(());
                 }
                 LoginStatus::Scanned => scanned = true,
@@ -2364,6 +2370,10 @@ impl Core {
         }
         self.resume_media_jobs()?;
         self.spawn_media_storage_maintenance()?;
+        if !self.automation_workers_started.swap(true, Ordering::AcqRel) {
+            self.spawn_keyword_push_worker();
+            self.spawn_scheduled_summary_worker();
+        }
         for account in self.store.accounts()? {
             if !self
                 .workers
