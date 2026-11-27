@@ -28,6 +28,11 @@ fn key(receipt: &str) -> String {
         Sha256::digest(receipt.as_bytes())
     )
 }
+/// Response bodies a refresh replaced after the group changed again, one copy
+/// per replacement. Raw replies for investigation; nothing reads them back.
+fn superseded(key: &str, attempts: u8) -> String {
+    format!("{}:{attempts}", key.replace("pending:", "superseded:"))
+}
 fn done(receipt: &str) -> String {
     format!(
         "incoming-group-done:{:x}",
@@ -157,7 +162,11 @@ impl Core {
                         && current != job.contact_revision
                         && current.as_deref() != Some(key.as_bytes())
                     {
-                        let prior = format!("{}:superseded:{}", key, job.attempts);
+                        // Keep the replaced bodies for investigation, outside
+                        // the refresh queue: a key under `incoming-group-pending:`
+                        // would be picked up as a new job that is always
+                        // superseded again, refetching on every tick (#722).
+                        let prior = superseded(&key, job.attempts);
                         self.store.put_runtime(
                             account,
                             &prior,
@@ -166,6 +175,8 @@ impl Core {
                         job.contact_raw = None;
                         job.roster_raw = None;
                         job.detail_raw = None;
+                        // A failed refetch must not save the same bodies again.
+                        self.save_incoming_group(account, &key, &job)?;
                     }
                 }
                 if job.contact_raw.is_none() {
@@ -593,6 +604,83 @@ mod tests {
         assert_eq!(core.refresh_incoming_groups("one", false).unwrap(), 0);
     }
     #[test]
+    fn a_refresh_superseded_once_refetches_once_and_leaves_the_queue() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Server {
+            contact: Vec<u8>,
+            roster: Vec<u8>,
+            detail: Vec<u8>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl crate::upstream::Upstream for Server {
+            fn kind(&self) -> crate::upstream::UpstreamKind {
+                crate::upstream::UpstreamKind::Native
+            }
+            fn lookup_contacts_raw(&self, _: &mut AccountState, _: &[String]) -> Result<Vec<u8>> {
+                // The first refetch fails.
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    bail!("synthetic_network_error");
+                }
+                Ok(self.contact.clone())
+            }
+            fn lookup_room_raw(&self, _: &mut AccountState, _: &str, _: u32) -> Result<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.roster.clone())
+            }
+            fn group_detail_raw(&self, _: &mut AccountState, _: &str) -> Result<Vec<u8>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(self.detail.clone())
+            }
+        }
+        let (_temp, mut core) = super::super::groups::tests::fixture();
+        super::super::groups::tests::make_group(&core);
+        let (key, job) = staged(&core);
+        let calls = Arc::new(AtomicUsize::new(0));
+        Arc::get_mut(&mut Arc::get_mut(&mut core).unwrap().shared)
+            .unwrap()
+            .upstream = Arc::new(Server {
+            contact: job.contact_raw.clone().unwrap(),
+            roster: job.roster_raw.clone().unwrap(),
+            detail: job.detail_raw.clone().unwrap(),
+            calls: calls.clone(),
+        });
+        // The job already holds fetched bodies when another update to the same
+        // group lands once, before the job applies them.
+        core.save_incoming_group("one", &key, &job).unwrap();
+        core.mark_group_revision("one", ROOM, "concurrent-update")
+            .unwrap();
+        // A copy an earlier release saved under the queue's names is not a job.
+        let legacy = format!("{key}:superseded:1");
+        core.store.put_runtime("one", &legacy, b"legacy").unwrap();
+
+        // The superseded bodies are saved once; the refetch fails.
+        assert_eq!(core.refresh_incoming_groups("one", true).unwrap(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // The retry refetches without saving the same bodies again, then applies.
+        assert_eq!(core.refresh_incoming_groups("one", true).unwrap(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            core.group_info("one", ROOM).unwrap()["name"],
+            "Fresh phone title"
+        );
+        // Later ticks find nothing to do and never ask the server again.
+        for _ in 0..3 {
+            assert_eq!(core.refresh_incoming_groups("one", true).unwrap(), 0);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        assert!(core
+            .store
+            .incoming_group_refreshes("one")
+            .unwrap()
+            .is_empty());
+        let saved = core
+            .store
+            .runtime_prefix("one", "incoming-group-superseded:", 10)
+            .unwrap();
+        let keys: Vec<_> = saved.into_iter().map(|(key, _)| key).collect();
+        assert_eq!(keys, [superseded(&key, 1)]);
+    }
+    #[test]
     fn local_repair_never_fetches_missing_data_or_overwrites_a_newer_change() {
         let (_temp, core) = super::super::groups::tests::fixture();
         super::super::groups::tests::make_group(&core);
@@ -609,6 +697,172 @@ mod tests {
             .put_runtime("one", "logout-epoch", b"changed")
             .unwrap();
         assert_eq!(core.refresh_incoming_groups("one", false).unwrap(), 0);
+    }
+
+    #[test]
+    fn incoming_group_refresh_clears_display_name_for_changed_members_and_keeps_unchanged_delta_members(
+    ) {
+        let (_temp, core) = super::super::groups::tests::fixture();
+        super::super::groups::tests::make_group(&core);
+        let (location, keys) = core.profile_location_keys("one").unwrap();
+        let options = core.write_options("one", "roster-clear-test").unwrap();
+
+        let initial_raw = p::message(&[
+            p::bytes(1, &p::uint(1, 0)),
+            p::uint(3, 7),
+            p::bytes(
+                4,
+                &p::message(&[
+                    p::uint(1, 2),
+                    p::bytes(
+                        2,
+                        &p::message(&[
+                            p::bytes(1, b"synthetic_self"),
+                            p::bytes(2, b"Self Nick"),
+                            p::bytes(3, b"Self Room Name"),
+                            p::uint(6, 1),
+                            p::bytes(7, b"inviter-self"),
+                        ])
+                        .unwrap(),
+                    ),
+                    p::bytes(
+                        2,
+                        &p::message(&[
+                            p::bytes(1, b"peer"),
+                            p::bytes(2, b"Peer Nick"),
+                            p::bytes(3, b"Peer Room Name"),
+                            p::uint(6, 2),
+                            p::bytes(7, b"inviter-peer"),
+                        ])
+                        .unwrap(),
+                    ),
+                ])
+                .unwrap(),
+            ),
+            p::bytes(5, b"peer"),
+            p::uint(6, 2),
+            p::bytes(7, &p::bytes(1, b"synthetic_self")),
+            p::bytes(7, &p::bytes(1, b"peer")),
+        ])
+        .unwrap();
+        let initial_reply = MetadataReply {
+            value: wechat_protocol::wire::decode_room(&initial_raw, ROOM).unwrap(),
+            raw: initial_raw,
+        };
+        core.project_metadata_roster(&location, &keys, &initial_reply, &options, true)
+            .unwrap();
+        assert_eq!(
+            core.group_member("one", ROOM, "synthetic_self").unwrap()["member"]["roomDisplayName"],
+            "Self Room Name"
+        );
+        assert_eq!(
+            core.group_member("one", ROOM, "peer").unwrap()["member"]["roomDisplayName"],
+            "Peer Room Name"
+        );
+
+        // Delta CGI 551 reply: only `peer` changed and cleared its display name (field 3 omitted)
+        // and opaque inviter (field 7 omitted). `synthetic_self` is omitted from f4 and kept via f7.
+        // Also include an extra removed member in f4 absent from f7 to match official f7 filtering.
+        let delta_clear_raw = p::message(&[
+            p::bytes(1, &p::uint(1, 0)),
+            p::uint(3, 8),
+            p::bytes(
+                4,
+                &p::message(&[
+                    p::uint(1, 2),
+                    p::bytes(
+                        2,
+                        &p::message(&[
+                            p::bytes(1, b"peer"),
+                            p::bytes(2, b"Peer Nick"),
+                            p::uint(6, 0),
+                        ])
+                        .unwrap(),
+                    ),
+                    p::bytes(
+                        2,
+                        &p::message(&[
+                            p::bytes(1, b"removed_member"),
+                            p::bytes(2, b"Removed"),
+                            p::uint(6, 0),
+                        ])
+                        .unwrap(),
+                    ),
+                ])
+                .unwrap(),
+            ),
+            p::bytes(5, b"peer"),
+            p::uint(6, 2),
+            p::bytes(7, &p::bytes(1, b"synthetic_self")),
+            p::bytes(7, &p::bytes(1, b"peer")),
+        ])
+        .unwrap();
+        let delta_reply = MetadataReply {
+            value: wechat_protocol::wire::decode_room(&delta_clear_raw, ROOM).unwrap(),
+            raw: delta_clear_raw,
+        };
+        core.project_metadata_roster(&location, &keys, &delta_reply, &options, true)
+            .unwrap();
+        let peer_member = core.group_member("one", ROOM, "peer").unwrap();
+        assert_eq!(peer_member["member"]["roomDisplayName"], Value::Null);
+        assert_eq!(peer_member["member"]["displayName"], "Peer Nick");
+        assert_eq!(peer_member["member"]["mentionName"], "Peer Nick");
+        assert_eq!(
+            core.group_member("one", ROOM, "synthetic_self").unwrap()["member"]["roomDisplayName"],
+            "Self Room Name"
+        );
+        assert_eq!(
+            core.group_member("one", ROOM, "removed_member").unwrap()["state"],
+            "unconfirmed"
+        );
+
+        // Full incoming sync refresh clears `synthetic_self` too when wire field 3 is omitted.
+        let (key, mut job) = staged(&core);
+        job.roster_raw = Some(
+            p::message(&[
+                p::bytes(1, &p::uint(1, 0)),
+                p::uint(3, 9),
+                p::bytes(
+                    4,
+                    &p::message(&[
+                        p::uint(1, 2),
+                        p::bytes(
+                            2,
+                            &p::message(&[
+                                p::bytes(1, b"synthetic_self"),
+                                p::bytes(2, b"Self Nick"),
+                                p::uint(6, 0),
+                            ])
+                            .unwrap(),
+                        ),
+                        p::bytes(
+                            2,
+                            &p::message(&[
+                                p::bytes(1, b"peer"),
+                                p::bytes(2, b"Peer Nick"),
+                                p::uint(6, 0),
+                            ])
+                            .unwrap(),
+                        ),
+                    ])
+                    .unwrap(),
+                ),
+                p::bytes(5, b"peer"),
+                p::uint(6, 2),
+                p::bytes(7, &p::bytes(1, b"synthetic_self")),
+                p::bytes(7, &p::bytes(1, b"peer")),
+            ])
+            .unwrap(),
+        );
+        core.save_incoming_group("one", &key, &job).unwrap();
+        assert_eq!(core.refresh_incoming_groups("one", false).unwrap(), 1);
+        assert_eq!(
+            core.group_info("one", ROOM).unwrap()["myDisplayName"],
+            Value::Null
+        );
+        let self_member = core.group_member("one", ROOM, "synthetic_self").unwrap();
+        assert_eq!(self_member["member"]["roomDisplayName"], Value::Null);
+        assert_eq!(self_member["member"]["displayName"], "Self Nick");
     }
 }
 
