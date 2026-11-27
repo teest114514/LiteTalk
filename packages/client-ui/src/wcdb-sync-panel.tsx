@@ -1,28 +1,49 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChatlogExtensionsClient,
   type ChatlogConfigDiscovery,
+  type WcdbMessageCategoryStats,
   type WcdbSyncStatus,
 } from "@agent-wechat/shared";
+import { formatLocale, t } from "./i18n.ts";
+import type { HubSession } from "./session.ts";
 import { WcdbLegendBar } from "./wcdb-diff-helpers.tsx";
 import "./wcdb-diff.css";
+
+const basename = (path: string) => path.split("/").filter(Boolean).pop() ?? path;
 
 export function WcdbSyncPanel({
   client,
   accountId,
+  session,
 }: {
   client: ChatlogExtensionsClient;
   accountId: string;
+  session?: HubSession;
 }) {
   const [status, setStatus] = useState<WcdbSyncStatus | null>(null);
   const [dirs, setDirs] = useState<string[]>([]);
   const [chatlogConfig, setChatlogConfig] = useState<ChatlogConfigDiscovery | null>(null);
   const [nativeDataDir, setNativeDataDir] = useState("");
   const [keysFile, setKeysFile] = useState("");
-  const [pollIntervalMs, setPollIntervalMs] = useState(1000);
   const [enabled, setEnabled] = useState(true);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+  const statusRequest = useRef<AbortController | null>(null);
+
+  const refreshStatusOnly = useCallback(async () => {
+    if (statusRequest.current) return;
+    const request = new AbortController();
+    statusRequest.current = request;
+    try {
+      const next = await client.getWcdbSyncStatus(accountId, request.signal);
+      if (!request.signal.aborted) setStatus(next);
+    } catch {
+      // Keep the last status and any form notice on a background refresh failure.
+    } finally {
+      if (statusRequest.current === request) statusRequest.current = null;
+    }
+  }, [client, accountId]);
 
   async function refresh() {
     try {
@@ -42,7 +63,6 @@ export function WcdbSyncPanel({
       setKeysFile(
         st.keysFile ?? discovered.chatlogConfig?.accounts[0]?.keysFile ?? "",
       );
-      setPollIntervalMs(st.pollIntervalMs || 1000);
       setEnabled(st.enabled);
     } catch (err) {
       setNotice(err instanceof Error ? err.message : String(err));
@@ -74,7 +94,24 @@ export function WcdbSyncPanel({
 
   useEffect(() => {
     void refresh();
-  }, [accountId]);
+    return () => {
+      statusRequest.current?.abort();
+      statusRequest.current = null;
+    };
+  }, [client, accountId]);
+
+  useEffect(() => {
+    return session?.onEvent((event, eventAccount) => {
+      if (
+        eventAccount === accountId &&
+        (event.kind === "wcdb.synced" ||
+          event.kind === "message.committed" ||
+          event.kind === "message.recalled")
+      ) {
+        void refreshStatusOnly();
+      }
+    });
+  }, [session, accountId, refreshStatusOnly]);
 
   async function handleSave(e: React.FormEvent) {
     e.preventDefault();
@@ -85,7 +122,7 @@ export function WcdbSyncPanel({
         enabled,
         nativeDataDir: nativeDataDir.trim(),
         keysFile: keysFile.trim(),
-        pollIntervalMs,
+        pollIntervalMs: status?.pollIntervalMs || 1000,
       });
       setStatus(next);
       setNotice("已保存 macOS WCDB 4.x 实时同步配置");
@@ -133,148 +170,256 @@ export function WcdbSyncPanel({
     }
   }
 
+  const stats: WcdbMessageCategoryStats = status?.categoryStats ?? {
+    total: status?.syncedMessages ?? 0,
+    group: 0,
+    direct: 0,
+    officialAccount: 0,
+    serviceAccount: 0,
+    filehelper: 0,
+    other: 0,
+  };
+  const categories = [
+    ["group", t("wcdbSync.group")],
+    ["direct", t("wcdbSync.direct")],
+    ["officialAccount", t("wcdbSync.officialAccount")],
+    ["serviceAccount", t("wcdbSync.serviceAccount")],
+    ["filehelper", t("wcdbSync.filehelper")],
+    ["other", t("wcdbSync.other")],
+  ] as const;
+  const visibleCategories = categories.filter(([key]) => key !== "other" || stats.other > 0);
+  const locale = formatLocale();
+  const share = new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 2 });
+  const agentTotal = typeof status?.agentTotalMessages === "number" ? status.agentTotalMessages : null;
+  const nativeTotal = typeof status?.nativeTotalMessages === "number" ? status.nativeTotalMessages : null;
+  const syncRate = typeof status?.syncRate === "number" ? Math.max(0, Math.min(1, status.syncRate)) : null;
+  const diffCount = agentTotal !== null && nativeTotal !== null ? Math.abs(agentTotal - nativeTotal) : null;
+  const isCaughtUp = syncRate !== null && diffCount === 0;
+  const syncRateLabel = syncRate === null
+    ? "—"
+    : syncRate >= 1
+      ? share.format(1)
+      : new Intl.NumberFormat(locale, {
+        style: "percent",
+        minimumFractionDigits: 1,
+        maximumFractionDigits: 2,
+      }).format(syncRate);
+  const syncRateDetail = agentTotal !== null && nativeTotal !== null && diffCount === 0
+    ? t("wcdbSync.syncRateMatched", {
+      agent: agentTotal.toLocaleString(locale),
+      native: nativeTotal.toLocaleString(locale),
+    })
+    : agentTotal !== null && nativeTotal !== null && diffCount !== null && diffCount > 0
+      ? t("wcdbSync.syncRateDiff", {
+        agent: agentTotal.toLocaleString(locale),
+        native: nativeTotal.toLocaleString(locale),
+        diff: diffCount.toLocaleString(locale),
+      })
+      : t("wcdbSync.syncRateUnavailable");
+  const lastSync = status?.lastSyncAt;
+  const lastSyncTime = lastSync && Number.isFinite(Date.parse(lastSync))
+    ? new Date(lastSync).toLocaleTimeString(locale)
+    : lastSync;
+  const [state, stateLabel] = status?.running
+    ? ["running", t("wcdbSync.running")]
+    : status?.configured
+      ? ["paused", t("wcdbSync.paused")]
+      : ["unconfigured", t("wcdbSync.unconfigured")];
+
   return (
     <section className="wcdb-panel">
-      <h3>macOS 微信 4.x WCDB 独立库实时同步</h3>
-      <WcdbLegendBar />
-
-      {chatlogConfig?.found && (
-        <div
-          style={{
-            padding: "10px 12px",
-            borderRadius: 8,
-            border: "1px solid rgba(14, 165, 233, 0.35)",
-            background: "rgba(14, 165, 233, 0.08)",
-            display: "grid",
-            gap: 8,
-          }}
-        >
-          <div className="wcdb-panel-row" style={{ justifyContent: "space-between" }}>
-            <strong>已发现本机 chatlog 配置</strong>
-            <button
-              type="button"
-              onClick={() => void handleImportChatlog()}
-              disabled={busy}
-            >
-              一键复用默认账号并同步
-            </button>
-          </div>
-          {chatlogConfig.configPath && (
-            <small style={{ opacity: 0.8 }}>{chatlogConfig.configPath}</small>
+      <div className="wcdb-header-strip">
+        <div className="wcdb-panel-row">
+          <span className="wcdb-state" data-state={state}>{stateLabel}</span>
+          {lastSync && (
+            <time className="wcdb-last-sync" dateTime={lastSync}>
+              {t("wcdbSync.lastSync", { time: lastSyncTime })}
+            </time>
           )}
-          {chatlogConfig.accounts.length > 0 && (
+          {status?.lastError && (
+            <span className="wcdb-error-badge" title={status.lastError}>
+              {t("wcdbSync.lastError", { error: status.lastError })}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          className="wcdb-button wcdb-button-primary"
+          onClick={handleSyncNow}
+          disabled={busy || !status?.configured}
+        >
+          {t("wcdbSync.syncNow")}
+        </button>
+      </div>
+
+      {status && (
+        <div className="wcdb-hero-card">
+          <div className="wcdb-hero-top">
+            <div className="wcdb-total">
+              <span>{t("wcdbSync.total")}</span>
+              <strong>{stats.total.toLocaleString(locale)}</strong>
+            </div>
             <div className="wcdb-panel-row">
-              {chatlogConfig.accounts.map((acc) => (
+              <span className="wcdb-diff-chip native-only">
+                {t("wcdbSync.nativeOnly")} {status.nativeOnlyCount.toLocaleString(locale)}
+              </span>
+              <span className="wcdb-diff-chip agent-only">
+                {t("wcdbSync.agentOnly")} {status.agentOnlyCount.toLocaleString(locale)}
+              </span>
+              <span className="wcdb-diff-chip content-diff">
+                {t("wcdbSync.contentDiff")} {status.contentDiffCount.toLocaleString(locale)}
+              </span>
+            </div>
+          </div>
+          <div
+            className="wcdb-sync-rate"
+            data-complete={isCaughtUp ? "true" : "false"}
+            data-unavailable={syncRate === null ? "true" : "false"}
+          >
+            <div className="wcdb-sync-rate-head">
+              <div className="wcdb-sync-rate-copy">
+                <strong>{t("wcdbSync.syncRate")}</strong>
+                <span>{syncRateDetail}</span>
+              </div>
+              <strong className="wcdb-sync-rate-value" data-complete={isCaughtUp ? "true" : "false"}>
+                {syncRateLabel}
+              </strong>
+            </div>
+            <div className="wcdb-sync-rate-track" aria-hidden="true">
+              <div className="wcdb-sync-rate-fill" style={{ width: `${syncRate !== null ? syncRate * 100 : 0}%` }} />
+            </div>
+          </div>
+          <div className="wcdb-category-bar" aria-hidden="true">
+            {visibleCategories.filter(([key]) => stats[key] > 0 && stats.total > 0).map(([key]) => (
+              <span
+                key={key}
+                data-category={key}
+                style={{ width: `${(stats[key] / stats.total) * 100}%` }}
+              />
+            ))}
+          </div>
+          <dl className="wcdb-category-grid">
+            {visibleCategories.map(([key, label]) => (
+              <div key={key} data-category={key}>
+                <dt>{label}</dt>
+                <dd>
+                  <strong>{stats[key].toLocaleString(locale)}</strong>
+                  <span>{share.format(stats.total > 0 ? stats[key] / stats.total : 0)}</span>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      )}
+
+      <div className="wcdb-legend-compact">
+        <WcdbLegendBar />
+      </div>
+
+      <details className="wcdb-config-drawer" open={!status?.configured}>
+        <summary>
+          <strong>{t("wcdbSync.configure")}</strong>
+          {status?.configured && status.nativeDataDir && (
+            <span className="wcdb-config-hint" title={status.nativeDataDir}>
+              {basename(status.nativeDataDir)}
+            </span>
+          )}
+        </summary>
+        <form onSubmit={handleSave} className="wcdb-config-form">
+          {chatlogConfig?.found && (
+            <div className="wcdb-chatlog-card">
+              <div className="wcdb-panel-row">
+                <strong>{t("wcdbSync.chatlogFound")}</strong>
                 <button
-                  key={`${acc.account}:${acc.dataDir}`}
+                  className="wcdb-button wcdb-button-soft"
                   type="button"
+                  onClick={() => void handleImportChatlog()}
                   disabled={busy}
-                  onClick={() => void handleImportChatlog(acc.account || undefined)}
                 >
-                  复用 {acc.account || acc.dataDir.split("/").pop()}
-                  {acc.keysFile ? " (all_keys.json)" : acc.hasDataKey ? " (data_key)" : ""}
+                  {t("wcdbSync.importDefault")}
+                </button>
+              </div>
+              {chatlogConfig.configPath && <code>{chatlogConfig.configPath}</code>}
+              {chatlogConfig.accounts.length > 0 && (
+                <div className="wcdb-panel-row">
+                  {chatlogConfig.accounts.map((acc) => (
+                    <button
+                      key={`${acc.account}:${acc.dataDir}`}
+                      className="wcdb-button wcdb-button-chip"
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleImportChatlog(acc.account || undefined)}
+                    >
+                      {t("wcdbSync.importAccount", { account: acc.account || basename(acc.dataDir) })}
+                      {acc.keysFile ? " (all_keys.json)" : acc.hasDataKey ? " (data_key)" : ""}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <label className="wcdb-field">
+            <span>{t("wcdbSync.dataDir")}</span>
+            <input
+              type="text"
+              value={nativeDataDir}
+              onChange={(e) => setNativeDataDir(e.target.value)}
+              placeholder="~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/..."
+            />
+          </label>
+          {dirs.length > 0 && (
+            <div className="wcdb-panel-row">
+              <span>{t("wcdbSync.discoveredDirs")}</span>
+              {dirs.map((dir) => (
+                <button
+                  key={dir}
+                  className="wcdb-button wcdb-button-chip"
+                  type="button"
+                  title={dir}
+                  aria-pressed={nativeDataDir === dir}
+                  disabled={busy}
+                  onClick={() => setNativeDataDir(dir)}
+                >
+                  {basename(dir)}
                 </button>
               ))}
             </div>
           )}
-        </div>
-      )}
 
-      {status && (
-        <div className="wcdb-panel-stats">
-          <div className="wcdb-stat-card">
-            <div>已同步原生消息</div>
-            <div className="wcdb-stat-value">{status.syncedMessages}</div>
-          </div>
-          <div className="wcdb-stat-card wcdb-diff-native-only">
-            <div>仅原生微信库</div>
-            <div className="wcdb-stat-value">{status.nativeOnlyCount}</div>
-          </div>
-          <div className="wcdb-stat-card wcdb-diff-agent-only">
-            <div>仅本项目库</div>
-            <div className="wcdb-stat-value">{status.agentOnlyCount}</div>
-          </div>
-          <div className="wcdb-stat-card wcdb-diff-content-diff">
-            <div>内容/状态差异</div>
-            <div className="wcdb-stat-value">{status.contentDiffCount}</div>
-          </div>
-        </div>
-      )}
-
-      <form onSubmit={handleSave} className="wcdb-panel">
-        <label>
-          <span>macOS 微信 4.x 数据目录（只读挂载，绝不写入）</span>
-          <input
-            type="text"
-            value={nativeDataDir}
-            onChange={(e) => setNativeDataDir(e.target.value)}
-            placeholder="~/Library/Containers/com.tencent.xinWeChat/Data/Documents/xwechat_files/..."
-            style={{ width: "100%" }}
-          />
-        </label>
-        {dirs.length > 0 && (
-          <div className="wcdb-panel-row">
-            <span>自动发现目录：</span>
-            {dirs.map((d) => (
-              <button
-                key={d}
-                type="button"
-                onClick={() => setNativeDataDir(d)}
-              >
-                {d.split("/").pop()}
-              </button>
-            ))}
-          </div>
-        )}
-
-        <label>
-          <span>all_keys.json 路径</span>
-          <input
-            type="text"
-            value={keysFile}
-            onChange={(e) => setKeysFile(e.target.value)}
-            placeholder="/path/to/all_keys.json"
-            style={{ width: "100%" }}
-          />
-        </label>
-
-        <div className="wcdb-panel-row">
-          <label>
+          <label className="wcdb-field">
+            <span>{t("wcdbSync.keysFile")}</span>
             <input
-              type="checkbox"
-              checked={enabled}
-              onChange={(e) => setEnabled(e.target.checked)}
-            />{" "}
-            启用后台 WAL 变更实时增量同步
-          </label>
-          <label>
-            轮询间隔 (ms)：
-            <input
-              type="number"
-              min={250}
-              max={60000}
-              value={pollIntervalMs}
-              onChange={(e) => setPollIntervalMs(Number(e.target.value) || 1000)}
-              style={{ width: 90, marginLeft: 4 }}
+              type="text"
+              value={keysFile}
+              onChange={(e) => setKeysFile(e.target.value)}
+              placeholder="/path/to/all_keys.json"
             />
           </label>
-        </div>
 
-        <div className="wcdb-panel-row">
-          <button type="submit" disabled={busy}>
-            保存配置
-          </button>
-          <button type="button" onClick={handleExtractKeys} disabled={busy}>
-            Frida 提取 macOS 密钥
-          </button>
-          <button type="button" onClick={handleSyncNow} disabled={busy}>
-            立即增量同步
-          </button>
-        </div>
-      </form>
+          <div className="wcdb-panel-row wcdb-config-options">
+            <label className="wcdb-toggle">
+              <input
+                type="checkbox"
+                checked={enabled}
+                onChange={(e) => setEnabled(e.target.checked)}
+              />
+              {t("wcdbSync.backgroundSync")}
+            </label>
+          </div>
 
-      {notice && <p>{notice}</p>}
-      {status?.lastError && <p style={{ color: "#dc2626" }}>最近错误：{status.lastError}</p>}
+          <div className="wcdb-panel-row">
+            <button type="submit" className="wcdb-button wcdb-button-primary" disabled={busy}>
+              {t("wcdbSync.save")}
+            </button>
+            <button type="button" className="wcdb-button wcdb-button-secondary" onClick={handleExtractKeys} disabled={busy}>
+              {t("wcdbSync.extractKeys")}
+            </button>
+          </div>
+        </form>
+      </details>
+
+      {notice && <p className="wcdb-notice" role="status">{notice}</p>}
     </section>
   );
 }

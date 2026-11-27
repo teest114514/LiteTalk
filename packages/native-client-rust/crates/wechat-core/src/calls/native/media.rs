@@ -91,9 +91,9 @@ const MIN_RX_TRANSCODE_STALL_ELAPSED: Duration = Duration::from_secs(2);
 /// Maximum time to hold P-frames after a mid-stream drop while waiting for a recovery IDR.
 /// If a peer's encoder does not emit an IDR within this window, resume feeding P-frames
 /// while continuing periodic background keyframe requests so video does not stay frozen.
-const POST_DROP_IDR_HOLD: Duration = Duration::from_millis(1200);
+const POST_DROP_IDR_HOLD: Duration = Duration::from_millis(450);
 /// Cadence for background keyframe requests after resuming P-frames without a recovery IDR.
-const RESUMED_BACKGROUND_IREQ_INTERVAL: Duration = Duration::from_millis(2000);
+const RESUMED_BACKGROUND_IREQ_INTERVAL: Duration = Duration::from_millis(1200);
 
 struct RxTrackBridge {
     generation: u32,
@@ -1389,30 +1389,6 @@ impl DirectMediaHost for Host<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn run(
-    config: &NativeCallConfig,
-    worker: &Arc<Worker>,
-    media: wechat_calls::session::NegotiatedMedia,
-    audio: Receiver<QueuedAudio>,
-    video_rx: Option<Receiver<QueuedVideo>>,
-    keyframe_rx: Receiver<u32>,
-    sink: &BackendSink,
-    runtime: &tokio::runtime::Handle,
-) -> Result<()> {
-    run_with_preconnected_relay(
-        config,
-        worker,
-        media,
-        audio,
-        video_rx,
-        keyframe_rx,
-        None,
-        sink,
-        runtime,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run_with_preconnected_relay(
     config: &NativeCallConfig,
     worker: &Arc<Worker>,
@@ -1660,19 +1636,19 @@ mod tests {
         );
         assert!(!state.started_keyframe);
 
-        // Within the 1200 ms hold window, subsequent P-frames stay dropped even if another drop occurs.
+        // Within the hold window, subsequent P-frames stay dropped even if another drop occurs.
         assert_eq!(
             evaluate_rx_frame_recovery(
                 &mut state,
                 false,
                 true,
-                drop_t + Duration::from_millis(500)
+                drop_t + POST_DROP_IDR_HOLD - Duration::from_millis(1)
             ),
             RxRecoveryDecision::Drop
         );
 
         // Once POST_DROP_IDR_HOLD elapses without an IDR, resume feeding P-frames instead of
-        // staying permanently frozen, and keep requesting background IDRs every 2000 ms.
+        // staying permanently frozen, and keep requesting background IDRs at the reduced interval.
         let resume_t = drop_t + POST_DROP_IDR_HOLD;
         assert_eq!(
             evaluate_rx_frame_recovery(&mut state, false, false, resume_t),

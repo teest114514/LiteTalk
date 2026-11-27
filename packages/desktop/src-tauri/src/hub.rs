@@ -24,7 +24,11 @@ pub fn http(connection: &Connection) -> Result<reqwest::Client> {
     config::endpoint(&connection.endpoint)?;
     let mut builder = reqwest::Client::builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::none());
+        .redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(10))
+        .retry(reqwest::retry::never());
     if let Some(pem) = &connection.certificate {
         builder = builder.add_root_certificate(
             reqwest::Certificate::from_pem(pem.as_bytes())

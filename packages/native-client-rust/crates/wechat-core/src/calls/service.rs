@@ -1095,7 +1095,7 @@ impl CallService {
                 .collect(),
             max_width: Some(640),
             max_height: Some(480),
-            max_fps: Some(15),
+            max_fps: Some(24),
         })
     }
     fn validate_video_capabilities(video: &CallVideoCapabilities) -> Result<()> {
@@ -1142,7 +1142,7 @@ impl CallService {
         let codec = Self::from_codec(selected);
         let max_width = video.max_width.unwrap_or(640).clamp(64, 640);
         let max_height = video.max_height.unwrap_or(480).clamp(64, 480);
-        let max_fps = video.max_fps.unwrap_or(15).clamp(1, 15);
+        let max_fps = video.max_fps.unwrap_or(15).clamp(1, 24);
         Some(CallVideoFormat {
             codec,
             mode: if passthrough {

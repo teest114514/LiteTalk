@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { NativeApiError } from "@agent-wechat/shared";
-import { HubSession, mergeMessage } from "../src/session.ts";
+import { HubSession, mergeMessage, readableError } from "../src/session.ts";
 
 const page = (items, cursor = "20", nextCursor = null) => ({
   items,
@@ -1442,6 +1442,40 @@ test("a quiet stream stays connecting until a real frame arrives", async (t) => 
   activity();
   assert.equal(hub.snapshot().connected, true);
 });
+
+for (const [failures, name] of [
+  [1, "a single transient stream failure reconnects without displaying an error"],
+  [3, "three transient stream failures display an error until activity resumes"],
+]) {
+  test(name, { timeout: 10000 }, async (t) => {
+    const transientError = new Error("Native SSE idle timeout");
+    const recovery = deferred();
+    const retries = [];
+    let attempts = 0;
+    const connectionState = () => {
+      const { connected, reconnecting, error } = hub.snapshot();
+      return { connected, reconnecting, error };
+    };
+    const hub = session(t, {
+      async *watch(_account, _cursor, signal, { onActivity }) {
+        if (attempts++ > 0) retries.push(connectionState());
+        if (attempts <= failures) throw transientError;
+        recovery.resolve(onActivity);
+        await new Promise((done) =>
+          signal.addEventListener("abort", done, { once: true }),
+        );
+      },
+    });
+    await hub.activate("a");
+    const onActivity = await recovery.promise;
+    const silentRetry = { connected: false, reconnecting: true, error: null };
+    assert.deepEqual(retries, failures === 1
+      ? [silentRetry]
+      : [silentRetry, silentRetry, { ...silentRetry, error: readableError(transientError) }]);
+    onActivity();
+    assert.deepEqual(connectionState(), { connected: true, reconnecting: false, error: null });
+  });
+}
 
 test("expired event cursors rebuild the snapshot and reconnect from its boundary", async (t) => {
   const starts = [];

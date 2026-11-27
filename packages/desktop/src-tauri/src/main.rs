@@ -10,6 +10,7 @@ mod i18n;
 mod macos_notifications;
 mod notification_sound;
 mod notifications;
+mod screenshot;
 mod transport;
 
 use anyhow::{bail, Context, Result};
@@ -60,6 +61,7 @@ pub struct Desktop {
     hub_pid: AtomicU32,
     notifications: notifications::Notifications,
     calls: calls::CallManager,
+    screenshot: screenshot::ScreenshotController,
 }
 /// How long an ending app waits for its hub to stop.
 #[cfg(unix)]
@@ -102,6 +104,9 @@ struct Settings {
     notifications_enabled: bool,
     notification_sound_enabled: bool,
     notification_status: String,
+    screenshot_shortcut_enabled: bool,
+    screenshot_mode: String,
+    screenshot_clipboard_only: bool,
     keep_local_hub_running: bool,
     local_hub_error: Option<String>,
     leftover_hub: bool,
@@ -159,6 +164,43 @@ impl Desktop {
             }
         }
         Ok(())
+    }
+    pub(crate) async fn ensure_local_hub_running(&self) -> Result<Arc<Active>> {
+        let mut inner = self.inner.lock().await;
+        let active = inner
+            .active
+            .clone()
+            .filter(|active| active.connection.local)
+            .context("This device's hub is no longer selected")?;
+        if self.quit.load(Ordering::Acquire) != 0 {
+            bail!("The desktop app is shutting down");
+        }
+        if let Some(owned) = inner.hub.as_mut() {
+            if owned.child.try_wait()?.is_none() {
+                return Ok(active);
+            }
+            inner.hub = None;
+            self.hub_pid.store(0, Ordering::Release);
+        }
+        let key = credentials::read(&inner.config.installation_id, &active.connection.id)?
+            .context("The local hub access key is missing; restore it before starting this hub")?;
+        self.start_local(&mut inner, Zeroizing::new(key.to_string()))
+            .await?;
+        let owned = inner.hub.as_ref().context("Missing owned local hub")?;
+        let mut connection = owned.connection.clone();
+        connection.server_id = Some(
+            owned.identity["serverId"]
+                .as_str()
+                .context("Missing hub identity")?
+                .into(),
+        );
+        let active = Arc::new(Active {
+            http: hub::http(&connection)?,
+            connection,
+            key,
+        });
+        inner.active = Some(active.clone());
+        Ok(active)
     }
     /// Starts this device's hub if the user keeps it running while another hub
     /// is selected. Selecting "This device" starts it through `activate`.
@@ -413,6 +455,9 @@ async fn desktop_settings(state: State<'_, Desktop>) -> Result<Settings, String>
         notifications_enabled: config.notifications_enabled,
         notification_sound_enabled: config.notification_sound_enabled,
         notification_status: notifications::status(&state).await,
+        screenshot_shortcut_enabled: config.screenshot_shortcut_enabled,
+        screenshot_mode: config.screenshot_mode.clone(),
+        screenshot_clipboard_only: config.screenshot_clipboard_only,
         keep_local_hub_running: config.keep_local_hub_running,
         local_hub_error: inner
             .local_error
@@ -423,6 +468,42 @@ async fn desktop_settings(state: State<'_, Desktop>) -> Result<Settings, String>
             .as_ref()
             .is_some_and(|error| error.leftover),
     })
+}
+#[tauri::command]
+async fn desktop_screenshot_settings(
+    app: tauri::AppHandle,
+    state: State<'_, Desktop>,
+    settings: screenshot::ScreenshotSettings,
+) -> Result<(), String> {
+    let mut inner = state.inner.lock().await;
+    let mut next = inner.config.clone();
+    next.screenshot_shortcut_enabled = settings.enabled;
+    next.screenshot_mode = settings.mode;
+    next.screenshot_clipboard_only = settings.clipboard_only;
+    next.validate().map_err(|error| error.to_string())?;
+    next.save(&state.config_file)
+        .map_err(|error| error.to_string())?;
+    inner.config = next;
+    screenshot::sync_hotkey(&app, settings.enabled);
+    Ok(())
+}
+#[tauri::command]
+async fn desktop_capture_screenshot(
+    app: tauri::AppHandle,
+    state: State<'_, Desktop>,
+    mode: Option<String>,
+    clipboard_only: Option<bool>,
+) -> Result<screenshot::ScreenshotResult, String> {
+    let (mode, clipboard_only) = {
+        let inner = state.inner.lock().await;
+        (
+            mode.unwrap_or_else(|| inner.config.screenshot_mode.clone()),
+            clipboard_only.unwrap_or(inner.config.screenshot_clipboard_only),
+        )
+    };
+    screenshot::capture_with_settings(&app, &state.screenshot, &mode, clipboard_only)
+        .await
+        .map_err(|error| error.to_string())
 }
 /// Keeps this device's hub running while another hub is selected, or lets it
 /// stop then. The hub stops when the app quits either way.
@@ -655,18 +736,31 @@ fn desktop_quit(app: tauri::AppHandle) {
 /// Tray and app menu items whose labels follow the UI language.
 struct TrayMenu {
     show: tauri::menu::MenuItem<tauri::Wry>,
+    screenshot: tauri::menu::MenuItem<tauri::Wry>,
     quit: tauri::menu::MenuItem<tauri::Wry>,
     #[cfg(target_os = "macos")]
     app_quit: tauri::menu::MenuItem<tauri::Wry>,
 }
 /// Menu item IDs. Every Quit item stops the hub before the app exits.
 const MENU_SHOW: &str = "show";
+const MENU_SCREENSHOT: &str = "screenshot";
 const MENU_QUIT: &str = "quit";
 #[cfg(target_os = "macos")]
 const MENU_APP_QUIT: &str = "app-quit";
+fn tray_screenshot_label() -> String {
+    let translated = i18n::text("trayScreenshot");
+    if translated == "trayScreenshot" {
+        "Take Screenshot".into()
+    } else {
+        translated
+    }
+}
 fn menu_event(app: &tauri::AppHandle, event: tauri::menu::MenuEvent) {
     match event.id.as_ref() {
         MENU_SHOW => show_main_window(app),
+        MENU_SCREENSHOT => {
+            tauri::async_runtime::spawn(screenshot::trigger_configured_capture(app.clone()));
+        }
         MENU_QUIT => request_quit(app.clone()),
         #[cfg(target_os = "macos")]
         MENU_APP_QUIT => request_quit(app.clone()),
@@ -721,6 +815,7 @@ async fn desktop_language(
     i18n::set_language(language);
     if let Some(tray) = app.try_state::<TrayMenu>() {
         let _ = tray.show.set_text(i18n::text("trayOpen"));
+        let _ = tray.screenshot.set_text(tray_screenshot_label());
         let _ = tray.quit.set_text(i18n::text("trayQuit"));
         #[cfg(target_os = "macos")]
         let _ = tray.app_quit.set_text(i18n::text("trayQuit"));
@@ -780,6 +875,7 @@ fn main() {
         .setup(|app| {
             let config_file = app.path().app_config_dir()?.join("settings/desktop.json");
             let config = Config::load(&config_file)?;
+            let screenshot_enabled = config.screenshot_shortcut_enabled;
             config.save(&config_file)?;
             i18n::set_language(config.language.as_deref().unwrap_or("en"));
             let data = app.path().app_local_data_dir()?.join("hub");
@@ -806,13 +902,22 @@ fn main() {
                 hub_pid: AtomicU32::new(0),
                 notifications: notifications::Notifications::default(),
                 calls: calls::CallManager::default(),
+                screenshot: screenshot::ScreenshotController::default(),
             });
+            screenshot::sync_hotkey(app.handle(), screenshot_enabled);
             notifications::start(app.handle().clone())?;
             let show = tauri::menu::MenuItem::with_id(
                 app,
                 MENU_SHOW,
                 i18n::text("trayOpen"),
                 true,
+                None::<&str>,
+            )?;
+            let screenshot = tauri::menu::MenuItem::with_id(
+                app,
+                MENU_SCREENSHOT,
+                tray_screenshot_label(),
+                cfg!(target_os = "macos"),
                 None::<&str>,
             )?;
             let quit = tauri::menu::MenuItem::with_id(
@@ -822,7 +927,7 @@ fn main() {
                 true,
                 None::<&str>,
             )?;
-            let menu = tauri::menu::Menu::with_items(app, &[&show, &quit])?;
+            let menu = tauri::menu::Menu::with_items(app, &[&show, &screenshot, &quit])?;
             #[cfg(target_os = "macos")]
             let app_quit = {
                 let item = tauri::menu::MenuItem::with_id(
@@ -837,6 +942,7 @@ fn main() {
             };
             app.manage(TrayMenu {
                 show: show.clone(),
+                screenshot,
                 quit: quit.clone(),
                 #[cfg(target_os = "macos")]
                 app_quit,
@@ -872,6 +978,8 @@ fn main() {
             desktop_remote,
             desktop_select,
             desktop_settings,
+            desktop_screenshot_settings,
+            desktop_capture_screenshot,
             desktop_language,
             desktop_save_local,
             desktop_keep_local_hub,
@@ -930,6 +1038,7 @@ fn main() {
             // Reached without ExitRequested when the system ends the app, as
             // macOS does for Quit from the Dock, logging out or shutting down.
             tauri::RunEvent::Exit => {
+                screenshot::unregister_hotkey();
                 let desktop = app.state::<Desktop>();
                 desktop.calls.cancel_now();
                 desktop.stop_hub_now();
@@ -959,6 +1068,7 @@ mod tests {
             hub_pid: AtomicU32::new(0),
             notifications: notifications::Notifications::default(),
             calls: calls::CallManager::default(),
+            screenshot: screenshot::ScreenshotController::default(),
         }
     }
 
@@ -1067,6 +1177,7 @@ mod tests {
                 hub_pid: AtomicU32::new(0),
                 notifications: notifications::Notifications::default(),
                 calls: calls::CallManager::default(),
+                screenshot: screenshot::ScreenshotController::default(),
             };
             let mut inner = desktop.inner.lock().await;
             assert!(desktop
@@ -1127,6 +1238,7 @@ mod tests {
             hub_pid: AtomicU32::new(0),
             notifications: notifications::Notifications::default(),
             calls: calls::CallManager::default(),
+            screenshot: screenshot::ScreenshotController::default(),
         };
         // Off by default: the local hub runs only while it is selected.
         desktop.resume_local().await.unwrap();

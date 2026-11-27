@@ -17,21 +17,22 @@ pub use parser::{
 };
 
 pub use keys::{
-    discover_chatlog_extra_config_at, discover_img_key_for_data_dir,
-    discover_local_chatlog_config, discover_local_chatlog_config_at,
-    discover_local_chatlog_extra_config, discover_macos_wechat_data_dirs,
-    extract_keys_via_frida_macos, import_from_chatlog_config_at, import_from_local_chatlog,
-    load_all_keys_json, save_all_keys_json, verify_wcdb_first_page, ChatlogAccountCandidate,
-    ChatlogConfigDiscovery, ChatlogExtraConfig, KeyExtractResult,
+    discover_chatlog_extra_config_at, discover_img_key_for_data_dir, discover_local_chatlog_config,
+    discover_local_chatlog_config_at, discover_local_chatlog_config_at_for,
+    discover_local_chatlog_config_for, discover_local_chatlog_extra_config,
+    discover_macos_wechat_data_dirs, extract_keys_via_frida_macos, import_from_chatlog_config_at,
+    import_from_local_chatlog, load_all_keys_json, matches_wechat_account_id, save_all_keys_json,
+    verify_wcdb_first_page, ChatlogAccountCandidate, ChatlogConfigDiscovery, ChatlogExtraConfig,
+    KeyExtractResult,
 };
 pub use store::{
-    MessageSyncDiff, NativeWcdbMessage, ShardCheckpoint, WcdbDiffKind, WcdbSyncConfig,
-    WcdbSyncStatus, WcdbSyncStore,
+    MessageSyncDiff, NativeWcdbMessage, ShardCheckpoint, WcdbDiffKind, WcdbMessageCategoryStats,
+    WcdbSyncConfig, WcdbSyncStatus, WcdbSyncStore,
 };
 pub use sync::{
-    compute_and_store_thread_diffs, compute_thread_diffs_in_memory, load_native_avatar,
-    run_incremental_sync, sync_thread_from_wcdb, AgentMessageSnapshot, SyncedMention,
-    WcdbSyncRunResult,
+    compute_and_store_thread_diffs, compute_sync_rate, compute_thread_diffs_in_memory,
+    load_native_avatar, run_incremental_sync, sync_thread_from_wcdb, AgentMessageSnapshot,
+    SyncedMention, WcdbSyncRunResult,
 };
 
 use anyhow::Result;
@@ -46,10 +47,48 @@ use std::{
 };
 use wechat_store::Store;
 
+#[derive(Default)]
+struct WatcherControl {
+    stop: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    wake_queue: Mutex<Option<Arc<std::os::fd::OwnedFd>>>,
+}
+
+impl WatcherControl {
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        if let Some(queue) = self
+            .wake_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            let _ = vnode::trigger_wake(queue);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn publish_wake_queue(&self, watcher: &VnodeWatcher) {
+        let mut queue = self.wake_queue.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.stop.load(Ordering::Acquire) {
+            *queue = Some(watcher.queue_handle());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_wake_queue(&self) {
+        *self
+            .wake_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 /// Manages per-account background WCDB 4.x WAL watchers and incremental sync loops.
 #[derive(Default)]
 pub struct WcdbSyncManager {
-    running: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    running: Mutex<BTreeMap<String, Arc<WatcherControl>>>,
     sync_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     avatar_cache: Mutex<BTreeMap<(String, String), (String, Vec<u8>)>>,
     media_cache: Mutex<BTreeMap<(String, String, String), LoadedNativeMedia>>,
@@ -216,7 +255,10 @@ impl WcdbSyncManager {
         self.running
             .lock()
             .ok()
-            .and_then(|m| m.get(account).map(|flag| !flag.load(Ordering::Acquire)))
+            .and_then(|m| {
+                m.get(account)
+                    .map(|control| !control.stop.load(Ordering::Acquire))
+            })
             .unwrap_or(false)
     }
 
@@ -229,7 +271,32 @@ impl WcdbSyncManager {
         if !WcdbSyncStore::exists_for_account(store_root, account) {
             return Ok(WcdbSyncStatus::unconfigured(running));
         }
-        self.open_store(store_root, account)?.status(running)
+        let mirror = self.open_store(store_root, account)?;
+        let mut status = mirror.status(running)?;
+        self.populate_sync_stats(&mirror, &mut status)?;
+        Ok(status)
+    }
+
+    fn populate_sync_stats(
+        &self,
+        mirror: &WcdbSyncStore,
+        status: &mut WcdbSyncStatus,
+    ) -> Result<()> {
+        let counts = mirror.thread_message_counts()?;
+        status.category_stats = sync::compute_category_stats(
+            &counts,
+            status.native_data_dir.as_deref().map(Path::new),
+            status.keys_file.as_deref().map(Path::new),
+        );
+        let native_total_messages = match (
+            status.native_data_dir.as_deref(),
+            status.keys_file.as_deref(),
+        ) {
+            (Some(dir), Some(keys)) => sync::count_native_messages(Path::new(dir), Path::new(keys)),
+            _ => None,
+        };
+        status.native_total_messages = native_total_messages;
+        Ok(())
     }
 
     pub fn configure(
@@ -247,7 +314,9 @@ impl WcdbSyncManager {
         if config.enabled {
             self.start_watcher(store, account.to_owned(), own_username);
         }
-        sync_store.status(self.is_running(account))
+        let mut status = sync_store.status(self.is_running(account))?;
+        self.populate_sync_stats(&sync_store, &mut status)?;
+        Ok(status)
     }
 
     /// Import configuration from the local `~/.chatlog/chatlog.json` and enable real-time sync.
@@ -282,6 +351,7 @@ impl WcdbSyncManager {
                 let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let mirror = self.open_store(&store.root, account)?;
                 current = mirror.status(self.is_running(account))?;
+                self.populate_sync_stats(&mirror, &mut current)?;
                 if current.enabled && !current.running {
                     self.start_watcher(store, account.to_owned(), own_username);
                     current.running = self.is_running(account);
@@ -345,20 +415,21 @@ impl WcdbSyncManager {
             return;
         };
         let lock = self.account_lock(&account);
-        let stop = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(WatcherControl::default());
         {
             let Ok(mut map) = self.running.lock() else {
                 return;
             };
             if map
                 .get(&account)
-                .is_some_and(|flag| !flag.load(Ordering::Acquire))
+                .is_some_and(|control| !control.stop.load(Ordering::Acquire))
             {
                 return;
             }
-            map.insert(account.clone(), stop.clone());
+            map.insert(account.clone(), control.clone());
         }
-        let stop_on_exit = StopOnExit(stop.clone());
+        let stop = control.stop.clone();
+        let stop_on_exit = StopOnExit(control.clone());
         handle.spawn(async move {
             let _stop_on_exit = stop_on_exit;
             #[cfg(target_os = "macos")]
@@ -371,118 +442,137 @@ impl WcdbSyncManager {
                 let stop_tick = stop.clone();
                 #[cfg(target_os = "macos")]
                 let mut vnode = watcher.take();
-                let Ok((interval, watch_state)) = tokio::task::spawn_blocking(move || {
+                #[cfg(target_os = "macos")]
+                let control_tick = control.clone();
+                let Ok((work_result, watch_state)) = tokio::task::spawn_blocking(move || {
                     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let work = || -> Result<Option<Duration>> {
+                    let work = || -> Result<(Option<Duration>, bool)> {
                         if stop_tick.load(Ordering::Acquire) {
-                            return Ok(None);
+                            return Ok((None, false));
                         }
                         let mirror = WcdbSyncStore::open_for_account(&store.root, &acc)?;
                         let Some(cfg) = mirror.load_config()?.filter(|cfg| cfg.enabled) else {
-                            return Ok(None);
+                            return Ok((None, false));
                         };
                         #[cfg(target_os = "macos")]
                         {
                             let native = Path::new(&cfg.native_data_dir);
                             if vnode.is_none() {
                                 vnode = VnodeWatcher::new(native).ok();
+                                if let Some(watch) = &vnode {
+                                    control_tick.publish_wake_queue(watch);
+                                }
                             }
                             if let Some(watch) = &mut vnode {
                                 if watch.refresh(native).is_err() {
+                                    control_tick.clear_wake_queue();
                                     vnode = None;
                                 }
                             }
                         }
-                        let _ = sync_account(&store, &acc, own.as_deref(), &mirror, &cfg);
+                        let needs_retry =
+                            sync_account(&store, &acc, own.as_deref(), &mirror, &cfg).is_err();
                         #[cfg(target_os = "macos")]
                         if let Some(watch) = &mut vnode {
                             if watch.refresh(Path::new(&cfg.native_data_dir)).is_err() {
+                                control_tick.clear_wake_queue();
                                 vnode = None;
                             }
                         }
-                        Ok(Some(Duration::from_millis(
-                            cfg.poll_interval_ms.clamp(250, 60_000),
-                        )))
+                        Ok((
+                            Some(Duration::from_millis(cfg.poll_interval_ms.clamp(250, 60_000))),
+                            needs_retry,
+                        ))
                     };
                     #[cfg(target_os = "macos")]
                     let mut work = work;
-                    let interval = work().unwrap_or(Some(Duration::from_secs(2)));
+                    let work_result = work().unwrap_or_else(|_| {
+                        #[cfg(target_os = "macos")]
+                        {
+                            control_tick.clear_wake_queue();
+                            vnode = None;
+                        }
+                        (Some(Duration::from_secs(2)), false)
+                    });
                     #[cfg(target_os = "macos")]
                     let watch_state = vnode;
                     #[cfg(not(target_os = "macos"))]
                     let watch_state = ();
-                    (interval, watch_state)
+                    (work_result, watch_state)
                 })
                 .await
                 else {
                     break;
                 };
-                let Some(interval) = interval else { break };
                 #[cfg(target_os = "macos")]
-                if let Some(mut watch) = watch_state {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-                    loop {
-                        if stop.load(Ordering::Acquire) {
-                            return;
-                        }
-                        let remaining =
-                            deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if remaining.is_zero() {
-                            watcher = Some(watch);
-                            break;
-                        }
-                        let Ok((next_watch, wake)) = tokio::task::spawn_blocking(move || {
-                            let wake = watch.wait_slice(remaining.min(Duration::from_secs(1)));
+                {
+                    let (interval, needs_retry) = work_result;
+                    if interval.is_none() || stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    if let Some(watch) = watch_state {
+                        let wait_timeout = needs_retry.then_some(Duration::from_secs(2));
+                        let Ok((watch, wake)) = tokio::task::spawn_blocking(move || {
+                            let wake = watch.wait_for_change(wait_timeout);
                             (watch, wake)
                         })
                         .await
                         else {
                             return;
                         };
-                        watch = next_watch;
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
                         match wake {
-                            Ok(true) => {
-                                watcher = Some(watch);
-                                break;
-                            }
-                            Ok(false) => {}
+                            // With a stop signal ruled out, this was a change or a retry timeout.
+                            Ok(_) => watcher = Some(watch),
                             Err(_) => {
-                                sleep_until_tick(interval, &stop).await;
-                                break;
+                                control.clear_wake_queue();
+                                drop(watch);
+                                sleep_until_tick(Duration::from_secs(2), &stop).await;
                             }
                         }
+                    } else {
+                        sleep_until_tick(Duration::from_secs(5), &stop).await;
                     }
-                    continue;
                 }
                 #[cfg(not(target_os = "macos"))]
-                let () = watch_state;
-                sleep_until_tick(interval, &stop).await;
+                {
+                    let () = watch_state;
+                    let (Some(interval), _) = work_result else {
+                        break;
+                    };
+                    sleep_until_tick(interval, &stop).await;
+                }
             }
         });
     }
 
     pub fn stop_watcher(&self, account: &str) {
         if let Ok(mut map) = self.running.lock() {
-            if let Some(flag) = map.remove(account) {
-                flag.store(true, Ordering::Release);
+            if let Some(control) = map.remove(account) {
+                control.request_stop();
             }
         }
     }
 
     pub fn shutdown_all(&self) {
         if let Ok(mut map) = self.running.lock() {
-            for (_, flag) in std::mem::take(&mut *map) {
-                flag.store(true, Ordering::Release);
+            for (_, control) in std::mem::take(&mut *map) {
+                control.request_stop();
             }
         }
     }
 }
 
-struct StopOnExit(Arc<AtomicBool>);
+struct StopOnExit(Arc<WatcherControl>);
 
 impl Drop for StopOnExit {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        // A cancelled async task may still own a blocking kevent through its worker.
+        self.0.request_stop();
+        #[cfg(target_os = "macos")]
+        self.0.clear_wake_queue();
     }
 }
 
@@ -548,6 +638,8 @@ fn sync_account(
                         "messagesSynced": res.messages_synced,
                         "mentionsIndexed": indexed,
                         "shardsScanned": res.shards_scanned,
+                        "threadIds": res.changed_thread_ids,
+                        "threadIdsTruncated": res.changed_thread_ids_truncated,
                     }),
                 );
             }
@@ -577,10 +669,46 @@ mod vnode {
     };
 
     type FileIdentity = (u64, u64);
+    const WAKE_IDENT: libc::uintptr_t = 1;
+
+    fn change_user_event(queue: &OwnedFd, flags: u16, fflags: u32) -> io::Result<()> {
+        let event = libc::kevent {
+            ident: WAKE_IDENT,
+            filter: libc::EVFILT_USER,
+            flags,
+            fflags,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        loop {
+            // SAFETY: event is an initialized single-entry change list; no output buffer.
+            if unsafe {
+                libc::kevent(
+                    queue.as_raw_fd(),
+                    &event,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            } >= 0
+            {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    pub(super) fn trigger_wake(queue: &OwnedFd) -> io::Result<()> {
+        change_user_event(queue, 0, libc::NOTE_TRIGGER)
+    }
 
     /// Closing the watched fds unregisters their filters; the queue is also owned here.
     pub(super) struct VnodeWatcher {
-        queue: OwnedFd,
+        queue: Arc<OwnedFd>,
         files: BTreeMap<PathBuf, (FileIdentity, OwnedFd)>,
     }
 
@@ -597,10 +725,15 @@ mod vnode {
             if unsafe { libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
                 return Err(io::Error::last_os_error());
             }
+            change_user_event(&queue, libc::EV_ADD | libc::EV_CLEAR, 0)?;
             Ok(Self {
-                queue,
+                queue: Arc::new(queue),
                 files: BTreeMap::new(),
             })
+        }
+
+        pub(super) fn queue_handle(&self) -> Arc<OwnedFd> {
+            self.queue.clone()
         }
 
         pub(super) fn refresh(&mut self, native: &Path) -> io::Result<()> {
@@ -681,43 +814,50 @@ mod vnode {
             Ok(())
         }
 
-        fn wait(&self, slice: Duration) -> io::Result<bool> {
-            let timeout = libc::timespec {
-                tv_sec: slice.as_secs() as libc::time_t,
-                tv_nsec: slice.subsec_nanos().into(),
-            };
-            let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
-            // SAFETY: event points to space for one result; initialized only on a positive return.
-            let count = unsafe {
-                libc::kevent(
-                    self.queue.as_raw_fd(),
-                    std::ptr::null(),
-                    0,
-                    event.as_mut_ptr(),
-                    1,
-                    &timeout,
-                )
-            };
-            if count < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    return Ok(false);
+        fn wait_raw(&self, timeout: Option<Duration>) -> io::Result<Option<i16>> {
+            let deadline = timeout.map(|duration| Instant::now() + duration);
+            loop {
+                let ts = deadline.map(|deadline| {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    libc::timespec {
+                        tv_sec: remaining.as_secs() as libc::time_t,
+                        tv_nsec: remaining.subsec_nanos().into(),
+                    }
+                });
+                let timeout_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
+                let mut event = std::mem::MaybeUninit::<libc::kevent>::uninit();
+                // SAFETY: event holds one result; timeout_ptr is null or points to a live timespec.
+                let count = unsafe {
+                    libc::kevent(
+                        self.queue.as_raw_fd(),
+                        std::ptr::null(),
+                        0,
+                        event.as_mut_ptr(),
+                        1,
+                        timeout_ptr,
+                    )
+                };
+                if count < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
                 }
-                return Err(err);
+                if count == 0 {
+                    return Ok(None);
+                }
+                // SAFETY: a positive count means kevent initialized its one output slot.
+                let event = unsafe { event.assume_init() };
+                if event.flags & libc::EV_ERROR != 0 {
+                    return Err(io::Error::from_raw_os_error(event.data as i32));
+                }
+                return Ok(Some(event.filter));
             }
-            if count == 0 {
-                return Ok(false);
-            }
-            let event = unsafe { event.assume_init() };
-            if event.flags & libc::EV_ERROR != 0 {
-                return Err(io::Error::from_raw_os_error(event.data as i32));
-            }
-            Ok(true)
         }
 
-        pub(super) fn wait_slice(&self, slice: Duration) -> io::Result<bool> {
-            // Include debounce in the same one-second wake slice.
-            if !self.wait(slice.min(Duration::from_millis(700)))? {
+        pub(super) fn wait_for_change(&self, timeout: Option<Duration>) -> io::Result<bool> {
+            if self.wait_raw(timeout)? != Some(libc::EVFILT_VNODE) {
                 return Ok(false);
             }
             let deadline = Instant::now() + Duration::from_millis(300);
@@ -726,7 +866,11 @@ mod vnode {
                 if remaining.is_zero() {
                     return Ok(true);
                 }
-                self.wait(remaining)?;
+                match self.wait_raw(Some(remaining))? {
+                    Some(libc::EVFILT_USER) => return Ok(false),
+                    None => return Ok(true),
+                    Some(_) => {}
+                }
             }
         }
     }
@@ -749,11 +893,42 @@ mod tests {
         let wal = sync::wal_path(&shard);
         fs::write(&shard, b"fixture").unwrap();
         fs::write(&wal, b"initial").unwrap();
-        assert!(watcher.wait_slice(Duration::from_secs(1)).unwrap());
+        assert!(watcher
+            .wait_for_change(Some(Duration::from_secs(1)))
+            .unwrap());
         watcher.refresh(tmp.path()).unwrap();
         let mut writer = fs::OpenOptions::new().append(true).open(wal).unwrap();
         writer.write_all(b" additional data").unwrap();
-        assert!(watcher.wait_slice(Duration::from_secs(1)).unwrap());
+        assert!(watcher
+            .wait_for_change(Some(Duration::from_secs(1)))
+            .unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wcdb_vnode_watch_unblocks_immediately_on_user_wake() {
+        use std::{fs, sync::mpsc, thread, time::Instant};
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("db_storage")).unwrap();
+        let watcher = VnodeWatcher::new(tmp.path()).unwrap();
+        let queue = watcher.queue_handle();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let result = watcher.wait_for_change(None);
+            result_tx.send((Instant::now(), result)).unwrap();
+        });
+
+        ready_rx.recv().unwrap();
+        let started = Instant::now();
+        vnode::trigger_wake(&queue).unwrap();
+        let limit = Duration::from_millis(500);
+        let (finished, result) = result_rx.recv_timeout(limit).unwrap();
+        assert!(!result.unwrap());
+        assert!(finished.duration_since(started) < limit);
+        waiter.join().unwrap();
     }
 
     #[tokio::test]
@@ -951,7 +1126,7 @@ mod tests {
         )
         .unwrap();
 
-        let discovered = discover_local_chatlog_config_at(&cfg_path);
+        let discovered = discover_local_chatlog_config_at_for(&cfg_path, Some("wxid_demo"));
         assert!(discovered.found);
         assert_eq!(discovered.accounts.len(), 1);
         assert_eq!(

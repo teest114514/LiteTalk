@@ -1,11 +1,27 @@
-use crate::Desktop;
+use crate::{Active, Desktop};
 use anyhow::{bail, Result};
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 use tauri::{ipc::Channel, State};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
+
+const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
+const FRAME_DATA: u8 = 0;
+const FRAME_END: u8 = 1;
+const FRAME_ERROR: u8 = 2;
+
+fn data_frame(part: &[u8]) -> tauri::ipc::InvokeResponseBody {
+    let mut frame = Vec::with_capacity(1 + part.len());
+    frame.push(FRAME_DATA);
+    frame.extend_from_slice(part);
+    tauri::ipc::InvokeResponseBody::Raw(frame)
+}
+
+fn control_frame(tag: u8) -> tauri::ipc::InvokeResponseBody {
+    tauri::ipc::InvokeResponseBody::Raw(vec![tag])
+}
 
 pub struct Control {
     pub cancel: CancellationToken,
@@ -15,13 +31,6 @@ pub struct Upload {
     pub temp: tempfile::NamedTempFile,
     pub file: tokio::fs::File,
     length: usize,
-}
-#[derive(Clone, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum Packet {
-    Data { bytes: String },
-    End,
-    Error,
 }
 #[derive(Serialize)]
 pub struct Head {
@@ -57,6 +66,75 @@ fn forward_headers(
         }
     }
     builder
+}
+fn request_builder(
+    active: &Active,
+    request: &Request,
+    url: reqwest::Url,
+) -> reqwest::RequestBuilder {
+    let builder = active
+        .http
+        .request(
+            reqwest::Method::from_bytes(request.method.as_bytes()).unwrap(),
+            url,
+        )
+        .bearer_auth(active.key.as_str());
+    forward_headers(builder, &request.headers)
+}
+fn is_retryable_transport_error(error: &reqwest::Error) -> bool {
+    !(error.is_timeout() || error.is_builder() || error.is_redirect())
+        && (error.is_connect() || error.is_request() || error.is_body())
+}
+async fn send_request(
+    builder: reqwest::RequestBuilder,
+    active: Arc<Active>,
+    request: &Request,
+    url: reqwest::Url,
+    cancel: &CancellationToken,
+    refresh_local: impl Future<Output = Result<Arc<Active>>>,
+) -> Result<reqwest::Response, String> {
+    const UNREACHABLE: &str = "Cannot reach the hub; check its connection and certificate";
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("Request cancelled".into()),
+        response = builder.send() => response,
+    };
+    match result {
+        Ok(response) => return Ok(response),
+        Err(error)
+            if matches!(request.method.as_str(), "GET" | "HEAD")
+                && !request.body
+                && is_retryable_transport_error(&error) => {}
+        Err(_) => return Err(UNREACHABLE.into()),
+    }
+    if cancel.is_cancelled() {
+        return Err("Request cancelled".into());
+    }
+    let refreshed = if active.connection.local {
+        // Never send the saved bearer key to a loopback listener after a
+        // failed recovery: another process might now hold the port.
+        refresh_local.await.map_err(|_| UNREACHABLE.to_string())?
+    } else {
+        active.clone()
+    };
+    if refreshed.connection.id != active.connection.id
+        || refreshed.connection.endpoint != active.connection.endpoint
+        || refreshed.connection.server_id != active.connection.server_id
+    {
+        return Err("Reconnect to the selected hub".into());
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err("Request cancelled".into()),
+        _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+    }
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("Request cancelled".into()),
+        response = request_builder(&refreshed, request, url).send() => {
+            response.map_err(|_| UNREACHABLE.to_string())
+        }
+    }
 }
 fn request_id(id: &str) -> Result<()> {
     uuid::Uuid::parse_str(id)?;
@@ -112,20 +190,29 @@ pub async fn http_body_begin(state: State<'_, Desktop>, id: String) -> Result<()
 #[tauri::command]
 pub async fn http_body_chunk(
     state: State<'_, Desktop>,
-    id: String,
-    bytes: Vec<u8>,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    if bytes.len() > 64 * 1024 {
+    let id = request
+        .headers()
+        .get("x-upload-id")
+        .and_then(|value| value.to_str().ok())
+        .ok_or("Invalid request identity")?;
+    request_id(id).map_err(|_| "Invalid request identity")?;
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeBody::Json(_) => return Err("Binary upload chunk is required".into()),
+    };
+    if bytes.len() > UPLOAD_CHUNK_BYTES {
         return Err("Upload chunk is too large".into());
     }
     let mut uploads = state.uploads.lock().await;
-    let upload = uploads.get_mut(&id).ok_or("Upload was cancelled")?;
+    let upload = uploads.get_mut(id).ok_or("Upload was cancelled")?;
     if upload.length + bytes.len() > 513 * 1024 * 1024 {
         return Err("Upload is too large".into());
     }
     upload
         .file
-        .write_all(&bytes)
+        .write_all(bytes)
         .await
         .map_err(|_| "Cannot store upload")?;
     upload.length += bytes.len();
@@ -152,7 +239,7 @@ pub async fn http_ack(state: State<'_, Desktop>, id: String) -> Result<(), Strin
 pub async fn http_request(
     state: State<'_, Desktop>,
     request: Request,
-    channel: Channel<Packet>,
+    channel: Channel<tauri::ipc::InvokeResponseBody>,
 ) -> Result<Head, String> {
     request_id(&request.id).map_err(|_| "Invalid request identity")?;
     request_path(&request.path).map_err(|_| "Invalid API path")?;
@@ -176,14 +263,7 @@ pub async fn http_request(
     if url.origin() != base.origin() {
         return Err("Invalid API origin".into());
     }
-    let builder = active
-        .http
-        .request(
-            reqwest::Method::from_bytes(request.method.as_bytes()).unwrap(),
-            url,
-        )
-        .bearer_auth(active.key.as_str());
-    let mut builder = forward_headers(builder, &request.headers);
+    let mut builder = request_builder(&active, &request, url.clone());
     let mut uploaded = state.uploads.lock().await.remove(&request.id);
     if request.body {
         let upload = uploaded.as_mut().ok_or("Upload was cancelled")?;
@@ -210,7 +290,7 @@ pub async fn http_request(
     let credits = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
     {
         let mut requests = state.requests.lock().await;
-        if requests.len() >= 64 || requests.contains_key(&request.id) {
+        if requests.len() >= 128 || requests.contains_key(&request.id) {
             return Err("Too many active requests".into());
         }
         requests.insert(
@@ -221,10 +301,15 @@ pub async fn http_request(
             },
         );
     }
-    let response = tokio::select! {
-        _ = cancel.cancelled() => Err("Request cancelled".to_string()),
-        response = builder.send() => response.map_err(|_| "Cannot reach the hub; check its connection and certificate".to_string()),
-    };
+    let response = send_request(
+        builder,
+        active,
+        &request,
+        url,
+        &cancel,
+        state.ensure_local_hub_running(),
+    )
+    .await;
     let mut response = match response {
         Ok(value) => value,
         Err(error) => {
@@ -253,29 +338,24 @@ pub async fn http_request(
             let next = tokio::select! { _ = cancel.cancelled() => break, chunk = response.chunk() => chunk };
             match next {
                 Ok(Some(bytes)) => {
-                    for part in bytes.chunks(64 * 1024) {
+                    for part in bytes.chunks(STREAM_CHUNK_BYTES) {
                         let permit = tokio::select! { _ = cancel.cancelled() => break, permit = credits.acquire() => permit };
                         let Ok(permit) = permit else {
                             break;
                         };
                         permit.forget();
-                        if channel
-                            .send(Packet::Data {
-                                bytes: STANDARD.encode(part),
-                            })
-                            .is_err()
-                        {
+                        if channel.send(data_frame(part)).is_err() {
                             cancel.cancel();
                             break;
                         }
                     }
                 }
                 Ok(None) => {
-                    let _ = channel.send(Packet::End);
+                    let _ = channel.send(control_frame(FRAME_END));
                     break;
                 }
                 Err(_) => {
-                    let _ = channel.send(Packet::Error);
+                    let _ = channel.send(control_frame(FRAME_ERROR));
                     break;
                 }
             }
@@ -287,6 +367,118 @@ pub async fn http_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn data_frames_prefix_the_binary_payload() {
+        let tauri::ipc::InvokeResponseBody::Raw(bytes) = data_frame(&[0, 128, 255]) else {
+            panic!("expected a raw data frame");
+        };
+        assert_eq!(bytes, [0, 0, 128, 255]);
+    }
+
+    #[test]
+    fn control_frames_contain_only_their_tag() {
+        for (tag, expected) in [(FRAME_END, [1]), (FRAME_ERROR, [2])] {
+            let tauri::ipc::InvokeResponseBody::Raw(bytes) = control_frame(tag) else {
+                panic!("expected a raw control frame");
+            };
+            assert_eq!(bytes, expected);
+        }
+    }
+
+    async fn read_request_headers(socket: TcpStream, method: &str) -> TcpStream {
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        assert_eq!(line.split_whitespace().next(), Some(method));
+        loop {
+            line.clear();
+            assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                return socket.into_inner();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_socket_is_retried_only_for_bodyless_reads() {
+        for (method, body, retry) in [
+            ("GET", false, true),
+            ("HEAD", false, true),
+            ("POST", false, false),
+            ("GET", true, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (first, _) = listener.accept().await.unwrap();
+                // Wait until the first send is on the wire, then close
+                // without sending any HTTP response bytes.
+                drop(read_request_headers(first, method).await);
+                let Ok(second) =
+                    tokio::time::timeout(Duration::from_secs(2), listener.accept()).await
+                else {
+                    return false;
+                };
+                let mut second = read_request_headers(second.unwrap().0, method).await;
+                second
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                second.shutdown().await.unwrap();
+                true
+            });
+            let connection = crate::config::Connection {
+                id: "fixture".into(),
+                name: "Fixture hub".into(),
+                endpoint,
+                local: false,
+                server_id: None,
+                certificate: None,
+            };
+            let url = reqwest::Url::parse(&connection.endpoint).unwrap();
+            let active = Arc::new(Active {
+                http: crate::hub::http(&connection).unwrap(),
+                connection,
+                key: zeroize::Zeroizing::new("fixture-key".into()),
+            });
+            let request = Request {
+                id: uuid::Uuid::new_v4().to_string(),
+                connection_id: active.connection.id.clone(),
+                path: "/".into(),
+                method: method.into(),
+                headers: BTreeMap::new(),
+                body,
+            };
+            let mut builder = request_builder(&active, &request, url.clone());
+            if body {
+                builder = builder.body("fixture");
+            }
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                send_request(
+                    builder,
+                    active,
+                    &request,
+                    url,
+                    &CancellationToken::new(),
+                    async { panic!("remote requests must not restart the local hub") },
+                ),
+            )
+            .await
+            .unwrap();
+            if retry {
+                let response = response.unwrap_or_else(|error| panic!("{method}: {error}"));
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+            } else {
+                assert!(response.is_err());
+            }
+            assert_eq!(server.await.unwrap(), retry, "{method}, body={body}");
+        }
+    }
+
     #[test]
     fn conditional_sticker_mutations_keep_revision_and_native_credentials() {
         for method in [reqwest::Method::PATCH, reqwest::Method::DELETE] {

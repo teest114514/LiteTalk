@@ -1235,7 +1235,20 @@ function Chats({
     if (!account) return;
     const stopEvents = session.onEvent((event, eventAccount) => {
       if (eventAccount === account && event.kind === "wcdb.synced") {
-        setWcdbRefreshTick((n) => n + 1);
+        const selected = session.snapshot().selected;
+        const threadIds = Array.isArray(event.data.threadIds)
+          ? (event.data.threadIds as unknown[]).filter(
+              (id): id is string => typeof id === "string",
+            )
+          : null;
+        const truncated = event.data.threadIdsTruncated === true;
+        if (
+          !threadIds ||
+          truncated ||
+          (selected !== null && threadIds.includes(selected))
+        ) {
+          setWcdbRefreshTick((n) => n + 1);
+        }
       }
     });
     const stopGaps = session.onEventGap((eventAccount) => {
@@ -2714,6 +2727,7 @@ function Chats({
                 <WcdbSyncPanel
                   client={connection.chatlog}
                   accountId={state.account}
+                  session={session}
                 />
               )}
               <SupportSettingsLinks issueUrl={supportIssueUrl} />
@@ -2793,6 +2807,7 @@ function Chats({
               <WcdbSyncPanel
                 client={connection.chatlog}
                 accountId={state.account}
+                session={session}
               />
             </div>
           </section>

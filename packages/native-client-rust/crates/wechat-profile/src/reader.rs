@@ -362,6 +362,56 @@ impl ProfileReader {
     pub fn generation(&self) -> &str {
         &self.snapshot.generation
     }
+    /// Count server-backed messages (`server_id > 0`) across readable message shards in this profile.
+    pub fn total_message_count(&self) -> Result<i64> {
+        let mut total = 0i64;
+        for db in self
+            .snapshot
+            .inventory
+            .iter()
+            .filter(|v| shard(&v.relative_path) && v.state == DatabaseState::Readable)
+        {
+            let Some(schema) = self.schemas.iter().find(|s| s.database == db.relative_path) else {
+                continue;
+            };
+            let c = self.snapshot.open(&db.relative_path)?;
+            for table in schema.tables.iter().filter(|t| message_table(&t.name)) {
+                let quoted = format!("\"{}\"", table.name.replace('"', "\"\""));
+                let count: i64 = c.query_row(
+                    &format!("SELECT count(*) FROM {quoted} WHERE server_id > 0"),
+                    [],
+                    |row| row.get(0),
+                )?;
+                total = total.saturating_add(count);
+            }
+        }
+        Ok(total)
+    }
+    /// Index all server-backed message IDs (`server_id > 0`) by lowercase `Msg_<md5>` table name.
+    pub fn server_id_index(&self) -> Result<BTreeMap<String, BTreeSet<i64>>> {
+        let mut index = BTreeMap::<String, BTreeSet<i64>>::new();
+        for db in self
+            .snapshot
+            .inventory
+            .iter()
+            .filter(|v| shard(&v.relative_path) && v.state == DatabaseState::Readable)
+        {
+            let Some(schema) = self.schemas.iter().find(|s| s.database == db.relative_path) else {
+                continue;
+            };
+            let connection = self.snapshot.open(&db.relative_path)?;
+            for table in schema.tables.iter().filter(|t| message_table(&t.name)) {
+                let quoted = quote_identifier(&table.name);
+                let mut stmt = connection
+                    .prepare(&format!("SELECT server_id FROM {quoted} WHERE server_id > 0"))?;
+                let ids = index.entry(table.name.to_ascii_lowercase()).or_default();
+                for id in stmt.query_map([], |row| row.get::<_, i64>(0))? {
+                    ids.insert(id?);
+                }
+            }
+        }
+        Ok(index)
+    }
     pub fn schemas(&self) -> &[SchemaReport] {
         &self.schemas
     }

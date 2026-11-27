@@ -1,7 +1,10 @@
 //! Read-only incremental WAL-aware WCDB 4.x reader and message diff engine.
 use crate::{
     keys::{load_all_keys_json, normalize_db_key},
-    store::{MessageSyncDiff, NativeWcdbMessage, ShardCheckpoint, WcdbDiffKind, WcdbSyncStore},
+    store::{
+        MessageSyncDiff, NativeWcdbMessage, ShardCheckpoint, WcdbDiffKind,
+        WcdbMessageCategoryStats, WcdbSyncStore,
+    },
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -10,7 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::UNIX_EPOCH,
 };
 use zeroize::Zeroizing;
@@ -27,9 +30,20 @@ static DERIVED_KEY_CACHE: OnceLock<
 type KeyMap = BTreeMap<String, Zeroizing<String>>;
 type CachedKeys = ((i64, i64), Arc<KeyMap>);
 type ThreadShardCache = BTreeMap<(PathBuf, String), (String, String)>;
+type ShardCountCache = BTreeMap<PathBuf, (ShardStamp, i64)>;
+type ContactMetadata = BTreeMap<String, (Option<i32>, Option<i64>)>;
+
+struct CachedContactMetadata {
+    stamp: ShardStamp,
+    keys: Weak<KeyMap>,
+    peers: Arc<ContactMetadata>,
+}
 
 static KEYS_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, CachedKeys>>> = OnceLock::new();
 static THREAD_SHARD_CACHE: OnceLock<Mutex<ThreadShardCache>> = OnceLock::new();
+static SHARD_COUNT_CACHE: OnceLock<Mutex<ShardCountCache>> = OnceLock::new();
+static CONTACT_METADATA_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, CachedContactMetadata>>> =
+    OnceLock::new();
 
 fn cached_keys(path: &Path) -> Result<Arc<KeyMap>> {
     let stamp = metadata_stamp(&fs::metadata(path)?);
@@ -58,6 +72,8 @@ fn derived_key_cache() -> &'static Mutex<BTreeMap<(PathBuf, [u8; 16], String), Z
     DERIVED_KEY_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+const MAX_REPORTED_CHANGED_THREADS: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WcdbSyncRunResult {
@@ -66,6 +82,10 @@ pub struct WcdbSyncRunResult {
     pub messages_synced: usize,
     pub mentions_indexed: usize,
     pub diffs_recorded: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_thread_ids: Vec<String>,
+    #[serde(default)]
+    pub changed_thread_ids_truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +174,229 @@ fn shard_busy(err: &anyhow::Error) -> bool {
             .downcast_ref::<rusqlite::Error>()
             .is_some_and(sqlite_busy)
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativePeerKind {
+    Group,
+    Direct,
+    OfficialAccount,
+    ServiceAccount,
+    Filehelper,
+    Other,
+}
+
+fn decode_contact_service_type(mut bytes: &[u8]) -> Option<i32> {
+    fn varint(bytes: &mut &[u8]) -> Option<u64> {
+        let mut value = 0;
+        for shift in (0..=63).step_by(7) {
+            let (&byte, rest) = bytes.split_first()?;
+            *bytes = rest;
+            if shift == 63 && byte > 1 {
+                return None;
+            }
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    let mut service_type = None;
+    while !bytes.is_empty() {
+        let tag = varint(&mut bytes)?;
+        let field = tag >> 3;
+        if !(1..(1 << 29)).contains(&field) {
+            return None;
+        }
+        let skip = match tag & 7 {
+            0 => {
+                let value = varint(&mut bytes)?;
+                if field == 13 {
+                    service_type = Some(value as i32);
+                }
+                continue;
+            }
+            1 => 8,
+            2 => usize::try_from(varint(&mut bytes)?).ok()?,
+            5 => 4,
+            _ => return None,
+        };
+        bytes = bytes.get(skip..)?;
+    }
+    service_type
+}
+
+fn load_contact_metadata(native_data_dir: &Path, keys_file: &Path) -> Result<Arc<ContactMetadata>> {
+    let path = native_data_dir.join("db_storage/contact/contact.db");
+    let stamp = ShardStamp::read(&path);
+    let keys = cached_keys(keys_file)?;
+    let key = keys
+        .get(&normalize_db_key("contact/contact.db"))
+        .context("missing native WCDB contact key")?;
+    let cache = CONTACT_METADATA_CACHE.get_or_init(Default::default);
+    let key_source = Arc::downgrade(&keys);
+    if let Ok(cache) = cache.lock() {
+        if let Some(entry) = cache.get(&path) {
+            // A different key source must successfully open the database before reuse.
+            if entry.stamp == stamp && entry.keys.ptr_eq(&key_source) {
+                return Ok(entry.peers.clone());
+            }
+        }
+    }
+
+    let mut db = open_wcdb_readonly(&path, key)?;
+    let db = db.transaction()?;
+    let mut peers = ContactMetadata::new();
+    let (columns, extra_buffer): (i64, bool) = db.query_row(
+        "SELECT count(*), count(CASE WHEN name = 'extra_buffer' THEN 1 END) > 0 \
+         FROM pragma_table_info('contact')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if columns > 0 {
+        let extra = if extra_buffer { "extra_buffer" } else { "NULL" };
+        let mut stmt = db.prepare(&format!(
+            "SELECT username, verify_flag, {extra} FROM contact \
+             WHERE username IS NOT NULL AND (verify_flag & 8 != 0 OR username LIKE 'gh_%')"
+        ))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let service_type = row
+                .get_ref(2)?
+                .as_blob()
+                .ok()
+                .and_then(decode_contact_service_type);
+            peers.insert(row.get(0)?, (service_type, row.get(1)?));
+        }
+    }
+    let has_biz_info = db
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='biz_info'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some();
+    if has_biz_info {
+        let mut stmt = db.prepare(
+            "SELECT username, type FROM biz_info WHERE username IS NOT NULL AND type IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            peers.entry(row.get(0)?).or_default().0 = Some(row.get(1)?);
+        }
+    }
+    db.commit()?;
+
+    let peers = Arc::new(peers);
+    if let Ok(mut cache) = cache.lock() {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(
+            path,
+            CachedContactMetadata {
+                stamp,
+                keys: key_source,
+                peers: peers.clone(),
+            },
+        );
+    }
+    Ok(peers)
+}
+
+fn classify_thread_kind(
+    thread_id: &str,
+    biz_type: Option<i32>,
+    verify_flag: Option<i64>,
+) -> NativePeerKind {
+    if thread_id == "filehelper" {
+        NativePeerKind::Filehelper
+    } else if thread_id.ends_with("@chatroom")
+        || thread_id.ends_with("@im.chatroom")
+        || thread_id.ends_with("@qy_g")
+    {
+        NativePeerKind::Group
+    } else if matches!(
+        thread_id,
+        "weixin"
+            | "weibo"
+            | "fmessage"
+            | "floatbottle"
+            | "medianote"
+            | "qmessage"
+            | "tmessage"
+            | "masssendapp"
+            | "newsapp"
+            | "blogapp"
+            | "qqmail"
+            | "qqsync"
+            | "lbsapp"
+            | "shakeapp"
+            | "brandsessionholder"
+            | "brandservicesessionholder"
+            | "appbrandcustomerservicemsg"
+            | "service_officialaccounts"
+            | "notifymessage"
+            | "notification_messages"
+            | "@placeholder_foldgroup"
+            | "@opencustomerservicemsg"
+            | "wa_app_kefu_message"
+            | "wxzhifu"
+            | "gh_22b87fa7cb3c"
+            | "gh_43f2581f6fd6"
+            | "gh_3dfda90e39d6"
+            | "gh_25d9ac85a4bc"
+            | "gh_579db1f2cf89"
+    ) {
+        NativePeerKind::Other
+    } else if biz_type == Some(1) {
+        NativePeerKind::ServiceAccount
+    } else if biz_type.is_some()
+        || verify_flag
+            .and_then(|v| u32::try_from(v).ok())
+            .is_some_and(|f| f & 8 != 0)
+        || thread_id.starts_with("gh_")
+    {
+        NativePeerKind::OfficialAccount
+    } else {
+        NativePeerKind::Direct
+    }
+}
+
+/// Classify mirrored message counts, using thread IDs alone if contact metadata is unavailable.
+pub fn compute_category_stats(
+    counts: &[(String, i64)],
+    native_data_dir: Option<&Path>,
+    keys_file: Option<&Path>,
+) -> WcdbMessageCategoryStats {
+    let mut stats = WcdbMessageCategoryStats::default();
+    if counts.is_empty() {
+        return stats;
+    }
+    let metadata = native_data_dir
+        .zip(keys_file)
+        .and_then(|(dir, keys)| load_contact_metadata(dir, keys).ok());
+    for (thread_id, count) in counts {
+        let (biz_type, verify_flag) = metadata
+            .as_ref()
+            .and_then(|peers| peers.get(thread_id))
+            .copied()
+            .unwrap_or_default();
+        let category = match classify_thread_kind(thread_id, biz_type, verify_flag) {
+            NativePeerKind::Group => &mut stats.group,
+            NativePeerKind::Direct => &mut stats.direct,
+            NativePeerKind::OfficialAccount => &mut stats.official_account,
+            NativePeerKind::ServiceAccount => &mut stats.service_account,
+            NativePeerKind::Filehelper => &mut stats.filehelper,
+            NativePeerKind::Other => &mut stats.other,
+        };
+        *category += count;
+        stats.total += count;
+    }
+    stats
 }
 
 /// Open a native macOS WeChat 4.x WCDB database strictly read-only with SQLCipher 4.
@@ -334,6 +577,94 @@ pub(crate) fn list_message_shards(data_dir: &Path) -> Vec<(String, PathBuf)> {
     }
     shards.sort_by(|a, b| a.0.cmp(&b.0));
     shards
+}
+
+/// Count server-backed messages, reusing counts for unchanged database and WAL files.
+pub fn count_native_messages(native_data_dir: &Path, keys_file: &Path) -> Option<i64> {
+    let shards = list_message_shards(native_data_dir);
+    if shards.is_empty() {
+        return None;
+    }
+    let Ok(keys) = cached_keys(keys_file) else {
+        return None;
+    };
+    let cache = SHARD_COUNT_CACHE.get_or_init(Default::default);
+    let mut total: i64 = 0;
+    let mut counted_any = false;
+    for (rel, path) in shards {
+        let stamp = ShardStamp::read(&path);
+        let previous = cache.lock().ok().and_then(|entry| entry.get(&path).copied());
+        if let Some((cached_stamp, cached_count)) = previous {
+            if cached_stamp == stamp {
+                total += cached_count;
+                counted_any = true;
+                continue;
+            }
+        }
+
+        // The read-only opener accepts a missing key only for plaintext SQLite.
+        let key_hex = keys.get(&rel).map_or("", |key| key.as_str());
+        let count = open_wcdb_readonly(&path, key_hex).and_then(count_shard_messages);
+        if let Ok(shard_count) = count {
+            if let Ok(mut entry) = cache.lock() {
+                if entry.len() >= 512 && !entry.contains_key(&path) {
+                    entry.pop_first();
+                }
+                entry.insert(path, (stamp, shard_count));
+            }
+            total += shard_count;
+            counted_any = true;
+        } else if let Some((_, cached_count)) = previous {
+            total += cached_count;
+            counted_any = true;
+        }
+    }
+    counted_any.then_some(total)
+}
+
+fn count_shard_messages(mut db: Connection) -> Result<i64> {
+    let snapshot = db.transaction()?;
+    let mut tables = snapshot.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND lower(name) LIKE 'msg_%'",
+    )?;
+    let rows = tables.query_map([], |row| row.get::<_, String>(0))?;
+    let mut count = 0;
+    for row in rows {
+        let table = row?;
+        // LIKE treats '_' as a wildcard; require the literal message-table prefix.
+        if !table
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("msg_"))
+        {
+            continue;
+        }
+        let table_sql = format!("\"{}\"", table.replace('"', "\"\""));
+        count += snapshot.query_row(
+            &format!("SELECT count(*) FROM {table_sql} WHERE server_id > 0"),
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+    }
+    Ok(count)
+}
+
+/// Agreement ratio between project profile message count and native WeChat WCDB message count:
+/// `1 - |agent - native| / max(agent, native)` (equals `1.0` when both are `0`).
+pub fn compute_sync_rate(
+    agent_total_messages: Option<i64>,
+    native_total_messages: Option<i64>,
+) -> Option<f64> {
+    let (Some(agent), Some(native)) = (agent_total_messages, native_total_messages) else {
+        return None;
+    };
+    let agent = agent.max(0);
+    let native = native.max(0);
+    let denom = agent.max(native);
+    if denom == 0 {
+        return Some(1.0);
+    }
+    let diff = (agent - native).abs();
+    Some((((denom - diff) as f64) / (denom as f64)).clamp(0.0, 1.0))
 }
 
 /// Read `SessionTable(username, last_timestamp)` from `session/session.db` to identify
@@ -750,6 +1081,8 @@ pub(crate) fn run_incremental_batches(
         messages_synced: 0,
         mentions_indexed: 0,
         diffs_recorded: 0,
+        changed_thread_ids: Vec::new(),
+        changed_thread_ids_truncated: false,
     };
     let mut changed = Vec::new();
     for (rel, path) in list_message_shards(native_data_dir) {
@@ -773,6 +1106,7 @@ pub(crate) fn run_incremental_batches(
     let keys = cached_keys(keys_file)?;
     let session_timestamps = read_session_timestamps(native_data_dir, &keys);
     let now = chrono::Utc::now().to_rfc3339();
+    let mut changed_threads = BTreeSet::new();
     for (rel, path, stamp) in changed {
         let Some(key_hex) = keys.get(&rel) else {
             continue;
@@ -813,20 +1147,28 @@ pub(crate) fn run_incremental_batches(
                 if prev.is_some_and(|ck| stamp.matches(ck)) {
                     continue;
                 }
-                sync_single_table(
+                let thread_id = peer_for(&table).unwrap_or(&table);
+                let mut table_synced = 0;
+                let outcome = sync_single_table(
                     &db,
                     sync_store,
                     &rel,
                     &table,
-                    peer_for(&table).unwrap_or(&table),
+                    thread_id,
                     &names,
                     own_username,
                     prev,
                     stamp,
                     &now,
-                    &mut result.messages_synced,
+                    &mut table_synced,
                     on_mentions,
-                )?;
+                );
+                // Earlier batches may have committed before a busy shard is deferred.
+                if table_synced > 0 {
+                    result.messages_synced += table_synced;
+                    changed_threads.insert(thread_id.to_owned());
+                }
+                outcome?;
             }
             sync_store.upsert_messages_and_checkpoint(&[], &stamp.checkpoint(&rel, "__shard__"))?;
             Ok(())
@@ -837,6 +1179,11 @@ pub(crate) fn run_incremental_batches(
         }
     }
 
+    result.changed_thread_ids_truncated = changed_threads.len() > MAX_REPORTED_CHANGED_THREADS;
+    result.changed_thread_ids = changed_threads
+        .into_iter()
+        .take(MAX_REPORTED_CHANGED_THREADS)
+        .collect();
     Ok(result)
 }
 
@@ -1167,6 +1514,181 @@ pub fn load_native_avatar(
 mod tests {
     use super::*;
 
+    #[test]
+    fn count_native_messages_counts_server_rows_and_refreshes_when_shard_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("db_storage/message");
+        fs::create_dir_all(&dir).unwrap();
+        let keys = tmp.path().join("keys.json");
+        fs::write(
+            &keys,
+            serde_json::json!({ "contact/contact.db": "a".repeat(64) }).to_string(),
+        )
+        .unwrap();
+        let db = Connection::open(dir.join("message_0.db")).unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE Msg_one(server_id INTEGER);
+             CREATE TABLE Msg_two(server_id INTEGER);
+             INSERT INTO Msg_one VALUES (1), (0);
+             INSERT INTO Msg_two VALUES (2), (3);",
+        )
+        .unwrap();
+
+        let native_total = count_native_messages(tmp.path(), &keys);
+        assert_eq!(native_total, Some(3));
+        db.execute("INSERT INTO Msg_two VALUES (4), (5)", [])
+            .unwrap();
+        assert_eq!(count_native_messages(tmp.path(), &keys), Some(5));
+    }
+
+    #[test]
+    fn sync_rate_compares_project_and_native_message_counts() {
+        assert!((compute_sync_rate(Some(2), Some(3)).unwrap() - 2.0 / 3.0).abs() < 1e-9);
+        assert!((compute_sync_rate(Some(5), Some(3)).unwrap() - 3.0 / 5.0).abs() < 1e-9);
+        assert_eq!(compute_sync_rate(Some(3), Some(3)), Some(1.0));
+        assert_eq!(compute_sync_rate(Some(0), Some(0)), Some(1.0));
+        assert_eq!(compute_sync_rate(None, Some(3)), None);
+        assert_eq!(compute_sync_rate(Some(3), None), None);
+    }
+
+    #[test]
+    fn classifies_native_threads_in_precedence_order() {
+        use NativePeerKind::*;
+        for (id, biz_type, verify_flag, expected) in [
+            ("filehelper", Some(1), Some(8), Filehelper),
+            ("gh_group@chatroom", Some(1), Some(8), Group),
+            ("room@im.chatroom", None, None, Group),
+            ("room@qy_g", None, None, Group),
+            ("weixin", Some(1), Some(8), Other),
+            ("gh_22b87fa7cb3c", Some(0), Some(8), Other),
+            ("gh_service", Some(1), Some(8), ServiceAccount),
+            ("enterprise", Some(5), None, OfficialAccount),
+            ("verified", None, Some(8), OfficialAccount),
+            ("gh_unknown", None, None, OfficialAccount),
+            ("wxid_person", None, Some(-1), Direct),
+            ("person@openim", None, None, Direct),
+            ("person@qy_u", None, None, Direct),
+        ] {
+            assert_eq!(
+                classify_thread_kind(id, biz_type, verify_flag),
+                expected,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn contact_service_type_decodes_only_valid_top_level_varints() {
+        assert_eq!(decode_contact_service_type(&[0x68, 0]), Some(0));
+        assert_eq!(
+            decode_contact_service_type(&[
+                0x08, 42, 0x09, 0, 0, 0, 0, 0, 0, 0, 0, 0x12, 2, 0x68, 0, 0x1d, 0, 0, 0, 0, 0x68,
+                1,
+            ]),
+            Some(1)
+        );
+        for bytes in [
+            &[0x12, 2, 0x68, 1][..],
+            &[0x68, 0x80],
+            &[0x68, 1, 0x12, 2, 0],
+            &[0x68, 1, 0x0b],
+            &[
+                0x68, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2,
+            ],
+        ] {
+            assert_eq!(decode_contact_service_type(bytes), None, "{bytes:?}");
+        }
+    }
+
+    fn contact_fixture() -> (tempfile::TempDir, Connection, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("db_storage/contact");
+        fs::create_dir_all(&dir).unwrap();
+        let db = Connection::open(dir.join("contact.db")).unwrap();
+        let keys = tmp.path().join("keys.json");
+        fs::write(
+            &keys,
+            serde_json::json!({ "contact/contact.db": "a".repeat(64) }).to_string(),
+        )
+        .unwrap();
+        (tmp, db, keys)
+    }
+
+    #[test]
+    fn category_stats_uses_native_contacts_and_falls_back_without_them() {
+        let (tmp, db, keys) = contact_fixture();
+        db.execute_batch(
+            "CREATE TABLE contact(username TEXT, verify_flag INTEGER, extra_buffer BLOB);
+             INSERT INTO contact VALUES
+                ('gh_extra_official', 0, X'6800'), ('gh_extra_service', 8, X'6801'),
+                ('gh_biz_official', 8, X'6801'), ('gh_biz_service', 8, X'6800'),
+                ('verified', 8, X'6880');
+             CREATE TABLE biz_info(username TEXT, type INTEGER);
+             INSERT INTO biz_info VALUES ('gh_biz_official', 0), ('gh_biz_service', 1);",
+        )
+        .unwrap();
+        let counts = [
+            ("room@chatroom", 3),
+            ("wxid_person", 5),
+            ("gh_extra_official", 7),
+            ("gh_extra_service", 11),
+            ("gh_biz_official", 13),
+            ("gh_biz_service", 17),
+            ("verified", 19),
+            ("filehelper", 23),
+            ("weixin", 29),
+            ("gh_no_metadata", 31),
+        ]
+        .map(|(id, count)| (id.to_owned(), count));
+        let stats = compute_category_stats(&counts, Some(tmp.path()), Some(&keys));
+        assert_eq!(
+            stats,
+            WcdbMessageCategoryStats {
+                total: counts.iter().map(|(_, count)| count).sum(),
+                group: 3,
+                direct: 5,
+                official_account: 70,
+                service_account: 28,
+                filehelper: 23,
+                other: 29,
+            }
+        );
+        let fallback =
+            compute_category_stats(&counts, Some(&tmp.path().join("missing")), Some(&keys));
+        assert_eq!(
+            fallback,
+            WcdbMessageCategoryStats {
+                direct: 24,
+                official_account: 79,
+                service_account: 0,
+                ..stats
+            }
+        );
+    }
+
+    #[test]
+    fn category_metadata_cache_refreshes_on_wal_update_without_extra_buffer() {
+        let (tmp, db, keys) = contact_fixture();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE contact(username TEXT, verify_flag INTEGER);
+             INSERT INTO contact VALUES ('verified', 8);
+             CREATE TABLE biz_info(username TEXT, type INTEGER);
+             INSERT INTO biz_info VALUES ('gh_business', 0);",
+        )
+        .unwrap();
+        let counts = [("verified".into(), 1), ("gh_business".into(), 2)];
+        let stats = || compute_category_stats(&counts, Some(tmp.path()), Some(&keys));
+        assert_eq!(stats().official_account, 3);
+        db.execute("UPDATE biz_info SET type = 1", []).unwrap();
+        let updated = stats();
+        assert_eq!(updated.official_account, 1);
+        assert_eq!(updated.service_account, 2);
+    }
+
     fn fixture(rows: i64) -> (tempfile::TempDir, PathBuf, PathBuf, WcdbSyncStore, String) {
         let tmp = tempfile::tempdir().unwrap();
         let mirror = WcdbSyncStore::open_for_account(tmp.path(), "sync").unwrap();
@@ -1204,6 +1726,8 @@ mod tests {
         let (result, mentions) = run_incremental_sync(&mirror, tmp.path(), &keys, None).unwrap();
         assert_eq!(result.shards_scanned, 1);
         assert_eq!(result.messages_synced, 4101);
+        assert_eq!(result.changed_thread_ids, ["peer"]);
+        assert!(!result.changed_thread_ids_truncated);
         assert!(mentions.is_empty());
         assert_eq!(mirror.status(false).unwrap().synced_messages, 4101);
         assert_eq!(
@@ -1224,6 +1748,38 @@ mod tests {
             ),
             (0, 1, 0)
         );
+        assert!(result.changed_thread_ids.is_empty());
+        assert!(!result.changed_thread_ids_truncated);
+    }
+
+    #[test]
+    fn wcdb_reports_at_most_64_distinct_changed_threads() {
+        let (tmp, shard, keys, mirror, _) = fixture(3);
+        fs::copy(&shard, shard.with_file_name("message_1.db")).unwrap();
+        let mut db = Connection::open(&shard).unwrap();
+        let tx = db.transaction().unwrap();
+        let mut peers = vec!["peer".to_owned()];
+        for i in 0..MAX_REPORTED_CHANGED_THREADS {
+            let peer = format!("thread_{i:02}");
+            tx.execute("INSERT INTO Name2Id VALUES(?1)", [&peer])
+                .unwrap();
+            let sender = tx.last_insert_rowid();
+            let table = format!("Msg_{:032x}", md5_hex(peer.as_bytes()));
+            tx.execute_batch(&format!(
+                "CREATE TABLE {table}(local_id INTEGER PRIMARY KEY, server_id INTEGER,
+                 local_type INTEGER, real_sender_id INTEGER, create_time INTEGER,
+                 message_content TEXT, source TEXT);
+                 INSERT INTO {table} VALUES(1, 1, 1, {sender}, 1, 'message', NULL);"
+            ))
+            .unwrap();
+            peers.push(peer);
+        }
+        tx.commit().unwrap();
+
+        let (result, _) = run_incremental_sync(&mirror, tmp.path(), &keys, None).unwrap();
+        assert_eq!(result.messages_synced, 6 + MAX_REPORTED_CHANGED_THREADS);
+        assert_eq!(result.changed_thread_ids, peers[..MAX_REPORTED_CHANGED_THREADS]);
+        assert!(result.changed_thread_ids_truncated);
     }
 
     #[test]

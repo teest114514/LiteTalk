@@ -51,6 +51,16 @@ export interface WcdbSyncConfig {
   pollIntervalMs: number;
 }
 
+export interface WcdbMessageCategoryStats {
+  total: number;
+  group: number;
+  direct: number;
+  officialAccount: number;
+  serviceAccount: number;
+  filehelper: number;
+  other: number;
+}
+
 export interface WcdbSyncStatus {
   configured: boolean;
   enabled: boolean;
@@ -59,6 +69,10 @@ export interface WcdbSyncStatus {
   keysFile: string | null;
   pollIntervalMs: number;
   syncedMessages: number;
+  nativeTotalMessages?: number | null;
+  agentTotalMessages?: number | null;
+  syncRate?: number | null;
+  categoryStats?: WcdbMessageCategoryStats;
   nativeOnlyCount: number;
   agentOnlyCount: number;
   contentDiffCount: number;
@@ -73,6 +87,8 @@ export interface WcdbSyncRunResult {
   messagesSynced: number;
   mentionsIndexed: number;
   diffsRecorded: number;
+  changedThreadIds?: string[];
+  changedThreadIdsTruncated?: boolean;
 }
 
 export interface StickerOverlay {

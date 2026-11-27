@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -31,12 +31,18 @@ pub struct Config {
     pub local_port: u16,
     pub network_port: u16,
     pub network_enabled: bool,
-    #[serde(default = "enabled")]
+    #[serde(default = "default_true")]
     pub notifications_enabled: bool,
     #[serde(default)]
     pub notification_disabled_accounts: Vec<NotificationAccount>,
-    #[serde(default = "enabled")]
+    #[serde(default = "default_true")]
     pub notification_sound_enabled: bool,
+    #[serde(default = "default_true")]
+    pub screenshot_shortcut_enabled: bool,
+    #[serde(default = "default_screenshot_mode")]
+    pub screenshot_mode: String,
+    #[serde(default = "default_true")]
+    pub screenshot_clipboard_only: bool,
     #[serde(default)]
     pub automatic_updates: bool,
     #[serde(default)]
@@ -50,8 +56,11 @@ pub struct Config {
     #[serde(default)]
     pub keep_local_hub_running: bool,
 }
-fn enabled() -> bool {
+fn default_true() -> bool {
     true
+}
+fn default_screenshot_mode() -> String {
+    "region".into()
 }
 impl Default for Config {
     fn default() -> Self {
@@ -66,6 +75,9 @@ impl Default for Config {
             notifications_enabled: true,
             notification_disabled_accounts: Vec::new(),
             notification_sound_enabled: true,
+            screenshot_shortcut_enabled: true,
+            screenshot_mode: default_screenshot_mode(),
+            screenshot_clipboard_only: true,
             automatic_updates: false,
             update_prereleases: None,
             language: None,
@@ -123,6 +135,10 @@ impl Config {
         Ok(config)
     }
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            matches!(self.screenshot_mode.as_str(), "region" | "fullscreen"),
+            "Screenshot mode must be 'region' or 'fullscreen'"
+        );
         let mut accounts = std::collections::HashSet::new();
         if self.notification_disabled_accounts.len() > 1024 {
             bail!("Too many account notification preferences");
@@ -230,6 +246,27 @@ pub fn token(value: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn screenshot_settings_default_for_legacy_configs_and_validate_the_mode() {
+        let mut legacy = serde_json::to_value(Config::default()).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        for name in [
+            "screenshotShortcutEnabled",
+            "screenshotMode",
+            "screenshotClipboardOnly",
+        ] {
+            fields.remove(name);
+        }
+        let mut config: Config = serde_json::from_value(legacy).unwrap();
+        assert!(config.screenshot_shortcut_enabled);
+        assert_eq!(config.screenshot_mode, "region");
+        assert!(config.screenshot_clipboard_only);
+        config.validate().unwrap();
+        config.screenshot_mode = "fullscreen".into();
+        config.validate().unwrap();
+        config.screenshot_mode = "invalid".into();
+        assert!(config.validate().is_err());
+    }
     #[test]
     fn settings_contain_references_and_survive_reload() {
         let directory = wechat_platform::private_tempdir("desktop-settings-").unwrap();

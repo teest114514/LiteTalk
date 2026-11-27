@@ -9,11 +9,16 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
 use wechat_store::{MentionQuery, SummaryJobQuery};
 use wechat_wcdb_sync::{
-    discover_local_chatlog_config, discover_macos_wechat_data_dirs, extract_keys_via_frida_macos,
-    is_safe_sticker_url, AgentMessageSnapshot, WcdbDiffKind, WcdbSyncConfig, WcdbSyncStore,
+    discover_local_chatlog_config_for, discover_macos_wechat_data_dirs,
+    extract_keys_via_frida_macos, is_safe_sticker_url, matches_wechat_account_id,
+    AgentMessageSnapshot, WcdbDiffKind, WcdbSyncConfig, WcdbSyncStore,
 };
 
 #[derive(Deserialize, Default)]
@@ -126,20 +131,110 @@ async fn get_recalled_snapshot(
 }
 
 async fn wcdb_discover(
+    State(app): State<App>,
     Extension(c): Extension<Claims>,
     Path(a): Path<String>,
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "read")?;
-    let dirs: Vec<String> = discover_macos_wechat_data_dirs()
-        .into_iter()
-        .map(|p| p.display().to_string())
-        .collect();
-    let chatlog_config = discover_local_chatlog_config();
+    let (dirs, chatlog_config) = tokio::task::spawn_blocking(move || {
+        let own = app.core.profile_username(&a).ok().flatten();
+        let dirs: Vec<String> = own
+            .as_deref()
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .map(|o| {
+                discover_macos_wechat_data_dirs()
+                    .into_iter()
+                    .filter(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|name| matches_wechat_account_id(o, name))
+                    })
+                    .map(|p| p.display().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        (dirs, discover_local_chatlog_config_for(own.as_deref()))
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))?;
     Ok(Json(json!({
         "platform": std::env::consts::OS,
         "dataDirs": dirs,
         "chatlogConfig": chatlog_config,
     })))
+}
+
+fn attach_agent_sync_rate(
+    core: &wechat_core::Core,
+    account: &str,
+    status: &mut wechat_wcdb_sync::WcdbSyncStatus,
+) -> anyhow::Result<()> {
+    let agent_index = core.profile_server_id_index(account).ok().flatten();
+    let agent_total = if let Some(agent_index) = agent_index {
+        let mirror_index = if WcdbSyncStore::exists_for_account(&core.store.root, account) {
+            let mirror = WcdbSyncStore::open_for_account(&core.store.root, account)?;
+            Some(mirror.server_id_index()?)
+        } else {
+            None
+        };
+        let (matched, native_only, agent_only) =
+            wcdb_reconciled_counts(account, &agent_index, mirror_index.as_ref());
+        status.matched_count = matched;
+        status.native_only_count = native_only;
+        status.agent_only_count = agent_only;
+        // The watcher can write after the initial status read. Use the same
+        // mirror snapshot for the total and its breakdown.
+        status.synced_messages = matched + native_only;
+        Some(matched + agent_only)
+    } else {
+        // Keep the per-thread message_diffs counts supplied by the mirror.
+        None
+    };
+    status.agent_total_messages = agent_total;
+    status.sync_rate = wechat_wcdb_sync::compute_sync_rate(agent_total, status.native_total_messages);
+    Ok(())
+}
+
+type WcdbServerIdIndex = BTreeMap<String, BTreeSet<i64>>;
+
+fn wcdb_reconciled_counts(
+    account: &str,
+    agent: &Arc<WcdbServerIdIndex>,
+    mirror: Option<&Arc<WcdbServerIdIndex>>,
+) -> (i64, i64, i64) {
+    type Counts = (i64, i64, i64);
+    type Cache = BTreeMap<String, (Weak<WcdbServerIdIndex>, Option<Weak<WcdbServerIdIndex>>, Counts)>;
+    static COUNTS: OnceLock<Mutex<Cache>> = OnceLock::new();
+
+    // The index caches own the maps; this cache only retains the result and
+    // their identities, so polling doesn't repeat the set intersection.
+    let agent_key = Arc::downgrade(agent);
+    let mirror_key = mirror.map(Arc::downgrade);
+    let mut cache = COUNTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+    if let Some((cached_agent, cached_mirror, counts)) = cache.get(account) {
+        let same_mirror = match (cached_mirror, &mirror_key) {
+            (Some(a), Some(b)) => Weak::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_mirror && Weak::ptr_eq(cached_agent, &agent_key) {
+            return *counts;
+        }
+    }
+
+    let counts = match mirror {
+        Some(mirror) => wechat_wcdb_sync::store::diff_server_id_indexes(agent, mirror),
+        None => (0, 0, agent.values().map(|ids| ids.len() as i64).sum()),
+    };
+    if cache.len() >= 64 && !cache.contains_key(account) {
+        cache.pop_first();
+    }
+    cache.insert(account.to_owned(), (agent_key, mirror_key, counts));
+    counts
 }
 
 async fn wcdb_status(
@@ -148,11 +243,19 @@ async fn wcdb_status(
     Path(a): Path<String>,
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "read")?;
-    app.core.store.account(&a)?;
-    let own = app.core.profile_username(&a).ok().flatten();
-    let status =
-        app.wcdb_sync
-            .ensure_auto_configured_from_chatlog(app.core.store.clone(), &a, own)?;
+    let status = tokio::task::spawn_blocking(move || {
+        app.core.store.account(&a)?;
+        let own = app.core.profile_username(&a).ok().flatten();
+        let mut status = app.wcdb_sync.ensure_auto_configured_from_chatlog(
+            app.core.store.clone(),
+            &a,
+            own,
+        )?;
+        attach_agent_sync_rate(&app.core, &a, &mut status)?;
+        Ok::<_, anyhow::Error>(status)
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))??;
     Ok(Json(
         serde_json::to_value(status).map_err(anyhow::Error::from)?,
     ))
@@ -165,16 +268,26 @@ async fn wcdb_import_chatlog(
     body: Option<Json<ImportChatlogRequest>>,
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "read")?;
-    app.core.store.account(&a)?;
     let req = body.map(|b| b.0).unwrap_or_default();
-    let own = app.core.profile_username(&a).ok().flatten();
-    let status = app.wcdb_sync.auto_configure_from_chatlog(
-        app.core.store.clone(),
-        &a,
-        req.chatlog_account.as_deref(),
-        own.clone(),
-    )?;
-    let run_result = if req.sync_now.unwrap_or(true) {
+    let sync_now = req.sync_now.unwrap_or(true);
+    let (status, own) = {
+        let app = app.clone();
+        let a = a.clone();
+        tokio::task::spawn_blocking(move || {
+            app.core.store.account(&a)?;
+            let own = app.core.profile_username(&a).ok().flatten();
+            let status = app.wcdb_sync.auto_configure_from_chatlog(
+                app.core.store.clone(),
+                &a,
+                req.chatlog_account.as_deref(),
+                own.clone(),
+            )?;
+            Ok::<_, anyhow::Error>((status, own))
+        })
+        .await
+        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))??
+    };
+    let run_result = if sync_now {
         let store = app.core.store.clone();
         let sync_mgr = app.wcdb_sync.clone();
         let acc = a.clone();
@@ -185,10 +298,16 @@ async fn wcdb_import_chatlog(
     } else {
         None
     };
-    let refreshed = app
-        .wcdb_sync
-        .status(&app.core.store.root, &a)
-        .unwrap_or(status);
+    let refreshed = tokio::task::spawn_blocking(move || {
+        let mut refreshed = app
+            .wcdb_sync
+            .status(&app.core.store.root, &a)
+            .unwrap_or(status);
+        attach_agent_sync_rate(&app.core, &a, &mut refreshed)?;
+        Ok::<_, anyhow::Error>(refreshed)
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))??;
     Ok(Json(json!({
         "status": refreshed,
         "syncResult": run_result,
@@ -202,11 +321,17 @@ async fn wcdb_configure(
     Json(config): Json<WcdbSyncConfig>,
 ) -> ApiResult<Json<Value>> {
     c.require(Some(&a), "admin")?;
-    app.core.store.account(&a)?;
-    let own = app.core.profile_username(&a).ok().flatten();
-    let status = app
-        .wcdb_sync
-        .configure(app.core.store.clone(), &a, config, own)?;
+    let status = tokio::task::spawn_blocking(move || {
+        app.core.store.account(&a)?;
+        let own = app.core.profile_username(&a).ok().flatten();
+        let mut status = app
+            .wcdb_sync
+            .configure(app.core.store.clone(), &a, config, own)?;
+        attach_agent_sync_rate(&app.core, &a, &mut status)?;
+        Ok::<_, anyhow::Error>(status)
+    })
+    .await
+    .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "worker_failed"))??;
     Ok(Json(
         serde_json::to_value(status).map_err(anyhow::Error::from)?,
     ))
@@ -479,7 +604,7 @@ fn overlay_agent_snapshots(
                     crossed_start = true;
                     continue;
                 }
-                if ts.is_some_and(|ts| ts > max.saturating_add(60)) {
+                if before_ts.is_some() && ts.is_some_and(|ts| ts > max.saturating_add(60)) {
                     continue;
                 }
             } else if before_ts.is_some_and(|before| ts.is_none_or(|ts| ts > before)) {
@@ -1454,7 +1579,137 @@ pub(crate) fn routes() -> Router<App> {
 
 #[cfg(test)]
 mod wcdb_overlay_tests {
-    use crate::wcdb_test_support::{fixture, get};
+    use super::*;
+    use crate::wcdb_test_support::{fixture, get, TOKEN};
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn assert_global_counts(body: &Value) {
+        assert_eq!(body["matchedCount"], 1);
+        assert_eq!(body["nativeOnlyCount"], 1);
+        assert_eq!(body["agentOnlyCount"], 1);
+        assert_eq!(body["syncedMessages"], 2);
+        assert_eq!(body["agentTotalMessages"], 2);
+    }
+
+    #[tokio::test]
+    async fn wcdb_configure_starts_watcher_and_returns_category_stats() {
+        let (tmp, _core, app) = fixture(true);
+        // Neither status nor configure should need a conversation overlay first.
+        let initial = get(&app, "/v1/accounts/one/wcdb-sync/status").await;
+        assert_global_counts(&initial);
+        // The project and mirror each have two rows; the separate native shard is empty.
+        let native_dir = tmp.path().join("synthetic");
+        let keys_file = tmp.path().join("synthetic-keys.json");
+        let password = [42; 32];
+        wechat_profile::initialize_profile(&native_dir, &password).unwrap();
+        let password_hex = "2a".repeat(password.len());
+        std::fs::write(
+            &keys_file,
+            json!({ "message/message_0.db": password_hex }).to_string(),
+        )
+        .unwrap();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/accounts/one/wcdb-sync/config")
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "enabled": true,
+                            "nativeDataDir": native_dir,
+                            "keysFile": keys_file,
+                            "pollIntervalMs": 1000,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["running"], true);
+        assert_eq!(body["categoryStats"]["total"], 2);
+        assert_eq!(body["categoryStats"]["direct"], 2);
+        assert_global_counts(&body);
+        assert_eq!(body["nativeTotalMessages"], 0);
+        assert_eq!(body["syncRate"], 0.0);
+    }
+
+    #[tokio::test]
+    async fn wcdb_status_uses_saved_diffs_without_profile_keys() {
+        let (_tmp, core, app) = fixture(false);
+        let mirror = WcdbSyncStore::open_for_account(&core.store.root, "one").unwrap();
+        let diffs = [
+            ("11", WcdbDiffKind::ContentDiff),
+            ("22", WcdbDiffKind::NativeOnly),
+        ]
+        .map(|(id, kind)| wechat_wcdb_sync::store::MessageSyncDiff {
+            thread_id: "sample-peer".into(),
+            server_id: id.into(),
+            kind,
+            reason: None,
+            native_body: None,
+            agent_body: None,
+            native_recalled: false,
+            agent_recalled: false,
+            updated_at: "1970-01-01T00:10:00Z".into(),
+        });
+        mirror.upsert_diffs(&diffs).unwrap();
+
+        let status = get(&app, "/v1/accounts/one/wcdb-sync/status").await;
+        assert!(status["agentTotalMessages"].is_null());
+        assert_eq!(status["contentDiffCount"], 1);
+        assert_eq!(status["nativeOnlyCount"], 1);
+        assert_eq!(status["agentOnlyCount"], 0);
+        assert_eq!(status["matchedCount"], 0);
+    }
+
+    #[tokio::test]
+    async fn wcdb_head_overlay_includes_newer_agent_row_until_native_catches_up() {
+        let (_tmp, core, app) = fixture(true);
+        let overlay = "/v1/accounts/one/threads/sample-peer/wcdb-overlay";
+
+        // The fixture's agent row 33 is at 500, over 60s after the native head at 101.
+        let head = get(&app, overlay).await;
+        assert!(head["diffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diff| diff["serverId"] == "33" && diff["kind"] == "agent_only"));
+
+        let older = get(&app, &format!("{overlay}?beforeTs=150")).await;
+        assert!(older["diffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|diff| diff["serverId"] != "33"));
+
+        let mirror = WcdbSyncStore::open_for_account(&core.store.root, "one").unwrap();
+        let mut row = mirror
+            .find_native_message(Some("sample-peer"), "11")
+            .unwrap()
+            .unwrap();
+        row.server_id = "33".into();
+        row.local_id = 33;
+        row.created_at = 500;
+        row.body = Some("newer profile row".into());
+        mirror.upsert_shard_batch(&[row], &[]).unwrap();
+
+        let head = get(&app, overlay).await;
+        assert!(head["diffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diff| diff["serverId"] == "33" && diff["kind"] == "matched"));
+    }
 
     #[tokio::test]
     async fn wcdb_backward_overlay_matches_historical_agent_rows_and_persists_diffs() {
@@ -1475,6 +1730,8 @@ mod wcdb_overlay_tests {
         let status = get(&app, &format!("{base}/wcdb-sync/status")).await;
         assert_eq!(status["matchedCount"], 1);
         assert_eq!(status["nativeOnlyCount"], 1);
+        assert_eq!(status["categoryStats"]["total"], 2);
+        assert_eq!(status["categoryStats"]["direct"], 2);
         let diffs = get(&app, &format!("{base}/wcdb-sync/diffs?kind=native_only")).await;
         assert_eq!(diffs["items"].as_array().unwrap().len(), 1);
         assert_eq!(diffs["items"][0]["serverId"], "22");

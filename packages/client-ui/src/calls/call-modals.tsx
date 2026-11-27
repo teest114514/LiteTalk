@@ -377,7 +377,9 @@ export function CallPreviewPopover({
           activeSurface = surface;
           previewRef.current = surface;
           setPreview(surface);
-          void controller.refreshDevices();
+          if (controller.snapshot().devices.videoInputs.length === 0) {
+            void controller.refreshDevices();
+          }
         },
         () => {
           if (!cancelled) {

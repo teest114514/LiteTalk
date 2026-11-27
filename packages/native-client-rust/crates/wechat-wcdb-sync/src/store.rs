@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS, schemars::JsonSchema)]
@@ -20,6 +20,27 @@ pub struct WcdbSyncConfig {
     pub keys_file: String,
     #[ts(type = "number")]
     pub poll_interval_ms: u64,
+}
+
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS, schemars::JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub struct WcdbMessageCategoryStats {
+    #[ts(type = "number")]
+    pub total: i64,
+    #[ts(type = "number")]
+    pub group: i64,
+    #[ts(type = "number")]
+    pub direct: i64,
+    #[ts(type = "number")]
+    pub official_account: i64,
+    #[ts(type = "number")]
+    pub service_account: i64,
+    #[ts(type = "number")]
+    pub filehelper: i64,
+    #[ts(type = "number")]
+    pub other: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ts_rs::TS, schemars::JsonSchema)]
@@ -34,6 +55,17 @@ pub struct WcdbSyncStatus {
     pub poll_interval_ms: u64,
     #[ts(type = "number")]
     pub synced_messages: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub native_total_messages: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub agent_total_messages: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub sync_rate: Option<f64>,
+    #[serde(default)]
+    pub category_stats: WcdbMessageCategoryStats,
     #[ts(type = "number")]
     pub native_only_count: i64,
     #[ts(type = "number")]
@@ -56,6 +88,10 @@ impl WcdbSyncStatus {
             keys_file: None,
             poll_interval_ms: 1000,
             synced_messages: 0,
+            native_total_messages: None,
+            agent_total_messages: None,
+            sync_rate: None,
+            category_stats: WcdbMessageCategoryStats::default(),
             native_only_count: 0,
             agent_only_count: 0,
             content_diff_count: 0,
@@ -202,6 +238,8 @@ pub struct WcdbSyncStore {
     path: PathBuf,
 }
 
+type ServerIdIndex = BTreeMap<String, BTreeSet<i64>>;
+
 static INITIALIZED_STORES: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
 
 const MESSAGE_COLUMNS: &str = "thread_id,server_id,local_id,db_shard,table_name,sender_id,\
@@ -253,6 +291,31 @@ CREATE TABLE IF NOT EXISTS native_messages (
 CREATE INDEX IF NOT EXISTS native_messages_thread_time
     ON native_messages(thread_id, created_at DESC, local_id DESC);
 CREATE INDEX IF NOT EXISTS native_messages_server_id ON native_messages(server_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS native_messages_fts USING fts5(
+    body,
+    sender_id,
+    content='native_messages',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS native_messages_fts_ai AFTER INSERT ON native_messages BEGIN
+    INSERT INTO native_messages_fts(rowid, body, sender_id)
+    VALUES (new.rowid, COALESCE(new.body, ''), COALESCE(new.sender_id, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS native_messages_fts_ad AFTER DELETE ON native_messages BEGIN
+    INSERT INTO native_messages_fts(native_messages_fts, rowid, body, sender_id)
+    VALUES ('delete', old.rowid, COALESCE(old.body, ''), COALESCE(old.sender_id, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS native_messages_fts_au AFTER UPDATE ON native_messages BEGIN
+    INSERT INTO native_messages_fts(native_messages_fts, rowid, body, sender_id)
+    VALUES ('delete', old.rowid, COALESCE(old.body, ''), COALESCE(old.sender_id, ''));
+    INSERT INTO native_messages_fts(rowid, body, sender_id)
+    VALUES (new.rowid, COALESCE(new.body, ''), COALESCE(new.sender_id, ''));
+END;
 
 CREATE TABLE IF NOT EXISTS message_diffs (
     thread_id TEXT NOT NULL,
@@ -324,6 +387,12 @@ impl WcdbSyncStore {
                 db.execute_batch(
                     "DELETE FROM sync_checkpoints;
                      PRAGMA user_version = 7;",
+                )?;
+            }
+            if user_version < 8 {
+                db.execute_batch(
+                    "INSERT INTO native_messages_fts(native_messages_fts) VALUES('rebuild');
+                     PRAGMA user_version = 8;",
                 )?;
             }
             Ok(())
@@ -442,6 +511,10 @@ impl WcdbSyncStore {
                     keys_file: Some(keys),
                     poll_interval_ms: interval,
                     synced_messages,
+                    native_total_messages: None,
+                    agent_total_messages: None,
+                    sync_rate: None,
+                    category_stats: WcdbMessageCategoryStats::default(),
                     native_only_count,
                     agent_only_count,
                     content_diff_count,
@@ -458,6 +531,64 @@ impl WcdbSyncStore {
                     ..WcdbSyncStatus::unconfigured(running)
                 },
             })
+        })
+    }
+
+    /// Server-backed message IDs by lowercase table name, cached by path, row count,
+    /// maximum row ID and maximum sync timestamp.
+    pub fn server_id_index(&self) -> Result<Arc<ServerIdIndex>> {
+        type Fingerprint = (i64, i64, String);
+        type IndexCache = BTreeMap<PathBuf, (Fingerprint, Arc<ServerIdIndex>)>;
+        static INDEXES: OnceLock<Mutex<IndexCache>> = OnceLock::new();
+
+        self.with_conn(|db| {
+            // Keep the fingerprint and any rebuilt index on the same SQLite snapshot.
+            let tx = db.transaction()?;
+            let fingerprint: Fingerprint = tx.query_row(
+                "SELECT count(*), COALESCE(max(rowid), 0), COALESCE(max(synced_at), '') FROM native_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            let mut indexes = INDEXES
+                .get_or_init(Default::default)
+                .lock()
+                .map_err(|_| anyhow::anyhow!("WCDB server ID index lock poisoned"))?;
+            if let Some((cached_fingerprint, index)) = indexes.get(&self.path) {
+                if *cached_fingerprint == fingerprint {
+                    return Ok(Arc::clone(index));
+                }
+            }
+
+            let mut stmt = tx.prepare("SELECT lower(table_name), server_id FROM native_messages")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut index = ServerIdIndex::new();
+            for row in rows {
+                let (table, id) = row?;
+                if let Ok(id) = id.parse::<i64>() {
+                    if id > 0 {
+                        index.entry(table).or_default().insert(id);
+                    }
+                }
+            }
+
+            let index = Arc::new(index);
+            if indexes.len() >= 64 && !indexes.contains_key(&self.path) {
+                indexes.pop_first();
+            }
+            indexes.insert(self.path.clone(), (fingerprint, Arc::clone(&index)));
+            Ok(index)
+        })
+    }
+
+    /// Count mirrored native messages per conversation.
+    pub fn thread_message_counts(&self) -> Result<Vec<(String, i64)>> {
+        self.with_conn(|db| {
+            let mut stmt =
+                db.prepare("SELECT thread_id, count(*) FROM native_messages GROUP BY thread_id")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -496,10 +627,18 @@ impl WcdbSyncStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<NativeWcdbMessage>> {
-        let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+        let terms: Vec<_> = query.split_whitespace().collect();
         if terms.is_empty() {
             return Ok(Vec::new());
         }
+        let fts_query = terms
+            .iter()
+            .filter(|term| term.chars().count() >= 3)
+            .map(|term| format!("\"{}\"", term.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let terms: Vec<_> = terms.into_iter().map(str::to_lowercase).collect();
+        let limit = limit.clamp(1, 200) as i64;
         self.with_conn(|db| {
             db.create_scalar_function(
                 "wcdb_matches_terms",
@@ -520,6 +659,18 @@ impl WcdbSyncStore {
                         .all(|term| body.contains(term) || sender.contains(term)))
                 },
             )?;
+            if !fts_query.is_empty() {
+                let sql = format!(
+                    "SELECT {MESSAGE_COLUMNS} FROM native_messages AS m
+                     WHERE m.rowid IN (
+                         SELECT rowid FROM native_messages_fts WHERE native_messages_fts MATCH ?1
+                     )
+                       AND (?2 IS NULL OR m.thread_id = ?2)
+                       AND wcdb_matches_terms(m.body, m.sender_id)
+                     ORDER BY m.created_at DESC, m.local_id DESC LIMIT ?3"
+                );
+                return query_native_messages(db, &sql, params![fts_query, thread_id, limit]);
+            }
             let scope = if thread_id.is_some() {
                 "thread_id = ?1 AND "
             } else {
@@ -530,7 +681,7 @@ impl WcdbSyncStore {
                  WHERE {scope}wcdb_matches_terms(body, sender_id)
                  ORDER BY created_at DESC, local_id DESC LIMIT ?2"
             );
-            query_native_messages(db, &sql, params![thread_id, limit.clamp(1, 200) as i64])
+            query_native_messages(db, &sql, params![thread_id, limit])
         })
     }
 
@@ -990,6 +1141,20 @@ impl WcdbSyncStore {
     }
 }
 
+/// Count (matched, native-only, agent-only) server IDs, matching only within each table.
+pub fn diff_server_id_indexes(
+    agent: &BTreeMap<String, BTreeSet<i64>>,
+    mirror: &BTreeMap<String, BTreeSet<i64>>,
+) -> (i64, i64, i64) {
+    let matched = agent
+        .iter()
+        .filter_map(|(table, ids)| mirror.get(table).map(|other| ids.intersection(other).count()))
+        .sum::<usize>() as i64;
+    let native_total = mirror.values().map(|ids| ids.len() as i64).sum::<i64>();
+    let agent_total = agent.values().map(|ids| ids.len() as i64).sum::<i64>();
+    (matched, native_total - matched, agent_total - matched)
+}
+
 fn query_native_messages(
     db: &Connection,
     sql: &str,
@@ -1108,6 +1273,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wcdb_server_id_index_reconciles_by_table_and_invalidates_after_insert() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WcdbSyncStore::open_for_account(tmp.path(), "one").unwrap();
+        let row = |thread, table, id: &str| -> NativeWcdbMessage {
+            serde_json::from_value(serde_json::json!({
+                "threadId": thread, "tableName": table, "serverId": id,
+                "localId": 1, "dbShard": "message/message_0.db", "type": 1,
+                "isRecalled": false, "createdAt": 1, "syncedAt": "1970-01-01T00:00:01Z"
+            }))
+            .unwrap()
+        };
+        store
+            .upsert_shard_batch(
+                &[
+                    row("one", "Msg_A", "11"),
+                    row("one", "Msg_A", "22"),
+                    row("two", "Msg_B", "33"),
+                    row("two", "Msg_B", "0"),
+                    row("two", "Msg_B", "invalid"),
+                ],
+                &[],
+            )
+            .unwrap();
+        let agent = BTreeMap::from([("msg_a".into(), BTreeSet::from([11, 33]))]);
+        let first = store.server_id_index().unwrap();
+        assert_eq!(
+            *first,
+            BTreeMap::from([
+                ("msg_a".into(), BTreeSet::from([11, 22])),
+                ("msg_b".into(), BTreeSet::from([33])),
+            ])
+        );
+        assert!(Arc::ptr_eq(&first, &store.server_id_index().unwrap()));
+        assert_eq!(diff_server_id_indexes(&agent, &first), (1, 2, 1));
+
+        store
+            .upsert_shard_batch(&[row("one", "Msg_A", "33")], &[])
+            .unwrap();
+        let second = store.server_id_index().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(diff_server_id_indexes(&agent, &second), (2, 2, 0));
+    }
+
+    #[test]
     fn wcdb_schema_initializes_once_and_again_after_deletion() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(!WcdbSyncStore::exists_for_account(tmp.path(), "one"));
@@ -1135,6 +1344,141 @@ mod tests {
         assert_eq!(schema(&reopened), (6, 0));
         std::fs::remove_file(store.path()).unwrap();
         let recreated = WcdbSyncStore::open_for_account(tmp.path(), "one").unwrap();
-        assert_eq!(schema(&recreated), (7, 1));
+        assert_eq!(schema(&recreated), (8, 1));
+    }
+
+    #[test]
+    fn fts5_trigram_search_matches_cjk_english_updates_and_short_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = WcdbSyncStore::account_path(tmp.path(), "legacy");
+        wechat_platform::private_dir(path.parent().unwrap()).unwrap();
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(SCHEMA_SQL).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER native_messages_fts_ai;
+             DROP TRIGGER native_messages_fts_ad;
+             DROP TRIGGER native_messages_fts_au;
+             DROP TABLE native_messages_fts;
+             PRAGMA user_version = 7;",
+        )
+        .unwrap();
+        drop(db);
+
+        let checkpoint = ShardCheckpoint {
+            db_relative_path: "message/message_0.db".into(),
+            table_name: "Msg_cjk".into(),
+            max_local_id: 1,
+            max_create_time: 10,
+            file_mtime: 20,
+            file_size: 30,
+            wal_mtime: 40,
+            wal_size: 50,
+        };
+        let mut cjk = NativeWcdbMessage {
+            thread_id: "peer".into(),
+            server_id: "1".into(),
+            local_id: 1,
+            db_shard: checkpoint.db_relative_path.clone(),
+            table_name: checkpoint.table_name.clone(),
+            sender_id: None,
+            message_type: 1,
+            app_message_type: None,
+            body: Some("明天的项目进度评审会议".into()),
+            sticker_cdn_url: None,
+            sticker_thumb_url: None,
+            sticker_width: None,
+            sticker_height: None,
+            sticker: None,
+            forward_record: None,
+            media: None,
+            is_recalled: false,
+            created_at: checkpoint.max_create_time,
+            synced_at: "2026-11-27T00:00:00Z".into(),
+        };
+        let legacy = WcdbSyncStore { path };
+        legacy
+            .upsert_messages_and_checkpoint(std::slice::from_ref(&cjk), &checkpoint)
+            .unwrap();
+
+        let store = WcdbSyncStore::open_for_account(tmp.path(), "legacy").unwrap();
+        store
+            .with_conn(|db| {
+                let version = db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))?;
+                assert_eq!(version, 8);
+                Ok(())
+            })
+            .unwrap();
+        let retained = store
+            .get_checkpoint(&checkpoint.db_relative_path, &checkpoint.table_name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.max_local_id, checkpoint.max_local_id);
+        assert_eq!(retained.max_create_time, checkpoint.max_create_time);
+        assert_eq!(retained.file_mtime, checkpoint.file_mtime);
+        assert_eq!(retained.file_size, checkpoint.file_size);
+        assert_eq!(retained.wal_mtime, checkpoint.wal_mtime);
+        assert_eq!(retained.wal_size, checkpoint.wal_size);
+
+        let index_count = |query: &str| {
+            store
+                .with_conn(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM native_messages_fts WHERE native_messages_fts MATCH ?1",
+                        [query],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        assert_eq!(index_count("\"项目进度\""), 1);
+
+        let english = NativeWcdbMessage {
+            thread_id: "other".into(),
+            server_id: "2".into(),
+            local_id: 2,
+            sender_id: Some("wxid_alice_123".into()),
+            body: Some("http://127.0.0.1:6174/v1/status".into()),
+            ..cjk.clone()
+        };
+        let quoted = NativeWcdbMessage {
+            server_id: "3".into(),
+            local_id: 3,
+            body: Some("say \"hello\" world".into()),
+            ..english.clone()
+        };
+        store.upsert_shard_batch(&[english, quoted], &[]).unwrap();
+
+        let hits = |thread, query| {
+            store
+                .search_native_messages(thread, query, 10)
+                .unwrap()
+                .into_iter()
+                .map(|msg| msg.local_id)
+                .collect::<Vec<_>>()
+        };
+        for query in ["项目进度", "项目进度 明天", "项目进度 会", "会议"] {
+            assert_eq!(hits(None, query), [1], "{query}");
+        }
+        assert!(hits(None, "项目进度 2").is_empty());
+        assert_eq!(hits(Some("peer"), "项目进度"), [1]);
+        assert!(hits(Some("other"), "项目进度").is_empty());
+        assert_eq!(hits(None, "127.0.0.1:6174/v1/STATUS ALICE_123"), [2]);
+        assert_eq!(hits(None, "say \"hello\" world"), [3]);
+
+        cjk.body = Some("项目计划已更新".into());
+        store
+            .upsert_shard_batch(std::slice::from_ref(&cjk), &[])
+            .unwrap();
+        assert_eq!(index_count("\"项目进度\""), 0);
+        assert!(hits(None, "项目进度").is_empty());
+        assert_eq!(hits(None, "项目计划"), [1]);
+
+        store
+            .with_conn(|db| {
+                db.execute("DELETE FROM native_messages WHERE thread_id = 'peer'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(index_count("\"项目计划\""), 0);
     }
 }

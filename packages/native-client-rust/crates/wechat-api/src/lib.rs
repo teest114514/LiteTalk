@@ -1013,7 +1013,7 @@ async fn messages(
     let (value, timing) = app
         .core
         .read_timed(&a.clone(), move |core| {
-            core.catalog_page(&a, "messages", Some(&thread), &q)
+            messages_with_wcdb(core, &a, Some(&thread), &q, false)
         })
         .await
         .map_err(ApiError::from)?;
@@ -1161,6 +1161,8 @@ mod wcdb_test_support {
     pub(super) const ACCOUNT: &str = "one";
     pub(super) const THREAD: &str = "sample-peer";
     pub(super) const TOKEN: &str = "synthetic-owner-for-wcdb-tests";
+    // MD5 of THREAD; use uppercase hex to exercise case-insensitive table matching.
+    const THREAD_TABLE: &str = "Msg_492B1489F8F784D6CCB4737B50C6CCED";
 
     pub(super) fn fixture(profile: bool) -> (tempfile::TempDir, Arc<Core>, Router) {
         let tmp = tempfile::tempdir().unwrap();
@@ -1224,7 +1226,7 @@ mod wcdb_test_support {
         let native = |sid: i64, time: i64, body: &str| -> NativeWcdbMessage {
             serde_json::from_value(json!({
                 "threadId": THREAD, "serverId": sid.to_string(), "localId": sid,
-                "dbShard": "message/message_0.db", "tableName": "Msg_fixture",
+                "dbShard": "message/message_0.db", "tableName": THREAD_TABLE,
                 "senderId": THREAD, "type": 1, "body": body, "isRecalled": false,
                 "createdAt": time, "syncedAt": "1970-01-01T00:10:00Z"
             }))
@@ -1281,6 +1283,34 @@ mod wcdb_test_support {
         assert_eq!(body["items"][0]["source"], "wcdb");
         assert_eq!(body["items"][1]["serverId"], "11");
         assert!(body["items"][1].get("source").is_none());
+    }
+
+    #[tokio::test]
+    async fn wcdb_thread_search_returns_only_scoped_hits_and_leaves_plain_load_unchanged() {
+        let (_tmp, core, app) = fixture(true);
+        let mirror = WcdbSyncStore::open_for_account(&core.store.root, ACCOUNT).unwrap();
+        let mut other_thread = mirror
+            .find_native_message(Some(THREAD), "22")
+            .unwrap()
+            .unwrap();
+        other_thread.thread_id = "other-peer".into();
+        other_thread.table_name = "Msg_7a17a5465ee12dc571b122aad0236720".into();
+        mirror.upsert_shard_batch(&[other_thread], &[]).unwrap();
+
+        let path = "/v1/accounts/one/threads/sample-peer/messages";
+        let search = get(&app, &format!("{path}?query=search")).await;
+        let hits = search["items"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["id"], "wcdb:sample-peer:22");
+        assert_eq!(hits[0]["source"], "wcdb");
+        assert_eq!(hits[1]["serverId"], "11");
+
+        let plain = get(&app, path).await;
+        let messages = plain["items"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["serverId"], "33");
+        assert_eq!(messages[1]["serverId"], "11");
+        assert!(messages.iter().all(|row| row.get("source").is_none()));
     }
 
     #[tokio::test]

@@ -150,6 +150,9 @@ export function readableError(error: unknown): string {
     );
   return t("session.couldnTReachAgentWechat");
 }
+function isClientApiError(error: unknown): error is NativeApiError {
+  return error instanceof NativeApiError && error.status >= 400 && error.status < 500;
+}
 function timestamp(value: string | null): number {
   return value && /^\d+$/.test(value)
     ? Number(value)
@@ -1470,7 +1473,7 @@ export class HubSession {
       event.data.origin === "contact_sync"
     ) {
       void this.refreshConversations(account, true).catch((error) => {
-        if (this.current(account, generation))
+        if (isClientApiError(error) && this.current(account, generation))
           this.publish({ error: readableError(error) });
       });
     } else if (
@@ -1506,6 +1509,13 @@ export class HubSession {
     generation: number,
     signal: AbortSignal,
   ): Promise<void> {
+    let consecutiveFailures = 0;
+    const onActivity = () => {
+      if (signal.aborted || !this.current(account, generation)) return;
+      consecutiveFailures = 0;
+      if (!this.value.connected)
+        this.publish({ connected: true, reconnecting: false, error: null });
+    };
     while (!signal.aborted && this.current(account, generation)) {
       try {
         if (this.value.reconnecting) await this.refreshConversations(account);
@@ -1514,22 +1524,10 @@ export class HubSession {
           account,
           this.cursor,
           signal,
-          {
-            onActivity: () => {
-              if (
-                this.current(account, generation) &&
-                !signal.aborted &&
-                !this.value.connected
-              )
-                this.publish({
-                  connected: true,
-                  reconnecting: false,
-                  error: null,
-                });
-            },
-          },
+          { onActivity },
         )) {
           if (signal.aborted || !this.current(account, generation)) return;
+          onActivity();
           const metadataOnly =
             [
               "thread.updated",
@@ -1543,7 +1541,7 @@ export class HubSession {
             // Do not serialize an entire contact-sync burst into one read per
             // event. The shared refresh persists the final order when complete.
             void applied.catch((error) => {
-              if (this.current(account, generation))
+              if (isClientApiError(error) && !signal.aborted && this.current(account, generation))
                 this.publish({ error: readableError(error) });
             });
           } else await applied;
@@ -1578,10 +1576,14 @@ export class HubSession {
         if (error instanceof NativeApiError && [401, 403].includes(error.status)) {
           this.contactQueries.reset(account, error);
         }
+        const deterministic = isClientApiError(error);
+        if (!deterministic) consecutiveFailures++;
         this.publish({
           connected: false,
           reconnecting: true,
-          error: readableError(error),
+          ...(deterministic || consecutiveFailures >= 3
+            ? { error: readableError(error) }
+            : {}),
         });
         if (
           error instanceof NativeApiError &&
@@ -1594,7 +1596,7 @@ export class HubSession {
           }
         }
       }
-      await pause(1500, signal);
+      await pause(consecutiveFailures === 1 ? 500 : 1500, signal);
     }
   }
   async send(text: string, replyTo?: NativeMessage, tokens: MentionToken[] = []): Promise<boolean> {
