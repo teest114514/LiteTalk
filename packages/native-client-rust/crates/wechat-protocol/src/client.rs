@@ -1,3 +1,6 @@
+// This module defines or still uses the blocking APIs deprecated in 3.2;
+// 4.0 removes them (#701).
+#![allow(deprecated)]
 #[path = "contact_requests.rs"]
 mod contact_requests;
 pub use contact_requests::*;
@@ -40,7 +43,8 @@ use crate::{
 };
 pub use account::{
     AccountIdentity, AccountLease, AccountLifecycle, AccountPersistence, AccountPersistenceFailed,
-    AccountStatus, AsyncPushConnection, NativeRequestNotSubmitted, PendingLogout, TextSendOptions,
+    AccountStatus, AsyncAccountRequest, AsyncPushConnection, NativeRequestNotSubmitted,
+    PendingLogout, TextSendOptions,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use account::{AccountPushConnection, AccountRequest};
@@ -525,6 +529,9 @@ pub struct NativeClient {
     /// The account owner's reusable short-link ticket, set on request transports.
     #[cfg(not(target_arch = "wasm32"))]
     short_link: Option<std::sync::Arc<mmtls::ShortLinkCache>>,
+    /// Set on the handle inside [`NativeClient::request`]: account operations
+    /// borrow that request's exchange instead of beginning their own.
+    scope: Option<std::sync::Arc<account::RequestScope>>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 type CallReplyObserver = dyn Fn(&[u8]) -> Result<()> + Send + Sync;
@@ -601,10 +608,15 @@ impl NativeClient {
             call_reply_observer: None,
             #[cfg(not(target_arch = "wasm32"))]
             short_link: None,
+            scope: None,
         })
     }
 
     /// Validate transport options. Construction itself makes no network request.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `NativeClient::with_transport` with `ProtocolTransport::native()`; a client without a transport runs on the blocking backend; blocking APIs are removed in 4.0 (#701)"
+    )]
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(options: NativeOptions) -> Result<Self> {
         Self::from_validated_options(options, None)
@@ -1161,6 +1173,10 @@ impl NativeClient {
     /// Request one QR challenge for the supplied device. Display
     /// [`LoginAttempt::qr_png`] privately, poll for phone approval, then call
     /// [`Self::complete_login`]. This does not grant authorization by itself.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `start_qr_login_async` on a client from `NativeClient::with_transport`; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn start_qr_login(
         &self,
         device: DeviceProfile,
@@ -1170,6 +1186,10 @@ impl NativeClient {
     }
     /// QR approval for an existing installation retains its selected key-info.
     /// This neither bypasses phone approval nor imports active authorization.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `start_profile_qr_login_async` on a client from `NativeClient::with_transport`; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn start_profile_qr_login(
         &self,
         device: DeviceProfile,
@@ -1216,6 +1236,10 @@ impl NativeClient {
     }
     /// Initiates phone approval for an existing remembered device without a QR.
     /// The caller chooses this fallback explicitly; no automatic auth retries occur.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `start_saved_device_login_async` on a client from `NativeClient::with_transport`; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn start_saved_device_login(
         &self,
         state: &AccountState,
@@ -1234,6 +1258,10 @@ impl NativeClient {
         )
     }
     /// Use remembered official-profile trust without inventing active session keys.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `start_profile_saved_device_login_async` on a client from `NativeClient::with_transport`; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn start_profile_saved_device_login(
         &self,
         device: &DeviceProfile,
@@ -1316,6 +1344,10 @@ impl NativeClient {
     }
     /// Poll an existing challenge. Only [`LoginStatus::Approved`] permits
     /// [`Self::complete_login`]; expired/rejected/cancelled attempts must stop.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `poll_login_async` on a client from `NativeClient::with_transport`; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn poll_login(&self, attempt: &mut LoginAttempt) -> Result<LoginStatus> {
         self.poll_login_guarded(
             attempt,
@@ -1325,6 +1357,10 @@ impl NativeClient {
     }
     /// The guard bounds the temporary LAN listener even while a blocking poll
     /// or upload is in flight. It must not perform blocking work itself.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `poll_login_with_lan_async` for an explicitly approved scanner; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn poll_login_guarded(
         &self,
         attempt: &mut LoginAttempt,
@@ -1407,6 +1443,10 @@ impl NativeClient {
     }
     /// Exchange an approved challenge for secret account credentials once.
     /// Keep the returned state in memory or an encrypted application vault.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `complete_login_async` on a client from `NativeClient::with_transport`; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn complete_login(&self, attempt: &mut LoginAttempt) -> Result<AccountState> {
         attempt.stop_lan_login();
         attempt.validate()?;
@@ -1450,6 +1490,10 @@ impl NativeClient {
         bail!("Native authentication redirect limit reached")
     }
     /// Replace an expired, unscanned QR while preserving installation key-info.
+    #[deprecated(
+        since = "3.2.0",
+        note = "use `refresh_qr_login_async` on a client from `NativeClient::with_transport`; blocking APIs are removed in 4.0 (#701)"
+    )]
     pub fn refresh_qr_login(&self, attempt: &LoginAttempt) -> Result<LoginAttempt> {
         self.check_snapshot_transport()?;
         ensure!(

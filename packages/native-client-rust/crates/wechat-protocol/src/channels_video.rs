@@ -135,6 +135,10 @@ pub fn validate_channels_video_endpoint(
 ///
 /// `max_bytes` caps the transfer below [`MAX_CHANNELS_VIDEO_BYTES`]. The advertised size, when
 /// the reply gives one, must fit the cap and match the received length.
+#[deprecated(
+    since = "3.2.0",
+    note = "use `fetch_channels_video_async` with `NativeHttpTransport::new(DestinationPolicy::PublicOnly)`; blocking APIs are removed in 4.0 (#701)"
+)]
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_channels_video(
     media: &crate::ChannelsMedia,
@@ -244,14 +248,12 @@ pub async fn fetch_channels_video_async(
         // The sink's own checks keep their error codes.
         Err(Stop::Transfer(error)) if sink.failed => return Err(error),
         Err(Stop::Transfer(error)) => {
-            let code = if crate::transport::find_transport_error(&error)
-                == Some(crate::transport::TransportError::ResponseTooLarge)
-            {
-                "channels_media_too_large"
-            } else {
-                "channels_download_failed"
-            };
-            return Err(anyhow::anyhow!(code));
+            return Err(super::download_failure(
+                &error,
+                "channels_media_too_large",
+                "channels_download_failed",
+                "channels_download_failed",
+            ))
         }
     }
     let ChannelsSink {

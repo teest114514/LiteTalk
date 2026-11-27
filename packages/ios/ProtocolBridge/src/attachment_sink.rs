@@ -42,7 +42,7 @@ impl AttachmentSink {
     /// For a format that permits an unknown advertised length, the transport
     /// receipt supplies the completed plaintext length. A cap is never a receipt.
     pub(crate) async fn finish_received(&mut self, length: u64) -> anyhow::Result<()> {
-        self.file.flush().await?;
+        AsyncWriteExt::flush(&mut self.file).await?;
         anyhow::ensure!(
             (1..=self.limit).contains(&length)
                 && self.written == length
@@ -54,7 +54,7 @@ impl AttachmentSink {
     }
 
     pub(crate) async fn discard(&mut self) {
-        let _ = self.file.flush().await;
+        let _ = AsyncWriteExt::flush(&mut self.file).await;
         let _ = self.file.set_len(0).await;
     }
 
@@ -100,7 +100,7 @@ impl AsyncDownloadSink for AttachmentSink {
                 .checked_add(buf.len() as u64)
                 .filter(|value| *value <= self.limit)
                 .ok_or_else(|| anyhow::anyhow!("Attachment exceeds declared length"))?;
-            self.file.write_all(buf).await?;
+            AsyncWriteExt::write_all(&mut self.file, buf).await?;
             self.written = next;
             Ok(())
         })
@@ -108,7 +108,7 @@ impl AsyncDownloadSink for AttachmentSink {
 
     fn flush(&mut self) -> TransportFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
-            self.file.flush().await?;
+            AsyncWriteExt::flush(&mut self.file).await?;
             Ok(())
         })
     }

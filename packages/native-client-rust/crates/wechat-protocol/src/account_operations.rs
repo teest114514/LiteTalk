@@ -1,4 +1,7 @@
 //! Account-owned asynchronous protocol operations.
+// This module defines or still uses the blocking APIs deprecated in 3.2;
+// 4.0 removes them (#701).
+#![allow(deprecated)]
 use super::*;
 use crate::transport::{MaybeSend, MaybeSync};
 
@@ -1608,7 +1611,7 @@ impl NativeClient {
             .await
     }
 
-    async fn send_text_guarded_impl<F>(
+    pub(super) async fn send_text_guarded_impl<F>(
         &self,
         destination: &str,
         content: &str,
@@ -1725,7 +1728,7 @@ impl NativeClient {
             .await
     }
 
-    async fn call_rpc_observed_impl<F, O>(
+    pub(super) async fn call_rpc_observed_impl<F, O>(
         &self,
         route: crate::calls::host_policy::CallHostRoute,
         request: Vec<u8>,
@@ -1904,7 +1907,7 @@ impl NativeClient {
         .await
     }
 
-    async fn call_live_sync_observed_impl<F, C, O>(
+    pub(super) async fn call_live_sync_observed_impl<F, C, O>(
         &self,
         request: Vec<u8>,
         wait_timeout: Duration,
@@ -1987,14 +1990,12 @@ impl NativeClient {
             host_policy::{selected_policy, CallHostPolicy},
             host_transport::{CallHostRpcError, CallHostStage},
         };
-        let owner = self.owned_account()?.clone();
-        let (exchange, mut state) = owner
-            .begin()
-            .map_err(|error| error.context(NativeRequestNotSubmitted))?;
         let options = self.options.clone();
-        run_detached_exchange(&transport.clone(), move |task_cancellation| async move {
+        let runner = transport.clone();
+        self.run_account_exchange(&runner, move |mut parts| async move {
             let request = Zeroizing::new(request);
             let result = async {
+                let state = &mut parts.state;
                 crate::mmtls::validate_short_route(route.path())
                     .map_err(|error| CallHostRpcError::from_cause(CallHostStage::Route, &error))?;
                 let policy = selected_policy(&state.auth_snapshot, route.command())
@@ -2007,33 +2008,31 @@ impl NativeClient {
                     )
                     .into());
                 }
-                let session = crate::mmtls::AsyncSession::connect(
+                let short = Self::async_short_session(
+                    &options,
+                    &transport,
+                    &parts.owner.short_link,
                     &state.long_host,
-                    options.timeout,
-                    options.receive_budget,
-                    &*transport.streams,
-                    transport.clock.clone(),
                 )
                 .await
                 .map_err(|error| CallHostRpcError::from_cause(CallHostStage::Handshake, &error))?;
-                let short = session.short.clone();
-                let _ = session.close().await;
-                let packet = crate::business::AuthenticatedPacket::prepare(
-                    &state,
-                    route.command(),
-                    &request,
-                )
-                .map_err(|error| CallHostRpcError::from_cause(CallHostStage::Prepare, &error))?;
-                if task_cancellation.load(Ordering::Acquire) {
+                let packet =
+                    crate::business::AuthenticatedPacket::prepare(state, route.command(), &request)
+                        .map_err(|error| {
+                            CallHostRpcError::from_cause(CallHostStage::Prepare, &error)
+                        })?;
+                if parts.cancellation.load(Ordering::Acquire) {
                     return Err(
                         anyhow::anyhow!("Account request cancelled before submission")
                             .context(NativeRequestNotSubmitted),
                     );
                 }
-                exchange
+                parts
+                    .exchange
                     .check()
                     .map_err(|error| error.context(NativeRequestNotSubmitted))?;
                 before_submit()?;
+                parts.prior_admission = true;
                 let exchange_future = crate::mmtls::short_exchange_async(
                     &short,
                     &state.short_host,
@@ -2044,18 +2043,21 @@ impl NativeClient {
                     &*transport.clock,
                 );
                 let reply = match cancellation {
-                    Some(cancel) => wait_for_poll(exchange_future, cancel, owner.stopped()).await,
+                    Some(cancel) => {
+                        wait_for_poll(exchange_future, cancel, parts.owner.stopped()).await
+                    }
                     None => exchange_future.await,
                 }
                 .map_err(|error| {
                     if error.is::<crate::calls::host_transport::CallLiveSyncInterrupted>() {
                         error
                     } else {
+                        parts.owner.short_link.invalidate();
                         CallHostRpcError::from_cause(CallHostStage::Exchange, &error).into()
                     }
                 })?;
                 let (plain, cookie) = crate::calls::host_transport::decode_verified_reply(
-                    &state,
+                    state,
                     route.command(),
                     &reply,
                 )?;
@@ -2066,7 +2068,7 @@ impl NativeClient {
                 Ok(plain)
             }
             .await;
-            finish_account_exchange(exchange, &state, result)
+            (parts, result)
         })
         .await
     }
@@ -2306,6 +2308,130 @@ impl NativeClient {
             },
             |_, raw| Ok(raw),
             before_submit,
+        )
+        .await
+    }
+}
+
+impl NativeClient {
+    /// Submit one direct custom-sticker upload chunk and return its raw
+    /// acknowledgement for retention before validation. Journal each attempted
+    /// offset; an error after submission has an uncertain outcome.
+    pub async fn upload_sticker_chunk_raw(&self, source: &[u8], offset: u32) -> Result<Vec<u8>> {
+        let request = crate::sticker_upload::sticker_upload_request(source, offset)?;
+        self.account_single_rpc(
+            move |_| {
+                Ok((
+                    703,
+                    Cow::Borrowed("/cgi-bin/micromsg-bin/mmemojiupload"),
+                    request,
+                ))
+            },
+            |_, raw| Ok(raw),
+        )
+        .await
+    }
+    /// Return one custom-list or metadata reply for caller-owned receipt
+    /// retention. The request must come from the bounded custom-sticker builders.
+    pub async fn custom_stickers_raw(&self, request: &[u8]) -> Result<Vec<u8>> {
+        ensure!(request.len() <= 65536, "sticker_request_limit");
+        let request = request.to_vec();
+        self.account_single_rpc(
+            move |_| {
+                Ok((
+                    697,
+                    Cow::Borrowed("/cgi-bin/micromsg-bin/mmbatchemojidownload"),
+                    request,
+                ))
+            },
+            |_, raw| Ok(raw),
+        )
+        .await
+    }
+    /// Submit one journaled probe or byte continuation for a single sticker
+    /// send on the short link. Retain the raw reply before validating it.
+    pub async fn send_sticker_chunk_raw(
+        &self,
+        chunk: &crate::sticker_send::StickerSendChunk<'_>,
+    ) -> Result<Vec<u8>> {
+        let (id, recipient, client_id) = (
+            chunk.id.to_owned(),
+            chunk.recipient.to_owned(),
+            chunk.client_id.to_owned(),
+        );
+        let source = Zeroizing::new(chunk.source.to_vec());
+        let (offset, probe) = (chunk.offset, chunk.probe);
+        self.account_single_rpc(
+            move |state| {
+                let chunk = crate::sticker_send::StickerSendChunk {
+                    id: &id,
+                    recipient: &recipient,
+                    client_id: &client_id,
+                    source: &source,
+                    offset,
+                    probe,
+                };
+                Ok((
+                    175,
+                    Cow::Borrowed("/cgi-bin/micromsg-bin/sendemoji"),
+                    crate::sticker_send::sticker_send_request(state, &chunk)?,
+                ))
+            },
+            |_, raw| Ok(raw),
+        )
+        .await
+    }
+    /// Read a native pack-list page and return the raw reply for durable
+    /// caller-owned receipt storage.
+    pub async fn sticker_pack_page_raw(
+        &self,
+        feed: crate::sticker_packs::StickerPackFeed,
+        cursor: &[u8],
+    ) -> Result<Vec<u8>> {
+        let cursor = cursor.to_vec();
+        self.sticker_pack_raw(411, move |state| {
+            crate::sticker_packs::sticker_pack_list_request(state, feed, &cursor)
+        })
+        .await
+    }
+    /// Read full metadata and content references for one product without
+    /// acquiring media, as raw reply bytes.
+    pub async fn sticker_pack_detail_raw(&self, id: &str) -> Result<Vec<u8>> {
+        let id = id.to_owned();
+        self.sticker_pack_raw(412, move |state| {
+            crate::sticker_packs::sticker_pack_detail_request(state, &id)
+        })
+        .await
+    }
+    /// Read localized caption rows for one product, retaining the complete
+    /// reply.
+    pub async fn sticker_pack_captions_raw(&self, id: &str) -> Result<Vec<u8>> {
+        let id = id.to_owned();
+        self.sticker_pack_raw(521, move |state| {
+            crate::sticker_packs::sticker_pack_captions_request(state, &id)
+        })
+        .await
+    }
+    /// Acquire one archive locator without changing pack membership. Journal
+    /// the attempt before calling and retain the raw reply before decoding it.
+    pub async fn sticker_pack_acquisition_raw(&self, id: &str) -> Result<Vec<u8>> {
+        let id = id.to_owned();
+        self.sticker_pack_raw(423, move |state| {
+            crate::sticker_packs::sticker_pack_acquisition_request(state, &id)
+        })
+        .await
+    }
+    async fn sticker_pack_raw(
+        &self,
+        cgi: u16,
+        build: impl FnOnce(&AccountState) -> Result<Vec<u8>> + MaybeSend + 'static,
+    ) -> Result<Vec<u8>> {
+        self.account_single_rpc(
+            move |state| {
+                let path = crate::sticker_packs::sticker_pack_rpc_path(cgi)?;
+                Ok((cgi, Cow::Borrowed(path), build(state)?))
+            },
+            |_, raw| Ok(raw),
         )
         .await
     }
@@ -2756,5 +2882,148 @@ impl NativeClient {
             before_submit,
         )
         .await
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{
+        calls::{
+            host_policy::CallHostRoute,
+            host_transport::{CallHostRpcError, CallHostStage},
+        },
+        mmtls::{ShortSession, Ticket},
+        transport::{
+            AsyncByteStream, Clock, HttpRequest, HttpResponse, HttpTransport, ProtocolTransport,
+            StreamTransport, TransportError, TransportFuture,
+        },
+    };
+
+    #[derive(Default)]
+    struct TestStreams(AtomicU64);
+
+    impl StreamTransport for TestStreams {
+        fn connect<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+            _: Duration,
+        ) -> TransportFuture<'a, Result<Box<dyn AsyncByteStream>>> {
+            assert_eq!((host, port), ("long.weixin.qq.com", 80));
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err(TransportError::Disconnected.into()) })
+        }
+    }
+
+    struct TestClock;
+
+    impl Clock for TestClock {
+        fn monotonic_ms(&self) -> u64 {
+            100
+        }
+
+        fn unix_time_ms(&self) -> Result<u64> {
+            Ok(1_700_000_000_000)
+        }
+    }
+
+    struct TestHttp {
+        session: ShortSession,
+        reply: Vec<u8>,
+        attempts: AtomicU64,
+    }
+
+    impl HttpTransport for TestHttp {
+        fn send(&self, request: HttpRequest) -> TransportFuture<'_, Result<HttpResponse>> {
+            Box::pin(async move {
+                let attempt = self.attempts.fetch_add(1, Ordering::Relaxed);
+                let (path, host, _, body) = crate::mmtls::tests::handle_mock_short_exchange(
+                    &self.session,
+                    &request.body,
+                    &self.reply,
+                )?;
+                assert_eq!(host, "short.weixin.qq.com");
+                assert_eq!(path, CallHostRoute::AppAuth.path());
+                if attempt == 2 {
+                    return Err(TransportError::Timeout.into());
+                }
+                Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn call_rpc_reuses_short_link_and_invalidates_on_exchange_error_without_retry() {
+        let mut state = super::super::tests::client()
+            .export_account_state()
+            .unwrap();
+        // Accepted synthetic auth snapshot: BaseResponse ret=0, update mask=0.
+        state.auth_snapshot.response = vec![10, 2, 8, 0, 16, 0];
+        let plain = b"synthetic call reply";
+        // Ordinary mode-5 response with no cookie and the authenticated body.
+        let tail: Vec<u8> = [7994, plain.len() as u64, plain.len() as u64, 0, 0]
+            .into_iter()
+            .flat_map(crate::protobuf::varint)
+            .collect();
+        let flags = (5u16 << 12) | (((10 + tail.len()) as u16) << 2) | 2;
+        let mut reply = flags.to_le_bytes().to_vec();
+        reply.extend(0i32.to_be_bytes());
+        reply.extend(state.uin.to_be_bytes());
+        reply.extend(tail);
+        reply.extend(crate::crypto::cbc_encrypt(plain, &state.session_key).unwrap());
+        let session = ShortSession {
+            access_psk: vec![0x42; 32],
+            ticket: Ticket {
+                kind: 1,
+                lifetime: 3600,
+                reserved: 0,
+                nonce: vec![0x24; 12],
+                opaque: vec![0x17; 32],
+            },
+        };
+        let streams = Arc::new(TestStreams::default());
+        let http = Arc::new(TestHttp {
+            session: session.clone(),
+            reply,
+            attempts: AtomicU64::new(0),
+        });
+        let transport = ProtocolTransport::new(streams.clone(), http.clone(), Arc::new(TestClock));
+        let client =
+            NativeClient::from_account_with_transport(state, NativeOptions::default(), transport)
+                .unwrap();
+        // Seed what a successful pinned handshake would return; the fake
+        // cannot mint tickets signed by the production server pin.
+        client
+            .owned_account()
+            .unwrap()
+            .short_link
+            .put_at_ms("long.weixin.qq.com", session, 100);
+        let rpc = || client.call_rpc(CallHostRoute::AppAuth, vec![8, 0]);
+        assert_eq!(rpc().await.unwrap(), plain);
+        assert_eq!(rpc().await.unwrap(), plain);
+        assert_eq!(streams.0.load(Ordering::Relaxed), 0);
+        let exchange = rpc().await.unwrap_err();
+        assert_eq!(
+            exchange.downcast_ref::<CallHostRpcError>().unwrap().stage,
+            CallHostStage::Exchange
+        );
+        assert_eq!(http.attempts.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            streams.0.load(Ordering::Relaxed),
+            0,
+            "do not retry an uncertain request"
+        );
+        let handshake = rpc().await.unwrap_err();
+        assert_eq!(
+            handshake.downcast_ref::<CallHostRpcError>().unwrap().stage,
+            CallHostStage::Handshake
+        );
+        assert_eq!(streams.0.load(Ordering::Relaxed), 1);
+        assert_eq!(http.attempts.load(Ordering::Relaxed), 3);
     }
 }
