@@ -2,6 +2,67 @@
 
 English | [简体中文](README.zh-CN.md)
 
+## 📌 近期架构变更与影响范围（按时间倒序）
+
+> 每次功能、架构或上游同步变动均按日期时间倒序置顶记录，方便快速掌握对 **macOS 桌面端（Tauri）**、**前端 UI**、**本地原生 Rust 后端（`wx`）** 等各层的影响范围与构建要求。
+
+### 2026-11-27 16:01 — 通话低延迟与流畅度优化、WCDB 同步/FTS5/速率、二进制视频 IPC、macOS 原生截图（`9e15c905`）
+
+#### 架构分层影响范围
+
+| 架构层 | 影响程度 | 平台相关性 | 核心变化概要 |
+| --- | --- | --- | --- |
+| **macOS 桌面客户端（Tauri 外壳：`packages/desktop/src-tauri/`）** | **高** | **macOS 强相关** | 音视频预热与设备异步切换、原始二进制视频帧 IPC、新增 macOS 原生截图、内嵌 `wx 3.2.1` ARM64 sidecar |
+| **前端 UI 层（`packages/client-ui/`、`packages/shared/`）** | **中-高** | 桌面 WebView + Web 端 | 二进制视频帧接收（保留 JSON 降级）、移除弹窗重复设备枚举、截图入口、WCDB 同步面板与速率/差异展示 |
+| **原生 Rust 后端 — 通话与协议层（`packages/native-client-rust/`）** | **高** | 跨平台（编解码针对 macOS 专项加速） | 短链 MMTLS 复用、`AppSession` 缓存与冷认证后置、响铃期 UDP 预连接、CoreAudio 播放锁拆分、macOS VideoToolbox 硬编 + 单 FFmpeg 双输出 |
+| **原生 Rust 后端 — WCDB 同步与 API 层（`wechat-wcdb-sync`、`wechat-profile`、`wechat-api`）** | **中-高** | 主要面向 macOS 本机官方微信库 | WCDB 密钥提取、增量同步与 FTS5 索引/速率优化、Profile 读取增强、对应 HTTP 路由更新 |
+| **OpenClaw 扩展 / npm CLI / 容器部署** | **无** | — | `packages/openclaw-extension`、`packages/cli`、`deploy/native` 均未改动 |
+
+#### 各层具体改动与影响拆解
+
+- **macOS 桌面客户端（Tauri 外壳：`packages/desktop/src-tauri/`）**
+  - **通话桥接与音视频管线**（`src/calls.rs`、`src/transport.rs`）：拨号/接听/会议时预热音频设备并在取消/拒接/挂断/异常时严格回收；并行执行 `AttachMedia`，摄像头与音频设备切换移出 20ms 音频主循环；新增 `Channel<InvokeResponseBody::Raw>` 原始二进制视频帧通道；优化帧节拍（自视图 40ms、ACK 超时 80ms、2 帧在途）。
+  - **macOS 原生截图**（`src/screenshot.rs`、`src/main.rs`、`src/config.rs`）：新增桌面端原生截图模块与桥接命令。
+  - **内嵌 Sidecar**：已同步 ARM64 Release 版 `wx 3.2.1` 二进制。
+- **前端 UI 层（`packages/client-ui/`、`packages/shared/`）**
+  - **通话界面与传输**（`src/calls/desktop-transport.ts`、`src/calls/call-modals.tsx`）：接入 Tauri 二进制视频帧通道（带 JSON 回退兼容），移除预览弹窗重复的 `refreshDevices()` 调用。
+  - **桌面桥接与同步面板**（`src/desktop.ts`、`src/desktop-ui.tsx`、`src/session.ts`、`src/main.tsx`、`src/wcdb-sync-panel.tsx`、`src/wcdb-diff.css`、`packages/shared/src/chatlog-extensions.ts`）：接入截图交互、完善 WCDB 同步状态/速率/差异展示及中英文文案。
+- **本地原生 Rust 后端（`wx` 守护进程：`packages/native-client-rust/`）**
+  - **拨号信令低延迟**（`wechat-protocol/src/account_operations.rs`、`wechat-protocol/src/calls/app_session.rs`、`wechat-calls/src/session*.rs`、`wechat-core/src/calls/native*.rs`）：`call_rpc_async` 复用 `ShortLinkCache`（省去每次拨号 2 次冗余 TCP + 3-RTT MMTLS 握手）；新增账号级 30 分钟 `AppSession` 缓存；直拨冷启动将 `AppAuth (7994)` 延后至发出 `voipilinkinvite (10342)` 之后；主叫响铃期提前建立 UDP 中继预连接（`PreconnectHandle`），交接等待窗由 250ms 提至 600ms；支持 `WX_CALL_TIMING=1` 脱敏耗时诊断日志。
+  - **音视频采集/编解码/播放流畅度**（`wechat-audio/src/playback.rs`、`wechat-call-client/src/video.rs`、`wechat-calls/src/video_codec.rs`、`wechat-core/src/calls/native/media.rs`、`wechat-core/src/calls/service.rs`）：拆分播放队列与重采样器锁消除 CoreAudio 回调竞争；macOS 启用 VideoToolbox 硬件编码（支持软件回退及 `WX_CALL_SW_ENCODE=1`）、单 FFmpeg 双输出（省掉第二路 FFmpeg 自视图解码进程）、摄像头列表 15 秒 TTL 缓存、帧率上限由 15fps 提至 24fps；解码线程提至 2 并缩短丢帧后 IDR 等待与关键帧请求间隔。
+  - **WCDB 同步、检索与 HTTP API**（`wechat-wcdb-sync/src/{keys,sync,store,lib}.rs`、`wechat-profile/src/reader.rs`、`wechat-api/src/chatlog_routes.rs`）：优化本地 WCDB 密钥发现、增量同步、FTS5 检索与速率统计，补充 Profile 读取与 HTTP 路由。
+- **兼容性与构建要求**
+  - 本次改动横跨 `wx` 后端 + Tauri 外壳 + `client-ui` 前端，打包新 Mac 客户端时三者需配套构建发布；
+  - **无新增数据库 Schema 迁移**，升级安装兼容现有本地数据；macOS 专属优化均带条件编译或回退逻辑，不影响其他平台编译。
+
+<details>
+<summary><strong>2026-11-27 15:52 — 同步合并上游 origin/main 至 v3.2.1（<code>727d9cf6</code>）</strong></summary>
+
+- **影响层**：原生 Rust 后端（`packages/native-client-rust/`）、依赖锁文件（`Cargo.lock`）、桌面端内嵌 `wx` sidecar。
+- **主要变动**：无冲突合入上游 `v3.2.1`（`80704492`），包含入站视频 ARQ 重传（`#736`）、批量群刷新（`#737`）、运行时数据保留策略（`#730`）等底层改进，并重新编译同步 ARM64 `wx 3.2.1` sidecar。
+- **未受影响**：本地自研扩展（WCDB 同步、通话优化、Chatlog/MCP）完整保留。
+
+</details>
+
+<details>
+<summary><strong>2026-11-27 10:48 — 同步合并上游 origin/main 至 v3.2.0（<code>940393c6</code>）</strong></summary>
+
+- **影响层**：原生 Rust 后端、前端 UI、桌面端与接口清单。
+- **主要变动**：将本地 `dev` 分支同步至上游 `v3.2.0`（`10af95d8`）基线，对齐上游版本与依赖。
+
+</details>
+
+<details>
+<summary><strong>2026-11-27 10:43 — 本地自研扩展基线归档（<code>06656dcf</code>）</strong></summary>
+
+- **原生 Rust 后端（`wechat-wcdb-sync`、`wechat-api`、`wechat-core`、`wechat-store`）**：新增本地 WCDB 数据库解密与同步引擎、Chatlog 自动化路由、MCP 服务接口（`mcp.rs`）、定时推送与会话摘要（`push_summary.rs`），新增账号库迁移 `V016`~`V018` 并更新 `interfaces/`。
+- **前端 UI 层（`packages/client-ui/`、`packages/shared/`）**：新增 WCDB 同步与差异面板、Chatlog 自动化面板、提及面板、联系人虚拟列表与快速多选器，更新中英文文案与类型定义。
+- **桌面客户端（`packages/desktop/src-tauri/`）**：定制通知提示音逻辑（`notification_sound.rs`），移除桌面自动更新模块（`updates.rs` / `desktop-updates.tsx`）。
+
+</details>
+
+---
+
 **An open source WeChat client for people and AI agents.**
 
 Use an alternative WeChat desktop client, work from the terminal, or connect your
