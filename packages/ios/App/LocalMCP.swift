@@ -156,7 +156,15 @@ struct LocalMCPMediaCopy {
 protocol LocalMCPResponder: AnyObject {
     var requests: LocalMCPRequests? { get }
     func respond(to body: Data) -> (status: Int, body: Data)
+    func respondAsynchronously(to body: Data) async -> (status: Int, body: Data)
     func stop()
+}
+
+extension LocalMCPResponder {
+    func respondAsynchronously(to body: Data) async -> (status: Int, body: Data) {
+        guard !Task.isCancelled else { return (403, Data()) }
+        return respond(to: body)
+    }
 }
 
 @MainActor
@@ -297,20 +305,68 @@ final class LocalMCPService: LocalMCPResponder {
         reader.revoke(); archive?.revoke(); requests?.revoke(); savedStickers?.revoke(); downloads?.revoke(); fileUploads?.revoke()
     }
 
-    func respond(to body: Data) -> (status: Int, body: Data) {
-        guard permitted(), reader.isAuthorized, store.hasOpenLiveInbox else { return (403, Data()) }
+    private struct RPCRequest {
+        let id: Any
+        let method: String
+        let parameters: [String: Any]
+    }
+
+    private enum ParsedRPC {
+        case request(RPCRequest)
+        case reply(Int, Data)
+    }
+
+    private var canRespond: Bool { permitted() && reader.isAuthorized && store.hasOpenLiveInbox }
+
+    private func parseRPC(_ body: Data) -> ParsedRPC {
+        guard canRespond else { return .reply(403, Data()) }
         guard let value = try? JSONSerialization.jsonObject(with: body), let request = value as? [String: Any],
               request["jsonrpc"] as? String == "2.0", let method = request["method"] as? String,
               Set(request.keys).isSubset(of: ["jsonrpc", "method", "params", "id"]),
               request["params"] == nil || request["params"] is [String: Any]
-        else { return (400, jsonError(id: NSNull(), code: -32600, message: "Invalid JSON-RPC request")) }
+        else { return .reply(400, jsonError(id: NSNull(), code: -32600, message: "Invalid JSON-RPC request")) }
         guard let id = request["id"] else {
-            return (["notifications/initialized", "notifications/cancelled"].contains(method) ? 202 : 400, Data())
+            return .reply(["notifications/initialized", "notifications/cancelled"].contains(method) ? 202 : 400, Data())
         }
-        guard Self.validID(id) else { return (400, jsonError(id: NSNull(), code: -32600, message: "Invalid request ID")) }
-        let param = request["params"] as? [String: Any] ?? [:]
+        guard Self.validID(id) else { return .reply(400, jsonError(id: NSNull(), code: -32600, message: "Invalid request ID")) }
+        return .request(.init(id: id, method: method, parameters: request["params"] as? [String: Any] ?? [:]))
+    }
+
+    func respond(to body: Data) -> (status: Int, body: Data) {
+        switch parseRPC(body) {
+        case .reply(let status, let data): return (status, data)
+        case .request(let request): return respond(to: request)
+        }
+    }
+
+    func respondAsynchronously(to body: Data) async -> (status: Int, body: Data) {
+        guard !Task.isCancelled else { return (403, Data()) }
+        switch parseRPC(body) {
+        case .reply(let status, let data): return (status, data)
+        case .request(let request):
+            guard request.method == "tools/call", let name = request.parameters["name"] as? String,
+                  let kind = MessageReadTool(name) else { return respond(to: request) }
+            guard request.parameters["arguments"] == nil || request.parameters["arguments"] is [String: Any] else {
+                return (200, jsonError(id: request.id, code: -32602, message: "Invalid tool arguments"))
+            }
+            let args = request.parameters["arguments"] as? [String: Any] ?? [:]
+            let result: [String: Any]
+            do {
+                let target = try admittedReader(name, account: args["accountId"])
+                let fields = try kind.arguments(ToolArguments(args))
+                let page = try await target.readMessages(query: fields.query, threadId: fields.threadID,
+                                                          limit: fields.limit, cursor: fields.cursor)
+                guard !Task.isCancelled, canRespond, target.isAuthorized else { throw Issue.scope }
+                result = try toolResult(name, object: encoded(page))
+            } catch { result = Self.unavailableTool }
+            return (200, json(["jsonrpc": "2.0", "id": request.id, "result": result]))
+        }
+    }
+
+    private func respond(to request: RPCRequest) -> (status: Int, body: Data) {
+        let id = request.id, param = request.parameters
         let result: [String: Any]
-        switch method {
+        switch request.method {
         case "initialize":
             guard let version = param["protocolVersion"] as? String, (1...64).contains(version.utf8.count) else {
                 return (200, jsonError(id: id, code: -32602, message: "Missing protocol version"))
@@ -370,19 +426,27 @@ final class LocalMCPService: LocalMCPResponder {
             }
             do {
                 var attachments: [[String: Any]] = []
-                var object = try call(name, args: param["arguments"] as? [String: Any] ?? [:], attachments: &attachments)
-                if Self.archiveNames.contains(name) { object["scope"] = "account_archive" }
+                let object = try call(name, args: param["arguments"] as? [String: Any] ?? [:], attachments: &attachments)
                 guard permitted(), reader.isAuthorized else { throw Issue.scope }
-                let data = try JSONSerialization.data(withJSONObject: object)
-                guard data.count <= 128 * 1024 else { throw Issue.arguments }
-                result = ["content": [["type": "text", "text": String(decoding: data, as: UTF8.self)]] + attachments]
+                result = try toolResult(name, object: object, attachments: attachments)
             } catch {
-                result = ["isError": true, "content": [["type": "text", "text": "Tool unavailable or outside this grant."]]]
+                result = Self.unavailableTool
             }
         default:
             return (200, jsonError(id: id, code: -32601, message: "Method not available"))
         }
         return (200, json(["jsonrpc": "2.0", "id": id, "result": result]))
+    }
+
+    private static let unavailableTool: [String: Any] = ["isError": true,
+        "content": [["type": "text", "text": "Tool unavailable or outside this grant."]]]
+
+    private func toolResult(_ name: String, object input: [String: Any], attachments: [[String: Any]] = []) throws -> [String: Any] {
+        var object = input
+        if Self.archiveNames.contains(name) { object["scope"] = "account_archive" }
+        let data = try JSONSerialization.data(withJSONObject: object)
+        guard data.count <= 128 * 1024 else { throw Issue.arguments }
+        return ["content": [["type": "text", "text": String(decoding: data, as: UTF8.self)]] + attachments]
     }
 
     private static func validID(_ value: Any) -> Bool {
@@ -809,14 +873,12 @@ final class LocalMCPService: LocalMCPResponder {
         ]
     }
 
-    private func call(_ name: String, args: [String: Any], attachments: inout [[String: Any]]) throws -> [String: Any] {
-        let archived = Self.archiveNames.contains(name)
-        guard let reader = archived ? archive : self.reader, reader.isAuthorized, permitted() else { throw Issue.scope }
-        if name == "wechat_accounts" {
-            guard args.isEmpty else { throw Issue.arguments }
-            return ["items": [["id": Self.alias, "status": "connected", "coverage": "local_only"]]]
-        }
-        guard args["accountId"] as? String == Self.alias else { throw Issue.scope }
+    @MainActor
+    private struct ToolArguments {
+        let args: [String: Any]
+
+        init(_ args: [String: Any]) { self.args = args }
+
         func fields(_ names: Set<String>) throws {
             guard Set(args.keys).isSubset(of: names.union(["accountId"])) else { throw Issue.arguments }
         }
@@ -828,10 +890,74 @@ final class LocalMCPService: LocalMCPResponder {
         }
         func count(_ key: String = "limit") throws -> Int {
             guard let value = args[key] else { return 20 }
-            guard let number = value as? NSNumber, Self.validID(number),
+            guard let number = value as? NSNumber, LocalMCPService.validID(number),
                   (1...30).contains(number.doubleValue) else { throw Issue.arguments }
             return number.intValue
         }
+    }
+
+    private enum MessageReadTool {
+        case history
+        case search(threadRequired: Bool)
+
+        init?(_ name: String) {
+            switch name {
+            case "wechat_messages", "wechat_history", "wechat_archive_history": self = .history
+            case "wechat_search_messages", "wechat_search", "wechat_archive_search": self = .search(threadRequired: name == "wechat_search")
+            default: return nil
+            }
+        }
+
+        @MainActor
+        func arguments(_ input: ToolArguments) throws -> (query: String?, threadID: String?, limit: Int, cursor: String?) {
+            let query: String?, thread: String?
+            switch self {
+            case .history:
+                try input.fields(["threadId", "limit", "cursor"])
+                guard let id = try input.string("threadId", limit: 36) else { throw Issue.arguments }
+                query = nil
+                thread = id
+            case .search(let threadRequired):
+                try input.fields(["query", "threadId", "limit", "cursor"])
+                guard let term = try input.string("query") else { throw Issue.arguments }
+                query = term
+                thread = try input.string("threadId", limit: 36)
+                guard !threadRequired || thread != nil else { throw Issue.arguments }
+            }
+            return try (query, thread, input.count(), input.string("cursor", limit: 36))
+        }
+    }
+
+    private func admittedReader(_ name: String, account: Any?) throws -> LocalArchiveReader {
+        guard account as? String == Self.alias,
+              let target = Self.archiveNames.contains(name) ? archive : reader,
+              target.isAuthorized, permitted() else { throw Issue.scope }
+        return target
+    }
+
+    private func call(_ name: String, args: [String: Any], attachments: inout [[String: Any]]) throws -> [String: Any] {
+        if name == "wechat_accounts" {
+            guard reader.isAuthorized, permitted() else { throw Issue.scope }
+            guard args.isEmpty else { throw Issue.arguments }
+            return ["items": [["id": Self.alias, "status": "connected", "coverage": "local_only"]]]
+        }
+        let archived = Self.archiveNames.contains(name)
+        let reader = try admittedReader(name, account: args["accountId"])
+        let input = ToolArguments(args)
+        if let kind = MessageReadTool(name) {
+            let fields = try kind.arguments(input)
+            switch kind {
+            case .history:
+                guard let thread = fields.threadID else { throw Issue.arguments }
+                return try encoded(reader.history(threadId: thread, limit: fields.limit, cursor: fields.cursor))
+            case .search:
+                guard let query = fields.query else { throw Issue.arguments }
+                return try encoded(reader.search(query, threadId: fields.threadID, limit: fields.limit, cursor: fields.cursor))
+            }
+        }
+        func fields(_ names: Set<String>) throws { try input.fields(names) }
+        func string(_ key: String, limit: Int = 256) throws -> String? { try input.string(key, limit: limit) }
+        func count(_ key: String = "limit") throws -> Int { try input.count(key) }
 
         switch name {
         case "wechat_cancel_queued_text":
@@ -1142,16 +1268,6 @@ final class LocalMCPService: LocalMCPResponder {
         case "wechat_archive_threads":
             try fields(["query", "limit", "cursor"])
             return try encoded(reader.threads(query: string("query") ?? "", limit: count(), cursor: string("cursor", limit: 36)))
-        case "wechat_messages", "wechat_history", "wechat_archive_history":
-            try fields(["threadId", "limit", "cursor"])
-            guard let thread = try string("threadId", limit: 36) else { throw Issue.arguments }
-            return try encoded(reader.history(threadId: thread, limit: count(), cursor: string("cursor", limit: 36)))
-        case "wechat_search_messages", "wechat_search", "wechat_archive_search":
-            try fields(["query", "threadId", "limit", "cursor"])
-            guard let query = try string("query") else { throw Issue.arguments }
-            let threadId = try string("threadId", limit: 36)
-            guard name != "wechat_search" || threadId != nil else { throw Issue.arguments }
-            return try encoded(reader.search(query, threadId: threadId, limit: count(), cursor: string("cursor", limit: 36)))
         case "wechat_message", "wechat_archive_message":
             try fields(["messageId"])
             guard let id = try string("messageId", limit: 36) else { throw Issue.arguments }

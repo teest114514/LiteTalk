@@ -157,13 +157,22 @@ impl AsyncPushConnection {
         &mut self,
         chunk: &crate::sticker_send::StickerSendChunk<'_>,
     ) -> Result<Vec<u8>> {
+        self.send_sticker_chunk_raw_guarded(chunk, || Ok(())).await
+    }
+
+    /// Submit an existing sticker chunk while checking its caller's scope at
+    /// the handoff boundary. The callback runs before any bytes of this chunk
+    /// are written and can distinguish pre-submission failures from uncertainty.
+    pub async fn send_sticker_chunk_raw_guarded(
+        &mut self,
+        chunk: &crate::sticker_send::StickerSendChunk<'_>,
+        before_submit: impl FnOnce() -> Result<()>,
+    ) -> Result<Vec<u8>> {
         let (exchange, mut state) = begin_push_request(&self.client, self.credential_generation)?;
         let result = self
             .connection
             .sticker_chunk_guarded(&mut state, chunk, || {
-                exchange
-                    .check()
-                    .map_err(|error| error.context(NativeRequestNotSubmitted))
+                exchange.check().and_then(|()| before_submit()).map_err(|error| error.context(NativeRequestNotSubmitted))
             })
             .await;
         finish_push_exchange(exchange, &state, result)

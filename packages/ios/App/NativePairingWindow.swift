@@ -21,6 +21,12 @@ struct NativePairingWindow {
         self.init(scan: scan, approval: approval, renewals: renewals, generation: 0, now: now)
     }
 
+    init?(deviceApproval: Int?, now: ContinuousClock.Instant = .now) {
+        guard let deviceApproval, (1...900).contains(deviceApproval) else { return nil }
+        self.init(scan: min(240, deviceApproval), approval: deviceApproval, renewals: 0, now: now)
+        self.stage = .scanned
+    }
+
     private init?(scan: Int?, approval: Int?, renewals: Int, generation: Int, now: ContinuousClock.Instant) {
         guard let scan, let approval, (1...240).contains(scan), (scan...900).contains(approval),
               (0...Self.maxRenewals).contains(generation), (0...(Self.maxRenewals - generation)).contains(renewals)

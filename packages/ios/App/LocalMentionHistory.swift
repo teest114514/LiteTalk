@@ -27,6 +27,44 @@ struct LocalMentionHit: Identifiable {
     let unread: Bool
 }
 
+/// Derived once per inbox row revision. Store offsets, not copies of message
+/// bodies; visibility, names and unread state are resolved at query time.
+final class LocalMentionIndex {
+    struct Entry {
+        let offset: Int
+        let kind: LocalMentionKind
+    }
+
+    let entries: [Entry]
+    let rooms: Set<String>
+
+    init(rows: [ChatMessage], account: String) {
+        var entries: [Entry] = []
+        var rooms: Set<String> = []
+        for (offset, row) in rows.enumerated() {
+            guard let kind = LocalMentionKind.classify(row, account: account) else { continue }
+            entries.append(Entry(offset: offset, kind: kind))
+            rooms.insert(row.threadID)
+        }
+        entries.sort { left, right in
+            let lhs = rows[left.offset], rhs = rows[right.offset]
+            return (lhs.timestamp, lhs.threadID, lhs.id) > (rhs.timestamp, rhs.threadID, rhs.id)
+        }
+        self.entries = entries
+        self.rooms = rooms
+    }
+
+    static func sharesRows(_ previous: [ChatMessage], _ next: [ChatMessage]) -> Bool {
+        guard previous.count == next.count else { return false }
+        guard !previous.isEmpty else { return true }
+        // Both arrays are alive in these closures; any row mutation while
+        // the old snapshot is retained requires a separate COW buffer.
+        return previous.withUnsafeBufferPointer { lhs in
+            next.withUnsafeBufferPointer { rhs in lhs.baseAddress == rhs.baseAddress }
+        }
+    }
+}
+
 /// Backfill uses only authenticated sync packets the inbox already retained
 /// with the original message. The Rust projection still validates the source.
 enum LocalMentionBackfill {
@@ -119,20 +157,25 @@ extension DemoStore {
     func localMentionHistory(query: String = "", kind: LocalMentionKind? = nil, limit: Int = 30,
                              scopedTo scope: Set<String>? = nil, includeLocalNames: Bool = false) -> LocalMentionPage {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard term.isEmpty || InboxSearchScope.term(term) != nil, limit > 0 else {
+        guard (term.isEmpty || InboxSearchScope.term(term) != nil), limit > 0,
+              let index = localMentionCandidates() else {
             return .init(count: 0, items: [])
         }
-        let groups = Dictionary(uniqueKeysWithValues: localArchiveThreads().lazy.filter {
-            $0.group && (scope?.contains($0.id) ?? true)
-        }.map { ($0.id, $0) })
-        let rows = localArchiveRows(in: Set(groups.keys))
+        let groups = localMentionThreads(in: index.rooms, scopedTo: scope)
+        guard !groups.isEmpty else { return .init(count: 0, items: []) }
+        let rows = snapshot.messages
         let account = snapshot.account
         let peerQuery = PeerSearchQuery(term)
-        var matched: [(ChatMessage, Chat, LocalMentionKind)] = []
-        for row in rows {
-            guard let group = groups[row.threadID], let target = LocalMentionKind.classify(row, account: account),
-                  kind == nil || target == kind else { continue }
-            if !peerQuery.isEmpty && !matchesArchiveThread(group, query: peerQuery) &&
+        let matchingRooms = peerQuery.isEmpty ? [] : Set(groups.values.lazy.filter {
+            self.matchesArchiveThread($0, query: peerQuery)
+        }.map(\.id))
+        let unread = snapshot.unreadMessageKeys ?? []
+        var count = 0
+        var items: [LocalMentionHit] = []
+        for entry in index.entries where kind == nil || entry.kind == kind {
+            let row = rows[entry.offset]
+            guard let group = groups[row.threadID], isLocalReadRecord(row) else { continue }
+            if !peerQuery.isEmpty && !matchingRooms.contains(row.threadID) &&
                 !displayBody(row).localizedStandardContains(term) {
                 guard let sender = verifiedSender(row) else { continue }
                 let senderMatches = includeLocalNames && scope == nil
@@ -140,17 +183,14 @@ extension DemoStore {
                     : sender.displayName.localizedStandardContains(term)
                 guard senderMatches else { continue }
             }
-            matched.append((row, group, target))
-        }
-        matched.sort { ($0.0.timestamp, $0.0.threadID, $0.0.id) > ($1.0.timestamp, $1.0.threadID, $1.0.id) }
-        let unread = snapshot.unreadMessageKeys ?? []
-        let items = matched.prefix(limit).map { row, group, target in
+            count += 1
+            guard items.count < limit else { continue }
             let preview = displayBody(row).prefix(200).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            return LocalMentionHit(account: account, id: row.key, chat: group, kind: target, date: row.date,
-                                   sender: verifiedSender(row)?.displayName, preview: preview,
-                                   unread: unread.contains(row.key))
+            items.append(LocalMentionHit(account: account, id: row.key, chat: group, kind: entry.kind, date: row.date,
+                                         sender: verifiedSender(row)?.displayName, preview: preview,
+                                         unread: unread.contains(row.key)))
         }
-        return .init(count: matched.count, items: items)
+        return .init(count: count, items: items)
     }
 
     func permitsLocalMention(_ hit: LocalMentionHit) -> Bool {
@@ -228,7 +268,7 @@ struct LocalMentionHistory<Destination: View>: View {
         .onChange(of: lease) { stopBackfill() }
         .onChange(of: scene) { if scene == .background { stopBackfill() } }
         .onDisappear { stopBackfill() }
-        .confirmationDialog("补录本机提及？", isPresented: $confirmingBackfill, titleVisibility: .visible) {
+        .alert("补录本机提及？", isPresented: $confirmingBackfill) {
             Button("开始补录", action: startBackfill)
             Button("取消", role: .cancel, action: stopBackfill)
         } message: {

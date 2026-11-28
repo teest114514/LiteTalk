@@ -45,6 +45,7 @@ impl VoiceOffer {
 enum State {
     // A later finalized message with the same ID can land normally.
     Pending,
+    Cancelled,
     Offer(VoiceOffer),
 }
 
@@ -77,10 +78,11 @@ fn offer(msg: &AddMessage, account: &str) -> Option<State> {
     if elements.next().is_some() {
         return None;
     }
-    if node.attribute("cancelflag").is_some_and(|v| v != "0")
-        || node.attribute("endflag").is_some_and(|v| v != "1")
-    {
-        return Some(State::Pending);
+    match (node.attribute("cancelflag"), node.attribute("endflag")) {
+        (Some("1"), _) => return Some(State::Cancelled),
+        (None | Some("0"), Some("0")) => return Some(State::Pending),
+        (None | Some("0"), None | Some("1")) => {}
+        _ => return None,
     }
     let number = |key| node.attribute(key)?.parse::<u32>().ok();
     let length = number("length").filter(|n| (1..=MAX_ENCODED as u32).contains(n));
@@ -126,10 +128,11 @@ fn offer(msg: &AddMessage, account: &str) -> Option<State> {
     }))
 }
 
-/// Streaming or canceled messages stay deferred, not playable.
+/// An unfinished or cancelled voice never exposes a playable source.
 pub(crate) fn project(msg: &AddMessage, account: &str) -> Option<(Value, bool)> {
     let item = match offer(msg, account) {
-        Some(State::Pending) => return None,
+        Some(State::Pending) => return Some((json!({"streamState":"pending"}), true)),
+        Some(State::Cancelled) => return Some((json!({"streamState":"cancelled"}), true)),
         Some(State::Offer(item)) => item,
         None => VoiceOffer::default(),
     };
@@ -265,6 +268,12 @@ mod tests {
             34,
         );
         assert!(offered(&early, "self", "peer", "61").is_none());
-        assert!(project(&wire::decode_add_message(&early, "self").unwrap(), "self").is_none());
+        let pending = project(&wire::decode_add_message(&early, "self").unwrap(), "self").unwrap();
+        assert_eq!(pending, (json!({"streamState":"pending"}), true));
+        let cancelled = crate::fixture_message_kind("peer", "self",
+            &body.replace("<voicemsg", "<voicemsg cancelflag='1'"), 61, 1, 34);
+        assert!(offered(&cancelled, "self", "peer", "61").is_none());
+        assert_eq!(project(&wire::decode_add_message(&cancelled, "self").unwrap(), "self"),
+            Some((json!({"streamState":"cancelled"}), true)));
     }
 }

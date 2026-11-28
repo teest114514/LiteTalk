@@ -875,6 +875,27 @@ extension FixtureTextDriver: LinkSubmissionDriver {
 struct ChannelsCoverRequest: Hashable {
     let key: MessageKey
     let epoch: UUID
+    let evidence: Data
+}
+
+enum ChannelsCoverRead<Image> {
+    case ready(Image)
+    case retry(ContinuousClock.Instant)
+    case unavailable
+
+    var image: Image? {
+        if case .ready(let image) = self { return image }
+        return nil
+    }
+}
+
+enum ChannelsCoverRetryPolicy {
+    static let delay: Duration = .seconds(10)
+    static let visibleAttempts = 2
+
+    static func isTemporary(error: String?, missingReply: Bool) -> Bool {
+        missingReply || error == "busy" || error == "transport_unavailable"
+    }
 }
 
 struct ChannelsCoverReply: Decodable {

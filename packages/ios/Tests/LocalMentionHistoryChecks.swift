@@ -11,6 +11,14 @@ private final class MentionHistoryDisk: InboxPersistence {
 }
 
 @MainActor
+private struct MentionHistoryGroupDriver: GroupEditDriver {
+    let account: String
+    func submitGroupEdit(_ attempt: GroupEditAttempt) async -> GroupEditResult {
+        .init(.needsReview, operation: attempt.operation)
+    }
+}
+
+@MainActor
 @main
 private enum LocalMentionHistoryChecks {
     static func main() async {
@@ -46,6 +54,7 @@ private enum LocalMentionHistoryChecks {
         let beforeBrowsing = disk.bytes
         let first = store.localMentionHistory(limit: 1)
         precondition(first.count == 3 && first.items.first?.id == everyone.key)
+        let initialIndex = store.localMentionCandidates()!
         let all = store.localMentionHistory()
         precondition(all.items.map(\.id) == [everyone.key, direct.key, both.key])
         precondition(all.items.map(\.kind) == [.everyone, .direct, .direct])
@@ -58,7 +67,14 @@ private enum LocalMentionHistoryChecks {
         precondition(hit.sender == "Alice Fixture" && hit.preview == "Field report")
         precondition(store.localMentionHistory(query: "field report", kind: .everyone).count == 0)
         precondition(store.localMentionHistory(query: String(repeating: "词", count: 150)).count == 0)
+        precondition(store.localMentionHistory(scopedTo: [external]).items.map(\.id) == [everyone.key])
+        precondition(store.localMentionHistory(scopedTo: []).count == 0)
+        precondition(store.localMentionCandidates() === initialIndex)
         precondition(disk.bytes == beforeBrowsing)
+
+        precondition(store.rememberContact(.init(id: room, displayName: "Updated Fixture Room"), requested: room))
+        precondition(store.localMentionHistory(query: "updated fixture room").count == 2)
+        precondition(store.localMentionCandidates() === initialIndex, "directory edits must not rebuild row offsets")
 
         let separate = DemoStore(liveAccount: "other_account", disk: MentionHistoryDisk())
         await separate.refreshLive(authorized: { true }) { _ in
@@ -70,11 +86,23 @@ private enum LocalMentionHistoryChecks {
         }
         precondition(store.localMentionHistory().items.map(\.id) == [everyone.key, both.key])
         precondition(!store.permitsLocalMention(hit))
+        let afterRecallIndex = store.localMentionCandidates()!
         store.markRead(external)
         precondition(store.localMentionHistory(kind: .everyone).items.first?.unread == false)
+        precondition(store.localMentionCandidates() === afterRecallIndex, "read state must not rebuild row offsets")
         let reopened = DemoStore(liveAccount: account, disk: disk)
         precondition(reopened.localMentionHistory().items.map(\.id) == [everyone.key, both.key])
-        print("Local mention history checks passed: exact metadata, type precedence, search, paging, account scope, recall and read-only browsing.")
+        let roster = store.roster(for: room)!
+        let view = GroupManagementSnapshot(room: room, version: String(repeating: "a", count: 64),
+                                           title: "Updated Fixture Room", roster: roster, canRemove: false)
+        let leave = await store.editGroup(.init(.leave, room: room), from: view,
+                                          using: MentionHistoryGroupDriver(account: account))
+        precondition(leave.status == .needsReview && store.isGroupDeparturePending(room))
+        precondition(store.localMentionHistory().items.map(\.id) == [everyone.key])
+        precondition(store.rememberGroupDeparture(requested: room))
+        precondition(store.localMentionHistory().items.map(\.id) == [everyone.key])
+        precondition(store.localMentionCandidates() === afterRecallIndex)
+        print("Local mention history checks passed: exact metadata, index reuse, search, paging, account scope, recall and group departure.")
     }
 
     private static func richReplays() async {
@@ -92,6 +120,7 @@ private enum LocalMentionHistoryChecks {
         }
         let before = store.unreadCount
         precondition(before == 2 && store.localMentionHistory().count == 0)
+        let emptyIndex = store.localMentionCandidates()!
         location.mentionIDs = [account]
         picture.mentionIDs = ["notify@all"]
         await store.refreshLive(authorized: { true }) { _ in
@@ -99,6 +128,7 @@ private enum LocalMentionHistoryChecks {
         }
         precondition(store.snapshot.cursor == [2] && store.unreadCount == before)
         let originals = store.localMentionHistory().items
+        precondition(store.localMentionCandidates() !== emptyIndex, "same-count row mutations invalidate the index")
         precondition(originals.map(\.id) == [picture.key, location.key] && originals.map(\.kind) == [.everyone, .direct])
         precondition(store.localMentionHistory(query: "fixture park").items.first?.id == location.key)
         precondition(DemoStore(liveAccount: account, disk: disk).localMentionHistory().count == 2)
@@ -147,6 +177,7 @@ private enum LocalMentionHistoryChecks {
         }
         let before = store.snapshot
         let diskBefore = disk.bytes
+        let beforeIndex = store.localMentionCandidates()!
         let review = store.reviewLocalMentionBackfill()!
         precondition(Set(review.sources.map(\.key)) == [own.key, everyone.key, wrongRoom.key, ambiguous.key, wrongTime.key])
         let wrongAccount = DemoStore(liveAccount: "other_owner", disk: MentionHistoryDisk())
@@ -161,6 +192,7 @@ private enum LocalMentionHistoryChecks {
         disk.rejectWrites = true
         let failed = await store.backfillLocalMentions(review, permitted: { true })
         precondition(failed == .storageUnavailable && store.snapshot == before && disk.bytes == diskBefore)
+        precondition(store.localMentionCandidates() === beforeIndex && store.localMentionHistory().count == 0)
         disk.rejectWrites = false
         let result = await store.backfillLocalMentions(review, permitted: { true })
         precondition(result == .applied(2))

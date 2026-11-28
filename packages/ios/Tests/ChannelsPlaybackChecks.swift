@@ -79,12 +79,24 @@ private enum ChannelsPlaybackChecks {
                                     card: LinkCard) async throws {
         guard let source = ChannelsVideoSource(account: account, key: key, card: card)
         else { preconditionFailure("invalid source fixture") }
-        var staged: StagedChannelsVideo? = try await .stageFromVerifiedResponse(data, source: source)
+        let cacheRoot = FileManager.default.temporaryDirectory.appendingPathComponent("channels-cache-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cacheRoot) }
+        let cache = AccountMediaCache(root: cacheRoot)
+        let slot = AccountMediaCache.Slot(account: account, key: key, variant: "channels-video", packet: source.packet)
+        await cache.save(slot, data: data, format: "mp4")
+        func cachedCopy() async throws -> StagedChannelsVideo {
+            let stage = try StagedChannelsVideo.makeStaging()
+            let hit = await cache.restore(slot, to: stage, formats: ["mp4"])!
+            precondition(hit.bytes == UInt64(data.count) && hit.sha256 == MCPFileIdentity.digest(data))
+            return try await .validate(stage, receipt: .init(byteCount: hit.bytes, sha256: hit.sha256), source: source)
+        }
+        var staged: StagedChannelsVideo? = try await cachedCopy()
         let url = staged!.url
         precondition(url.lastPathComponent == "视频号视频.mp4")
         precondition(staged!.byteCount == UInt64(data.count))
         let identical = try Data(contentsOf: url)
         precondition(identical == data)
+        precondition(PhotosMediaSource(channels: staged!)?.ready == true)
         precondition(staged!.canExport(account: account, key: key, card: card))
         precondition(!staged!.canExport(account: "another", key: key, card: card))
         precondition(!staged!.canExport(account: account,
@@ -107,8 +119,15 @@ private enum ChannelsPlaybackChecks {
         staged = nil
         precondition(!FileManager.default.fileExists(atPath: url.deletingLastPathComponent().path))
 
-        let empty = try? await StagedChannelsVideo.stageFromVerifiedResponse(Data(), source: source)
-        let invalid = try? await StagedChannelsVideo.stageFromVerifiedResponse(Data("not a movie".utf8), source: source)
-        precondition(empty == nil && invalid == nil)
+        let reopened = try await cachedCopy()
+        precondition(reopened.ready, "opening or exporting a cached copy must not mutate the cache")
+        let fixture = try StagedChannelsVideo.makeStaging()
+        let invalidData = Data("not a movie".utf8)
+        let claimed = AttachmentReceipt(byteCount: UInt64(invalidData.count), sha256: MCPFileIdentity.digest(invalidData))
+        let incomplete = try? await StagedChannelsVideo.validate(fixture, receipt: claimed, source: source)
+        let output = FileHandle(fileDescriptor: fixture.descriptor, closeOnDealloc: false)
+        try output.write(contentsOf: invalidData)
+        let invalid = try? await StagedChannelsVideo.validate(fixture, receipt: claimed, source: source)
+        precondition(incomplete == nil && invalid == nil)
     }
 }

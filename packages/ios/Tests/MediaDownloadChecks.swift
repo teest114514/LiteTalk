@@ -13,7 +13,12 @@ private final class SettingsDisk: InboxPersistence {
 @MainActor
 @main
 private enum MediaDownloadChecks {
-    static func main() throws {
+    static func main() async throws {
+        if CommandLine.arguments.contains("--account-storage-only") {
+            try await checkAccountCache()
+            print("Account media cache checks passed, including storage isolation.")
+            return
+        }
         let unit = MediaDownloadPolicy.mib
         let wifi = MediaDownloadPolicy(mode: .wifi, limitBytes: unit)
         let all = MediaDownloadPolicy(mode: .any, limitBytes: unit)
@@ -22,6 +27,11 @@ private enum MediaDownloadChecks {
         let hotspot = MediaDownloadNetwork(available: true, wifi: true, expensive: true)
         let lowData = MediaDownloadNetwork(available: true, wifi: true, constrained: true)
         precondition(!MediaDownloadPolicy().allows(home, foreground: true))
+        precondition(MediaDownloadPolicy().visiblePolicy.allows(home, foreground: true))
+        precondition(!MediaDownloadPolicy().visiblePolicy.allows(cellular, foreground: true))
+        precondition(!MediaDownloadPolicy(mode: .off, loadVisiblePreviews: false).visiblePolicy.allows(home, foreground: true))
+        precondition(ConversationMediaTileSize.fitting(width: 1920, height: 1080) == CGSize(width: 210, height: 145))
+        precondition(ConversationMediaTileSize.fitting(width: 1080, height: 1920) == CGSize(width: 145, height: 200))
         precondition(wifi.allows(home, foreground: true) && !wifi.allows(home, foreground: false))
         precondition(!wifi.allows(cellular, foreground: true) && !wifi.allows(hotspot, foreground: true))
         precondition(all.allows(cellular, foreground: true) && !all.allows(lowData, foreground: true))
@@ -98,14 +108,238 @@ private enum MediaDownloadChecks {
         let stickerRow = ChatMessage(id: "15", threadID: "peer", body: "表情", outgoing: false,
                                      timestamp: 2, attachedSticker: sticker)
         let stickerItem = AutomaticMediaItem.plans(stickerRow, policy: wifi, originalBytes: { nil }) { kind, _ in
-            precondition(kind == "sticker")
-            return 8
+            precondition(kind == "sticker" || kind == "sticker_length")
+            return kind == "sticker" ? 16 : 8
         }.first!
+        precondition(stickerItem.offer.bytes == 16 &&
+                     AutomaticMediaCopy.sticker(Data(count: 8)).matches(stickerItem.offer) &&
+                     !AutomaticMediaCopy.sticker(Data(count: 16)).matches(stickerItem.offer))
         cache.insert(stickerItem, copy: .sticker(Data(count: 7)))
         precondition(!cache.entries.contains { $0.item.key == stickerItem.key })
 
-        try checkActivity(file: item(16, bytes: 12)!, preview: two[0], original: two[1], voice: voiceItem)
-        print("Media download checks passed: staged progress, per-variant status, bounded issue list, account settings and cache.")
+        let file = item(16, bytes: 12)!
+        try checkActivity(file: file, preview: two[0], original: two[1], voice: voiceItem)
+        checkVisibleHistory(policy: wifi, packet: packet, photo: previews, originalPhoto: picture, video: video,
+                            voice: voiceRow, sticker: stickerRow, arrival: file, preview: two[0])
+        try await checkAccountCache()
+        try await checkCacheRecency()
+        print("Media download checks passed: visible-history queue, policy, progress, and persistent account cache.")
+    }
+
+    private static func checkAccountCache() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let a = AccountMediaCache(root: root)
+        let key = MessageKey(threadID: "fixture-thread", serverOrLocalID: "42")
+        let packet = Data([0x55])
+        let bytes = Data([1, 2, 3, 4])
+        let slot = AccountMediaCache.Slot(account: "first", key: key, variant: "wave", packet: packet)
+        await a.save(slot, data: bytes, format: "voice")
+        let reopened = AccountMediaCache(root: root)
+        let cached = await reopened.load(slot, format: "voice", maximum: 16)
+        precondition(cached == bytes)
+        let used = await reopened.storageUsage(account: "first")
+        let otherUsage = await reopened.storageUsage(account: "second")
+        precondition((used?.logicalBytes ?? 0) >= Int64(bytes.count) && (used?.allocatedBytes ?? 0) > 0)
+        precondition((used?.fileCount ?? 0) >= 2 && used?.partial == false)
+        precondition(otherUsage == LocalStorageFootprint())
+        for mismatch in [
+            AccountMediaCache.Slot(account: "second", key: key, variant: "wave", packet: packet),
+            AccountMediaCache.Slot(account: "first", key: .init(threadID: "other", serverOrLocalID: "42"),
+                                   variant: "wave", packet: packet),
+            AccountMediaCache.Slot(account: "first", key: key, variant: "silk", packet: packet),
+            AccountMediaCache.Slot(account: "first", key: key, variant: "wave", packet: Data([0x56])),
+        ] {
+            let denied = await reopened.load(mismatch, format: "voice", maximum: 16)
+            precondition(denied == nil)
+        }
+        let tooSmall = await reopened.load(slot, format: "voice", maximum: 3)
+        precondition(tooSmall == nil)
+
+        let frame = try Data(contentsOf: URL(fileURLWithPath:
+            "../native-client-rust/crates/wechat-simulator/fixtures/sticker.gif"))
+        let payload = PicturePreviewPayload.motion(.init(frames: [
+            .init(image: frame, milliseconds: 20), .init(image: frame, milliseconds: 150)
+        ], cycles: 2))
+        let preview = AccountMediaCache.Slot(account: "first", key: key, variant: "picture-preview-standard", packet: packet)
+        await reopened.save(preview, data: try PropertyListEncoder().encode(payload), format: "preview")
+        let restored = await a.load(preview, format: "preview", maximum: 2 * 1024 * 1024)
+        if case .motion(let motion) = try PropertyListDecoder().decode(PicturePreviewPayload.self, from: restored!) {
+            precondition(motion.cycles == 2 && motion.frames.map(\.milliseconds) == [20, 150] &&
+                         motion.frames.allSatisfy { $0.image == frame })
+        } else { preconditionFailure("the persisted preview must preserve animated frame metadata") }
+
+        let file = AccountMediaCache.Slot(account: "first", key: key, variant: "file", packet: packet)
+        let input = try AttachmentStaging(name: "fixture.txt", boundary: .exact(4), readable: false)
+        try input.writeDemo(bytes)
+        let receipt = AttachmentReceipt(byteCount: 4, sha256: MCPFileIdentity.digest(bytes))
+        await reopened.save(file, staging: input, url: input.url, receipt: receipt, format: "file")
+        let target = try AttachmentStaging(name: "fixture.txt", boundary: .exact(4), readable: false)
+        let hit = await a.restore(file, to: target, formats: ["file"])
+        precondition(hit?.sha256 == receipt.sha256)
+        let result = try target.readBoundedCopy(at: target.url, confirmedBytes: 4, maximum: 16)
+        precondition(result == bytes)
+        let wrong = try AttachmentStaging(name: "fixture.txt", boundary: .exact(5), readable: false)
+        let mismatch = await a.restore(file, to: wrong, formats: ["file"])
+        precondition(mismatch == nil && wrong.currentBytes == 0)
+
+        // A same-size overwrite must not pass just because the receipt is intact.
+        let directories = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        let entries = try FileManager.default.contentsOfDirectory(at: directories[0], includingPropertiesForKeys: nil)
+        for entry in entries { try Data([4, 3, 2, 1]).write(to: entry.appendingPathComponent("payload")) }
+        let corrupted = try AttachmentStaging(name: "fixture.txt", boundary: .exact(4), readable: false)
+        let invalid = await reopened.restore(file, to: corrupted, formats: ["file"])
+        precondition(invalid == nil && corrupted.currentBytes == 0)
+        let corruptVoice = await reopened.load(slot, format: "voice", maximum: 16)
+        precondition(corruptVoice == nil)
+        await reopened.save(slot, data: bytes, format: "voice")
+        await reopened.remove(account: "first", message: key)
+        let recalled = await a.load(slot, format: "voice", maximum: 16)
+        precondition(recalled == nil)
+        let other = AccountMediaCache.Slot(account: "second", key: key, variant: "wave", packet: packet)
+        await a.save(other, data: bytes, format: "voice")
+        await reopened.save(slot, data: bytes, format: "voice")
+        let cleared = await reopened.clear(account: "first")
+        let retained = await a.load(other, format: "voice", maximum: 16)
+        let removed = await a.load(slot, format: "voice", maximum: 16)
+        precondition(cleared && retained == bytes && removed == nil)
+    }
+
+    private static func checkCacheRecency() async throws {
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? manager.removeItem(at: root) }
+        func slot(_ n: UInt8) -> AccountMediaCache.Slot {
+            .init(account: "recency", key: .init(threadID: "fixture", serverOrLocalID: String(n)),
+                  variant: "voice", packet: Data([1]))
+        }
+        func modified(_ path: URL) throws -> Date {
+            try path.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate!
+        }
+        let initial = AccountMediaCache(root: root, entryLimit: 2)
+        await initial.save(slot(1), data: Data([1]), format: "voice")
+        await initial.save(slot(2), data: Data([2]), format: "voice")
+        let account = try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).first!
+        let items = try manager.contentsOfDirectory(at: account, includingPropertiesForKeys: nil)
+        let oldest = try items.first { try Data(contentsOf: $0.appendingPathComponent("payload")) == Data([1]) }!
+        let newer = try items.first { try Data(contentsOf: $0.appendingPathComponent("payload")) == Data([2]) }!
+        let receipt = oldest.appendingPathComponent("receipt")
+        let payload = oldest.appendingPathComponent("payload")
+        let marker = oldest.appendingPathComponent("access")
+        try manager.setAttributes([.modificationDate: Date().addingTimeInterval(-172800)], ofItemAtPath: receipt.path)
+        try manager.setAttributes([.modificationDate: Date().addingTimeInterval(-86400)],
+                                  ofItemAtPath: newer.appendingPathComponent("receipt").path)
+        let originalReceipt = try modified(receipt)
+        let originalPayload = try modified(payload)
+        let restored = AccountMediaCache(root: root, entryLimit: 2)
+        let hit = await restored.load(slot(1), format: "voice", maximum: 8)
+        precondition(hit == Data([1]) && manager.fileExists(atPath: marker.path))
+        let unchanged = try modified(receipt) == originalReceipt && modified(payload) == originalPayload
+        precondition(unchanged, "cache hits never modify the media or authenticated receipt")
+
+        try manager.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: marker.path)
+        let beforeFailedRead = try modified(marker)
+        let wrongFormat = await restored.load(slot(1), format: "wrong", maximum: 8)
+        let afterFailedRead = try modified(marker)
+        precondition(wrongFormat == nil && beforeFailedRead == afterFailedRead)
+
+        let another = AccountMediaCache(root: root, entryLimit: 2)
+        await another.save(slot(3), data: Data([3]), format: "voice")
+        precondition(manager.fileExists(atPath: oldest.path) && !manager.fileExists(atPath: newer.path),
+                     "keep a recently read entry over a more recently written but unused entry")
+        try manager.setAttributes([.modificationDate: Date().addingTimeInterval(-AccountMediaCache.maxAge - 60)],
+                                  ofItemAtPath: receipt.path)
+        let expired = await another.load(slot(1), format: "voice", maximum: 8)
+        precondition(expired == nil, "access recency cannot extend the verification age")
+        await another.save(slot(4), data: Data([4]), format: "voice")
+        precondition(!manager.fileExists(atPath: oldest.path))
+    }
+
+    private static func checkVisibleHistory(policy: MediaDownloadPolicy, packet: Data, photo: ChatMessage,
+                                            originalPhoto: ChatMessage, video: ChatMessage, voice: ChatMessage,
+                                            sticker: ChatMessage, arrival: AutomaticMediaItem, preview: AutomaticMediaItem) {
+        let viewport = CGSize(width: 320, height: 480)
+        precondition(!AutomaticMediaItem.visibleEnough(CGRect(x: 0, y: 470, width: 70, height: 100), in: viewport))
+        precondition(!AutomaticMediaItem.visibleEnough(CGRect(x: 400, y: 10, width: 70, height: 100), in: viewport))
+        precondition(AutomaticMediaItem.visibleEnough(CGRect(x: 0, y: 400, width: 70, height: 100), in: viewport))
+        precondition(AutomaticMediaItem.visibleEnough(CGRect(x: 0, y: -50, width: 70, height: 900), in: viewport))
+
+        func history(_ row: ChatMessage, with policy: MediaDownloadPolicy, poster: Bool = false,
+                     previewsOnly: Bool = false) -> [AutomaticMediaItem] {
+            AutomaticMediaItem.plans(row, policy: policy, trigger: .visibleHistory, previewsOnly: previewsOnly, originalBytes: {
+                preconditionFailure("historical prefetch must not resolve the original")
+            }, reservation: { kind, bytes in
+                precondition(bytes == packet)
+                if kind == "video_poster" && !poster { return nil }
+                return kind == "standard" ? policy.limitBytes + 1 : 72
+            })
+        }
+        precondition(history(photo, with: policy).map(\.slot.kind) == [.preview(.thumbnail), .preview(.original)])
+        precondition(history(photo, with: policy).first == preview)
+        precondition(history(originalPhoto, with: policy).map(\.slot.kind) == [.preview(.original)])
+        precondition(history(photo.redacted(), with: policy).isEmpty && history(photo, with: .init()).isEmpty)
+        let sent = ChatMessage(id: photo.id, threadID: photo.threadID, body: photo.body, outgoing: true,
+                               timestamp: photo.timestamp, attachedImage: photo.attachedImage)
+        precondition(history(sent, with: policy).first == preview)
+        precondition(AutomaticMediaItem.plans(sent, policy: policy, originalBytes: { 10 }).isEmpty)
+        guard let movie = video.attachedVideo, let standard = movie.copies.first(where: { $0.kind == .standard })
+        else { preconditionFailure("fixture") }
+        precondition(history(video, with: policy).map(\.offer) == [.movie(movie, standard)])
+        precondition(history(video, with: policy, poster: true, previewsOnly: true).map(\.offer) ==
+                     [.moviePoster(movie, bytes: 72)])
+        precondition(history(video, with: policy, previewsOnly: true).isEmpty)
+        precondition(history(voice, with: policy, previewsOnly: true).isEmpty)
+        var originalVideo = video
+        originalVideo.attachedVideo = .init(seconds: movie.seconds, copies: movie.copies.filter { $0.kind == .original },
+                                            protectedPacket: packet)
+        precondition(AutomaticMediaItem.supportsVisibleHistory(originalVideo) && history(originalVideo, with: policy).isEmpty)
+        precondition(history(originalVideo, with: policy, poster: true).first?.slot.kind == .moviePoster)
+        let file = ChatMessage(id: arrival.key.serverOrLocalID, threadID: arrival.key.threadID, body: "文件", outgoing: false,
+                               timestamp: 1, attachedFile: .init(name: "file.txt", byteCount: 8, protectedPacket: packet))
+        precondition(!AutomaticMediaItem.supportsVisibleHistory(file) && history(file, with: policy).isEmpty)
+        guard case .voice = history(voice, with: policy).first?.offer,
+              case .sticker = history(sticker, with: policy).first?.offer else { preconditionFailure("playable media") }
+
+        let first = UUID(), second = UUID()
+        var queue = AutomaticMediaQueue()
+        queue.enqueue(preview, visibleReader: first)
+        queue.enqueue(preview, visibleReader: second)
+        queue.enqueue(arrival, visibleReader: nil)
+        precondition(queue.items == [arrival, preview])
+        queue.removeVisible(reader: second)
+        precondition(queue.items == [arrival, preview])
+        queue.removeVisible(reader: first)
+        precondition(queue.items == [arrival])
+        queue.enqueue(preview, visibleReader: first)
+        queue.enqueue(preview, visibleReader: nil) // A live arrival supersedes the viewport lifetime.
+        queue.removeVisible(reader: first)
+        precondition(queue.items == [arrival, preview])
+        precondition(queue.takeFirst() == arrival && queue.takeFirst() == preview)
+        queue.enqueue(preview, visibleReader: first)
+        precondition(queue.first == nil, "scrolling back must not repeat an attempt")
+        queue = .init()
+
+        for id in 1...MediaDownloadPolicy.maxQueued {
+            queue.enqueue(.init(key: .init(threadID: "older", serverOrLocalID: String(id)), offer: preview.offer),
+                          visibleReader: first)
+        }
+        precondition(!queue.hasRoom(for: first) && queue.hasRoom(for: nil))
+        queue.enqueue(arrival, visibleReader: nil)
+        precondition(queue.count == MediaDownloadPolicy.maxQueued && queue.first == arrival)
+        queue.retain { $0.key.threadID != "older" }
+        precondition(queue.items == [arrival]) // Invalidated/withdrawn work never reaches the driver.
+        queue.clearPending()
+        for id in 1...AutomaticMediaQueue.maxHistoryAttempts {
+            queue.enqueue(.init(key: .init(threadID: "older", serverOrLocalID: String(id)), offer: preview.offer),
+                          visibleReader: first)
+            precondition(queue.takeFirst() != nil)
+        }
+        precondition(queue.hasRoom(for: first), "a bounded dedup ledger must not stop later rows")
+        let next = AutomaticMediaItem(key: .init(threadID: "recent", serverOrLocalID: "9999"), offer: preview.offer)
+        queue.enqueue(next, visibleReader: first)
+        precondition(queue.takeFirst() == next)
+        queue.enqueue(next, visibleReader: first)
+        precondition(queue.first == nil, "a recent attempt must still be deduplicated")
     }
 
     private static func checkActivity(file: AutomaticMediaItem, preview: AutomaticMediaItem,

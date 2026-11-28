@@ -1,12 +1,14 @@
-//! Bounded TCP for the native client. The embedding app supplies concrete,
-//! approved endpoints. The driver does not expand approval through DNS,
-//! service redirects, or a fallback connection.
+//! Bounded TCP for the native client. Static integrator profiles retain their
+//! exact endpoints. Phone login routes are learned from saved authorization or
+//! authenticated protocol redirects and use OS DNS, including VPN/Fake-IP
+//! addresses. External media keeps its separate request and integrity checks.
 
+use crate::stickers::{trace_phase, TraceCause, TraceStage};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -27,6 +29,9 @@ const MAX_CALL: Duration = Duration::from_secs(60);
 const MAX_IO: usize = wechat_protocol::MAX_MESSAGE_BYTES;
 const CHECK_TIMEOUT: Duration = Duration::from_millis(800);
 const CHECK_PATH: &str = "/health";
+const ROUTE_DNS_LIMIT: Duration = Duration::from_secs(3);
+const ROUTE_CONNECT_LIMIT: Duration = Duration::from_secs(4);
+const ROUTE_RECHECK: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndpointError {
@@ -43,6 +48,35 @@ impl std::fmt::Display for EndpointError {
     }
 }
 impl std::error::Error for EndpointError {}
+
+/// Fixed reasons for a rejected authenticated login route. No hostname,
+/// DNS answer, or credential is retained in the diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhoneRegionBlock {
+    Host,
+    DnsAddress,
+    Capacity,
+}
+
+impl PhoneRegionBlock {
+    pub(crate) fn diagnostic(self) -> &'static str {
+        match self {
+            Self::Host => "HOST",
+            Self::DnsAddress => "DNS-ADDRESS",
+            Self::Capacity => "LIMIT",
+        }
+    }
+
+    fn error(self) -> anyhow::Error {
+        anyhow::Error::new(EndpointError::NotApproved).context(self)
+    }
+}
+
+impl std::fmt::Display for PhoneRegionBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.diagnostic())
+    }
+}
 
 fn canonical_host(value: &str) -> Option<String> {
     let name = value.trim();
@@ -83,17 +117,126 @@ pub struct ApprovedTcp {
 struct PhoneRegions {
     owner_open: Arc<AtomicBool>,
     pins: Mutex<EndpointMap>,
+    recovery: Mutex<BTreeMap<(String, u16), Recovery>>,
 }
 
-fn phone_region_host(host: &str, role: &str) -> bool {
-    let Some(label) = host.strip_suffix(".weixin.qq.com").or_else(|| host.strip_suffix(".wechat.com")) else {
-        return false;
-    };
-    // A single DNS label ending in the exact login role. No other Tencent
-    // domain, nested subdomain, suffix match, IP literal or port is admitted.
-    label.strip_suffix(role).is_some_and(|prefix| {
-        prefix.len() <= 12 && prefix.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-    })
+struct Recovery {
+    checked: Instant,
+    replacement: Option<SocketAddr>,
+}
+
+async fn resolve_public_route(
+    host: String,
+    port: u16,
+    wait: Duration,
+) -> anyhow::Result<Vec<SocketAddr>> {
+    match timeout(
+        wait.min(ROUTE_DNS_LIMIT),
+        tokio::net::lookup_host((host.as_str(), port)),
+    ).await {
+        Err(_) => {
+            trace_phase(TraceStage::Dns, TraceCause::Timeout, 0);
+            Err(TransportError::Timeout.into())
+        }
+        Ok(Err(_)) => {
+            trace_phase(TraceStage::Dns, TraceCause::LookupFailed, 0);
+            Err(TransportError::Disconnected.into())
+        }
+        Ok(Ok(results)) => {
+            trace_phase(TraceStage::Dns, TraceCause::Ok, 0);
+            Ok(results.take(33).collect())
+        }
+    }
+}
+
+impl PhoneRegions {
+    fn check_owner(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.owner_open.load(Ordering::Acquire),
+            TransportError::Disconnected
+        );
+        Ok(())
+    }
+
+    fn route(&self, host: &str, previous: SocketAddr) -> SocketAddr {
+        self.recovery
+            .lock()
+            .ok()
+            .and_then(|routes| {
+                routes
+                    .get(&(host.into(), previous.port()))
+                    .and_then(|route| route.replacement)
+            })
+            .unwrap_or(previous)
+    }
+
+    fn remember(&self, host: &str, address: SocketAddr) {
+        if let Ok(mut routes) = self.recovery.lock() {
+            if let Some(route) = routes.get_mut(&(host.into(), address.port())) {
+                if self.check_owner().is_ok() {
+                    route.replacement = Some(address);
+                }
+            }
+        }
+    }
+
+    async fn replacement<F, R>(
+        &self,
+        host: &str,
+        previous: SocketAddr,
+        wait: Duration,
+        allows: impl Fn(SocketAddr) -> bool,
+        resolve: F,
+    ) -> anyhow::Result<Option<SocketAddr>>
+    where
+        F: FnOnce(String, u16, Duration) -> R,
+        R: std::future::Future<Output = anyhow::Result<Vec<SocketAddr>>>,
+    {
+        self.check_owner()?;
+        let port = previous.port();
+        let now = Instant::now();
+        {
+            let mut routes = self
+                .recovery
+                .lock()
+                .map_err(|_| EndpointError::InvalidRule)?;
+            let key = (host.into(), port);
+            if let Some(route) = routes.get_mut(&key) {
+                if now.duration_since(route.checked) < ROUTE_RECHECK {
+                    return Ok(None);
+                }
+                route.checked = now;
+            } else {
+                // Only callers that already verified the exact route reach here.
+                if routes.len() >= 32 {
+                    return Ok(None);
+                }
+                routes.insert(
+                    key,
+                    Recovery {
+                        checked: now,
+                        replacement: None,
+                    },
+                );
+            }
+        }
+        let answers = resolve(host.into(), port, wait).await?;
+        self.check_owner()?;
+        anyhow::ensure!(
+            (1..=32).contains(&answers.len())
+                && answers.iter().copied().all(allows),
+            EndpointError::NotApproved
+        );
+        Ok(answers.into_iter().find(|&address| address != previous))
+    }
+}
+
+/// Socket usability only, not a public-IP policy. These addresses belong
+/// to an account-bound login host validated by the shared native protocol.
+pub(crate) fn usable_login_address(address: SocketAddr, port: u16) -> bool {
+    address.port() == port && port != 0
+        && !address.ip().is_unspecified() && !address.ip().is_multicast()
+        && address.ip() != IpAddr::V4(Ipv4Addr::BROADCAST)
 }
 
 pub(crate) fn valid_public_pin(host: &str, address: SocketAddr, port: u16) -> bool {
@@ -103,6 +246,15 @@ pub(crate) fn valid_public_pin(host: &str, address: SocketAddr, port: u16) -> bo
             &format!("https://{host}/"),
             SocketAddr::new(address.ip(), 443),
         ).is_ok()
+}
+
+// Only used by the HTTPS sticker route, after the full sticker URL has been
+// validated. The original CDN name remains the TLS identity, even when system
+// DNS supplies a synthetic address from a VPN's 198.18.0.0/15 pool.
+fn sticker_https_pin(host: &str, address: SocketAddr) -> bool {
+    (address.port() == 443
+        && matches!(address.ip(), IpAddr::V4(ip) if matches!(ip.octets(), [198, 18 | 19, _, _])))
+        || valid_public_pin(host, address, 443)
 }
 
 async fn phone_region_pin<F, R>(
@@ -115,8 +267,8 @@ where
     if !needed { return Ok(None); }
     let answers = resolve(host.into()).await?;
     anyhow::ensure!(
-        (1..=32).contains(&answers.len()) && answers.iter().all(|answer| valid_public_pin(host, *answer, 80)),
-        EndpointError::NotApproved
+        (1..=32).contains(&answers.len()) && answers.iter().all(|answer| usable_login_address(*answer, 80)),
+        PhoneRegionBlock::DnsAddress.error()
     );
     Ok(Some(answers[0]))
 }
@@ -153,7 +305,9 @@ impl ApprovedTcp {
     }
 
     pub(crate) fn with_phone_regions(mut self, owner_open: Arc<AtomicBool>) -> Self {
-        self.phone_regions = Some(Arc::new(PhoneRegions { owner_open, pins: Mutex::new(BTreeMap::new()) }));
+        self.phone_regions = Some(Arc::new(PhoneRegions {
+            owner_open, pins: Mutex::new(BTreeMap::new()), recovery: Mutex::new(BTreeMap::new()),
+        }));
         self
     }
 
@@ -164,7 +318,12 @@ impl ApprovedTcp {
     {
         let Some(regions) = &self.phone_regions else { return Ok(()); };
         anyhow::ensure!(regions.owner_open.load(Ordering::Acquire), TransportError::Disconnected);
-        anyhow::ensure!(phone_region_host(long, "long") && phone_region_host(short, "short"), EndpointError::NotApproved);
+        // Use the shared protocol's host syntax/identity validation rather
+        // than another iOS-specific domain allowlist.
+        for host in [long, short] {
+            wechat_protocol::mmtls::validate_host(host)
+                .map_err(|_| PhoneRegionBlock::Host.error())?;
+        }
         let (long_pin, short_pin) = tokio::try_join!(
             phone_region_pin(long, !self.permits(long, 80), &resolve),
             phone_region_pin(short, !self.permits(short, 80), &resolve),
@@ -177,8 +336,8 @@ impl ApprovedTcp {
                 next.entry((host.into(), 80)).or_insert(address);
             }
         }
-        // One restored pair plus one verified redirect per live owner.
-        anyhow::ensure!(next.len() <= 4, EndpointError::NotApproved);
+        // Bound memory, not the number of region changes to a fixed pair.
+        anyhow::ensure!(next.len() <= 32, PhoneRegionBlock::Capacity.error());
         *pins = next;
         Ok(())
     }
@@ -252,7 +411,7 @@ impl ApprovedTcp {
                 return Err(EndpointError::InvalidRule);
             }
         }
-        Ok(ChannelsCoverHttp { endpoints })
+        Ok(ChannelsCoverHttp { endpoints, phone: self.phone_regions.clone() })
     }
 
     pub(crate) fn keyword_webhooks(
@@ -337,6 +496,7 @@ impl ApprovedTcp {
 #[derive(Default)]
 pub(crate) struct ChannelsCoverHttp {
     endpoints: BTreeMap<String, SocketAddr>,
+    phone: Option<Arc<PhoneRegions>>,
 }
 
 #[derive(Default)]
@@ -585,6 +745,10 @@ impl SummaryModelHttp {
 }
 
 impl ChannelsCoverHttp {
+    pub(crate) fn use_direct_recovery(&mut self, tcp: &ApprovedTcp) {
+        self.phone = tcp.phone_regions.clone();
+    }
+
     fn target(&self, value: &str) -> anyhow::Result<(reqwest::Url, SocketAddr)> {
         let url = wechat_protocol::media::validate_link_thumbnail_url(value)?;
         let host = url.host_str().ok_or(EndpointError::NotApproved)?;
@@ -623,6 +787,7 @@ impl HttpTransport for ChannelsCoverHttp {
                 host,
                 address,
                 MediaResponse::Full(crate::channels_playback::MAX_COVER_SOURCE),
+                self.phone.as_deref(),
             )
             .await?;
             if reply.status == 200 {
@@ -781,7 +946,7 @@ impl MediaHttp {
         Ok(address)
     }
 
-    fn sticker_endpoint(&self, request: &HttpRequest) -> anyhow::Result<SocketAddr> {
+    fn sticker_request_host(request: &HttpRequest) -> anyhow::Result<&str> {
         anyhow::ensure!(
             request.url.scheme() == "https"
                 && matches!(request.method, HttpMethod::Get)
@@ -791,9 +956,138 @@ impl MediaHttp {
                 }),
             "TLS transport only serves sticker reads"
         );
-        let url = wechat_protocol::media::validate_sticker_url(request.url.as_str())?;
-        let host = url.host_str().ok_or(EndpointError::NotApproved)?;
-        Ok(self.tcp.resolve(host, 443)?)
+        wechat_protocol::media::validate_sticker_url(request.url.as_str())?;
+        Ok(request.url.host_str().ok_or(EndpointError::NotApproved)?)
+    }
+
+    #[cfg(test)]
+    fn sticker_endpoint(&self, request: &HttpRequest) -> anyhow::Result<SocketAddr> {
+        Ok(self.tcp.resolve(Self::sticker_request_host(request)?, 443)?)
+    }
+
+    fn upgrade_phone_sticker_url(&self, request: &mut HttpRequest) -> anyhow::Result<()> {
+        if self.tcp.phone_regions.is_some()
+            && request.url.scheme() == "http"
+            && wechat_protocol::media::validate_sticker_url(request.url.as_str()).is_ok()
+        {
+            request.url.set_scheme("https").map_err(|()| EndpointError::NotApproved)?;
+            Self::sticker_request_host(request)?;
+            trace_phase(TraceStage::Route, TraceCause::HttpsUpgrade, 0);
+        }
+        Ok(())
+    }
+
+    fn original_http_sticker_host(request: &HttpRequest) -> anyhow::Result<&str> {
+        anyhow::ensure!(
+            request.url.scheme() == "http" && matches!(request.method, HttpMethod::Get)
+                && request.body.is_empty()
+                && matches!(request.headers.as_slice(), [(key, value)]
+                    if key.eq_ignore_ascii_case("accept-encoding") && value.eq_ignore_ascii_case("identity")),
+            EndpointError::NotApproved
+        );
+        wechat_protocol::media::validate_sticker_url(request.url.as_str())?;
+        Ok(request.url.host_str().ok_or(EndpointError::NotApproved)?)
+    }
+
+    async fn legacy_sticker_address<F, R>(
+        &self, request: &HttpRequest, current: &crate::stickers::StickerReadFence, resolve: F,
+    ) -> anyhow::Result<SocketAddr>
+    where
+        F: FnOnce(String) -> R,
+        R: std::future::Future<Output = anyhow::Result<Vec<SocketAddr>>>,
+    {
+        let host = Self::original_http_sticker_host(request)?;
+        let phone = self.tcp.phone_regions.as_ref().ok_or(EndpointError::NotApproved)?;
+        phone.check_owner()?;
+        anyhow::ensure!(current(), crate::stickers::ReadError::Cancelled);
+        // This is a temporary per-request pin; never add it to the general
+        // transport or persist it as an account endpoint.
+        let answers = resolve(host.into()).await?;
+        phone.check_owner()?;
+        anyhow::ensure!(current(), crate::stickers::ReadError::Cancelled);
+        if !(1..=32).contains(&answers.len()) ||
+            !answers.iter().all(|address| valid_public_pin(host, *address, 80))
+        {
+            trace_phase(TraceStage::Route, TraceCause::Blocked, 0);
+            anyhow::bail!(EndpointError::NotApproved);
+        }
+        Ok(answers[0])
+    }
+
+    async fn get_legacy_sticker(
+        &self, request: HttpRequest, current: crate::stickers::StickerReadFence, deadline: Instant,
+    ) -> anyhow::Result<HttpResponse> {
+        let host = Self::original_http_sticker_host(&request)?;
+        let wait = || deadline.saturating_duration_since(Instant::now());
+        anyhow::ensure!(!wait().is_zero(), TransportError::Timeout);
+        let remaining = wait();
+        let address = self.legacy_sticker_address(&request, &current, |host| {
+            resolve_public_route(host, 80, remaining)
+        }).await?;
+        let phone = self.tcp.phone_regions.as_ref().ok_or(EndpointError::NotApproved)?;
+        let alive = || current() && phone.owner_open.load(Ordering::Acquire);
+        anyhow::ensure!(alive(), crate::stickers::ReadError::Cancelled);
+        let remaining = wait();
+        anyhow::ensure!(!remaining.is_zero(), TransportError::Timeout);
+        let client = reqwest::Client::builder().no_proxy().http1_only()
+            .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+            .resolve(host, address).timeout(remaining).connect_timeout(remaining.min(ROUTE_CONNECT_LIMIT))
+            .build().map_err(|_| TransportError::Disconnected)?;
+        // Exactly the original message URL. No cookies, account authorization,
+        // proxy, forwarded response URL or caller-selected headers.
+        let response = client.get(request.url.clone()).header("Accept-Encoding", "identity")
+            .header("User-Agent", "Mozilla/5.0").send().await.map_err(|error| {
+                let (stage, cause) = classify_media_io(&error, error.is_connect(), error.is_timeout());
+                trace_phase(stage, cause, 0);
+                if error.is_timeout() { TransportError::Timeout } else { TransportError::Disconnected }
+            })?;
+        anyhow::ensure!(alive(), crate::stickers::ReadError::Cancelled);
+        let (head, stream) = accept_media_response(
+            &request, address, MediaResponse::Full(crate::stickers::MAX_WIRE_DOWNLOAD), response
+        )?;
+        let mut body = Vec::new();
+        if let Some((reply, cap)) = stream {
+            read_media_body(reply, cap, |chunk| {
+                anyhow::ensure!(alive(), crate::stickers::ReadError::Cancelled);
+                body.extend_from_slice(chunk);
+                Ok(())
+            }).await?;
+        }
+        anyhow::ensure!(alive(), crate::stickers::ReadError::Cancelled);
+        Ok(HttpResponse { status: head.status, headers: head.headers, body })
+    }
+
+    async fn sticker_address<F, R>(
+        &self,
+        request: &HttpRequest,
+        resolve: F,
+    ) -> anyhow::Result<SocketAddr>
+    where
+        F: FnOnce(String) -> R,
+        R: std::future::Future<Output = anyhow::Result<Vec<SocketAddr>>>,
+    {
+        // Check the full path, method and headers before DNS. This is never
+        // a general HTTP fallback, nor does it add a pin to the account.
+        let host = Self::sticker_request_host(request)?;
+        let Some(phone) = &self.tcp.phone_regions else {
+            return Ok(self.tcp.resolve(host, 443)?);
+        };
+        anyhow::ensure!(phone.owner_open.load(Ordering::Acquire), TransportError::Disconnected);
+        if let Ok(pin) = self.tcp.resolve(host, 443) {
+            anyhow::ensure!(sticker_https_pin(host, pin), EndpointError::NotApproved);
+            trace_phase(TraceStage::Route, TraceCause::Pinned, 0);
+            return Ok(pin);
+        }
+        let answers = resolve(host.into()).await?;
+        anyhow::ensure!(phone.owner_open.load(Ordering::Acquire), TransportError::Disconnected);
+        anyhow::ensure!(
+            (1..=32).contains(&answers.len())
+                && answers.iter().all(|answer| sticker_https_pin(host, *answer)),
+            EndpointError::NotApproved
+        );
+        // DNS only selects the connection address; TLS still validates the
+        // original name and checks the connected peer against this exact pin.
+        Ok(answers[0])
     }
 
     fn tp_endpoint(&self, request: &HttpRequest) -> anyhow::Result<(SocketAddr, MediaResponse)> {
@@ -844,8 +1138,15 @@ impl MediaHttp {
 impl HttpTransport for MediaHttp {
     fn send<'a>(
         &'a self,
-        request: HttpRequest,
+        mut request: HttpRequest,
     ) -> TransportFuture<'a, anyhow::Result<HttpResponse>> {
+        let legacy = if self.tcp.phone_regions.is_some() && Self::original_http_sticker_host(&request).is_ok() {
+            crate::stickers::legacy_http_scope().map(|scope| (request.clone(), scope))
+        } else { None };
+        let deadline = Instant::now() + request.timeout.min(MAX_CALL);
+        if let Err(error) = self.upgrade_phone_sticker_url(&mut request) {
+            return Box::pin(async { Err(error) });
+        }
         if request.url.scheme() != "https" {
             if request.url.host_str().is_some_and(|host| {
                 TP_MEDIA_HOSTS.contains(&host)
@@ -870,12 +1171,24 @@ impl HttpTransport for MediaHttp {
                     MediaResponse::Full(crate::avatars::MAX_SOURCE),
                 )
             } else {
-                (
-                    self.sticker_endpoint(&request)?,
-                    MediaResponse::Full(crate::stickers::MAX_DOWNLOAD),
-                )
+                let address = self.sticker_address(&request, |host| resolve_public_route(host, 443, ROUTE_DNS_LIMIT))
+                    .await.map_err(|error| {
+                        if crate::stickers::transport_error(&error) == crate::stickers::ReadError::AddressNotApproved {
+                            trace_phase(TraceStage::Route, TraceCause::Blocked, 0);
+                        }
+                        error
+                    })?;
+                // Match the upstream CDN client only after the sticker URL
+                // and caller headers have been admitted. Never accept a
+                // caller-supplied UA or enable redirects.
+                request.headers.push(("User-Agent".into(), "Mozilla/5.0".into()));
+                let result = media_get(&request, host, address, MediaResponse::StickerHttps,
+                    self.tcp.phone_regions.as_deref()).await;
+                return complete_sticker_get(result, legacy, deadline, |original, scope, until| {
+                    self.get_legacy_sticker(original, scope, until)
+                }).await;
             };
-            media_get(&request, host, address, response).await
+            media_get(&request, host, address, response, self.tcp.phone_regions.as_deref()).await
         })
     }
 
@@ -890,6 +1203,7 @@ impl HttpTransport for MediaHttp {
                 let (head, stream) = open_media_response(
                     &request, "finder.video.qq.com", address,
                     MediaResponse::Full(crate::channels_playback::MAX_BYTES),
+                    self.tcp.phone_regions.as_deref(),
                 ).await?;
                 sink.head(&head)?;
                 if let Some((reply, cap)) = stream {
@@ -906,15 +1220,25 @@ impl HttpTransport for MediaHttp {
     }
 }
 
+#[derive(Clone, Copy)]
 enum MediaResponse {
     Full(usize),
+    StickerHttps,
     Tp { first: bool },
 }
 
 impl MediaResponse {
+    fn allows_pin(self, host: &str, address: SocketAddr) -> bool {
+        match self {
+            Self::StickerHttps => sticker_https_pin(host, address),
+            _ => valid_public_pin(host, address, 443),
+        }
+    }
+
     fn body_limit(&self, status: u16) -> Option<usize> {
         match (self, status) {
             (Self::Full(cap), 200) => Some(*cap),
+            (Self::StickerHttps, 200) => Some(crate::stickers::MAX_WIRE_DOWNLOAD),
             (Self::Tp { .. }, 206) => Some(TP_CHUNK_BYTES),
             // Some servers answer the first range with a complete 200.
             // Only accept that behavior for small files on mobile.
@@ -929,8 +1253,9 @@ async fn media_get(
     host: &str,
     address: SocketAddr,
     response: MediaResponse,
+    phone: Option<&PhoneRegions>,
 ) -> anyhow::Result<HttpResponse> {
-    let (head, stream) = open_media_response(request, host, address, response).await?;
+    let (head, stream) = open_media_response(request, host, address, response, phone).await?;
     let mut body = Vec::new();
     if let Some((reply, cap)) = stream {
         read_media_body(reply, cap, |chunk| {
@@ -941,13 +1266,161 @@ async fn media_get(
     Ok(HttpResponse { status: head.status, headers: head.headers, body })
 }
 
+/// The TLS path is never bypassed after an HTTP response, a policy error
+/// or an integrity error. The grant is only constructed for original HTTP.
+async fn complete_sticker_get<F, Fut>(
+    result: anyhow::Result<HttpResponse>,
+    legacy: Option<(HttpRequest, crate::stickers::StickerReadFence)>,
+    deadline: Instant,
+    send: F,
+) -> anyhow::Result<HttpResponse>
+where
+    F: FnOnce(HttpRequest, crate::stickers::StickerReadFence, Instant) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<HttpResponse>>,
+{
+    if let (Err(error), Some((request, scope))) = (&result, legacy) {
+        if error.downcast_ref::<MediaConnectFailure>().is_some() && scope() &&
+            Instant::now() < deadline
+        {
+            MediaHttp::original_http_sticker_host(&request)?;
+            trace_phase(TraceStage::Route, TraceCause::HttpFallback, 0);
+            return send(request, scope, deadline).await;
+        }
+    }
+    result
+}
+
+type OpenMedia = (HttpResponseHead, Option<(reqwest::Response, usize)>);
+
+#[derive(Debug)]
+struct MediaConnectFailure;
+
+impl std::fmt::Display for MediaConnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Media endpoint connection failed before response")
+    }
+}
+
+async fn recover_media<T, F, D, R, A>(
+    phone: &PhoneRegions,
+    host: &str,
+    saved: SocketAddr,
+    wait: Duration,
+    response: MediaResponse,
+    open: F,
+    resolve: R,
+) -> anyhow::Result<T>
+where
+    F: Fn(SocketAddr, Duration) -> D,
+    D: std::future::Future<Output = anyhow::Result<T>>,
+    R: FnOnce(String, u16, Duration) -> A,
+    A: std::future::Future<Output = anyhow::Result<Vec<SocketAddr>>>,
+{
+    phone.check_owner()?;
+    let allows = |address| response.allows_pin(host, address);
+    anyhow::ensure!(allows(saved), EndpointError::NotApproved);
+    let end = Instant::now() + wait;
+    let current = phone.route(host, saved);
+    let current = if allows(current) { current } else { saved };
+    let failure = match open(current, wait).await {
+        Ok(value) => {
+            phone.check_owner()?;
+            return Ok(value);
+        }
+        Err(error) if error.downcast_ref::<MediaConnectFailure>().is_some() => error,
+        Err(error) => return Err(error),
+    };
+    let remaining = || end.saturating_duration_since(Instant::now());
+    if remaining().is_zero() {
+        return Err(failure);
+    }
+    let replacement = phone.replacement(host, current, remaining(), allows, |host, port, wait| {
+        trace_phase(TraceStage::DnsRefresh, TraceCause::Retry, 0);
+        resolve(host, port, wait)
+    }).await;
+    if replacement.as_ref().err().is_some_and(|error|
+        crate::stickers::transport_error(error) == crate::stickers::ReadError::AddressNotApproved)
+    {
+        trace_phase(TraceStage::Route, TraceCause::Blocked, 0);
+    }
+    let Some(next) = replacement? else { return Err(failure); };
+    trace_phase(TraceStage::ConnectOrTls, TraceCause::Retry, 0);
+    let value = open(next, remaining()).await?;
+    phone.check_owner()?;
+    phone.remember(host, next);
+    Ok(value)
+}
+
 async fn open_media_response(
     request: &HttpRequest,
     host: &str,
     address: SocketAddr,
     response: MediaResponse,
-) -> anyhow::Result<(HttpResponseHead, Option<(reqwest::Response, usize)>)> {
-    let tls = reqwest::Client::builder()
+    phone: Option<&PhoneRegions>,
+) -> anyhow::Result<OpenMedia> {
+    let wait = request.timeout.min(MAX_CALL);
+    if let Some(phone) = phone {
+        // Only this GET path can retry, before response/body consumers see
+        // anything. It is not used for uploads, webhooks or external sites.
+        recover_media(
+            phone,
+            host,
+            address,
+            wait,
+            response,
+            |pin, remaining| open_media_on_pin(request, host, pin, response, remaining, true),
+            resolve_public_route,
+        )
+        .await
+    } else {
+        open_media_on_pin(request, host, address, response, wait, false).await
+    }
+}
+
+fn classify_media_io(error: &(dyn std::error::Error + 'static), connecting: bool, timed_out: bool)
+    -> (TraceStage, TraceCause)
+{
+    let phase = if connecting { TraceStage::ConnectOrTls } else { TraceStage::Headers };
+    if timed_out { return (phase, TraceCause::Timeout); }
+
+    let mut next = Some(error);
+    let mut socket = None;
+    for _ in 0..12 {
+        let Some(cause) = next else { break; };
+        let io = cause.downcast_ref::<std::io::Error>();
+        let tls = cause.downcast_ref::<rustls::Error>().or_else(|| {
+            io.and_then(std::io::Error::get_ref).and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        });
+        if let Some(tls) = tls {
+            return (TraceStage::Tls, match tls {
+                rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => TraceCause::Certificate,
+                _ => TraceCause::Handshake,
+            });
+        }
+        if let Some(io) = io {
+            use std::io::ErrorKind::*;
+            socket = match io.kind() {
+                ConnectionRefused => Some((TraceStage::Tcp, TraceCause::Refused)),
+                AddrNotAvailable | NetworkUnreachable | HostUnreachable => Some((TraceStage::Tcp, TraceCause::Unreachable)),
+                ConnectionReset | ConnectionAborted | BrokenPipe => Some((phase, TraceCause::Reset)),
+                _ => socket,
+            };
+        }
+        next = cause.source();
+    }
+    socket.unwrap_or((phase, TraceCause::Other))
+}
+
+async fn open_media_on_pin(
+    request: &HttpRequest,
+    host: &str,
+    address: SocketAddr,
+    response: MediaResponse,
+    wait: Duration,
+    recover: bool,
+) -> anyhow::Result<OpenMedia> {
+    anyhow::ensure!(!wait.is_zero(), TransportError::Timeout);
+    let mut builder = reqwest::Client::builder()
         .use_rustls_tls()
         .https_only(true)
         .no_proxy()
@@ -955,9 +1428,14 @@ async fn open_media_response(
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .resolve(host, address)
-        .timeout(request.timeout.min(MAX_CALL))
-        .build()
-        .map_err(|_| TransportError::Disconnected)?;
+        .timeout(wait);
+    if recover {
+        builder = builder.connect_timeout(wait.min(ROUTE_CONNECT_LIMIT));
+    }
+    let tls = builder.build().map_err(|_| {
+        trace_phase(TraceStage::Client, TraceCause::Other, 0);
+        TransportError::Disconnected
+    })?;
     let mut get = tls.get(request.url.clone());
     if request.headers.is_empty() {
         get = get.header("Accept-Encoding", "identity");
@@ -965,28 +1443,59 @@ async fn open_media_response(
     for (key, value) in &request.headers {
         get = get.header(key, value);
     }
-    let reply = get.send().await.map_err(|_| TransportError::Disconnected)?;
-    anyhow::ensure!(
-        reply.remote_addr() == Some(address),
-        EndpointError::NotApproved
-    );
+    let reply = get.send().await.map_err(|error| {
+        let (stage, cause) = classify_media_io(&error, error.is_connect(), error.is_timeout());
+        trace_phase(stage, cause, 0);
+        let failure = anyhow::Error::new(if error.is_timeout() { TransportError::Timeout }
+                                         else { TransportError::Disconnected });
+        if error.is_connect() {
+            failure.context(MediaConnectFailure)
+        } else {
+            failure
+        }
+    })?;
+    accept_media_response(request, address, response, reply)
+}
+
+fn accept_media_response(
+    request: &HttpRequest, address: SocketAddr, response: MediaResponse, reply: reqwest::Response,
+) -> anyhow::Result<OpenMedia> {
+    if reply.remote_addr() != Some(address) {
+        trace_phase(TraceStage::Route, TraceCause::Blocked, 0);
+        anyhow::bail!(EndpointError::NotApproved);
+    }
     let status = reply.status().as_u16();
+    // Record accepted response headers here, not after its body succeeds.
+    trace_phase(TraceStage::Headers, TraceCause::Ok, status);
     // Read no response body from a redirect or failure.
     let Some(limit) = response.body_limit(status) else {
-        return Ok((HttpResponseHead { status, headers: vec![] }, None));
+        return Ok((
+            HttpResponseHead {
+                status,
+                headers: vec![],
+            },
+            None,
+        ));
     };
     let cap = request.max_response_bytes.min(limit);
-    anyhow::ensure!(reply.headers().len() <= 64, "TLS response too many headers");
-    anyhow::ensure!(
-        reply.content_length().is_none_or(|len| len <= cap as u64),
-        TransportError::ResponseTooLarge
-    );
+    if reply.headers().len() > 64 {
+        trace_phase(TraceStage::Headers, TraceCause::InvalidHeaders, 0);
+        anyhow::bail!("TLS response too many headers");
+    }
+    if reply.content_length().is_some_and(|len| len > cap as u64) {
+        trace_phase(TraceStage::Body, TraceCause::TooLarge, 0);
+        anyhow::bail!(TransportError::ResponseTooLarge);
+    }
     let mut header_bytes = 0;
     let mut headers = Vec::new();
     for (name, value) in reply.headers() {
         header_bytes += name.as_str().len() + value.as_bytes().len();
-        anyhow::ensure!(header_bytes <= 32 * 1024, "TLS response headers too large");
-        headers.push((name.as_str().to_owned(), value.to_str()?.to_owned()));
+        if header_bytes > 32 * 1024 {
+            trace_phase(TraceStage::Headers, TraceCause::InvalidHeaders, 0);
+            anyhow::bail!("TLS response headers too large");
+        }
+        let value = value.to_str().inspect_err(|_| trace_phase(TraceStage::Headers, TraceCause::InvalidHeaders, 0))?;
+        headers.push((name.as_str().to_owned(), value.to_owned()));
     }
     Ok((HttpResponseHead { status, headers }, Some((reply, cap))))
 }
@@ -997,14 +1506,85 @@ async fn read_media_body(
     mut accept: impl FnMut(&[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut received = 0usize;
-    while let Some(chunk) = reply.chunk().await.map_err(|_| TransportError::Disconnected)? {
-        anyhow::ensure!(chunk.len() <= cap - received, TransportError::ResponseTooLarge);
+    trace_phase(TraceStage::Body, TraceCause::Started, 0);
+    while let Some(chunk) = reply.chunk().await.map_err(|error| {
+        if error.is_timeout() {
+            trace_phase(TraceStage::Body, TraceCause::Timeout, 0);
+            TransportError::Timeout
+        } else {
+            trace_phase(TraceStage::Body, TraceCause::ReadFailed, 0);
+            TransportError::Disconnected
+        }
+    })? {
+        if chunk.len() > cap - received {
+            trace_phase(TraceStage::Body, TraceCause::TooLarge, 0);
+            anyhow::bail!(TransportError::ResponseTooLarge);
+        }
         if !chunk.is_empty() {
             accept(&chunk)?;
             received += chunk.len();
         }
     }
+    trace_phase(TraceStage::Body, if received == 0 { TraceCause::Empty } else { TraceCause::Ok }, 0);
     Ok(())
+}
+
+async fn connect_phone_route<T, F, D, R, A>(
+    phone: &PhoneRegions,
+    host: &str,
+    saved: SocketAddr,
+    wait: Duration,
+    dial: F,
+    resolve: R,
+) -> anyhow::Result<T>
+where
+    F: Fn(SocketAddr, Duration) -> D,
+    D: std::future::Future<Output = anyhow::Result<T>>,
+    R: FnOnce(String, u16, Duration) -> A,
+    A: std::future::Future<Output = anyhow::Result<Vec<SocketAddr>>>,
+{
+    phone.check_owner()?;
+    anyhow::ensure!(
+        usable_login_address(saved, 80),
+        EndpointError::NotApproved
+    );
+    let end = Instant::now() + wait;
+    let current = phone.route(host, saved);
+    let failure = match dial(current, wait.min(ROUTE_CONNECT_LIMIT)).await {
+        Ok(value) => {
+            phone.check_owner()?;
+            return Ok(value);
+        }
+        Err(error) => error,
+    };
+    let remaining = || end.saturating_duration_since(Instant::now());
+    if remaining().is_zero() {
+        return Err(failure);
+    }
+    let Some(next) = phone
+        .replacement(host, current, remaining(), |pin| usable_login_address(pin, 80), resolve)
+        .await?
+    else {
+        return Err(failure);
+    };
+    // No account data has been written on either socket. Never retry a
+    // failed write, read, or sent request here.
+    let connection = dial(next, remaining().min(ROUTE_CONNECT_LIMIT)).await?;
+    phone.check_owner()?;
+    phone.remember(host, next);
+    Ok(connection)
+}
+
+async fn dial_route(address: SocketAddr, wait: Duration) -> anyhow::Result<TcpStream> {
+    anyhow::ensure!(!wait.is_zero(), TransportError::Timeout);
+    let socket = timeout(wait, TcpStream::connect(address))
+        .await
+        .map_err(|_| TransportError::Timeout)?
+        .map_err(|_| TransportError::Disconnected)?;
+    socket
+        .set_nodelay(true)
+        .map_err(|_| TransportError::Disconnected)?;
+    Ok(socket)
 }
 
 impl StreamTransport for ApprovedTcp {
@@ -1017,16 +1597,20 @@ impl StreamTransport for ApprovedTcp {
         Box::pin(async move {
             let address = self.resolve(host, port)?;
             let wait = deadline.min(MAX_CALL);
-            if wait.is_zero() {
-                return Err(TransportError::Timeout.into());
-            }
-            let socket = timeout(wait, TcpStream::connect(address))
-                .await
-                .map_err(|_| TransportError::Timeout)?
-                .map_err(|_| TransportError::Disconnected)?;
-            socket
-                .set_nodelay(true)
-                .map_err(|_| TransportError::Disconnected)?;
+            let socket = if let Some(phone) = &self.phone_regions {
+                let admitted = port == 80 && (
+                    matches!(host, "long.weixin.qq.com" | "short.weixin.qq.com")
+                        || phone.pins.lock().map_err(|_| EndpointError::InvalidRule)?
+                            .contains_key(&(host.into(), port))
+                );
+                if admitted {
+                    connect_phone_route(phone, host, address, wait, dial_route, resolve_public_route).await?
+                } else {
+                    dial_route(address, wait).await?
+                }
+            } else {
+                dial_route(address, wait).await?
+            };
             Ok(Box::new(NativeSocket(Some(socket))) as Box<dyn AsyncByteStream>)
         })
     }
@@ -1195,8 +1779,8 @@ mod tests {
             ]).unwrap();
             let owner = Arc::new(AtomicBool::new(true));
             let phone = initial.clone().with_phone_regions(owner.clone());
-            let long = "sglong.wechat.com";
-            let short = "sgshort.wechat.com";
+            let long = "edge-west.login.apac.wechat.com";
+            let short = "gateway-v2.cn.weixin.qq.com";
             assert!(!phone.permits(long, 80) && !phone.permits(short, 80));
             let no_dns = |_: String| -> std::future::Ready<anyhow::Result<Vec<SocketAddr>>> {
                 panic!("this route must not resolve")
@@ -1204,33 +1788,38 @@ mod tests {
             initial.prepare_phone_regions(long, short, no_dns).await.unwrap();
             phone.prepare_phone_regions("long.weixin.qq.com", "short.weixin.qq.com", no_dns).await.unwrap();
             for invalid in [
-                "sglong.wechat.com.evil.test", "sglong.wechat.com.", "long.extra.wechat.com",
-                "sglong.qq.com", "sgshort.wechat.com", "127.0.0.1", "sglong.wechat.com:80",
+                "sglong.wechat.com.evil.test", "sglong.wechat.com.", "edge..wechat.com",
+                "sglong.qq.com", "wechat.com", "127.0.0.1", "sglong.wechat.com:80",
+                "https://long.weixin.qq.com", "fake@edge.wechat.com",
             ] {
                 let err = phone.prepare_phone_regions(invalid, short, no_dns).await.unwrap_err();
                 assert_eq!(err.downcast_ref::<EndpointError>(), Some(&EndpointError::NotApproved));
+                assert_eq!(err.downcast_ref::<PhoneRegionBlock>(), Some(&PhoneRegionBlock::Host));
             }
             let dns_mixed = |host| async move {
                 let mut answers = vec!["8.8.4.4:80".parse().unwrap()];
-                if host == short { answers.push("127.0.0.1:80".parse().unwrap()); }
+                if host == short { answers.push("0.0.0.0:80".parse().unwrap()); }
                 Ok(answers)
             };
-            assert!(phone.prepare_phone_regions(long, short, dns_mixed).await.is_err());
+            let mixed = phone.prepare_phone_regions(long, short, dns_mixed).await.unwrap_err();
+            assert_eq!(mixed.downcast_ref::<PhoneRegionBlock>(), Some(&PhoneRegionBlock::DnsAddress));
             assert!(!phone.permits(long, 80) && !phone.permits(short, 80));
 
             let dns = |host| async move {
-                Ok(vec![if host == long { "[2606:4700:4700::1111]:80" } else { "8.8.4.4:80" }.parse().unwrap()])
+                Ok(vec![if host == long { "198.18.0.9:80" } else { "10.10.0.8:80" }.parse().unwrap()])
             };
             phone.prepare_phone_regions(long, short, dns).await.unwrap();
-            assert_eq!(phone.clone().resolve(long, 80).unwrap(), "[2606:4700:4700::1111]:80".parse().unwrap());
-            assert_eq!(phone.resolve(short, 80).unwrap(), "8.8.4.4:80".parse().unwrap());
+            assert_eq!(phone.clone().resolve(long, 80).unwrap(), "198.18.0.9:80".parse().unwrap());
+            assert_eq!(phone.resolve(short, 80).unwrap(), "10.10.0.8:80".parse().unwrap());
             assert!(!initial.permits(long, 80) && !initial.permits(short, 80));
             assert!(!phone.permits(short, 443) && !phone.permits("hklong.wechat.com", 80));
             phone.prepare_phone_regions(long, short, no_dns).await.unwrap();
 
             phone.prepare_phone_regions("szlong.weixin.qq.com", "szshort.weixin.qq.com", dns).await.unwrap();
-            assert!(phone.prepare_phone_regions("shlong.weixin.qq.com", "shshort.weixin.qq.com", dns).await.is_err());
-            assert!(!phone.permits("shshort.weixin.qq.com", 80));
+            phone.prepare_phone_regions("shlong.weixin.qq.com", "shshort.weixin.qq.com", dns).await.unwrap();
+            assert!(phone.permits("shshort.weixin.qq.com", 80));
+            // The per-owner memory bound does not deny the third region.
+            assert_eq!(phone.phone_regions.as_ref().unwrap().pins.lock().unwrap().len(), 6);
             owner.store(false, Ordering::Release);
             assert!(!phone.permits(short, 80));
             assert!(phone.prepare_phone_regions(long, short, no_dns).await.is_err());
@@ -1442,6 +2031,19 @@ mod tests {
         request.url.set_path("/251/20304/stodownload");
         request.headers.push(("Cookie".into(), "fixture".into()));
         assert!(http.sticker_endpoint(&request).is_err());
+    }
+
+    #[test]
+    fn media_trace_splits_typed_socket_and_tls_failures_without_claiming_ambiguous_causes() {
+        use std::io::{Error, ErrorKind};
+        let refused = Error::new(ErrorKind::ConnectionRefused, "http://private.invalid/?secret");
+        assert!(matches!(classify_media_io(&refused, true, false), (TraceStage::Tcp, TraceCause::Refused)));
+        let certificate = Error::new(ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer));
+        assert!(matches!(classify_media_io(&certificate, true, false), (TraceStage::Tls, TraceCause::Certificate)));
+        let opaque = Error::other("opaque connector error");
+        assert!(matches!(classify_media_io(&opaque, true, false), (TraceStage::ConnectOrTls, TraceCause::Other)));
+        assert!(matches!(classify_media_io(&opaque, false, true), (TraceStage::Headers, TraceCause::Timeout)));
     }
 
     #[test]
@@ -1696,6 +2298,374 @@ mod tests {
             .headers
             .push(("Authorization".into(), "synthetic value".into()));
         assert!(http.sticker_endpoint(&invalid).is_err());
+    }
+
+    #[test]
+    fn phone_main_route_replaces_stale_pin_once_before_any_protocol_write() {
+        let owner = Arc::new(AtomicBool::new(true));
+        let tcp = ApprovedTcp::new([("short.weixin.qq.com".into(), "9.9.9.9:80".parse().unwrap())])
+            .unwrap()
+            .with_phone_regions(owner.clone());
+        let phone = tcp.phone_regions.as_deref().unwrap();
+        let host = "short.weixin.qq.com";
+        let stale = tcp.resolve(host, 80).unwrap();
+        let healthy = "198.18.0.42:80".parse().unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let dial = |address, _| {
+            calls.borrow_mut().push(address);
+            std::future::ready(if address == healthy {
+                Ok(address)
+            } else {
+                Err(TransportError::Disconnected.into())
+            })
+        };
+        let rt = runtime();
+        assert_eq!(
+            rt.block_on(connect_phone_route(
+                phone,
+                host,
+                stale,
+                Duration::from_secs(10),
+                dial,
+                |name, port, _| async move {
+                    assert_eq!((name.as_str(), port), (host, 80));
+                    Ok(vec![stale, healthy])
+                },
+            ))
+            .unwrap(),
+            healthy
+        );
+        assert_eq!(calls.borrow().as_slice(), &[stale, healthy]);
+        assert_eq!(
+            tcp.resolve(host, 80).unwrap(),
+            stale,
+            "do not change stored routing"
+        );
+        assert_eq!(
+            rt.block_on(connect_phone_route(
+                phone,
+                host,
+                stale,
+                Duration::from_secs(10),
+                dial,
+                |_, _, _| async { panic!("healthy pin must not resolve") },
+            ))
+            .unwrap(),
+            healthy
+        );
+        assert_eq!(calls.borrow().as_slice(), &[stale, healthy, healthy]);
+        assert!(rt
+            .block_on(connect_phone_route(
+                phone,
+                host,
+                stale,
+                Duration::from_secs(10),
+                |_, _| async { Err::<(), _>(TransportError::Timeout.into()) },
+                |_, _, _| async { panic!("cooldown must avoid re-resolving") },
+            ))
+            .is_err());
+        owner.store(false, Ordering::Release);
+        assert!(rt
+            .block_on(connect_phone_route(
+                phone,
+                host,
+                stale,
+                Duration::from_secs(10),
+                |_, _| std::future::ready(Err::<(), _>(anyhow::anyhow!("revoked owner dialed"))),
+                |_, _, _| async { panic!("revoked owner must not resolve") },
+            ))
+            .is_err());
+    }
+
+    #[test]
+    fn phone_media_route_retries_only_before_response_on_valid_replacement() {
+        let tcp = ApprovedTcp::new([("wxapp.tc.qq.com".into(), "9.9.9.9:443".parse().unwrap())])
+            .unwrap()
+            .with_phone_regions(Arc::new(AtomicBool::new(true)));
+        let phone = tcp.phone_regions.as_deref().unwrap();
+        let host = "wxapp.tc.qq.com";
+        let stale = tcp.resolve(host, 443).unwrap();
+        let healthy = "1.1.1.1:443".parse().unwrap();
+        let wait = Duration::from_secs(10);
+        let rt = runtime();
+        for error in [
+            TransportError::ResponseTooLarge,
+            TransportError::Disconnected,
+        ] {
+            assert!(rt
+                .block_on(recover_media(
+                    phone,
+                    host,
+                    stale,
+                    wait,
+                    MediaResponse::Full(256),
+                    |_, _| async { Err::<(), _>(error.into()) },
+                    |_, _, _| async { panic!("only a pre-response connection failure can resolve") },
+                ))
+                .is_err());
+        }
+        let calls = std::cell::Cell::new(0);
+        let open = |address, _| {
+            calls.set(calls.get() + 1);
+            std::future::ready(if address == stale {
+                Err(anyhow::Error::new(TransportError::Disconnected).context(MediaConnectFailure))
+            } else {
+                Ok(address)
+            })
+        };
+        assert_eq!(
+            rt.block_on(recover_media(
+                phone,
+                host,
+                stale,
+                wait,
+                MediaResponse::Full(256),
+                open,
+                |name, port, _| async move {
+                    assert_eq!((name.as_str(), port), (host, 443));
+                    Ok(vec![healthy])
+                },
+            ))
+            .unwrap(),
+            healthy
+        );
+        assert_eq!(calls.get(), 2);
+        assert!(rt
+            .block_on(recover_media(
+                phone,
+                "snsvideo.c2c.wechat.com",
+                stale,
+                wait,
+                MediaResponse::Full(256),
+                open,
+                |_, _, _| async { Ok(vec![healthy, "192.168.1.1:443".parse().unwrap()]) },
+            ))
+            .is_err());
+        assert_eq!(calls.get(), 3, "never dial any reply in an unsafe DNS set");
+    }
+
+    #[test]
+    fn phone_media_route_only_retries_and_reuses_fake_ip_for_sticker_https() {
+        let host = "wxapp.tc.qq.com";
+        let public = "9.9.9.9:443".parse().unwrap();
+        let fake = "198.18.0.1:443".parse().unwrap();
+        let tcp = ApprovedTcp::new([(host.into(), public)])
+            .unwrap()
+            .with_phone_regions(Arc::new(AtomicBool::new(true)));
+        let phone = tcp.phone_regions.as_deref().unwrap();
+        let wait = Duration::from_secs(10);
+        let rt = runtime();
+        let first = std::cell::Cell::new(true);
+        let chosen = rt.block_on(recover_media(
+            phone, host, public, wait, MediaResponse::StickerHttps,
+            |pin, _| {
+                std::future::ready(if first.replace(false) {
+                    assert_eq!(pin, public);
+                    Err(anyhow::Error::new(TransportError::Disconnected).context(MediaConnectFailure))
+                } else {
+                    Ok(pin)
+                })
+            },
+            |name, port, _| async move {
+                assert_eq!((name.as_str(), port), (host, 443));
+                Ok(vec![fake])
+            },
+        )).unwrap();
+        assert_eq!(chosen, fake);
+        for (policy, expected) in [(MediaResponse::StickerHttps, fake), (MediaResponse::Full(256), public)] {
+            let chosen = rt.block_on(recover_media(
+                phone, host, public, wait, policy,
+                |pin, _| std::future::ready(Ok(pin)),
+                |_, _, _| async { panic!("successful routes do not retry DNS") },
+            )).unwrap();
+            assert_eq!(chosen, expected);
+        }
+        assert!(rt.block_on(recover_media(
+            phone, "finder.video.qq.com", public, wait, MediaResponse::Full(256),
+            |pin, _| {
+                assert_eq!(pin, public);
+                async { Err::<(), _>(anyhow::Error::new(TransportError::Disconnected).context(MediaConnectFailure)) }
+            },
+            |_, _, _| async { Ok(vec![fake]) },
+        )).is_err());
+    }
+
+    #[test]
+    fn legacy_sticker_fallback_is_one_exact_original_request_and_never_follows_a_response() {
+        use std::cell::Cell;
+        let rt = runtime();
+        let request = |url: &str| HttpRequest {
+            method: HttpMethod::Get, url: url.parse().unwrap(),
+            headers: vec![("Accept-Encoding".into(), "identity".into())], body: vec![],
+            timeout: Duration::from_secs(2), max_response_bytes: 271,
+        };
+        let connection_loss = || anyhow::Error::new(TransportError::Disconnected).context(MediaConnectFailure);
+        let fence: crate::stickers::StickerReadFence = Arc::new(|| true);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let calls = Cell::new(0);
+        for url in [
+            "http://wxapp.tc.qq.com/fixture?id=mock",
+            "http://snsvideo.c2c.wechat.com/fixture",
+            "http://vweixinf.tc.qq.com/1/2/stodownload",
+        ] {
+            let copy = request(url);
+            let result = rt.block_on(complete_sticker_get(
+                Err(connection_loss()), Some((copy, fence.clone())), deadline, |original, current, _| {
+                    calls.set(calls.get() + 1);
+                    assert_eq!(original.url.as_str(), url);
+                    assert_eq!(original.max_response_bytes, 271);
+                    assert!(current());
+                    async { Ok(HttpResponse { status: 200, headers: vec![], body: b"fixture".to_vec() }) }
+                }
+            )).unwrap();
+            assert_eq!(result.status, 200);
+        }
+        assert_eq!(calls.get(), 3);
+        let never = |_: HttpRequest, _: crate::stickers::StickerReadFence, _: Instant| async {
+            panic!("must not issue a plaintext request")
+        };
+        let good = request("http://wxapp.tc.qq.com/fixture");
+        let redirect = HttpResponse { status: 302, headers: vec![], body: vec![] };
+        assert_eq!(rt.block_on(complete_sticker_get(Ok(redirect), Some((good.clone(), fence.clone())),
+            deadline, never)).unwrap().status, 302);
+        for error in [EndpointError::NotApproved.into(), TransportError::ResponseTooLarge.into(),
+                      TransportError::Disconnected.into()] {
+            assert!(rt.block_on(complete_sticker_get(Err(error), Some((good.clone(), fence.clone())),
+                deadline, never)).is_err());
+        }
+        assert!(rt.block_on(complete_sticker_get(Err(connection_loss()), Some((good.clone(), Arc::new(|| false))),
+            deadline, never)).is_err());
+        assert!(rt.block_on(complete_sticker_get(Err(connection_loss()), Some((good, fence.clone())),
+            Instant::now(), never)).is_err());
+        for url in ["https://wxapp.tc.qq.com/fixture", "http://wxapp.tc.qq.com:8080/fixture",
+                    "http://wxapp.tc.qq.com.example/fixture", "http://vweixinf.tc.qq.com/wrong"] {
+            assert!(rt.block_on(complete_sticker_get(Err(connection_loss()), Some((request(url), fence.clone())),
+                deadline, never)).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_sticker_plaintext_pin_cannot_target_private_or_mixed_dns() {
+        let owner = Arc::new(AtomicBool::new(true));
+        let tcp = ApprovedTcp::new([("wxapp.tc.qq.com".into(), "1.1.1.1:443".parse().unwrap())])
+            .unwrap().with_phone_regions(owner.clone());
+        let http = MediaHttp {
+            plain: HttpOverStream::new(Arc::new(tcp.clone()), Arc::new(SystemClock::new())),
+            tcp,
+        };
+        let request = HttpRequest {
+            method: HttpMethod::Get, url: "http://wxapp.tc.qq.com/fixture".parse().unwrap(),
+            headers: vec![("Accept-Encoding".into(), "identity".into())], body: vec![],
+            timeout: Duration::from_secs(2), max_response_bytes: 100,
+        };
+        let live: crate::stickers::StickerReadFence = Arc::new(|| true);
+        let rt = runtime();
+        let public: SocketAddr = "1.1.1.1:80".parse().unwrap();
+        assert_eq!(rt.block_on(http.legacy_sticker_address(&request, &live, |_| async { Ok(vec![public]) })).unwrap(), public);
+        assert!(!http.tcp.permits("wxapp.tc.qq.com", 80));
+        for blocked in ["127.0.0.1:80", "198.18.0.1:80", "[::1]:80", "1.1.1.1:443"] {
+            assert!(rt.block_on(http.legacy_sticker_address(&request, &live, |_| async {
+                Ok(vec![public, blocked.parse().unwrap()])
+            })).is_err());
+        }
+        let mut with_cookie = request.clone();
+        with_cookie.headers.push(("Cookie".into(), "fixture".into()));
+        assert!(rt.block_on(http.legacy_sticker_address(&with_cookie, &live, |_| async {
+            panic!("unexpected DNS on a request carrying credentials")
+        })).is_err());
+        assert!(rt.block_on(http.legacy_sticker_address(&request, &live, |_| async {
+            owner.store(false, Ordering::Release);
+            Ok(vec![public])
+        })).is_err());
+    }
+
+    #[test]
+    fn sticker_https_wire_cap_includes_padding_not_an_extra_plaintext_budget() {
+        assert_eq!(MediaResponse::StickerHttps.body_limit(200), Some(crate::stickers::MAX_DOWNLOAD + 16));
+        assert_eq!(MediaResponse::StickerHttps.body_limit(206), None);
+        assert_eq!(MediaResponse::StickerHttps.body_limit(302), None);
+    }
+
+    #[test]
+    fn phone_sticker_cdn_accepts_system_fake_ip_only_for_approved_tls_routes() {
+        let public: SocketAddr = "8.8.8.8:443".parse().unwrap(); // Never dialed.
+        let owner = Arc::new(AtomicBool::new(true));
+        let tcp = ApprovedTcp::new([(
+            "short.weixin.qq.com".into(),
+            "9.9.9.9:80".parse().unwrap(),
+        )])
+        .unwrap()
+        .with_phone_regions(owner.clone());
+        let http = MediaHttp {
+            plain: HttpOverStream::new(Arc::new(tcp.clone()), Arc::new(SystemClock::new())),
+            tcp,
+        };
+        let req = |url: &str| HttpRequest {
+            method: HttpMethod::Get,
+            url: url.parse().unwrap(),
+            headers: vec![("Accept-Encoding".into(), "identity".into())],
+            body: vec![],
+            timeout: Duration::from_secs(1),
+            max_response_bytes: 256,
+        };
+        let mut request = req("http://vweixinf.tc.qq.com/1/2/stodownload?id=fixture");
+        http.upgrade_phone_sticker_url(&mut request).unwrap();
+        assert_eq!(
+            request.url.as_str(),
+            "https://vweixinf.tc.qq.com/1/2/stodownload?id=fixture"
+        );
+        let rt = runtime();
+        assert_eq!(
+            rt.block_on(http.sticker_address(&request, |host| async move {
+                assert_eq!(host, "vweixinf.tc.qq.com");
+                Ok(vec![public])
+            }))
+            .unwrap(),
+            public
+        );
+        assert!(!http.tcp.permits("vweixinf.tc.qq.com", 443)); // No profile mutation.
+        for url in [
+            "https://vweixinf.tc.qq.com/1/2/other",
+            "https://wxapp.tc.qq.com.example/",
+            "https://wxapp.tc.qq.com:444/media",
+            "https://127.0.0.1/",
+        ] {
+            assert!(rt
+                .block_on(http.sticker_address(&req(url), |_| async {
+                    panic!("rejected destination must not reach DNS")
+                }))
+                .is_err());
+        }
+        for ip in ["198.18.0.1:443", "198.19.255.254:443"] {
+            let synthetic: SocketAddr = ip.parse().unwrap();
+            assert_eq!(
+                rt.block_on(http.sticker_address(&request, |_| async {
+                    Ok(vec![synthetic, public])
+                })).unwrap(),
+                synthetic
+            );
+        }
+        for ip in ["10.0.0.1:443", "127.0.0.1:443", "169.254.0.1:443", "[::1]:443", "198.18.0.1:80"] {
+            let refused: SocketAddr = ip.parse().unwrap();
+            assert_eq!(
+                rt.block_on(http.sticker_address(&request, |_| async {
+                    Ok(vec![public, refused])
+                }))
+                .unwrap_err()
+                .downcast_ref::<EndpointError>(),
+                Some(&EndpointError::NotApproved)
+            );
+        }
+        let mut with_cookie = req("http://wxapp.tc.qq.com/media");
+        with_cookie.headers.push(("Cookie".into(), "fixture".into()));
+        assert!(http.upgrade_phone_sticker_url(&mut with_cookie).is_err());
+        assert!(rt
+            .block_on(http.sticker_address(&request, |_| async {
+                owner.store(false, Ordering::Release);
+                Ok(vec![public])
+            }))
+            .is_err());
+        assert!(MediaResponse::Full(256).body_limit(302).is_none());
     }
 
     #[test]

@@ -595,7 +595,7 @@ struct ChatMirrorComparisonPanel<Destination: View>: View {
         }
         .navigationTitle("镜像对比")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("对比本机和镜像？", isPresented: $confirm, titleVisibility: .visible) {
+        .alert("对比本机和镜像？", isPresented: $confirm) {
             Button("确认账号并选取文件") {
                 guard available, let lease, !useDates || window != nil else { return }
                 requestedWindow = window
@@ -917,7 +917,7 @@ struct ChatMirrorOverviewPanel<Destination: View>: View {
         }
         .navigationTitle("多会话镜像对比")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("确认副本属于当前账号？", isPresented: $confirming, titleVisibility: .visible) {
+        .alert("确认副本属于当前账号？", isPresented: $confirming) {
             Button("确认账号并选取文件") {
                 guard let review, review.lease == lease, available else { return }
                 choosing = true

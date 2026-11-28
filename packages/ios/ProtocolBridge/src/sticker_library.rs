@@ -15,7 +15,7 @@ use std::{
 };
 use wechat_protocol::{
     custom_stickers::{CustomStickerMutation, CustomStickerPage},
-    media::{fetch_sticker_async, fetch_sticker_original_async, validate_sticker_url},
+    media::{fetch_sticker_original_async, validate_sticker_url},
     protobuf,
     sticker_packs::{
         decode_sticker_pack_acquisition, StickerPackDetail, StickerPackFeed, StickerPackPage,
@@ -27,6 +27,152 @@ use wechat_protocol::{
 
 use crate::{pack_archive, stickers, text_send};
 
+/// Recognize only recorded self-addressed service envelopes. Unknown extensions
+/// remain unprojected even if a separate startup refresh obtains current lists.
+pub(crate) fn supported_sticker_control(message: &wechat_protocol::wire::AddMessage, own: &str) -> bool {
+    let parse =
+        || -> Result<()> {
+            ensure!(
+                message.message_type == 10002
+                    && message.from == "weixin"
+                    && message.to == own
+                    && message.created_at > 0,
+                "unsupported_sticker_control"
+            );
+            let xml = std::str::from_utf8(&message.content)?;
+            ensure!(
+                xml.len() <= 65536
+                    && !xml.to_ascii_uppercase().contains("<!DOCTYPE")
+                    && !xml.to_ascii_uppercase().contains("<!ENTITY"),
+                "unsupported_sticker_control"
+            );
+            let doc = roxmltree::Document::parse_with_options(
+                xml,
+                roxmltree::ParsingOptions {
+                    allow_dtd: false,
+                    nodes_limit: 128,
+                    ..Default::default()
+                },
+            )?;
+            ensure!(
+                !doc.descendants().any(|n| n.is_comment() || n.is_pi()),
+                "unsupported_sticker_control"
+            );
+            let root = doc.root_element();
+            ensure!(
+                root.namespaces().len() == 0
+                    && root.children().all(|n| n.is_element()
+                        || n.is_text() && n.text().is_some_and(|s| s.trim().is_empty())),
+                "unsupported_sticker_control"
+            );
+            let family = root.attribute("type").unwrap_or_default();
+            ensure!(
+                root.tag_name().name() == "sysmsg"
+                    && root.tag_name().namespace().is_none()
+                    && root.attributes().len() == 1
+                    && matches!(family, "EmojiBackup" | "EmotionBackup"),
+                "unsupported_sticker_control"
+            );
+            let children = root
+                .children()
+                .filter(|n| n.is_element())
+                .collect::<Vec<_>>();
+            ensure!(
+                children.len() == 1
+                    && children[0].tag_name().name() == family
+                    && children[0].tag_name().namespace().is_none()
+                    && children[0].attributes().len() == 0,
+                "unsupported_sticker_control"
+            );
+            let fields = children[0]
+                .children()
+                .filter(|n| n.is_element())
+                .collect::<Vec<_>>();
+            ensure!(
+                children[0].children().all(|n| n.is_element()
+                    || n.is_text() && n.text().is_some_and(|s| s.trim().is_empty())),
+                "unsupported_sticker_control"
+            );
+            let get = |name: &str| -> Result<roxmltree::Node<'_, '_>> {
+                let found = fields
+                    .iter()
+                    .filter(|n| n.tag_name().name() == name && n.tag_name().namespace().is_none())
+                    .collect::<Vec<_>>();
+                ensure!(found.len() == 1, "unsupported_sticker_control");
+                Ok(*found[0])
+            };
+            let opcode = get("OpCode")?;
+            let device = get("DeviceID")?;
+            ensure!(
+                opcode.attributes().len() == 0
+                    && device.attributes().len() == 0
+                    && !opcode.children().any(|n| n.is_element())
+                    && !device.children().any(|n| n.is_element()),
+                "unsupported_sticker_control"
+            );
+            let device = device.text().unwrap_or_default();
+            ensure!(
+                device.len() == 32
+                    && device
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "unsupported_sticker_control"
+            );
+            match (family, opcode.text().unwrap_or_default()) {
+                ("EmojiBackup", "3") => ensure!(fields.len() == 2, "unsupported_sticker_control"),
+                ("EmojiBackup", "2") => {
+                    ensure!(fields.len() == 3, "unsupported_sticker_control");
+                    let id = get("EmojiMd5")?;
+                    let text = id.text().unwrap_or_default();
+                    ensure!(
+                        !id.children().any(|n| n.is_element())
+                            && text.len() == 32
+                            && text
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                        "unsupported_sticker_control"
+                    );
+                    let allowed = [
+                        "aeskey",
+                        "attachedtext",
+                        "attachedtextcolor",
+                        "cdnurl",
+                        "designerid",
+                        "encrypturl",
+                        "externmd5",
+                        "externurl",
+                        "lensid",
+                        "productid",
+                        "thumburl",
+                    ];
+                    ensure!(
+                        id.attributes().len() == allowed.len()
+                            && id.attributes().all(|a| a.namespace().is_none()
+                                && allowed.contains(&a.name())
+                                && a.value().is_empty()),
+                        "unsupported_sticker_control"
+                    );
+                }
+                ("EmotionBackup", "1" | "2") => {
+                    ensure!(fields.len() == 3, "unsupported_sticker_control");
+                    let product = get("ProductID")?;
+                    let id = product.text().unwrap_or_default();
+                    ensure!(
+                        product.attributes().len() == 0
+                            && !product.children().any(|n| n.is_element())
+                            && !id.is_empty()
+                            && id.len() <= 1024
+                            && !id.chars().any(char::is_control),
+                        "unsupported_sticker_control"
+                    );
+                }
+                _ => anyhow::bail!("unsupported_sticker_control"),
+            }
+            Ok(())
+        };
+    parse().is_ok()
+}
+
 const PAGE_LIMIT: usize = 16;
 const ITEM_LIMIT: usize = 1_024;
 const BUILTIN: &str = "com.tencent.xin.emoticon.tusiji";
@@ -35,6 +181,7 @@ const BUILTIN: &str = "com.tencent.xin.emoticon.tusiji";
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
     Saved {},
+    Reconcile {},
     Packs {
         added: bool,
         #[serde(default)]
@@ -361,6 +508,17 @@ impl Library {
         let now = transport.clock.unix_time_secs()?;
         fresh(&permit)?;
         match action {
+            Command::Reconcile {} => {
+                let saved = read_saved(client, &permit).await?;
+                let added = read_added(client, &permit).await?;
+                fresh(&permit)?;
+                let mut result = added.projection(true, true, now);
+                result["saved"] = saved.projection()["saved"].clone();
+                self.saved = Some(saved);
+                self.added = added;
+                self.added_known = true;
+                Ok(result)
+            }
             Command::Saved {} => {
                 let snapshot = read_saved(client, &permit).await?;
                 let result = snapshot.projection();
@@ -500,28 +658,19 @@ impl Library {
                 let Ok(packet) = STANDARD.decode(packet) else {
                     return Ok(status("not_submitted"));
                 };
-                let Some(desc) = stickers::descriptor_for(&packet, account, &thread, &server_id)
+                let Some(desc) = stickers::original_for(&packet, account, &thread, &server_id)
                 else {
                     return Ok(status("not_submitted"));
                 };
-                if desc.expected_md5 != id {
+                if desc.identity() != id {
                     return Ok(status("not_submitted"));
                 }
                 let Ok(list) = read_saved(client, &permit).await else {
                     return Ok(status("not_submitted"));
                 };
                 if !list.order.contains(&id) {
-                    let http = stickers::BoundedRead {
-                        inner: &*transport.http,
-                        exact_length: desc.expected_bytes as usize,
-                    };
-                    let downloaded =
-                        fetch_sticker_async(&desc, &http, &*transport.clock, |_, _| fresh(&permit))
-                            .await;
-                    if !downloaded
-                        .as_ref()
-                        .is_ok_and(|(bytes, _)| stickers::valid_image(bytes, false))
-                        || !permit()
+                    if !desc.download(&*transport.http, &*transport.clock, &permit)
+                        .await.is_ok_and(|bytes| stickers::valid_image(&bytes, false)) || !permit()
                     {
                         return Ok(status("not_submitted"));
                     }
@@ -991,6 +1140,24 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn sticker_reconcile_hint_is_account_owned_and_not_a_chat_row() {
+        let xml = "<sysmsg type='EmojiBackup'><EmojiBackup><OpCode>3</OpCode><DeviceID>00000000000000000000000000000000</DeviceID></EmojiBackup></sysmsg>";
+        let decode = |from, to| wechat_protocol::wire::decode_add_message(
+            &crate::fixture_message_kind(from, to, xml, 91, 3, 10002), to).unwrap();
+        assert!(supported_sticker_control(&decode("weixin", "self"), "self"));
+        assert!(!supported_sticker_control(&decode("peer", "self"), "self"));
+        assert!(!supported_sticker_control(&decode("weixin", "self"), "other"));
+        let page = crate::project_batch(wechat_protocol::wire::SyncBatch {
+            code: 0, flags: 0, cursor: vec![], continuation: false,
+            commands: vec![wechat_protocol::wire::SyncCommand { id: 5, payload: decode("weixin", "self").raw }],
+        }, "self").unwrap();
+        let page: Value = serde_json::from_slice(&page).unwrap();
+        assert_eq!(page["stickerLibraryChanged"], true);
+        assert_eq!(page["messages"], json!([]));
+        assert_eq!(page["deferred"].as_array().unwrap().len(), 1);
+    }
     #[test]
     fn saved_order_binds_items_to_authenticated_ids_and_never_exports_urls() {
         let mut saved = Saved::default();

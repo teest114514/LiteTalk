@@ -137,7 +137,7 @@ pub(crate) fn static_card(
     account: &str,
 ) -> Option<(&'static str, &'static str, serde_json::Value)> {
     use wechat_media::message_cards::{parse_shared_contact, parse_static_location};
-    if !matches!(message.message_type, 42 | 48)
+    if !matches!(message.message_type, 42 | 48 | 66)
         || (message.from != account && message.to != account)
     {
         return None;
@@ -153,7 +153,7 @@ pub(crate) fn static_card(
             c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
         ))
     };
-    if message.message_type == 42 {
+    if matches!(message.message_type, 42 | 66) {
         let card = parse_shared_contact(content)?;
         if !safe(&card.username) || !card.nickname.as_deref().is_none_or(safe) {
             return None;
@@ -251,8 +251,8 @@ pub(crate) fn quote(message: &AddMessage, account: &str) -> Option<QuoteProjecti
                         view["image"] = offer;
                     }
                 }
-                47 => {
-                    if let Some(offer) = crate::stickers::embedded_offer(&message.raw, &content) {
+                47 | 49 if view["kind"] == "sticker" => {
+                    if let Some(offer) = crate::stickers::embedded_offer(&message.raw, &content, kind) {
                         view["sticker"] = offer;
                     }
                 }
@@ -354,7 +354,7 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
             child(root, tag)?;
             (label, None)
         }
-        42 => {
+        42 | 66 => {
             let card = wechat_media::message_cards::parse_shared_contact(&content)?;
             ("contact", card.nickname)
         }
@@ -373,6 +373,7 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
                     ("link", field(app, "title").or_else(|| field(app, "des")))
                 }
                 6 => ("file", field(app, "title")),
+                8 => ("sticker", None),
                 19 => ("forwarded", field(app, "title").or_else(|| field(app, "des"))),
                 51 => ("channels", field(child(app, "finderFeed")?, "desc")),
                 87 => ("text", field(app, "textannouncement")),
@@ -459,6 +460,31 @@ fn card_text(node: Node<'_, '_>, name: &str, limit: usize) -> Option<String> {
     let value = field(node, name)?;
     let value = value.trim();
     safe_link_text(value, limit).then(|| value.to_owned())
+}
+
+/// Only a validated chat app-message envelope can produce a summary or
+/// placeholder. Do not classify unread, recall or other sync controls here.
+pub(crate) fn application_preview(message: &AddMessage, account: &str) -> Option<(u32, Option<String>)> {
+    if message.message_type != 49 || message.peer == account ||
+        (message.from != account && message.to != account) ||
+        message.peer.is_empty() || message.peer.len() > 512 ||
+        message.peer.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let app = link_app(doc.root_element())?;
+    let subtype = field(app, "type")?.trim().parse::<i32>().ok()?;
+    if subtype <= 0 { return None; }
+    let text = |name| card_text(app, name, 16 * 1024);
+    let summary = match subtype {
+        1 => text("title"),
+        17 => text("title").map(|text| format!("实时位置共享\n{text}")),
+        74 => text("title").map(|text| format!("文件上传通知\n{text}")),
+        87 => text("textannouncement").map(|text| format!("群公告\n{text}")),
+        _ => None,
+    };
+    Some((subtype as u32, summary))
 }
 
 /// Ordinary and quoted web cards use the same address validation. The
@@ -673,6 +699,12 @@ mod tests {
         })));
         assert!(quote(&make(&xml.replace("<fromusr>peer</fromusr>", ""), 49), "self")
             .unwrap().excerpt.is_none());
+        let card = xml.replace("<type>1</type>", "<type>66</type>").replace(
+            "Example &amp; reply",
+            "<![CDATA[<msg username='wxid_fixture' nickname='Shared name' bigheadimgurl='https://private.invalid'/>]]>",
+        );
+        assert_eq!(quote(&make(&card, 49), "self").unwrap().excerpt,
+            Some(serde_json::json!({"kind":"contact", "text":"Shared name", "truncated":false})));
         let image = xml
             .replace("<type>1</type>", "<type>3</type>")
             .replace("Example &amp; reply", "<![CDATA[<msg><img cdnurl=\"https://private.invalid\" aeskey=\"private-key\"/></msg>]]>");

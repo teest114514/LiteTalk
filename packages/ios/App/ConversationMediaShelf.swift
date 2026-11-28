@@ -455,6 +455,7 @@ private extension LocalMediaStatus.Variant {
         case .voice: String(localized: "解码音频")
         case .voiceEncoded: String(localized: "原始语音")
         case .sticker: String(localized: "表情")
+        case .stickerThumbnail: String(localized: "表情缩略图")
         case .channels: String(localized: "视频号视频")
         case .channelsCover: String(localized: "视频号封面")
         }

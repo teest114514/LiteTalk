@@ -27,9 +27,11 @@ struct VideoCopy: Codable, Equatable {
     let kind: VideoKind
     let byteCount: UInt64
 
-    func makeStaging() throws -> AttachmentStaging {
-        try AttachmentStaging(file: .init(name: "movie.part", byteCount: byteCount,
-                                          protectedPacket: nil), readable: true)
+    func makeStaging(allowStandardRepresentation: Bool = false) throws -> AttachmentStaging {
+        guard (1...AttachedVideo.maxReceiveBytes).contains(byteCount) else { throw FileChoiceError.tooLarge }
+        let boundary: AttachmentStaging.Boundary = allowStandardRepresentation && kind == .standard
+            ? .atMost(AttachedVideo.maxReceiveBytes) : .exact(byteCount)
+        return try AttachmentStaging(name: "movie.part", boundary: boundary, readable: true)
     }
 }
 
@@ -83,18 +85,31 @@ struct VideoFileReceipt: Decodable {
 final class StagedVideo: Identifiable {
     let staging: AttachmentStaging
     let url: URL
+    let byteCount: UInt64
     var id: UUID { staging.id }
-    var ready: Bool { staging.ready(at: url) }
+    var ready: Bool { staging.ready(at: url, confirmedBytes: byteCount) }
     var asset: AVURLAsset { PrivateClip.localAsset(url) }
 
-    init(staging: AttachmentStaging, kind: VideoKind, format: VideoFileReceipt.Format) throws {
-        guard staging.ready, staging.name == "movie.part" else { throw VideoChoiceError.unsupported }
+    convenience init(staging: AttachmentStaging, kind: VideoKind, format: VideoFileReceipt.Format) throws {
+        try self.init(staging: staging, kind: kind, format: format, byteCount: staging.expectedBytes)
+    }
+
+    convenience init(staging: AttachmentStaging, kind: VideoKind, receipt: VideoFileReceipt) throws {
+        guard receipt.file.isValid else { throw VideoChoiceError.unsupported }
+        try self.init(staging: staging, kind: kind, format: receipt.format, byteCount: receipt.file.byteCount)
+    }
+
+    private init(staging: AttachmentStaging, kind: VideoKind, format: VideoFileReceipt.Format, byteCount: UInt64) throws {
+        if kind == .original && staging.expectedBytes != byteCount { throw VideoChoiceError.unsupported }
+        guard staging.name == "movie.part", staging.ready(at: staging.url, confirmedBytes: byteCount)
+        else { throw VideoChoiceError.unsupported }
         let name = kind == .standard ? "视频" : "原始视频"
         let checked = staging.url.deletingLastPathComponent().appendingPathComponent(name + "." + format.rawValue)
         try FileManager.default.moveItem(at: staging.url, to: checked)
-        guard staging.ready(at: checked) else { throw VideoChoiceError.unsupported }
+        guard staging.ready(at: checked, confirmedBytes: byteCount) else { throw VideoChoiceError.unsupported }
         self.staging = staging
         self.url = checked
+        self.byteCount = byteCount
     }
 }
 
@@ -234,36 +249,43 @@ struct ChannelsVideoSource: Equatable, Sendable {
 }
 
 /// Owns the same protected MP4 for playback and an explicitly approved copy
-/// to Files. Rust verifies the download and container before returning bytes.
+/// to Files. Rust verifies the download and container before returning a receipt.
 final class StagedChannelsVideo: Identifiable, Sendable {
     private let source: ChannelsVideoSource
     let staging: AttachmentStaging
+    let byteCount: UInt64
     var id: UUID { staging.id }
     var url: URL { staging.url }
-    var byteCount: UInt64 { staging.expectedBytes }
+    var ready: Bool { staging.ready(at: url, confirmedBytes: byteCount) }
     var asset: AVURLAsset { PrivateClip.localAsset(url) }
 
-    private init(source: ChannelsVideoSource, staging: AttachmentStaging) {
+    private init(source: ChannelsVideoSource, staging: AttachmentStaging, byteCount: UInt64) {
         self.source = source
         self.staging = staging
+        self.byteCount = byteCount
     }
 
-    static func stageFromVerifiedResponse(_ bytes: Data, source: ChannelsVideoSource) async throws -> Self {
+    static func makeStaging() throws -> AttachmentStaging {
+        try AttachmentStaging(name: "视频号视频.mp4", boundary: .atMost(UInt64(PrivateClip.channelsMaxBytes)), readable: true)
+    }
+
+    static func validate(_ file: AttachmentStaging, receipt: AttachmentReceipt,
+                         source: ChannelsVideoSource) async throws -> Self {
         try Task.checkCancellation()
-        guard !bytes.isEmpty, bytes.count <= PrivateClip.channelsMaxBytes else { throw VideoChoiceError.tooLarge }
-        let file = try AttachmentStaging(name: "视频号视频.mp4", boundary: .exact(UInt64(bytes.count)), readable: true)
-        try file.writeVerifiedPayload(bytes, maximum: PrivateClip.channelsMaxBytes)
-        let result = Self(source: source, staging: file)
+        guard receipt.isValid, receipt.byteCount <= UInt64(PrivateClip.channelsMaxBytes),
+              file.name == "视频号视频.mp4", file.ready(at: file.url, confirmedBytes: receipt.byteCount)
+        else { throw VideoChoiceError.unsupported }
+        let result = Self(source: source, staging: file, byteCount: receipt.byteCount)
         let asset = result.asset
         guard try await asset.load(.isPlayable),
               try await !asset.loadTracks(withMediaType: .video).isEmpty else { throw VideoChoiceError.unsupported }
         try Task.checkCancellation()
-        guard file.ready else { throw VideoChoiceError.unsupported }
+        guard result.ready else { throw VideoChoiceError.unsupported }
         return result
     }
 
     func canExport(account: String, key: MessageKey, card: LinkCard?) -> Bool {
-        source.matches(account: account, key: key, card: card) && staging.ready
+        source.matches(account: account, key: key, card: card) && ready
     }
 }
 
@@ -276,6 +298,9 @@ final class PrivateClip: Sendable {
     let url: URL
 
     init(movieExtension: String = "mp4") throws {
+        #if os(iOS)
+        LocalMediaStorage.captureAbandoned()
+        #endif
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("xiaomei-video-" + UUID().uuidString,
                                                                                    isDirectory: true)
         url = directory.appendingPathComponent(movieExtension == "mov" ? "movie.mov" : "movie.mp4")

@@ -1,5 +1,183 @@
 import Foundation
 
+/// Clipboard-safe download diagnostics. All printable fields are fixed
+/// categories, bounded HTTP metadata or local build information.
+struct DownloadDiagnostic: Equatable {
+    enum Kind: String {
+        case file, picturePreview, originalPicture, standardVideo, originalVideo, channels, voice, originalVoice
+        case sticker, stickerPreview, stickerPack, media
+
+        static func video(_ copy: VideoKind) -> Self { copy == .original ? .originalVideo : .standardVideo }
+
+        init(_ subject: LocalDownloadTask.Subject) {
+            switch subject {
+            case .channels: self = .channels
+            case .encodedVoice: self = .originalVoice
+            case .stickerPack: self = .stickerPack
+            case .media(let slot), .quotedMedia(let slot):
+                switch slot.kind {
+                case .file: self = .file
+                case .original: self = .originalPicture
+                case .preview: self = .picturePreview
+                case .movie(let copy): self = .video(copy)
+                case .voice: self = .voice
+                case .sticker: self = .sticker
+                case .stickerThumbnail: self = .stickerPreview
+                case .moviePoster: self = .picturePreview
+                }
+            }
+        }
+    }
+
+    enum Stage: String { case prepare, request, validate, decode, storage, budget }
+    enum Code: String {
+        case unavailable, noSource, cancelled, busy, timeout, expired, integrity, unsupported, blockedAddress
+        case transport, invalidReply, limit, storage, cache, requestRejected
+
+        init(sticker: StickerDownloadIssue) {
+            switch sticker {
+            case .noSource: self = .noSource
+            case .download: self = .transport
+            case .integrity: self = .integrity
+            case .format: self = .unsupported
+            case .cancelled: self = .cancelled
+            case .addressNotApproved: self = .blockedAddress
+            case .expired: self = .expired
+            case .busy: self = .busy
+            case .timeout: self = .timeout
+            }
+        }
+    }
+
+    struct Attempt: Equatable {
+        enum Source: UInt8 { case plain = 1, encrypted, enterprise, previewHTTP, previewCDN, previewEncrypted, previewEnterprise
+            var name: String {
+                switch self {
+                case .plain: "sticker_http"
+                case .encrypted: "sticker_encrypted"
+                case .enterprise: "sticker_enterprise"
+                case .previewHTTP: "preview_http"
+                case .previewCDN: "preview_cdn"
+                case .previewEncrypted: "preview_encrypted"
+                case .previewEnterprise: "preview_enterprise"
+                }
+            }
+        }
+        private static let stages = [
+            "request", "route", "dns", "connect_or_tls", "tcp", "tls", "http_headers", "http_body",
+            "integrity", "format", "dns_refresh", "http_client"
+        ]
+        private static let causes = [
+            "started", "ok", "https_upgrade", "pinned", "retry", "timeout", "connection_refused",
+            "unreachable", "connection_reset", "certificate_rejected", "handshake_failed", "lookup_failed",
+            "blocked", "invalid_headers", "body_too_large", "body_read_failed", "integrity_mismatch",
+            "unsupported", "expired", "busy", "cancelled", "other", "empty_body", "no_source", "http_fallback",
+            "length_mismatch", "digest_mismatch", "wrong_representation", "transfer_budget"
+        ]
+        static let bufferBytes = 256
+        let source: Source
+        let stage: String
+        let outcome: String
+        let request: UInt8
+        let http: UInt16?
+        let elapsed: UInt16
+
+        private init(source: Source, stage: String, outcome: String, request: UInt8, http: UInt16?, elapsed: UInt16) {
+            self.source = source
+            self.stage = stage
+            self.outcome = outcome
+            self.request = request
+            self.http = http
+            self.elapsed = elapsed
+        }
+
+        static func decode(_ buffer: [UInt8]) -> [Self] {
+            guard buffer.count <= bufferBytes, buffer.count.isMultiple(of: 8) else { return [] }
+            return stride(from: 0, to: buffer.count, by: 8).compactMap { i in
+                guard let source = Source(rawValue: buffer[i]),
+                      (1...stages.count).contains(Int(buffer[i+1])),
+                      (1...causes.count).contains(Int(buffer[i+2])) else { return nil }
+                let stage = stages[Int(buffer[i+1])-1]
+                let status = UInt16(buffer[i+4]) | UInt16(buffer[i+5]) << 8
+                guard status == 0 || (stage == "http_headers" && (100...599).contains(status)) else { return nil }
+                let elapsed = UInt16(buffer[i+6]) | UInt16(buffer[i+7]) << 8
+                return .init(source: source, stage: stage, outcome: causes[Int(buffer[i+2])-1],
+                             request: buffer[i+3], http: status == 0 ? nil : status, elapsed: elapsed)
+            }
+        }
+    }
+
+    struct Failure: Error, Equatable {
+        let stage: Stage
+        let code: Code
+
+        static func bridge(_ error: String?) -> Self {
+            switch error {
+            case "busy": .init(stage: .prepare, code: .busy)
+            case "cancelled": .init(stage: .request, code: .cancelled)
+            case "transport_unavailable": .init(stage: .request, code: .transport)
+            case "invalid_request", "invalid_state", "invalid_page", "rejected": .init(stage: .prepare, code: .requestRejected)
+            case "not_approved", "approval_required": .init(stage: .prepare, code: .blockedAddress)
+            case "media_unavailable": .init(stage: .request, code: .unavailable)
+            default: .init(stage: .validate, code: .invalidReply)
+            }
+        }
+    }
+
+    let kind: Kind
+    let failure: Failure
+    let attempts: [Attempt]
+
+    init(_ kind: Kind, _ stage: Stage, _ code: Code, attempts: [Attempt] = []) {
+        self.kind = kind
+        self.failure = .init(stage: stage, code: code)
+        self.attempts = Array(attempts.suffix(32))
+    }
+
+    init(_ kind: Kind, error: any Error, stage: Stage = .request) {
+        if let failure = error as? Failure {
+            self.init(kind, failure.stage, failure.code)
+        } else if let traced = error as? StickerReadFailure {
+            self.init(kind, .request, .init(sticker: traced.issue), attempts: traced.attempts)
+        } else if let issue = error as? StickerDownloadIssue {
+            self.init(kind, .request, .init(sticker: issue))
+        } else {
+            let code: Code
+            if error is CancellationError { code = .cancelled }
+            else if let choice = error as? FileChoiceError, case .tooLarge = choice { code = .limit }
+            else if stage == .decode { code = .unsupported }
+            else if stage == .storage { code = .storage }
+            else { code = .unavailable }
+            self.init(kind, stage, code)
+        }
+    }
+
+    init(task: LocalDownloadTask) {
+        let kind = Kind(task.id)
+        switch task.phase {
+        case .limited: self.init(kind, .budget, .limit)
+        case .cancelled: self.init(kind, .request, .cancelled)
+        default: self.init(kind, .request, .unavailable)
+        }
+    }
+
+    var report: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        let build = (1...12).contains(version.utf8.count) && version.utf8.allSatisfy { (48...57).contains($0) }
+            ? version : "unknown"
+        var lines = ["XiaoeMei download diagnostic v2", "build=\(build)", "kind=\(kind.rawValue)",
+                     "stage=\(failure.stage.rawValue)", "result=\(failure.code.rawValue)"]
+        for (i, event) in attempts.enumerated() {
+            var line = "event.\(i+1) source=\(event.source.name) stage=\(event.stage) result=\(event.outcome)"
+            if event.request > 0 { line += " request=\(event.request) elapsed_ms=\(event.elapsed)" }
+            if let http = event.http { line += " http=\(http)" }
+            lines.append(line)
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+
 struct LocalSendTask: Identifiable {
     let key: MessageKey
     let title: String
@@ -206,6 +384,7 @@ struct LocalDownloadTask: Identifiable, Equatable {
     let id: Subject
     let phase: Phase
     let date: Date?
+    var diagnostic: DownloadDiagnostic? = nil
 }
 
 /// An in-memory review of one exact source and representation. Unlike the
@@ -263,6 +442,7 @@ struct LocalDownloadJournal {
         let limit: UInt64?
         let exact: Bool
         var phase: LocalDownloadTask.Phase
+        var diagnostic: DownloadDiagnostic? = nil
     }
 
     private var active: [LocalDownloadTask.Subject: Active] = [:]
@@ -275,6 +455,7 @@ struct LocalDownloadJournal {
     }
 
     var recentRows: [LocalDownloadTask] { recent }
+    mutating func clearCompleted() { recent.removeAll() }
 
     mutating func begin(_ subject: LocalDownloadTask.Subject, size: AttachmentStaging.Boundary?,
                         at now: Date = .now) -> Token? {
@@ -296,11 +477,17 @@ struct LocalDownloadJournal {
         active[token.subject] = job
     }
 
+    mutating func annotate(_ token: Token, _ diagnostic: DownloadDiagnostic) {
+        guard active[token.subject]?.token == token else { return }
+        active[token.subject]?.diagnostic = diagnostic
+    }
+
     mutating func finish(_ token: Token, outcome: LocalDownloadTask.Phase, at now: Date = .now) {
         guard let job = active[token.subject], job.token == token,
               outcome == .verified || outcome == .unavailable || outcome == .cancelled else { return }
         active.removeValue(forKey: token.subject)
-        recent.insert(.init(id: token.subject, phase: outcome, date: now), at: 0)
+        recent.insert(.init(id: token.subject, phase: outcome, date: now,
+                            diagnostic: outcome == .unavailable ? job.diagnostic : nil), at: 0)
         if recent.count > 32 { recent.removeLast() }
     }
 }
@@ -310,6 +497,32 @@ import SwiftUI
 import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
+
+/// An explicit tap writes only the report to the local clipboard.
+@MainActor
+struct DownloadLogButton: View {
+    let diagnostic: DownloadDiagnostic
+    @Environment(\.scenePhase) private var scene
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            guard scene == .active else { return }
+            UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: diagnostic.report]], options: [
+                .localOnly: true, .expirationDate: Date().addingTimeInterval(600)
+            ])
+            copied = true
+        } label: {
+            Label(copied ? String(localized: "已复制日志") : String(localized: "复制下载日志"),
+                  systemImage: copied ? "checkmark" : "doc.on.doc")
+                .font(.footnote.weight(.medium))
+                .frame(minHeight: 30)
+        }
+        .buttonStyle(.borderless)
+        .disabled(scene != .active)
+        .onChange(of: diagnostic.report) { copied = false }
+    }
+}
 
 @MainActor
 private struct VoiceRetryDriver: VoiceSubmissionDriver {
@@ -1112,6 +1325,7 @@ private struct LocalDownloadRetryPanel: View {
     @State private var token = UUID()
     @State private var result: LocalDownloadRetryResult?
     @State private var failed = false
+    @State private var failureLog: DownloadDiagnostic?
     @State private var exporting: LocalDownloadRetryResult.Copy?
 
     private var allowed: Bool { scene == .active && workspace.permitsDownloadRetry(review, store: store) }
@@ -1169,6 +1383,7 @@ private struct LocalDownloadRetryPanel: View {
                     Text(status.title)
                     if let count { LabeledContent("已保存表情", value: String(count)) }
                     if status == .resumeAvailable || status == .notSubmitted { retryButton }
+                    if let diagnostic = status.downloadDiagnostic { DownloadLogButton(diagnostic: diagnostic) }
                 }
             } else if pending != nil {
                 ProgressView("正在获取并校验…")
@@ -1177,6 +1392,7 @@ private struct LocalDownloadRetryPanel: View {
                 if failed {
                     Text("未取得这个版本。请确认来源、连接和存储空间后重试。")
                         .font(.footnote).foregroundStyle(.secondary)
+                    if let failureLog { DownloadLogButton(diagnostic: failureLog) }
                 }
                 retryButton
             }
@@ -1204,7 +1420,10 @@ private struct LocalDownloadRetryPanel: View {
                 let verified = try await workspace.retryDownload(review, store: store) { token == request && allowed }
                 if token == request, !Task.isCancelled, allowed { result = verified }
             } catch {
-                if token == request, !Task.isCancelled, allowed { failed = true }
+                if token == request, !Task.isCancelled, allowed {
+                    failed = true
+                    failureLog = DownloadDiagnostic(.init(review.subject), error: error)
+                }
             }
         }
     }
@@ -1336,8 +1555,6 @@ struct LocalTaskCenter<Destination: View>: View {
         let key: MessageKey
         var id: MessageKey { key }
     }
-    @State private var cancellation: CancellationPrompt?
-    @State private var confirmCancellation = false
     @State private var cancellationError: String?
     @State private var downloadReview: LocalDownloadRetry?
     @State private var sendRetryReview: SendRetryReview?
@@ -1378,11 +1595,6 @@ struct LocalTaskCenter<Destination: View>: View {
             }
         }
     }
-    private struct CancellationPrompt {
-        let target: QueuedTextCancellation
-        let recipient: String
-    }
-
     private var visible: Bool {
         scene == .active && (workspace.map { $0.phase == .connected && $0.inbox === store } ?? true)
     }
@@ -1407,7 +1619,7 @@ struct LocalTaskCenter<Destination: View>: View {
         .onChange(of: search) { limit = 24 }
         .onChange(of: visible) {
             if !visible {
-                cancellation = nil; confirmCancellation = false; cancellationError = nil
+                cancellationError = nil
                 receipt = nil
                 search = ""
                 downloadReview = nil
@@ -1429,17 +1641,6 @@ struct LocalTaskCenter<Destination: View>: View {
                 case .voice(let route): LocalVoiceRetryPanel(route: route, workspace: workspace, store: store)
                 }
             }
-        }
-        .confirmationDialog("取消这条待提交的发送？", isPresented: $confirmCancellation,
-                            titleVisibility: .visible, presenting: cancellation) { prompt in
-            Button("取消发送", role: .destructive) {
-                cancellation = nil
-                guard visible else { return }
-                cancellationError = store.cancelQueuedText(prompt.target, confirmedThread: prompt.target.key.threadID).failureMessage
-            }
-            Button(String(localized: "保留任务"), role: .cancel) { cancellation = nil }
-        } message: { prompt in
-            Text(String(localized: "tasks.cancel.scope", defaultValue: "收件人：\(prompt.recipient)。取消仅影响此 iPhone 上的这一条任务，不会向微信提交。"))
         }
         .alert("未完成任务操作", isPresented: Binding(get: { cancellationError != nil },
                                                   set: { if !$0 { cancellationError = nil } })) {
@@ -1512,11 +1713,13 @@ struct LocalTaskCenter<Destination: View>: View {
         }
     }
 
-    private func prepareCancellation(_ row: LocalSendTask) {
-        guard visible, confirmCancellation == false,
-              let target = store.queuedTextCancellation(row.key, in: row.key.threadID) else { return }
-        cancellation = .init(target: target, recipient: row.title)
-        confirmCancellation = true
+    private func cancelQueuedSend(_ row: LocalSendTask) {
+        guard visible else { return }
+        guard let target = store.queuedTextCancellation(row.key, in: row.key.threadID) else {
+            cancellationError = QueuedTextCancellationResult.noLongerQueued.failureMessage
+            return
+        }
+        cancellationError = store.cancelQueuedText(target, confirmedThread: row.key.threadID).failureMessage
     }
 
     @ViewBuilder private func sendRow(_ row: LocalSendTask, origin: (Chat, MessageKey)?) -> some View {
@@ -1533,11 +1736,11 @@ struct LocalTaskCenter<Destination: View>: View {
         if row.phase == .queued {
             content
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    Button(role: .destructive) { prepareCancellation(row) } label: {
+                    Button(role: .destructive) { cancelQueuedSend(row) } label: {
                         Label("取消发送", systemImage: "xmark.circle")
                     }
                 }
-                .accessibilityAction(named: Text("取消待提交发送")) { prepareCancellation(row) }
+                .accessibilityAction(named: Text("取消待提交发送")) { cancelQueuedSend(row) }
         } else if workspace != nil, !row.retryRecorded, row.mediaKind == "text" || row.mediaKind == "reply",
                   row.phase == .notSubmitted || row.phase == .rejected,
                   store.failedTextRetry(row.key) != nil {
@@ -1649,6 +1852,9 @@ struct LocalTaskCenter<Destination: View>: View {
                     .tint(.teal)
             }
             .accessibilityAction(named: Text("重新获取原版本")) { reviewRetry(row) }
+            if row.phase != .cancelled {
+                DownloadLogButton(diagnostic: row.diagnostic ?? DownloadDiagnostic(task: row))
+            }
         } else { content }
     }
 

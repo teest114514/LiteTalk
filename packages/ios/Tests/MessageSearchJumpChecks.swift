@@ -38,6 +38,19 @@ private enum MessageSearchJumpChecks {
             .messageHits.map(\.id) == [newer.key])
         precondition(store.conversationListing("培训", categories: [.direct], messageLimit: 20)
             .messageHits.first?.id == note.key)
+        let searchRequest = InboxSearchRequest("  cafe  ", scope: .messages, categories: [], messageLimit: 2)!
+        let readRevision = store.inboxSearchRevision
+        let beforeSearch = disk.data
+        let offMain = await store.searchInboxInBackground(searchRequest, revision: readRevision, permitted: { true })
+        precondition(offMain?.messages.map(\.id) == all.messageHits.map(\.id))
+        precondition(offMain?.messages.map(\.snippet) == all.messageHits.map(\.snippet))
+        precondition(offMain?.messageCount == all.messageMatchCount && disk.data == beforeSearch)
+        var admissionCount = 0
+        let revoked = await store.searchInboxInBackground(searchRequest, revision: readRevision) {
+            admissionCount += 1
+            return admissionCount == 1
+        }
+        precondition(revoked == nil && admissionCount == 2)
         precondition(store.conversationListing(" ", categories: [], messageLimit: 20).messageHits.isEmpty)
         precondition(store.searchAnchor(older.key, in: peer, history: store.history(peer)) == older.key)
         precondition(store.searchAnchor(older.key, in: group, history: store.history(group)) == nil)
@@ -50,7 +63,25 @@ private enum MessageSearchJumpChecks {
         precondition(store.searchAnchor(older.key, in: peer, history: store.history(peer)) == nil)
         precondition(store.conversationListing("cafe", categories: [], messageLimit: 20)
             .messageHits.map(\.id) == [newer.key])
+        let stale = await store.searchInboxInBackground(searchRequest, revision: readRevision, permitted: { true })
+        precondition(stale == nil)
+        let currentRevision = store.inboxSearchRevision
+        let afterRecall = await store.searchInboxInBackground(searchRequest, revision: currentRevision, permitted: { true })
+        precondition(afterRecall?.messages.map(\.id) == [newer.key])
+        var changedDuringSearch = false
+        let snapshotChanged = await store.searchInboxInBackground(searchRequest, revision: currentRevision) {
+            if changedDuringSearch {
+                store.markRead(group)
+            }
+            changedDuringSearch = true
+            return true
+        }
+        precondition(snapshotChanged == nil)
         precondition(store.searchAnchor(newer.key, in: group, history: store.history(group)) == newer.key)
+        if CommandLine.arguments.contains("--background-search-only") {
+            print("Background inbox search checks passed: unchanged results, scope recheck, recalls and stale result rejection.")
+            return
+        }
 
         let saved = "fixture_saved", directoryOnly = "fixture_contact"
         let directoryGroup = "directory_only@chatroom", removed = "cafe_removed"
@@ -81,7 +112,15 @@ private enum MessageSearchJumpChecks {
         inventory.completed(.partial, at: now)
         precondition(!inventory.due(at: now + .seconds(2)) && inventory.due(at: now + .seconds(3)))
         inventory.completed(.updated, at: now)
-        precondition(!inventory.due(at: now + .seconds(60)) && inventory.due(at: now + .seconds(30 * 60)))
+        precondition(!inventory.due(at: now + .seconds(60)) && inventory.due(at: now + .seconds(24 * 3600)))
+        let cold = ForegroundDirectorySchedule()
+        let wall = Date()
+        var cached = DirectoryCache()
+        cached.lastFullSync = wall
+        precondition(!cold.due(at: now, cache: cached, date: wall))
+        precondition(cold.due(at: now, cache: cached, date: wall.addingTimeInterval(86400)))
+        cached.more = true
+        precondition(cold.due(at: now, cache: cached, date: wall))
         precondition(schedule.due(at: now))
         precondition(store.pendingDirectoryNames(excluding: schedule.attempted) == [removed, directoryGroup])
         schedule.completed([removed, directoryGroup], received: [directoryGroup], at: now)
@@ -173,6 +212,24 @@ private enum MessageSearchJumpChecks {
         precondition(ContactProfile(id: peer, displayName: peer, nickname: "Nick", alias: "Alias").preferredName == "Nick")
         precondition(ContactProfile(id: peer, displayName: "Alias", alias: "Alias").preferredName == peer)
 
+        let moment = ContinuousClock.now
+        var decodedCache = ContactAvatarCache<String>(limit: 4, byteLimit: 8)
+        let firstThumb = ContactAvatarKey(peer: "first", room: nil)
+        let secondThumb = ContactAvatarKey(peer: "second", room: nil)
+        let thirdThumb = ContactAvatarKey(peer: "third", room: nil)
+        decodedCache.put("first", for: firstThumb, at: moment, cost: 4)
+        decodedCache.put("second", for: secondThumb, at: moment, cost: 4)
+        precondition(decodedCache.get(firstThumb, at: moment)?.value == "first")
+        decodedCache.put("third", for: thirdThumb, at: moment, cost: 4)
+        precondition(decodedCache.get(secondThumb, at: moment) == nil)
+        precondition(decodedCache.get(firstThumb, at: moment)?.value == "first")
+        precondition(decodedCache.get(thirdThumb, at: moment)?.value == "third")
+        decodedCache.put("oversized", for: secondThumb, at: moment, cost: 9)
+        precondition(decodedCache.get(secondThumb, at: moment) == nil)
+        precondition(ContactAvatarMemoryPolicy.cost(width: 256, height: 128, bytesPerRow: 1024) == 131072)
+        precondition(ContactAvatarMemoryPolicy.cost(width: 257, height: 128, bytesPerRow: 1024) == nil)
+        precondition(ContactAvatarMemoryPolicy.cost(width: 2, height: 128, bytesPerRow: Int.max) == nil)
+
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
         let avatars = ContactAvatarDiskCache(directory: ContactAvatarDiskCache.accountDirectory("fixture_owner", beneath: temp), limit: 1)
@@ -182,7 +239,8 @@ private enum MessageSearchJumpChecks {
         try avatars.write(thumb, for: avatar)
         precondition(avatars.read(avatar)?.pixels == thumb)
         precondition(foreign.read(avatar) == nil)
-        precondition(avatars.read(avatar, now: .now.addingTimeInterval(25 * 3600))?.refreshAfter == 0)
+        precondition(avatars.read(avatar, now: .now.addingTimeInterval(3500))?.refreshAfter ?? 0 > 0)
+        precondition(avatars.read(avatar, now: .now.addingTimeInterval(3700))?.refreshAfter == 0)
         precondition(avatars.read(avatar, now: .now.addingTimeInterval(8 * 24 * 3600)) == nil)
         let scoped = ContactAvatarKey(peer: peer, room: group)
         try avatars.write(thumb, for: scoped)
@@ -194,6 +252,47 @@ private enum MessageSearchJumpChecks {
         precondition(avatars.read(avatar) == nil && avatars.read(second)?.pixels == thumb)
         avatars.invalidate(second)
         precondition(avatars.read(second) == nil)
+        let recent = ContactAvatarDiskCache(directory: temp.appendingPathComponent("recency"), limit: 2)
+        let third = ContactAvatarKey(peer: "fixture_third", room: nil)
+        let fourth = ContactAvatarKey(peer: "fixture_fourth", room: nil)
+        try recent.write(Data([1]), for: avatar)
+        try recent.write(Data([2]), for: second)
+        let candidates = try FileManager.default.contentsOfDirectory(at: recent.directory, includingPropertiesForKeys: nil)
+        let olderThumb = try candidates.first { try Data(contentsOf: $0) == Data([1]) }!
+        let newerThumb = try candidates.first { try Data(contentsOf: $0) == Data([2]) }!
+        func modified(_ url: URL) throws -> Date {
+            try url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate!
+        }
+        try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-7200)], ofItemAtPath: olderThumb.path)
+        try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-4000)], ofItemAtPath: newerThumb.path)
+        let beforeAccess = try modified(olderThumb)
+        precondition(recent.read(avatar)?.refreshAfter == 0)
+        recent.recordUse(avatar)
+        let marker = olderThumb.deletingPathExtension().appendingPathExtension("used")
+        precondition(FileManager.default.fileExists(atPath: marker.path))
+        let afterAccess = try modified(olderThumb)
+        precondition(beforeAccess == afterAccess && recent.read(avatar)?.refreshAfter == 0)
+        let reopenedAvatarCache = ContactAvatarDiskCache(directory: recent.directory, limit: 2)
+        try reopenedAvatarCache.write(Data([3]), for: third)
+        precondition(reopenedAvatarCache.read(avatar)?.pixels == Data([1]))
+        precondition(reopenedAvatarCache.read(second) == nil)
+
+        let sentinel = temp.appendingPathComponent("not-an-avatar")
+        try Data([33]).write(to: sentinel)
+        try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-3600)], ofItemAtPath: sentinel.path)
+        let sentinelDate = try modified(sentinel)
+        try FileManager.default.removeItem(at: marker)
+        try FileManager.default.createSymbolicLink(at: marker, withDestinationURL: sentinel)
+        reopenedAvatarCache.recordUse(avatar)
+        let sentinelUnchanged = try modified(sentinel) == sentinelDate && Data(contentsOf: sentinel) == Data([33])
+        precondition(sentinelUnchanged)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date.now.addingTimeInterval(-ContactAvatarDiskCache.maximumAge - 60)],
+            ofItemAtPath: olderThumb.path)
+        precondition(reopenedAvatarCache.read(avatar) == nil)
+        try reopenedAvatarCache.write(Data([4]), for: fourth)
+        precondition(!FileManager.default.fileExists(atPath: marker.path))
+        precondition(FileManager.default.fileExists(atPath: sentinel.path))
         print("Directory paging, name priority, avatar refresh/cache isolation, and peer search passed.")
     }
 }

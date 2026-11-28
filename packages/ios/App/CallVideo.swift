@@ -122,6 +122,63 @@ struct CallVideoFrame {
     var reset: Bool { flags & 4 != 0 }
 }
 
+enum CallCameraStatus: String { case unavailable, off, waiting, on, failed }
+
+/// Counts only what the local pipeline observed, not playback or peer delivery.
+struct CallVideoDiagnostic: Equatable {
+    struct Uplink: Equatable {
+        let codec: CallVideoFrame.Codec
+        let captured: Int
+        let encoded: Int
+        let queued: Int
+        let packets: UInt64
+
+        init(codec: CallVideoFrame.Codec, captured: Int, encoded: Int, queued: Int,
+             totalPackets: UInt64, baseline: UInt64) {
+            self.codec = codec
+            self.captured = captured
+            self.encoded = encoded
+            self.queued = queued
+            packets = totalPackets >= baseline ? totalPackets - baseline : 0
+        }
+    }
+
+    struct Downlink: Equatable {
+        private(set) var submitted = 0
+        private(set) var rejected = 0
+
+        mutating func record(submitted: Bool) {
+            if submitted { self.submitted += 1 }
+            else { rejected += 1 }
+        }
+    }
+
+    let camera: CallCameraStatus
+    let uplink: Uplink?
+    let downlink: Downlink?
+    let downlinkIsSelectedGroupStream: Bool
+
+    func report(build: String) -> String {
+        let bytes = build.utf8
+        let validBuild = !bytes.isEmpty && bytes.count <= 24 && bytes.allSatisfy { $0 == 46 || (48...57).contains($0) }
+        var lines = ["XiaoeMei call video diagnostic v1", "build=\(validBuild ? build : "unknown")",
+                     "camera=\(camera.rawValue)"]
+        if let uplink {
+            let codec = uplink.codec == .hevc ? "hevc" : "h264"
+            lines.append("uplink.codec=\(codec) captured=\(uplink.captured) encoded=\(uplink.encoded) queued=\(uplink.queued) udp_packets=\(uplink.packets)")
+        } else {
+            lines.append("uplink=unavailable")
+        }
+        let stream = downlinkIsSelectedGroupStream ? "selected_group" : "direct"
+        if let downlink {
+            lines.append("downlink.stream=\(stream) renderer_submitted=\(downlink.submitted) renderer_rejected=\(downlink.rejected)")
+        } else {
+            lines.append("downlink.stream=\(stream) status=unavailable")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 enum CallVideoError: Error { case invalidUnit, missingKeyframe, invalidFormat }
 
 /// Converts already authenticated Annex-B units into Core Media samples.
@@ -270,6 +327,7 @@ final class CallVideoPort: @unchecked Sendable {
     }
 
     var active: Bool { xm_call_video_active(handle) == 1 }
+    func requestKeyframe() { xm_call_video_request_keyframe(handle) }
     func resync() { xm_call_video_resync(handle) }
     var cameraCodec: CallVideoFrame.Codec? { .init(rawValue: xm_call_video_camera_codec(handle)) }
     var cameraStatus: UInt8 { xm_call_video_camera_status(handle) }
@@ -281,10 +339,11 @@ final class CallVideoPort: @unchecked Sendable {
         _ = xm_call_video_camera_request(handle, 0, enabled ? 1 : 0, 1)
     }
     func needKeyframe(generation: UInt32) -> Bool { xm_call_video_camera_keyframe(handle, generation) == 1 }
-    func sendCamera(_ data: Data, generation: UInt32) -> Bool {
+    var sentCameraPackets: UInt64 { xm_call_video_camera_sent_packets(handle) }
+    func sendCamera(_ data: Data, generation: UInt32, captureMS: UInt32) -> Bool {
         data.withUnsafeBytes { bytes in
             let input = bytes.bindMemory(to: UInt8.self)
-            return xm_call_video_camera_frame(handle, generation, input.baseAddress, input.count) == 1
+            return xm_call_video_camera_frame(handle, generation, captureMS, input.baseAddress, input.count) == 1
         }
     }
 }
@@ -323,6 +382,10 @@ struct ConferenceVideoChoice: Identifiable, Equatable {
 final class CallVideoReceiver {
     let layer = AVSampleBufferDisplayLayer()
     private var samples = CallVideoSamples()
+    private var inlineReference = false
+    private(set) var diagnostic = CallVideoDiagnostic.Downlink()
+
+    func recordRejection() { diagnostic.record(submitted: false) }
 
     init() { layer.videoGravity = .resizeAspect }
 
@@ -332,6 +395,7 @@ final class CallVideoReceiver {
     }
 
     func clearInline() {
+        inlineReference = false
         layer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
     }
 
@@ -339,6 +403,7 @@ final class CallVideoReceiver {
                 current: () -> Bool) async throws {
         let renderer = layer.sampleBufferRenderer
         if frame.reset {
+            inlineReference = false
             samples.clear()
             if inline {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -350,10 +415,16 @@ final class CallVideoReceiver {
         }
         guard current(), !Task.isCancelled else { throw CancellationError() }
         let sendInline = inline && renderer.isReadyForMoreMediaData && !renderer.requiresFlushToResumeDecoding
-        guard sendInline || pictureInPicture != nil else { throw CallVideoError.missingKeyframe }
+            && (frame.keyframe || inlineReference)
+        if !sendInline { inlineReference = false }
         let sample = try samples.sample(frame)
-        if sendInline { renderer.enqueue(sample) }
-        pictureInPicture?.enqueue(sample, frame: frame)
+        if sendInline {
+            renderer.enqueue(sample)
+            inlineReference = true
+        }
+        let sentPiP = pictureInPicture?.enqueue(sample, frame: frame) ?? false
+        guard sendInline || sentPiP else { throw CallVideoError.missingKeyframe }
+        diagnostic.record(submitted: true)
     }
 }
 
@@ -459,21 +530,22 @@ final class CallPictureInPicture: NSObject, AVPictureInPictureControllerDelegate
         surface.video.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
     }
 
-    func enqueue(_ sample: CMSampleBuffer, frame: CallVideoFrame) {
-        guard ended != nil else { return }
+    func enqueue(_ sample: CMSampleBuffer, frame: CallVideoFrame) -> Bool {
+        guard ended != nil else { return false }
         let renderer = surface.video.sampleBufferRenderer
         if frame.reset || renderer.requiresFlushToResumeDecoding {
             clearVideo(requestKeyframe: !frame.keyframe)
         }
-        guard hasKeyframe || frame.keyframe else { return }
+        guard hasKeyframe || frame.keyframe else { return false }
         guard renderer.isReadyForMoreMediaData else {
             if !refreshKeyframe { clearVideo() }
-            return
+            return false
         }
         surface.orient(frame.orientation == 1)
         renderer.enqueue(sample)
         hasKeyframe = true
         startWhenReady()
+        return true
     }
 
     func invalidate() {

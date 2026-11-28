@@ -123,7 +123,7 @@ final class CallVideoEncoder {
 }
 
 #if os(iOS)
-enum CallCameraStatus: Equatable { case unavailable, off, waiting, on, failed }
+import OSLog
 
 /// Capture only after a verified server AV update and an explicit user action.
 /// Native frame callbacks cannot resurrect an old generation after camera-off.
@@ -145,24 +145,65 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     private let generation: UInt32
     private let codec: CallVideoFrame.Codec
     private let failure: @Sendable () -> Void
-    private let ready: @Sendable (Bool) -> Void
+    private let ready: @Sendable (Bool, AVCaptureVideoPreviewLayer) -> Void
     private var encoder: CallVideoEncoder?
     private var output: AVCaptureVideoDataOutput?
-    private var lastFrame: UInt64 = 0
+    private var captureStart: CMTime?
+    private var lastFrameMS: UInt32?
+    private let metrics = Metrics()
+    private final class Metrics: @unchecked Sendable {
+        private let lock = NSLock()
+        private var captured = 0, encoded = 0, queued = 0
+        func input() { lock.lock(); captured += 1; lock.unlock() }
+        func output(valid: Bool, accepted: Bool) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if valid { encoded += 1 }
+            if accepted { queued += 1 }
+            return accepted && queued == 1
+        }
+        func counts() -> (Int, Int, Int) {
+            lock.lock(); defer { lock.unlock() }
+            return (captured, encoded, queued)
+        }
+    }
+    private let log = Logger(subsystem: "dev.agentwechat.xiaomei", category: "video-uplink")
+    private var lastReport = ContinuousClock.now
+    private var firstHandoffLogged = false
+    private let packetBaseline: UInt64
+    @MainActor func diagnosticSnapshot() -> CallVideoDiagnostic.Uplink {
+        let (captured, encoded, queued) = metrics.counts()
+        return .init(codec: codec, captured: captured, encoded: encoded, queued: queued,
+                     totalPackets: port.sentCameraPackets, baseline: packetBaseline)
+    }
+
+    @MainActor func reportIfDue() {
+        let packets = port.sentCameraPackets
+        if !firstHandoffLogged, packets > packetBaseline {
+            firstHandoffLogged = true
+            log.notice("stage=first_udp_handoff codec=\(self.codec.rawValue, privacy: .public)")
+        }
+        let now = ContinuousClock.now
+        guard now - lastReport >= .seconds(5) else { return }
+        lastReport = now
+        let (captured, encoded, queued) = metrics.counts()
+        log.notice("codec=\(self.codec.rawValue, privacy: .public) captured=\(captured, privacy: .public) encoded=\(encoded, privacy: .public) queued=\(queued, privacy: .public) udp_packets=\(self.port.sentCameraPackets, privacy: .public)")
+    }
     private var firstFrame = true
     private var failed = false
     private let capacity = DispatchSemaphore(value: 2)
 
     init(port: CallVideoPort, generation: UInt32, codec: CallVideoFrame.Codec,
-         ready: @escaping @Sendable (Bool) -> Void, failure: @escaping @Sendable () -> Void) {
+         ready: @escaping @Sendable (Bool, AVCaptureVideoPreviewLayer) -> Void, failure: @escaping @Sendable () -> Void) {
         self.port = port
         self.generation = generation
         self.codec = codec
+        self.packetBaseline = port.sentCameraPackets
         self.failure = failure
         self.ready = ready
     }
 
     func start() {
+        log.notice("stage=switch_av_confirmed codec=\(self.codec.rawValue, privacy: .public)")
         queue.async { [self] in
             do {
                 guard port.cameraGeneration == generation,
@@ -171,8 +212,12 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
                 else { throw CallVideoError.invalidFormat }
                 try configure(device)
                 guard port.cameraGeneration == generation else { return }
+                // Make the capture connection once, on the session queue. Layout changes
+                // only move this same layer between main-thread presentation hosts.
+                let preview = AVCaptureVideoPreviewLayer(session: session)
+                preview.videoGravity = .resizeAspectFill
                 session.startRunning()
-                if session.isRunning, port.cameraGeneration == generation { ready(session.isMultitaskingCameraAccessEnabled) }
+                if session.isRunning, port.cameraGeneration == generation { ready(session.isMultitaskingCameraAccessEnabled, preview) }
                 else if !session.isRunning { signalFailure() }
             } catch { signalFailure() }
         }
@@ -223,8 +268,14 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
 
     func captureOutput(_ output: AVCaptureOutput, didOutput buffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard !failed, port.cameraGeneration == generation, let pixel = CMSampleBufferGetImageBuffer(buffer) else { return }
-        let now = DispatchTime.now().uptimeNanoseconds
-        guard now - lastFrame >= 66_000_000 else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+        guard pts.isNumeric else { return }
+        let origin = captureStart ?? pts
+        captureStart = origin
+        let millis = CMTimeConvertScale(CMTimeSubtract(pts, origin), timescale: 1000, method: .roundHalfAwayFromZero)
+        guard millis.isNumeric, let captureMS = UInt32(exactly: millis.value),
+              lastFrameMS.map({ Int64(captureMS) - Int64($0) >= 65 }) ?? true else { return }
+        metrics.input()
         let width = CVPixelBufferGetWidth(pixel), height = CVPixelBufferGetHeight(pixel)
         if encoder?.width != width || encoder?.height != height {
             do {
@@ -236,13 +287,18 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         guard let encoder else { return }
         guard capacity.wait(timeout: .now()) == .success else { return }
         let permit = Permit(capacity)
-        let force = firstFrame || port.needKeyframe(generation: generation)
+        let requested = port.needKeyframe(generation: generation)
+        let force = firstFrame || requested
         firstFrame = false
-        lastFrame = now
-        let submitted = encoder.encode(pixel, time: CMSampleBufferGetPresentationTimeStamp(buffer), forceIDR: force) {
-            [port, generation, permit] data in
+        lastFrameMS = captureMS
+        let submitted = encoder.encode(pixel, time: pts, forceIDR: force) {
+            [port, generation, permit, metrics, log, codec] data in
             defer { permit.release() }
-            if let data, port.cameraGeneration == generation { _ = port.sendCamera(data, generation: generation) }
+            let queued = data.map { port.sendCamera($0, generation: generation, captureMS: captureMS) } ?? false
+            // Rust accepts a generation's first frame only if the IDR includes all parameter sets.
+            if metrics.output(valid: data != nil, accepted: queued) {
+                log.notice("stage=first_configured_keyframe_queued codec=\(codec.rawValue, privacy: .public)")
+            }
         }
         if !submitted { permit.release(); signalFailure() }
     }

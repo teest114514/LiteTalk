@@ -106,7 +106,7 @@ struct StickerMakerPanel: View {
             case .failure: note = String(localized: "无法读取选中的素材。")
             }
         }
-        .confirmationDialog("收藏这个表情？", isPresented: $confirmSaved, titleVisibility: .visible) {
+        .alert("收藏这个表情？", isPresented: $confirmSaved) {
             Button("上传并收藏") { save() }
             Button("取消", role: .cancel) { }
         } message: {

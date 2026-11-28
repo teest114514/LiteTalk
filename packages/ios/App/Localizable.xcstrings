@@ -1,6 +1,369 @@
 {
   "sourceLanguage": "zh-Hans",
   "strings": {
+    "下行仅统计当前选中的视频": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inbound totals are for the selected video stream."
+          }
+        }
+      }
+    },
+    "复制视频诊断": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Video Diagnostics"
+          }
+        }
+      }
+    },
+    "已提交渲染的帧": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frames Submitted to Renderer"
+          }
+        }
+      }
+    },
+    "已编码帧": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encoded Frames"
+          }
+        }
+      }
+    },
+    "已进入上行队列的帧": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queued Outbound Frames"
+          }
+        }
+      }
+    },
+    "暂无本机视频上行数据": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No local video uplink data"
+          }
+        }
+      }
+    },
+    "暂无视频下行数据": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No video downlink data"
+          }
+        }
+      }
+    },
+    "未能提交渲染的帧": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frames Rejected Before Rendering"
+          }
+        }
+      }
+    },
+    "本机发送或提交渲染，不代表对端已收到或画面已显示。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local sending or renderer submission does not confirm peer receipt or playback."
+          }
+        }
+      }
+    },
+    "本机已发送的 UDP 包": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Locally Sent UDP Packets"
+          }
+        }
+      }
+    },
+    "本机镜头": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Camera"
+          }
+        }
+      }
+    },
+    "本机镜头启动失败": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local camera failed to start"
+          }
+        }
+      }
+    },
+    "正在开启本机镜头": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Starting local camera"
+          }
+        }
+      }
+    },
+    "正在搜索本机记录…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Searching local history…"
+          }
+        }
+      }
+    },
+    "磁盘占用：%@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disk allocation: %@"
+          }
+        }
+      }
+    },
+    "文件大小：%@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File size: %@"
+          }
+        }
+      }
+    },
+    "文件数：%lld": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files: %lld"
+          }
+        }
+      }
+    },
+    "统计未完成": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partial scan"
+          }
+        }
+      }
+    },
+    "磁盘占用按系统分配的文件块统计，不等于清理时可释放的空间。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disk allocation reflects blocks reported by the file system, not the space a cleanup will free."
+          }
+        }
+      }
+    },
+    "逻辑写入量": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Logical Bytes Written"
+          }
+        }
+      }
+    },
+    "报告时段": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Report Period"
+          }
+        }
+      }
+    },
+    "iOS 暂未提供写入报告": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS has not provided a write report yet."
+          }
+        }
+      }
+    },
+    "小而美磁盘写入": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "XiaoeMei Disk Writes"
+          }
+        }
+      }
+    },
+    "iOS 定期提供逻辑写入量，不是实时读写量，也不等于实际写入存储设备的字节数。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS reports logical writes periodically. This is neither live I/O nor the number of bytes physically written to storage."
+          }
+        }
+      }
+    },
+    "本机性能": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Performance"
+          }
+        }
+      }
+    },
+    "CPU 占用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU Usage"
+          }
+        }
+      }
+    },
+    "视频诊断": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Video Diagnostics"
+          }
+        }
+      }
+    },
+    "采集帧": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Captured Frames"
+          }
+        }
+      }
+    },
+    "驻留内存": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resident Memory"
+          }
+        }
+      }
+    },
+    "物理内存占用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Physical Footprint"
+          }
+        }
+      }
+    },
+    "首次界面就绪": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "First Interface Ready"
+          }
+        }
+      }
+    },
+    "小而美进程": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "XiaoeMei Process"
+          }
+        }
+      }
+    },
+    "仅在查看此页时每 2 秒采样，单核满载为 100%。不读取其他 App，不保存或上传测量结果。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Samples every two seconds while this screen is visible. One fully used core is 100%. No other apps are inspected, and no measurements are saved or uploaded."
+          }
+        }
+      }
+    },
     "本机授权已失效，请重新扫码": {
       "extractionState": "manual",
       "localizations": {
@@ -3109,17 +3472,6 @@
         }
       }
     },
-    "中继确认已失效。小而美不会改用其他地址。": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Relay approval expired. The app won't switch to another address."
-          }
-        }
-      }
-    },
     "二维码已换新，请扫描当前二维码": {
       "extractionState": "manual",
       "localizations": {
@@ -3336,17 +3688,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Summary Only"
-          }
-        }
-      }
-    },
-    "仅本次连接": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connect for This Call Only"
           }
         }
       }
@@ -8110,17 +8451,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Verified and Ready to Save"
-          }
-        }
-      }
-    },
-    "已核对，等待连接…": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Approved; Waiting to Connect…"
           }
         }
       }
@@ -16771,17 +17101,6 @@
         }
       }
     },
-    "确认本次通话的网络地址": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Review This Call's Network Address"
-          }
-        }
-      }
-    },
     "确认此规则的数据用途？": {
       "extractionState": "manual",
       "localizations": {
@@ -20247,13 +20566,13 @@
         }
       }
     },
-    "通话前请授权麦克风。直连通话需要额外确认一次公网中继；确认前不发送音视频。": {
+    "通话前请授权麦克风。发起或接听后，小而美会自动选择本次通话可用的公网中继地址。": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Allow microphone access before calling. iPhone Direct also asks you to approve a public relay. No audio or video is sent before approval."
+            "value": "Allow microphone access before calling. When you place or answer a call, the app automatically selects an eligible public relay for that call."
           }
         }
       }

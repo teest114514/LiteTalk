@@ -672,7 +672,7 @@ struct LocalSummaryPanel: View {
         } message: {
             Text(verbatim: failureDetail ?? String(localized: "请核对会话范围、本机模型与存储状态。"))
         }
-        .confirmationDialog("删除本机摘要历史？", isPresented: $confirmDeletion, titleVisibility: .visible,
+        .alert("删除本机摘要历史？", isPresented: $confirmDeletion,
                             presenting: deletion) { frozen in
             Button(String(localized: "summary.delete.count", defaultValue: "删除 \(frozen.requested.count) 条摘要"), role: .destructive) { deleteHistory(frozen) }
             Button(String(localized: "取消"), role: .cancel) { deletion = nil }
@@ -1167,8 +1167,7 @@ private struct LocalSummaryEditor: View {
                     .disabled(!permitted() || draftRule() == nil)
                 }
             }
-            .confirmationDialog("确认此规则的数据用途？", isPresented: $confirmSharing,
-                                titleVisibility: .visible, presenting: proposed) { rule in
+            .alert("确认此规则的数据用途？", isPresented: $confirmSharing, presenting: proposed) { rule in
                 Button("确认并保存") {
                     proposed = nil
                     commit(rule)

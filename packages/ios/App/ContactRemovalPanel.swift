@@ -85,7 +85,7 @@ struct ContactRemovalPanel: View {
             if phase == .active && live == nil && !store.isContactRemoved(peer) { reload(sync: false) }
         }
         .onDisappear(perform: clear)
-        .confirmationDialog("删除这位联系人？", isPresented: $confirm, titleVisibility: .visible, presenting: confirmation) { item in
+        .alert("删除这位联系人？", isPresented: $confirm, presenting: confirmation) { item in
             Button("确认删除", role: .destructive) { submit(item) }
             Button(String(localized: "取消"), role: .cancel) { confirmation = nil }
         } message: { item in

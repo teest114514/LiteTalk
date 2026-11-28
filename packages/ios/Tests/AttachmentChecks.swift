@@ -262,6 +262,18 @@ private enum AttachmentChecks {
         let stale = store.attachmentDraft(in: thread)!
         precondition(store.stageAttachments([file, video], in: thread) && store.stageAttachments([otherFile], in: other))
         let draft = store.attachmentDraft(in: thread)!
+        precondition(!draft.containsOriginalMedia)
+        func stageOriginal(_ data: Data, name: String) async throws -> DiskOutgoingFile {
+            let fixture = try await VerifiedStagedCopy.stage(data, name: name, maximum: data.count)
+            return try DiskOutgoingFile.stage(fixture.url, name: name, minimum: 1)
+        }
+        let originalFile = try await stageOriginal(jpeg, name: "photo.jpg")
+        let originalPhoto = StagedConversationAttachment.picture(.init(picture: OutgoingPicture(jpeg: jpeg, original: originalFile)!))
+        precondition(ConversationAttachmentDraft([photo, originalPhoto])!.containsOriginalMedia)
+        let originalMovie = try await stageOriginal(movie, name: "video.mp4")
+        let withOriginal = try OutgoingVideo(movie: movie, poster: jpeg, seconds: 1, original: originalMovie)
+        let originalVideo = StagedConversationAttachment.video(.init(payload: withOriginal))
+        precondition(ConversationAttachmentDraft([video, originalVideo])!.containsOriginalMedia)
         precondition(draft.items.map(\.id) == [photo.id, file.id, video.id])
         precondition(store.attachmentDraft(in: other)?.items.map(\.id) == [otherFile.id])
         precondition(!store.stageAttachments([file], in: thread))

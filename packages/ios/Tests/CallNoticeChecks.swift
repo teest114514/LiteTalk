@@ -33,6 +33,14 @@ private enum CallNoticeChecks {
         notices = .init()
         notices.apply([video, voice], wall: wall, at: start)
         precondition(notices.active?.id == videoID && notices.active?.video == true)
+        var rejectableVideo = video
+        rejectableVideo.canDecline = true
+        rejectableVideo.canAnswer = true
+        var videoRejection = ForegroundCallNotices()
+        videoRejection.apply([rejectableVideo], wall: wall, at: start)
+        precondition(videoRejection.active?.video == true && videoRejection.active?.canDecline == true)
+        videoRejection.apply([foreignCancel, rejectableVideo], wall: wall, at: start)
+        precondition(videoRejection.active == nil, "cancelled video invite must not remain rejectable")
         notices.hide(id: id)
         precondition(notices.active?.id == videoID, "a stale close targets only its own banner")
         notices.hide(id: videoID)
@@ -101,6 +109,46 @@ private enum CallNoticeChecks {
             _ = try other.reserve(videoID, now: 131)
             preconditionFailure("must not reuse another account's journal")
         } catch { }
+        let trackedDisk = CallNoticeDisk()
+        let tracked = CallDeclineJournal(account: "isolated", disk: trackedDisk)
+        let trackedReserve = try tracked.reserve(id, now: 100, trackOutcome: true)
+        precondition(trackedReserve)
+        let restarted = CallDeclineJournal(account: "isolated", disk: trackedDisk)
+        let unknownAfterRestart = try restarted.hasUnconfirmed(now: 500)
+        let resentAfterRestart = try restarted.reserve(id, now: 500)
+        precondition(unknownAfterRestart && !resentAfterRestart)
+        try restarted.record(.unconfirmed, for: id, now: 500)
+        let stillUnknown = try restarted.hasUnconfirmed(now: 600)
+        precondition(stillUnknown)
+        try restarted.record(.settled, for: id, now: 610)
+        let cleared = try restarted.hasUnconfirmed(now: 620)
+        let retainedFence = try restarted.reserve(id, now: 620)
+        precondition(!cleared && !retainedFence)
+        try restarted.record(.unconfirmed, for: id, now: 630)
+        let lateUnknown = try restarted.hasUnconfirmed(now: 640)
+        precondition(!lateUnknown, "do not overwrite a verified terminal receipt")
+        let stepsDisk = CallNoticeDisk()
+        let steps = CallDeclineJournal(account: "isolated", disk: stepsDisk)
+        let reservedForStop = try steps.reserve(id, now: 100, trackOutcome: true)
+        precondition(reservedForStop)
+        try steps.recordTerminal(.endRequested, for: id, now: 101)
+        let afterKill = CallDeclineJournal(account: "isolated", disk: stepsDisk)
+        let onlyRequested = try afterKill.interruptedTerminal(now: 102)
+        precondition(onlyRequested == .endRequested, "local hangup is not a server result")
+        let unknownCancel = CallTerminalReceipt(action: .cancel, evidence: .unconfirmed)
+        try afterKill.recordTerminal(unknownCancel, for: id, now: 103)
+        try afterKill.recordTerminal(.init(action: .cancel, evidence: .notSubmitted), for: id, now: 104)
+        let stillUnknownCancel = try afterKill.terminalReceipt(for: id, now: 104)
+        precondition(stillUnknownCancel == unknownCancel, "do not erase ambiguous handoff")
+        let verified = CallTerminalReceipt(action: .cancel, evidence: .confirmed)
+        try afterKill.recordTerminal(verified, for: id, now: 105)
+        try afterKill.recordTerminal(unknownCancel, for: id, now: 106)
+        let stillVerified = try afterKill.terminalReceipt(for: id, now: 106)
+        precondition(stillVerified == verified)
+        let peerProgress = try JSONDecoder().decode(CallRosterSnapshot.self,
+            from: Data(#"{"peerProgress":"acknowledged"}"#.utf8))
+        precondition(peerProgress.peerProgress == .acknowledged)
+
         let receipt = try JSONDecoder().decode(CallDeclineReceipt.self, from: Data(
             """
             {"account":"isolated","id":"\(id)","caller":"peer","outcome":"unconfirmed"}
@@ -118,7 +166,7 @@ private enum CallNoticeChecks {
         precondition(ringing.id == dialID && ringing.phase == .ringing && !ringing.phase.terminal)
         precondition(VoiceCallReceipt.Phase.peerDeclined.terminal && VoiceCallReceipt.Phase.noAnswer.terminal)
         await checkRingtone()
-        print("Call notice checks passed: commit and decline fences, opt-in ringing, cancellation, coalescing, and replay suppression.")
+        print("Call notice checks passed: commit and decline fences, ringtone cadence, cancellation, coalescing, and replay suppression.")
     }
 
     private static func checkRingtone() async {
@@ -132,11 +180,25 @@ private enum CallNoticeChecks {
         var notices = ForegroundCallNotices()
         let onlyDirect = notices.apply([group, voice], wall: wall, at: start)!
         precondition(onlyDirect.key.kind == .direct && onlyDirect.thread == peer)
+        var cadence = ForegroundCallRingCadence(onlyDirect, at: start)
+        precondition(cadence.takePulse(presented: notices.presentedRingtone, allowed: true, at: start))
+        precondition(!cadence.takePulse(presented: notices.presentedRingtone, allowed: true, at: start + .seconds(3)))
         precondition(notices.apply([group, voice], wall: wall, at: start) == nil)
-        precondition(notices.apply([cancel], wall: wall, at: start) == nil, "old queued groups don't ring on promotion")
+        let secondPulse = start + ForegroundCallRingCadence.interval
+        precondition(cadence.takePulse(presented: notices.presentedRingtone, allowed: true, at: secondPulse))
+        let nextPulse = cadence.nextPulse
+        precondition(!cadence.takePulse(presented: notices.presentedRingtone, allowed: false, at: nextPulse))
+        precondition(!cadence.takePulse(presented: notices.presentedRingtone, allowed: true,
+                                       at: onlyDirect.deadline - .seconds(2)))
+        precondition(notices.apply([cancel], wall: wall, at: nextPulse) == nil, "old queued groups don't ring on promotion")
+        precondition(!cadence.takePulse(presented: notices.presentedRingtone, allowed: true, at: nextPulse))
         var otherNotices = ForegroundCallNotices()
         let onlyGroup = otherNotices.apply([voice, cancel, group], wall: wall, at: start)!
         precondition(onlyGroup.key.kind == .group && onlyGroup.thread == room && onlyGroup.key != onlyDirect.key)
+        var groupCadence = ForegroundCallRingCadence(onlyGroup, at: start)
+        precondition(groupCadence.takePulse(presented: otherNotices.presentedRingtone, allowed: true, at: start))
+        otherNotices.hideConference(id: onlyGroup.key.id)
+        precondition(!groupCadence.takePulse(presented: otherNotices.presentedRingtone, allowed: true, at: secondPulse))
         otherNotices = .init()
         precondition(otherNotices.apply([group, groupCancel], wall: wall, at: start) == nil)
 

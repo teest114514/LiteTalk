@@ -34,6 +34,7 @@ final class LocalMCPListener {
 
     @ObservationIgnored private var listener: NWListener?
     @ObservationIgnored private var sockets: [UUID: NWConnection] = [:]
+    @ObservationIgnored private var responseTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var service: (any LocalMCPResponder)?
     @ObservationIgnored private var allowed: (() -> Bool)?
     @ObservationIgnored private var expiry: ContinuousClock.Instant?
@@ -106,6 +107,8 @@ final class LocalMCPListener {
 
     func stop(as next: Status = .stopped) {
         epoch = UUID()
+        for task in responseTasks.values { task.cancel() }
+        responseTasks.removeAll()
         service?.stop()
         service = nil
         approvalQueue = nil
@@ -170,10 +173,23 @@ final class LocalMCPListener {
                         self.send(LocalMCPHTTP.response(429), to: id, epoch: epoch); return
                     }
                     self.recentRequests.append(now)
-                    guard let answer = self.service?.respond(to: body) else { self.close(id); return }
-                    self.send(LocalMCPHTTP.response(answer.status, body: answer.body), to: id, epoch: epoch)
+                    self.respond(to: body, socket: id, epoch: epoch)
                 }
             }
+        }
+    }
+
+    private func respond(to body: Data, socket id: UUID, epoch: UUID) {
+        guard current(epoch), sockets[id] != nil, responseTasks[id] == nil,
+              let service else { close(id); return }
+        responseTasks[id] = Task { [weak self, service] in
+            let answer = await service.respondAsynchronously(to: body)
+            guard !Task.isCancelled, let self, self.current(epoch), self.sockets[id] != nil else {
+                self?.close(id)
+                return
+            }
+            self.responseTasks.removeValue(forKey: id)
+            self.send(LocalMCPHTTP.response(answer.status, body: answer.body), to: id, epoch: epoch)
         }
     }
 
@@ -184,7 +200,10 @@ final class LocalMCPListener {
         })
     }
 
-    private func close(_ id: UUID) { sockets.removeValue(forKey: id)?.cancel() }
+    private func close(_ id: UUID) {
+        responseTasks.removeValue(forKey: id)?.cancel()
+        sockets.removeValue(forKey: id)?.cancel()
+    }
 }
 
 #if os(iOS)
@@ -520,7 +539,7 @@ struct LocalMCPPanel: View {
             guard case .success(let url) = result else { return }
             loadCertificate(url)
         }
-        .confirmationDialog("允许本次 MCP 接入？", isPresented: $confirmed, titleVisibility: .visible) {
+        .alert("允许本次 MCP 接入？", isPresented: $confirmed) {
             Button("开启接入") { start() }
             Button("取消", role: .cancel) { confirmedArchiveThreads = nil }
         } message: {

@@ -4,6 +4,10 @@ import Foundation
 private enum InboxCapacityChecks {
     @MainActor
     static func main() async throws {
+        if CommandLine.arguments.contains("--async-open-only") {
+            try await checkAsyncOpen()
+            return
+        }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let path = root.appendingPathComponent("account-fixture-inbox-v1.json")
@@ -80,5 +84,47 @@ private enum InboxCapacityChecks {
         precondition(fullStore.status == .storageLimit && !didCommit && fullStore.snapshot == full)
         precondition((try? Data(contentsOf: path)) == intact)
         print("Inbox capacity checks passed: legacy compatibility, >8 MiB/~8k records, bounded decoding, and protected cursor on a full inbox.")
+    }
+
+    @MainActor
+    private static func checkAsyncOpen() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let path = root.appendingPathComponent("account-inbox.json")
+        let disk = DiskInbox(url: path, liveCheckpoint: true)
+        let account = "async_inbox_fixture"
+        var inspections = 0
+        let revoked = await DemoStore.openLiveInbox(account: account, disk: disk) {
+            inspections += 1
+            return inspections == 1
+        }
+        precondition(revoked == nil && inspections == 2, "recheck authorization after asynchronous preparation")
+        precondition(!FileManager.default.fileExists(atPath: path.path), "revoked preparation must not initialize a missing inbox")
+        let denied = await DemoStore.openLiveInbox(account: account, disk: disk, permitted: { false })
+        precondition(denied == nil && !FileManager.default.fileExists(atPath: path.path))
+
+        var snapshot = InboxSnapshot(account: account)
+        snapshot.cursor = [12]
+        let body = String(repeating: "fixture-", count: 128)
+        snapshot.messages = (1...8_250).map { n in
+            .init(id: String(100 + n), threadID: "fixture_peer", body: body, outgoing: false,
+                  timestamp: 1_700_000_000 + Double(n))
+        }
+        let json = try JSONEncoder().encode(snapshot)
+        precondition(json.count > InboxStorageEnvelope.plainLimit)
+        try disk.save(json)
+        let encoded = try Data(contentsOf: path)
+        let opened = await DemoStore.openLiveInbox(account: account, disk: disk, permitted: { true })
+        precondition(opened?.hasOpenLiveInbox == true && opened?.snapshot == snapshot)
+        precondition((try? Data(contentsOf: path)) == encoded, "opening a settled checkpoint should not rewrite it")
+        let other = await DemoStore.openLiveInbox(account: "alternate", disk: disk, permitted: { true })
+        precondition(other?.hasOpenLiveInbox == false && other?.snapshot.messages.isEmpty == true)
+        precondition((try? Data(contentsOf: path)) == encoded)
+        let corrupt = encoded + Data([0])
+        try corrupt.write(to: path)
+        let damaged = await DemoStore.openLiveInbox(account: account, disk: disk, permitted: { true })
+        precondition(damaged?.hasOpenLiveInbox == false && damaged?.status == .failed)
+        precondition((try? Data(contentsOf: path)) == corrupt, "invalid local data must not be overwritten")
+        print("Async inbox checks passed: compressed checkpoint, authorization recheck, account isolation and no writes on invalid local data.")
     }
 }

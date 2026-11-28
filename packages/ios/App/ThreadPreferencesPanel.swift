@@ -75,8 +75,7 @@ struct ThreadPreferencesPanel: View {
         .navigationTitle("聊天设置")
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
-        .confirmationDialog(selection?.title ?? String(localized: "确认更改"), isPresented: $confirmation,
-                            titleVisibility: .visible, presenting: selection) { choice in
+        .alert(selection?.title ?? String(localized: "确认更改"), isPresented: $confirmation, presenting: selection) { choice in
             Button("确认" + choice.title) { submit(choice) }
             Button("取消", role: .cancel) {}
         } message: { choice in

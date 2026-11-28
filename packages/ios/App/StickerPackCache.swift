@@ -7,6 +7,15 @@ enum StickerPackDownloadStatus: String, Decodable, Equatable {
     case needsReview = "needs_review"
     case resumeAvailable = "resume_available"
 
+    var downloadDiagnostic: DownloadDiagnostic? {
+        switch self {
+        case .ready: nil
+        case .rejected: .init(.stickerPack, .request, .requestRejected)
+        case .notSubmitted: .init(.stickerPack, .prepare, .unavailable)
+        case .needsReview, .resumeAvailable: .init(.stickerPack, .request, .unavailable)
+        }
+    }
+
     var title: String {
         switch self {
         case .ready: String(localized: "整包已校验并保存")

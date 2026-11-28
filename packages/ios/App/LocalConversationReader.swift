@@ -25,12 +25,12 @@ struct LocalMediaStatus: Codable {
 
     enum Variant: String, Codable, Identifiable {
         case file, originalImage, standardImage, thumbnail, originalPreview
-        case standardVideo, originalVideo, voice, voiceEncoded, sticker, channels, channelsCover
+        case standardVideo, originalVideo, voice, voiceEncoded, sticker, stickerThumbnail, channels, channelsCover
         var id: Self { self }
 
         var representation: String {
             switch self {
-            case .standardImage, .thumbnail, .originalPreview, .channelsCover: "still_preview"
+            case .standardImage, .thumbnail, .originalPreview, .channelsCover, .stickerThumbnail: "still_preview"
             case .voice: "decoded_audio"
             case .voiceEncoded: "encoded_audio"
             case .file, .originalImage, .sticker: "original_bytes"
@@ -49,11 +49,12 @@ struct LocalMediaStatus: Codable {
             case .originalVideo: .movie(.original)
             case .voice: .voice
             case .sticker: .sticker
+            case .stickerThumbnail: .stickerThumbnail
             case .channels, .channelsCover, .voiceEncoded: nil
             }
         }
 
-        init(_ slot: AutomaticMediaItem.Slot.Kind) {
+        init?(_ slot: AutomaticMediaItem.Slot.Kind) {
             switch slot {
             case .file: self = .file
             case .original: self = .originalImage
@@ -64,6 +65,8 @@ struct LocalMediaStatus: Codable {
             case .preview(.original): self = .originalPreview
             case .voice: self = .voice
             case .sticker: self = .sticker
+            case .stickerThumbnail: self = .stickerThumbnail
+            case .moviePoster: return nil
             }
         }
     }
@@ -99,7 +102,7 @@ struct LocalMediaStatus: Codable {
         if let picture = row.attachedImage {
             hasMedia = true
             if picture.isValid, picture.protectedPacket != nil {
-                variants = picture.variants.map { Variant(.preview($0)) }
+                variants = picture.variants.compactMap { Variant(.preview($0)) }
                 if observation.originalAvailable { variants.append(.originalImage) }
             }
         } else if let file = row.attachedFile {
@@ -108,14 +111,17 @@ struct LocalMediaStatus: Codable {
         } else if let video = row.attachedVideo {
             hasMedia = true
             if video.isValid, video.protectedPacket != nil {
-                variants = video.copies.map { Variant(.movie($0.kind)) }
+                variants = video.copies.compactMap { Variant(.movie($0.kind)) }
             }
         } else if let voice = row.attachedVoice {
             hasMedia = true
             if voice.isValid, voice.protectedPacket != nil { variants = [.voice, .voiceEncoded] }
         } else if let sticker = row.attachedSticker {
             hasMedia = true
-            if sticker.isValid, sticker.protectedPacket != nil { variants = [.sticker] }
+            if sticker.isValid {
+                if sticker.protectedPacket != nil { variants.append(.sticker) }
+                if sticker.thumbnailPacket != nil { variants.append(.stickerThumbnail) }
+            }
         } else if let link = row.attachedLink, link.kind == .channels {
             hasMedia = true
             if link.isValid {
@@ -194,7 +200,7 @@ struct LocalReplyDraft {
 }
 
 /// A calendar day is half-open and uses the device time zone, including DST.
-struct LocalConversationDay: Equatable {
+struct LocalConversationDay: Equatable, Sendable {
     let start: Date
     let end: Date
 
@@ -214,7 +220,7 @@ struct LocalConversationDay: Equatable {
 final class LocalConversationReader {
     enum Issue: Error, Equatable { case expiredScope, invalidQuery, invalidCursor, unavailableMessage }
 
-    struct Record: Codable, Identifiable {
+    struct Record: Codable, Identifiable, Sendable {
         let id: String
         let date: Date
         let direction: String
@@ -236,11 +242,11 @@ final class LocalConversationReader {
         fileprivate let recalls: Set<MessageKey>
     }
 
-    private struct Boundary: Comparable {
+    private struct Boundary: Comparable, Sendable {
         let date: TimeInterval
         let key: String
-        init(_ row: ChatMessage) { date = row.timestamp; key = row.id }
-        static func < (a: Self, b: Self) -> Bool { (a.date, a.key) < (b.date, b.key) }
+        nonisolated init(_ row: ChatMessage) { date = row.timestamp; key = row.id }
+        nonisolated static func < (a: Self, b: Self) -> Bool { (a.date, a.key) < (b.date, b.key) }
     }
 
     private struct Cursor {
@@ -301,6 +307,27 @@ final class LocalConversationReader {
         return try read(query: query.isEmpty ? nil : query, day: day, limit: limit, cursor: cursor)
     }
 
+    func readPage(query input: String?, day: LocalConversationDay? = nil, limit: Int = 20,
+                  cursor: String? = nil) async throws -> Page {
+        let query = input?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let query, query.isEmpty || query.utf8.count > 256 { throw Issue.invalidQuery }
+        let before = try readBoundary(query: query, day: day, limit: limit, cursor: cursor, now: .now)
+        let thread = self.thread
+        for _ in 0..<2 {
+            let revision = store.inboxSearchRevision
+            let selected = await store.readInboxInBackground(revision: revision, permitted: { self.isAuthorized }) { snapshot in
+                Self.select(in: snapshot, thread: thread, query: query, day: day, before: before, limit: limit)
+            }
+            try Task.checkCancellation()
+            guard isAuthorized else { throw Issue.expiredScope }
+            guard let selected, store.inboxSearchRevision == revision else { continue }
+            let now = ContinuousClock.now
+            _ = try readBoundary(query: query, day: day, limit: limit, cursor: cursor, now: now)
+            return publish(selected, query: query, day: day, limit: limit, now: now)
+        }
+        throw Issue.expiredScope
+    }
+
     func message(_ id: String) throws -> Record {
         let key = try resolvedKey(id)
         guard let row = store.localReadMessage(key, thread: thread) else { throw Issue.unavailableMessage }
@@ -316,6 +343,7 @@ final class LocalConversationReader {
 
     static func replyable(_ row: ChatMessage) -> Bool {
         !row.outgoing && !row.isLocal && !row.isSystemNotice && row.callHistory == nil &&
+            !row.isUnsupportedApplicationMessage &&
             row.attachedImage == nil && row.attachedVideo == nil &&
             row.attachedFile == nil && row.attachedVoice == nil && row.attachedSticker == nil &&
             row.attachedLink == nil && row.attachedForward == nil && !row.hasStaticCard &&
@@ -375,28 +403,50 @@ final class LocalConversationReader {
         return store.isRecalled(key)
     }
 
-    private func read(query: String?, day: LocalConversationDay? = nil, limit: Int, cursor: String?) throws -> Page {
+    private func readBoundary(query: String?, day: LocalConversationDay?, limit: Int, cursor: String?,
+                              now: ContinuousClock.Instant) throws -> Boundary? {
         guard isAuthorized else { throw Issue.expiredScope }
         guard (1...50).contains(limit) else { throw Issue.invalidQuery }
-        let now = ContinuousClock.now
-        let before: Boundary?
-        if let cursor {
-            guard cursor.utf8.count == 36, let token = UUID(uuidString: cursor), let saved = cursors[token],
-                  saved.expiry > now, saved.query == query, saved.day == day else { throw Issue.invalidCursor }
-            before = saved.before
-        } else { before = nil }
+        guard let cursor else { return nil }
+        guard cursor.utf8.count == 36, let token = UUID(uuidString: cursor), let saved = cursors[token],
+              saved.expiry > now, saved.query == query, saved.day == day else { throw Issue.invalidCursor }
+        return saved.before
+    }
 
-        let rows = store.history(thread).lazy.filter { row in
-            (day.map { $0.contains(row.date) } ?? true) &&
-                (before.map { Boundary(row) < $0 } ?? true) &&
-                self.store.isLocalReadRecord(row) &&
-                (query.map { Self.searchableBody(row, in: self.store).localizedStandardContains($0) } ?? true)
+    private struct Candidate: Sendable {
+        let key: MessageKey
+        let boundary: Boundary
+        let text: Record
+    }
+
+    nonisolated private static func select(in reader: DemoStore, thread: String, query: String?,
+                                          day: LocalConversationDay?, before: Boundary?, limit: Int) -> [Candidate] {
+        reader.history(thread).lazy.filter { row in
+            !Task.isCancelled && (day.map { $0.contains(row.date) } ?? true) &&
+                (before.map { Boundary(row) < $0 } ?? true) && reader.isLocalReadRecord(row) &&
+                (query.map { Self.searchableBody(row, in: reader).localizedStandardContains($0) } ?? true)
         }.sorted { Boundary($0) > Boundary($1) }.prefix(limit + 1)
+            .map { .init(key: $0.key, boundary: Boundary($0), text: Self.project($0, id: "", in: reader)) }
+    }
+
+    private func read(query: String?, day: LocalConversationDay? = nil, limit: Int, cursor: String?) throws -> Page {
+        let now = ContinuousClock.now
+        let before = try readBoundary(query: query, day: day, limit: limit, cursor: cursor, now: now)
+        let rows = Self.select(in: store, thread: thread, query: query, day: day, before: before, limit: limit)
+        return publish(rows, query: query, day: day, limit: limit, now: now)
+    }
+
+    private func publish(_ rows: [Candidate], query: String?, day: LocalConversationDay?, limit: Int,
+                         now: ContinuousClock.Instant) -> Page {
         let selected = rows.prefix(limit)
         let next = rows.count > limit
-            ? selected.last.map { rememberCursor(query, day: day, before: Boundary($0), at: now) } : nil
+            ? selected.last.map { rememberCursor(query, day: day, before: $0.boundary, at: now) } : nil
         return .init(sourceGeneration: sourceGeneration, coverage: "local_only",
-                     messages: selected.map { project($0, id: messageID($0.key)) }, nextCursor: next)
+                     messages: selected.map {
+                         let preview = $0.text
+                         return .init(id: messageID($0.key), date: preview.date, direction: preview.direction,
+                                      kind: preview.kind, body: preview.body, bodyTruncated: preview.bodyTruncated)
+                     }, nextCursor: next)
     }
 
     private func rememberCursor(_ query: String?, day: LocalConversationDay?, before: Boundary,
@@ -420,7 +470,8 @@ final class LocalConversationReader {
         return id.uuidString
     }
 
-    private static func kind(_ row: ChatMessage) -> String {
+    nonisolated private static func kind(_ row: ChatMessage) -> String {
+        if row.isUnsupportedApplicationMessage { return "unsupported" }
         if row.isSystemNotice { return "system" }
         if row.callHistory != nil { return "call" }
         if row.attachedImage != nil { return "image" }
@@ -435,7 +486,7 @@ final class LocalConversationReader {
         return "text"
     }
 
-    static func searchableBody(_ row: ChatMessage, in store: DemoStore) -> String {
+    nonisolated static func searchableBody(_ row: ChatMessage, in store: DemoStore) -> String {
         // Non-text rows carry only a type description, never raw attachment
         // data, URLs, coordinates, executable markup or an attachment path.
         switch kind(row) {
@@ -456,7 +507,7 @@ final class LocalConversationReader {
         Self.project(row, id: id, in: store)
     }
 
-    static func project(_ row: ChatMessage, id: String, in store: DemoStore) -> Record {
+    nonisolated static func project(_ row: ChatMessage, id: String, in store: DemoStore) -> Record {
         let text = searchableBody(row, in: store)
         let maximum = 640
         let clean = text.utf8.prefix(maximum)
@@ -503,6 +554,8 @@ struct LocalConversationReaderPanel<Original: View>: View {
     @State private var expandedID: String?
     @State private var cursor: String?
     @State private var note: String?
+    @State private var reading: Task<Void, Never>?
+    @State private var readID = UUID()
     @State private var question = ""
     @State private var answer: String?
     @State private var asking: Task<Void, Never>?
@@ -601,7 +654,8 @@ struct LocalConversationReaderPanel<Original: View>: View {
             assistant(reader)
             Section {
                 if let note { Text(note).foregroundStyle(.secondary) }
-                if records.isEmpty && note == nil {
+                if reading != nil { ProgressView("正在搜索本机记录…") }
+                if reading == nil && records.isEmpty && note == nil {
                     ContentUnavailableView(String(localized: "没有本机消息"), systemImage: "text.magnifyingglass",
                                            description: Text(String(localized: "这里只显示已同步的消息。")))
                 }
@@ -642,6 +696,7 @@ struct LocalConversationReaderPanel<Original: View>: View {
                 }
                 if cursor != nil {
                     Button(String(localized: "显示更早消息")) { load(reader, more: true) }
+                        .disabled(reading != nil)
                 }
             } header: { Text(title) } footer: {
                 Text(String(localized: "只读本机已同步记录，不追溯服务器历史，不下载附件，也不标记已读。"))
@@ -783,30 +838,42 @@ struct LocalConversationReaderPanel<Original: View>: View {
     }
 
     private func load(_ reader: LocalConversationReader, more: Bool = false) {
+        cancelRead()
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if !more { records = []; cursor = nil; expandedID = nil }
-        do {
-            let page: LocalConversationReader.Page
-            if let day {
-                page = try reader.browseDay(day, matching: term, limit: 12, cursor: cursor)
-            } else if term.isEmpty {
-                page = try reader.history(limit: 12, cursor: cursor)
-            } else {
-                page = try reader.search(term, limit: 12, cursor: cursor)
+        note = nil
+        let id = readID, requestedDay = day, previous = cursor
+        reading = Task {
+            defer { if readID == id { reading = nil } }
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && readID == id && scene == .active && self.reader === reader && reader.isAuthorized &&
+                    day == requestedDay && query.trimmingCharacters(in: .whitespacesAndNewlines) == term
             }
-            records += page.messages
-            cursor = page.nextCursor
-            if day != nil && records.isEmpty {
-                note = term.isEmpty ? String(localized: "这一天没有已同步的本机消息。") : String(localized: "这一天没有匹配的本机消息。")
-            } else {
-                note = !term.isEmpty && records.isEmpty ? String(localized: "没有匹配的本机消息。") : nil
+            guard current() else { return }
+            do {
+                let page = try await reader.readPage(query: term.isEmpty ? nil : term, day: requestedDay, limit: 12, cursor: previous)
+                guard current() else { return }
+                records += page.messages
+                cursor = page.nextCursor
+                if requestedDay != nil && records.isEmpty {
+                    note = term.isEmpty ? String(localized: "这一天没有已同步的本机消息。") : String(localized: "这一天没有匹配的本机消息。")
+                } else {
+                    note = !term.isEmpty && records.isEmpty ? String(localized: "没有匹配的本机消息。") : nil
+                }
+            } catch LocalConversationReader.Issue.invalidQuery {
+                if current() { note = String(localized: "请输入更短的搜索词。") }
+            } catch {
+                guard current() else { return }
+                if more { cursor = nil }
+                note = String(localized: "读取范围已变化，请重新检索。")
             }
-        } catch LocalConversationReader.Issue.invalidQuery {
-            note = String(localized: "请输入更短的搜索词。")
-        } catch {
-            if more { cursor = nil }
-            note = String(localized: "读取范围已变化，请重新检索。")
         }
+    }
+
+    private func cancelRead() {
+        readID = UUID()
+        reading?.cancel()
+        reading = nil
     }
 
     private func applyDay() {
@@ -820,6 +887,7 @@ struct LocalConversationReaderPanel<Original: View>: View {
     }
 
     private func clear() {
+        cancelRead()
         stopAnswer()
         stopReply()
         reader?.revoke()
@@ -972,6 +1040,7 @@ private extension LocalMediaStatus.Variant {
         case .voice: String(localized: "语音")
         case .voiceEncoded: String(localized: "SILK 语音原件")
         case .sticker: String(localized: "表情")
+        case .stickerThumbnail: String(localized: "表情缩略图")
         case .channels: String(localized: "视频号视频")
         case .channelsCover: String(localized: "视频号封面")
         }
@@ -1010,7 +1079,7 @@ private final class LocalAssistantReads {
 
     init(_ reader: LocalConversationReader) { self.reader = reader }
 
-    func read(_ request: ReadLocalConversation.Arguments) throws -> String {
+    func read(_ request: ReadLocalConversation.Arguments) async throws -> String {
         guard !Task.isCancelled, reader.isAuthorized, remaining > 0 else { return "Read scope closed or limit reached." }
         remaining -= 1
         let encoder = JSONEncoder()
@@ -1019,11 +1088,11 @@ private final class LocalAssistantReads {
         do {
             switch request.operation {
             case .history:
-                let page = try reader.history(limit: 4, cursor: request.cursor)
+                let page = try await reader.readPage(query: nil, limit: 4, cursor: request.cursor)
                 readAny = readAny || !page.messages.isEmpty
                 data = try encoder.encode(page)
             case .search:
-                let page = try reader.search(request.query ?? "", limit: 4, cursor: request.cursor)
+                let page = try await reader.readPage(query: request.query ?? "", limit: 4, cursor: request.cursor)
                 readAny = readAny || !page.messages.isEmpty
                 data = try encoder.encode(page)
             case .message:
@@ -1036,6 +1105,7 @@ private final class LocalAssistantReads {
                 data = try encoder.encode(result)
             }
         } catch { return "No authorized local result for this request." }
+        guard !Task.isCancelled, reader.isAuthorized else { return "Read scope closed or limit reached." }
         return String(decoding: data, as: UTF8.self)
     }
 }

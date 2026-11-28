@@ -84,7 +84,7 @@ struct FriendRequestPanel: View {
             clearSelection()
             note = nil
         }
-        .confirmationDialog("发送好友申请？", isPresented: $confirm, titleVisibility: .visible, presenting: draft) { frozen in
+        .alert("发送好友申请？", isPresented: $confirm, presenting: draft) { frozen in
             Button("确认发送") { send(frozen) }
             Button(String(localized: "取消"), role: .cancel) { draft = nil }
         } message: { frozen in

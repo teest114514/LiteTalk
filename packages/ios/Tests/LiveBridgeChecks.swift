@@ -14,6 +14,11 @@ private final class LiveMemoryDisk: InboxPersistence {
 @main
 private enum LiveBridgeChecks {
     static func main() async throws {
+        if CommandLine.arguments.contains("--foreground-only") {
+            try checkForegroundPlan()
+            await checkForegroundWake()
+            return
+        }
         precondition(NativeWorkspace.provisioned() == nil)
         precondition(NativeWorkspace(profile: Data("{}".utf8)) == nil)
         let malformed = NativeWorkspace(profile: Data(#"{"account":"isolated_test"}"#.utf8))!
@@ -63,6 +68,7 @@ private enum LiveBridgeChecks {
         let foreign = DemoStore(liveAccount: "other", disk: disk)
         precondition(foreign.status == .failed && foreign.chats.isEmpty)
         try checkForegroundPlan()
+        await checkForegroundWake()
         await checkReceiveDiagnostics()
         try await checkContactChanges()
         try await checkLogoutJournal()
@@ -93,37 +99,85 @@ private enum LiveBridgeChecks {
         plan.completed(true, at: time(14))
 
         let listening = ForegroundPushSnapshot(state: .listening, messagesPending: false)
-        plan.observe(listening, at: time(33))
-        precondition(!plan.pending)
-        plan.observe(listening, at: time(34))
-        precondition(plan.shouldRefresh(at: time(34), busy: false), "listening can miss hints")
-        plan.completed(true, at: time(34))
-
+        plan.observe(listening, at: time(60))
+        precondition(!plan.shouldRefresh(at: time(60), busy: false))
+        precondition(!plan.shouldHeartbeat(at: time(60), busy: false), "a healthy long link needs no short heartbeat")
         let reconnect = ForegroundPushSnapshot(state: .reconnecting, messagesPending: false)
-        plan.observe(reconnect, at: time(43))
-        precondition(!plan.pending)
-        plan.observe(reconnect, at: time(44))
-        precondition(plan.shouldRefresh(at: time(44), busy: false))
-        plan.completed(true, at: time(44))
+        plan.observe(reconnect, at: time(61))
+        precondition(!plan.shouldRefresh(at: time(61), busy: false), "a disconnect is not a message hint")
+        precondition(!plan.shouldHeartbeat(at: time(61), busy: true))
+        precondition(plan.shouldHeartbeat(at: time(61), busy: false))
+        plan.completeHeartbeat(.received(.init(messagesPending: false, nextSeconds: 9)), at: time(61))
+        precondition(!plan.pending && !plan.shouldHeartbeat(at: time(69), busy: false))
+        precondition(plan.shouldHeartbeat(at: time(70), busy: false))
+        plan.completeHeartbeat(.received(.init(messagesPending: true, nextSeconds: 9)), at: time(70))
+        precondition(plan.shouldRefresh(at: time(70), busy: false) && !plan.shouldHeartbeat(at: time(70), busy: false))
+        plan.completed(true, at: time(70))
+        plan.observe(listening, at: time(71))
+        precondition(!plan.shouldHeartbeat(at: time(100), busy: false), "recovering the long link cancels backup")
 
         let polling = try JSONDecoder().decode(ForegroundPushSnapshot.self,
             from: Data(#"{"state":"polling","messages_pending":false}"#.utf8))
-        plan.observe(polling, at: time(46))
-        precondition(plan.shouldRefresh(at: time(46), busy: false), "push rejection reconciles immediately")
-        plan.completed(true, at: time(46))
-        plan.observe(polling, at: time(55))
-        precondition(!plan.pending)
-        plan.observe(polling, at: time(56))
-        precondition(plan.shouldRefresh(at: time(56), busy: false))
+        var backup = ForegroundInboxPlan()
+        backup.observe(polling, at: now)
+        precondition(backup.shouldHeartbeat(at: now, busy: false) && !backup.pending)
+        var offset = 0
+        for delay in [5, 10, 20, 40, 60, 60] {
+            backup.completeHeartbeat(.failed, at: time(offset))
+            precondition(!backup.pending && !backup.shouldHeartbeat(at: time(offset + delay - 1), busy: false))
+            offset += delay
+            precondition(backup.shouldHeartbeat(at: time(offset), busy: false))
+        }
+        backup.completeHeartbeat(.received(.init(messagesPending: false, nextSeconds: 999)), at: time(offset))
+        precondition(!backup.shouldHeartbeat(at: time(offset + 29), busy: false))
+        precondition(backup.shouldHeartbeat(at: time(offset + 30), busy: false))
 
         var starting = ForegroundInboxPlan()
         let handshake = ForegroundPushSnapshot(state: .starting, messagesPending: false)
         starting.observe(handshake, at: now)
-        starting.observe(handshake, at: time(9))
-        precondition(!starting.pending)
-        starting.observe(handshake, at: time(10))
-        precondition(starting.shouldRefresh(at: time(10), busy: false), "a stuck handshake cannot stop reception")
-        print("Foreground planner checks passed: hints, backoff, and bounded reconciliation even without push.")
+        precondition(!starting.shouldHeartbeat(at: time(9), busy: false))
+        precondition(starting.shouldHeartbeat(at: time(10), busy: false) && !starting.pending,
+                     "a stuck handshake uses the backup heartbeat, not an empty sync")
+        var initial = ForegroundInboxPlan()
+        initial.observe(handshake, hasCursor: false, at: now)
+        precondition(initial.shouldRefresh(at: now, busy: false) && initial.quietCatchUp)
+        initial.completed(true, at: now)
+        initial.observe(handshake, hasCursor: false, at: time(2))
+        precondition(!initial.pending, "even an empty successful baseline is not fetched in a loop")
+        var resumed = ForegroundInboxPlan(catchUpOnReturn: true)
+        resumed.observe(handshake, at: now)
+        precondition(resumed.shouldRefresh(at: now, busy: false) && !resumed.shouldHeartbeat(at: now, busy: false))
+        resumed.completed(true, backlog: true, at: now)
+        precondition(resumed.shouldRefresh(at: time(2), busy: false), "drain confirmed continuation without probing")
+
+        var eventDriven = ForegroundInboxPlan()
+        eventDriven.started = true
+        eventDriven.observe(listening, at: now)
+        precondition(eventDriven.nextWake(at: now, busy: false, storageLimited: false) == time(20))
+        eventDriven.observe(reconnect, at: time(1))
+        precondition(eventDriven.nextWake(at: time(1), busy: false, storageLimited: false) == now + .milliseconds(1100))
+        eventDriven.needsPushSnapshot = true
+        precondition(eventDriven.nextWake(at: time(1), busy: true, storageLimited: false) == time(2))
+        eventDriven.observe(notice, at: time(2))
+        eventDriven.observe(listening, at: time(3))
+        precondition(eventDriven.liveHintPending, "a busy or cooldown turn must not lose the live hint")
+        eventDriven.completed(true, at: time(3))
+        precondition(!eventDriven.liveHintPending && !eventDriven.pending)
+        print("Foreground planner checks passed: heartbeat-gated reads, backoff, and catch-up.")
+    }
+
+    static func checkForegroundWake() async {
+        let wake = ForegroundReceiveWake()
+        var signals = wake.events.makeAsyncIterator()
+        wake.signalFromRust()
+        wake.signal() // A later timer signal must not erase the Rust bit.
+        let combined: Void? = await signals.next()
+        precondition(combined != nil && wake.takeNativeSignal())
+        precondition(!wake.takeNativeSignal())
+        wake.finish()
+        let afterFinish: Void? = await signals.next()
+        precondition(afterFinish == nil, "revocation ends the reception wait")
+        print("Foreground wake checks passed: coalescing, timer race and cancellation.")
     }
 
     static func checkReceiveDiagnostics() async {

@@ -119,6 +119,7 @@ pub enum NotificationPayload {
 /// Presence and full integer widths are preserved. This is not an admitted
 /// invitation: missing identities, unknown enums and peer/account bindings
 /// require independent validation before a controller can ring.
+#[derive(Clone)]
 pub struct InviteNotification {
     pub room_id: Option<u64>,
     pub room_key: Option<u64>,

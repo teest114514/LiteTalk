@@ -79,7 +79,10 @@ struct DirectPhoneProfile: Equatable, Sendable {
         return value
     }
 
-    enum Issue: Error { case invalidAccount, unavailable, storageChanged, invalidProfile }
+    enum Issue: Error {
+        case invalidAccount, unavailable, storageChanged, invalidProfile, existingAccount
+        case pairing(String)
+    }
 
     /// DNS only, never a QR or session request. Called on a worker.
     static func prepare(_ account: String) throws -> Self {
@@ -89,6 +92,11 @@ struct DirectPhoneProfile: Equatable, Sendable {
         let profile = try parse(reply)
         guard profile.account == account else { throw Issue.invalidProfile }
         return profile
+    }
+
+    /// A transient route and device, not a configured account or vault slot.
+    static func prepareDiscovery() throws -> Self {
+        try parse(xm_session_prepare_direct_discovery())
     }
 
     /// DNS only. The device identity must be carried forward unchanged.
@@ -270,9 +278,11 @@ struct DirectPhoneRoutes: Equatable {
     }
 
     func adding(_ route: DirectPhoneRoute, expected: DirectPhoneRoute?) throws -> Self {
-        guard active == expected, routes.count < Self.maxAccounts,
-              !accounts.contains(where: { $0.lowercased() == route.active.account.lowercased() }) else {
+        guard active == expected, routes.count < Self.maxAccounts else {
             throw DirectPhoneProfile.Issue.storageChanged
+        }
+        if accounts.contains(where: { $0.lowercased() == route.active.account.lowercased() }) {
+            throw DirectPhoneProfile.Issue.existingAccount
         }
         var next = self
         next.routes.append(route)
@@ -453,7 +463,7 @@ struct DirectPhoneAccountsPanel: View {
         }
         .navigationTitle("直连账号")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("检查已固定的微信地址？", isPresented: $confirmRouteProbe, titleVisibility: .visible) {
+        .alert("检查已固定的微信地址？", isPresented: $confirmRouteProbe) {
             Button("开始检查") {
                 guard canChange, routeProbeRequest == nil else { return }
                 routeProbeResult = nil
@@ -464,7 +474,7 @@ struct DirectPhoneAccountsPanel: View {
         } message: {
             Text("仅尝试连接两个已固定的微信地址各一次。不发送账号或消息，不修改配置。")
         }
-        .confirmationDialog("切换直连账号？", isPresented: $confirm, titleVisibility: .visible, presenting: target) { account in
+        .alert("切换直连账号？", isPresented: $confirm, presenting: target) { account in
             Button("切换账号") {
                 target = nil
                 if canChange, accounts.contains(where: { $0.id == account }) { select(account) }
@@ -617,7 +627,7 @@ struct DirectWebhookSetupPanel: View {
         .onChange(of: scene) {
             if scene == .background { proposal = nil; review = false; draft = "" }
         }
-        .confirmationDialog("确认 Webhook 接收地址？", isPresented: $review, titleVisibility: .visible, presenting: proposal) { item in
+        .alert("确认 Webhook 接收地址？", isPresented: $review, presenting: proposal) { item in
             Button(item.target == nil ? "移除" : "确认并准备", role: item.target == nil ? .destructive : nil) {
                 save(item)
             }
@@ -684,60 +694,88 @@ private struct DirectPhoneRouteCoverageDetails: View {
 
 @MainActor
 struct DirectPhoneSetupPanel: View {
-    let existingAccounts: [String]
-    let install: (DirectPhoneProfile) throws -> Void
+    let previous: NativeWorkspace?
+    let permitted: () -> Bool
+    let install: (NativeWorkspace) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @State private var account = ""
+    @State private var workspace: NativeWorkspace?
+    @State private var flow: Task<Void, Never>?
+    @State private var attempt = UUID()
+    @State private var started = false
     @State private var preparing = false
-    @State private var prepared: DirectPhoneProfile?
-    @State private var error: String?
-    @State private var request = UUID()
-
-    private var duplicate: Bool {
-        guard let id = DirectPhoneProfile.accountID(account) else { return false }
-        return existingAccounts.contains { $0.lowercased() == id.lowercased() }
-    }
+    @State private var scannerIP = ""
+    @State private var failure: String?
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("微信账号标识", text: $account)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        .disabled(preparing || prepared != nil)
-                } header: {
-                    Text("1 · 核对要连接的微信")
-                } footer: {
-                    Text("填写微信返回的准确账号标识，不是昵称、手机号或密码。扫码后会再核对账号，不符就不会打开收件箱。")
-                }
-                Section {
                     if preparing {
-                        ProgressView("正在准备微信地址…")
-                    } else if let prepared {
-                        Label("连接配置就绪", systemImage: "checkmark.seal.fill")
-                        Text(verbatim: prepared.account)
-                            .font(.callout.monospaced()).foregroundStyle(.secondary)
-                        LabeledContent("已固定的地址", value: String(localized: "auth.addresses.count", defaultValue: "\(prepared.endpointCount) 个"))
-                        DirectPhoneRouteCoverageDetails(coverage: prepared.routeCoverage)
-                        Button("保存配置") { save(prepared) }.fontWeight(.semibold)
-                        Button("返回修改") { self.prepared = nil; error = nil }
+                        ProgressView("正在准备微信直连…")
+                    } else if let workspace {
+                        switch workspace.phase {
+                        case .requesting:
+                            ProgressView("正在获取二维码…")
+                        case .waiting:
+                            if let window = workspace.pairingWindow {
+                                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                    let left = window.secondsLeft()
+                                    if left > 0, let qr = workspace.qr, let image = UIImage(data: qr) {
+                                        Image(uiImage: image).interpolation(.none).resizable().scaledToFit()
+                                            .frame(maxWidth: 230).padding(12)
+                                            .background(.white, in: RoundedRectangle(cornerRadius: 12))
+                                            .frame(maxWidth: .infinity).accessibilityLabel("微信授权二维码")
+                                    }
+                                    if left > 0 {
+                                        LabeledContent("二维码有效至", value: String(localized: "auth.qr.seconds", defaultValue: "\(left) 秒"))
+                                            .monospacedDigit()
+                                    }
+                                }
+                            }
+                        case .scanned:
+                            ProgressView("请在扫码设备的微信中确认")
+                            if workspace.pairingLANStatus == "waiting_for_phone" {
+                                Text("正在等待扫码设备完成局域网确认。")
+                            }
+                        case .approved, .finishing:
+                            ProgressView("正在保存已授权的账号…")
+                        case .failed(let reason):
+                            if failure == nil { Text(verbatim: reason).foregroundStyle(.secondary) }
+                            retryButton
+                        case .idle:
+                            retryButton
+                        case .closing:
+                            ProgressView("正在关闭上次授权…")
+                        default:
+                            EmptyView()
+                        }
+                    } else if started {
+                        retryButton
                     } else {
-                        Button("准备连接（不登录）") { prepare() }
-                            .disabled(duplicate || DirectPhoneProfile.accountID(account) == nil || scenePhase != .active)
-                        if duplicate {
-                            Text("这个账号已保存，可直接在「直连账号」里切换。")
+                        ProgressView("正在准备微信直连…")
+                    }
+                    if let failure { Text(verbatim: failure).foregroundStyle(.secondary) }
+                } footer: {
+                    Text("用另一台已登录的设备打开微信扫一扫并确认。小而美会识别微信返回的账号，不需要输入 wxid，也不需要电脑常驻。")
+                }
+                if workspace?.phase != .scanned && workspace?.phase != .approved && workspace?.phase != .finishing {
+                    Section {
+                        DisclosureGroup("局域网扫码选项") {
+                            TextField("扫码设备的 Wi-Fi IPv4 地址", text: $scannerIP)
+                                .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            Button("用局域网确认重新扫码") {
+                                if let peer = lanCandidate { start(lan: peer) }
+                            }
+                            .disabled(scenePhase != .active || flow != nil || lanCandidate == nil)
+                            Text("仅在微信要求局域网确认时使用。两台设备应连接可信的同一 Wi-Fi。")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }
-                } header: {
-                    Text("2 · 准备 iPhone 直连")
-                } footer: {
-                    Text("只解析内置微信服务域名。保存后，回到「授权连接」另行请求二维码。无需电脑常驻，也不会导入其他设备的登录资料。")
                 }
-                if let error { Text(verbatim: error).foregroundStyle(.secondary) }
             }
-            .navigationTitle("配置 iPhone 直连")
+            .navigationTitle("添加微信账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -745,39 +783,95 @@ struct DirectPhoneSetupPanel: View {
                 }
             }
         }
-        .onChange(of: scenePhase) { _, phase in if phase != .active { invalidate() } }
-        .onDisappear { invalidate() }
-    }
-
-    private func invalidate() {
-        request = UUID()
-        preparing = false
-        prepared = nil
-    }
-
-    private func prepare() {
-        guard !preparing, !duplicate, scenePhase == .active, UIApplication.shared.isProtectedDataAvailable,
-              let id = DirectPhoneProfile.accountID(account) else { return }
-        let reservation = UUID()
-        request = reservation
-        error = nil
-        preparing = true
-        Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                try? DirectPhoneProfile.prepare(id)
-            }.value
-            guard request == reservation, scenePhase == .active, DirectPhoneProfile.accountID(account) == id else { return }
-            preparing = false
-            prepared = result
-            if result == nil { error = String(localized: "未能准备微信地址。请检查网络后重试；没有发起登录。") }
+        .task(id: workspace?.activePairingPollID) {
+            guard let workspace, let id = workspace.activePairingPollID else { return }
+            await workspace.followPairing(id)
+        }
+        .onChange(of: workspace?.phase) { _, _ in finishIfReady() }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            workspace?.setForeground(phase == .active, suspendingScene: phase != .active)
+            if phase == .background { workspace?.enteredBackground() }
+            if phase == .active {
+                if !started { start() }
+                finishIfReady()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+            workspace?.protectedDataWillLock()
+        }
+        .onDisappear {
+            if UIApplication.shared.applicationState == .active { invalidate() }
         }
     }
 
-    private func save(_ profile: DirectPhoneProfile) {
-        guard scenePhase == .active, UIApplication.shared.isProtectedDataAvailable, prepared == profile,
-              DirectPhoneProfile.accountID(account) == profile.account else { return }
-        do { try install(profile); dismiss() }
-        catch { self.error = String(localized: "未能保存配置。没有发起登录或替换现有授权。") }
+    private var lanCandidate: NativePairingLAN? {
+        NativePairingLAN.current(scanner: scannerIP.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var retryButton: some View {
+        Button("重新获取二维码") { start() }.disabled(flow != nil || scenePhase != .active)
+    }
+
+    private func invalidate() {
+        attempt = UUID()
+        flow?.cancel()
+        flow = nil
+        workspace?.close()
+        workspace = nil
+        preparing = false
+    }
+
+    private func start(lan: NativePairingLAN? = nil) {
+        guard flow == nil, permitted(), scenePhase == .active, UIApplication.shared.isProtectedDataAvailable else { return }
+        invalidate()
+        let ticket = attempt
+        started = true
+        preparing = true
+        failure = nil
+        flow = Task {
+            defer { if attempt == ticket { flow = nil } }
+            let route = await Task.detached(priority: .userInitiated) { try? DirectPhoneProfile.prepareDiscovery() }.value
+            guard attempt == ticket, !Task.isCancelled, permitted() else { return }
+            preparing = false
+            guard scenePhase == .active, UIApplication.shared.isProtectedDataAvailable else {
+                started = false
+                return
+            }
+            guard let route, let pending = try? NativeWorkspace.discoveryWorkspace(route) else {
+                failure = String(localized: "无法准备微信直连，请检查网络后重试。")
+                return
+            }
+            workspace = pending
+            pending.setForeground(true)
+            await pending.begin(lan: lan, startedOnPhone: true)
+        }
+    }
+
+    private func finishIfReady() {
+        guard flow == nil, permitted(), scenePhase == .active,
+              let pending = workspace, pending.phase == .approved, !pending.checking else { return }
+        let ticket = attempt
+        flow = Task {
+            defer { if attempt == ticket { flow = nil } }
+            do {
+                let next = try await pending.finishPhoneDiscovery(replacing: previous) {
+                    permitted() && attempt == ticket && workspace === pending && scenePhase == .active
+                }
+                install(next)
+                dismiss()
+            } catch {
+                guard attempt == ticket, !Task.isCancelled else { return }
+                switch error {
+                case DirectPhoneProfile.Issue.existingAccount:
+                    failure = String(localized: "这个微信账号已添加，请在「直连账号」中选择它。原授权和聊天记录未改动。")
+                case DirectPhoneProfile.Issue.pairing(let message):
+                    failure = message
+                default:
+                    failure = String(localized: "未能保存新账号，请重新扫码。已有账号未改动。")
+                }
+                pending.close()
+            }
+        }
     }
 }
 #endif

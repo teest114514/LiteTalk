@@ -232,7 +232,7 @@ struct SummaryModelSettingsPanel: View {
         .onChange(of: scene) { _, phase in if phase == .background { clearModelImport(); secret = ""; importedForDeepSeek = false } }
         .onChange(of: workspace.connectedInboxLease(store: store)) { _, _ in clearModelImport() }
         .onDisappear { clearModelImport(); secret = ""; importedForDeepSeek = false }
-        .confirmationDialog("测试外部模型？", isPresented: $confirmTest, titleVisibility: .visible, presenting: draft) { config in
+        .alert("测试外部模型？", isPresented: $confirmTest, presenting: draft) { config in
             Button("发送合成测试") { test(config) }
             Button("取消", role: .cancel) {}
         } message: { config in

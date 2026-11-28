@@ -349,10 +349,30 @@ struct ForegroundCallSoundPacer {
     mutating func take(_ ringtone: ForegroundCallNotices.Ringtone, at now: ContinuousClock.Instant = .now) -> Bool {
         consumed = consumed.filter { $0.value > now }
         guard consumed[ringtone.key] == nil, consumed.count < 64,
-              ringtone.deadline >= now + .seconds(3) else { return false }
+              ringtone.deadline >= now + ForegroundCallRingCadence.soundLength else { return false }
         consumed[ringtone.key] = ringtone.deadline
         guard last.map({ now >= $0 + .seconds(3) }) ?? true else { return false }
         last = now
+        return true
+    }
+}
+
+struct ForegroundCallRingCadence {
+    static let soundLength: Duration = .seconds(3)
+    static let interval: Duration = .milliseconds(3500)
+    private let ringtone: ForegroundCallNotices.Ringtone
+    private(set) var nextPulse: ContinuousClock.Instant
+
+    init(_ ringtone: ForegroundCallNotices.Ringtone, at now: ContinuousClock.Instant = .now) {
+        self.ringtone = ringtone
+        nextPulse = now
+    }
+
+    mutating func takePulse(presented: ForegroundCallNotices.Ringtone?, allowed: Bool,
+                            at now: ContinuousClock.Instant) -> Bool {
+        guard allowed, presented == ringtone, now >= nextPulse,
+              ringtone.deadline >= now + Self.soundLength else { return false }
+        nextPulse = now + Self.interval
         return true
     }
 }
@@ -381,6 +401,12 @@ final class ForegroundNoticeSound {
     func play() {
         // Keep kAudioServicesPropertyIsUISound at its OS default.
         AudioServicesPlaySystemSound(sound)
+    }
+
+    func playRingPulse() {
+        // Alert playback requests vibration alongside the sound according to
+        // the iPhone's haptic settings. It does not switch AVAudioSession.
+        AudioServicesPlayAlertSoundWithCompletion(sound, nil)
     }
 }
 
@@ -445,7 +471,7 @@ struct LocalRecallHistoryPanel: View {
         .navigationTitle("本机撤回快照")
         .navigationBarTitleDisplayMode(.inline)
         .privacySensitive()
-        .confirmationDialog(pending?.title ?? String(localized: "修改本机留存"), isPresented: $confirm, titleVisibility: .visible,
+        .alert(pending?.title ?? String(localized: "修改本机留存"), isPresented: $confirm,
                             presenting: pending) { change in
             Button(change.action, role: change == .enable ? nil : .destructive) { apply(change) }
             Button("取消", role: .cancel) {}
@@ -647,7 +673,7 @@ struct LocalSyncActivity<Destination: View>: View {
         .onChange(of: permitted) { _, active in if !active { stopRepair() } }
         .onDisappear(perform: stopRepair)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in stopRepair() }
-        .confirmationDialog("修复本机同步记录？", isPresented: $confirmRepair, titleVisibility: .visible,
+        .alert("修复本机同步记录？", isPresented: $confirmRepair,
                             presenting: repairReview) { frozen in
             Button("重新解析本机记录") { repair(frozen) }
             Button(String(localized: "取消"), role: .cancel) { repairReview = nil }
@@ -664,7 +690,12 @@ struct LocalSyncActivity<Destination: View>: View {
     @ViewBuilder private var repairSection: some View {
         if store.pendingProjectionCount > 0 || repairMessage != nil || repairTask != nil {
             Section {
-                LabeledContent("本机待处理记录", value: String(store.pendingProjectionCount))
+                NavigationLink {
+                    PendingProjectionPreview(store: store, permitted: { permitted && UIApplication.shared.isProtectedDataAvailable })
+                } label: {
+                    LabeledContent("本机待处理记录", value: String(store.pendingProjectionCount))
+                }
+                .disabled(store.pendingProjectionCount == 0)
                 if repairTask != nil {
                     ProgressView("正在重新解析…")
                 } else if let review = store.reviewLocalProjection() {
@@ -739,6 +770,80 @@ struct LocalSyncActivity<Destination: View>: View {
             Image(systemName: event.kind.symbol).foregroundStyle(.tint)
         }
         .padding(.vertical, 3)
+    }
+}
+@MainActor
+private struct PendingProjectionPreview: View {
+    let store: DemoStore
+    let permitted: () -> Bool
+    @State private var limit = 40
+
+    var body: some View {
+        Group {
+            if permitted(), store.hasOpenLiveInbox {
+                let regular = store.snapshot.deferred
+                let archive = store.snapshot.deferredOverflow ?? []
+                let count = regular.count + archive.count
+                List {
+                    ForEach(0..<min(limit, count), id: \.self) { index in
+                        let isArchived = index >= regular.count
+                        let cached = isArchived ? archive[index - regular.count] : ArchivedDeferredCommand(regular[index])
+                        NavigationLink {
+                            PendingRecordDetail(record: cached, store: store, permitted: permitted)
+                        } label: {
+                            LabeledContent(String(localized: "pending.record.kind", defaultValue: "指令类型 \(cached.kind)"),
+                                           value: ByteCountFormatter.string(fromByteCount: Int64(cached.payload.count), countStyle: .file))
+                        }
+                    }
+                    if count > limit { Button("查看更多") { limit += 40 } }
+                }
+            } else {
+                ContentUnavailableView("本机记录不可查看", systemImage: "lock")
+            }
+        }
+        .navigationTitle("本机待处理记录")
+    }
+}
+
+@MainActor
+private struct PendingRecordDetail: View {
+    let record: ArchivedDeferredCommand
+    let store: DemoStore
+    let permitted: () -> Bool
+    @State private var message: ChatMessage?
+
+    private var current: Bool {
+        permitted() && store.hasOpenLiveInbox && ((store.snapshot.deferredOverflow ?? []).contains(record) ||
+            (record.payload.count <= 64 * 1024 && store.snapshot.deferred.contains(record.unpacked)))
+    }
+
+    var body: some View {
+        Group {
+            if current {
+                List {
+                    LabeledContent("指令类型", value: String(record.kind))
+                    LabeledContent("记录大小", value: ByteCountFormatter.string(fromByteCount: Int64(record.payload.count), countStyle: .file))
+                    if let message, !store.isRecalled(message.serviceKey) {
+                        Section("可识别内容") { Text(verbatim: String(message.body.prefix(1600))) }
+                    } else {
+                        Text("没有可安全预览的消息正文；原记录仍保留在本机。").foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                ContentUnavailableView("记录已不可查看", systemImage: "lock")
+            }
+        }
+        .navigationTitle("记录预览")
+        .task(id: current) {
+            message = nil
+            guard current, record.kind == 5, record.payload.count <= 64 * 1024 else { return }
+            let command = record.unpacked, account = store.snapshot.account
+            let item = await Task.detached(priority: .utility) {
+                try? RustSync.reproject([command], account: account).messages.first
+            }.value
+            guard !Task.isCancelled, current, store.snapshot.account == account else { return }
+            message = item
+        }
     }
 }
 #endif

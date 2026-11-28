@@ -139,7 +139,7 @@ struct KeywordForwardingPanel: View {
         .onChange(of: workspace.connectedInboxLease(store: store)) { _, _ in clearImport(); clearRecipientTest() }
         .onChange(of: scene) { _, phase in if phase == .background { clearRecipientTest() } }
         .onDisappear { clearImport(); clearRecipientTest() }
-        .confirmationDialog("确认启用前台自动转发？", isPresented: $confirm, titleVisibility: .visible,
+        .alert("确认启用前台自动转发？", isPresented: $confirm,
                             presenting: proposal) { value in
             Button("启用并分享摘要", role: .destructive) {
                 proposal = nil

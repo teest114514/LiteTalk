@@ -76,10 +76,17 @@ struct ChannelsLinkCardView: View {
             .task(id: request) {
                 guard !Task.isCancelled else { return }
                 cover = nil
-                guard let request, let workspace,
-                      let image = await workspace.loadChannelsCover(request, store: store, permits: permits),
-                      !Task.isCancelled, permits(), workspace.channelsCoverRequest(key, in: store) == request else { return }
-                cover = (request, image)
+                guard let request, let workspace else { return }
+                for attempt in 0..<ChannelsCoverRetryPolicy.visibleAttempts {
+                    let result = await workspace.loadChannelsCover(request, store: store, permits: permits)
+                    guard !Task.isCancelled, permits(), workspace.channelsCoverRequest(key, in: store) == request else { return }
+                    switch result {
+                    case .ready(let image): cover = (request, image); return
+                    case .retry(let at) where attempt + 1 < ChannelsCoverRetryPolicy.visibleAttempts:
+                        do { try await ContinuousClock().sleep(until: at) } catch { return }
+                    case .retry, .unavailable: return
+                    }
+                }
             }
     }
 }
@@ -94,7 +101,9 @@ struct LinkComposePanel: View {
     @State private var title = ""
     @State private var summary = ""
     @State private var thumbnail = ""
-    @State private var preview: LinkCard?
+    private var preview: LinkCard? {
+        LinkCard.draft(title: title, address: address, summary: summary, thumb: thumbnail)
+    }
 
     var body: some View {
         NavigationStack {
@@ -118,9 +127,9 @@ struct LinkComposePanel: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
-                if let preview {
-                    Section("发送预览") {
-                        Label(recipient, systemImage: "bubble.left")
+                Section {
+                    Label(recipient, systemImage: "bubble.left")
+                    if let preview {
                         LinkCardView(card: preview)
                         if let thumb = preview.thumbnailURL {
                             LabeledContent("缩略图地址") {
@@ -128,30 +137,22 @@ struct LinkComposePanel: View {
                                     .lineLimit(1).truncationMode(.middle)
                             }
                         }
-                        Button(simulated ? String(localized: "在本机演示发送") : String(localized: "确认发送给此会话")) { send(preview) }
-                            .font(.body.weight(.semibold)).frame(minHeight: 44)
                     }
-                } else {
-                    Section {
-                        Button {
-                            preview = LinkCard.draft(title: title, address: address, summary: summary, thumb: thumbnail)
-                        } label: {
-                            Label("生成发送预览", systemImage: "checkmark.rectangle")
-                                .frame(minHeight: 44)
-                        }
-                        .disabled(LinkCard.draft(title: title, address: address, summary: summary, thumb: thumbnail) == nil)
-                    } footer: {
-                        Text("仅支持 HTTP 或 HTTPS 地址，不接受带账号密码的链接。")
+                    Button(simulated ? String(localized: "在本机演示发送") : String(localized: "发送")) {
+                        guard let preview else { return }
+                        send(preview)
                     }
+                    .font(.body.weight(.semibold)).frame(minHeight: 44)
+                    .disabled(preview == nil)
+                } header: {
+                    Text("发送预览")
+                } footer: {
+                    Text("仅支持 HTTP 或 HTTPS 地址，不接受带账号密码的链接。")
                 }
             }
             .navigationTitle("分享链接")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
-            .onChange(of: address) { preview = nil }
-            .onChange(of: title) { preview = nil }
-            .onChange(of: summary) { preview = nil }
-            .onChange(of: thumbnail) { preview = nil }
         }
     }
 }

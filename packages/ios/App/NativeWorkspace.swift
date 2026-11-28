@@ -1,10 +1,13 @@
+import CoreGraphics
 import Foundation
 import Network
 import Observation
 #if os(iOS)
 import AVFoundation
 import AVKit
+import ImageIO
 import UIKit
+import UserNotifications
 #endif
 
 struct NativeReply: Decodable {
@@ -17,7 +20,9 @@ struct NativeReply: Decodable {
     let summaryText: String?
     let account: String?
     let pairedAccountHint: String?
+    let pairedProfile: Data?
     let pairingDiagnosticCode: String?
+    let connectionDiagnosticCode: String?
     let ownNickname: String?
     let qr: [UInt8]?
     let qrScanSeconds: Int?
@@ -39,6 +44,7 @@ struct NativeReply: Decodable {
     let pictureMotion: PictureMotionPayload?
     let library: StickerLibraryResult?
     let forwarded: ForwardedText?
+    let expanded: ChatMessage?
     let discovery: FriendDiscovery?
     let remark: ContactRemarkSnapshot?
     let remarkOutcome: ContactRemarkResult?
@@ -54,6 +60,7 @@ struct NativeReply: Decodable {
     let threadPreferenceOutcome: ThreadPreferenceResult?
     let readOutcome: ConversationReadResult?
     let push: ForegroundPushSnapshot?
+    let heartbeat: ForegroundHeartbeatReply?
     let contactChanges: ContactChangePage?
     let contactObservation: ContactChangeObservation?
     let logout: AccountLogoutReceipt?
@@ -61,11 +68,11 @@ struct NativeReply: Decodable {
     let voiceCall: VoiceCallReceipt?
 
     private enum CodingKeys: String, CodingKey {
-        case verifiedFile, verifiedVideo, verifiedPicture, kind, error, summaryText, account, pairedAccountHint, pairingDiagnosticCode, ownNickname, qr, page, serverID, directory, directoryNames, contact, roster, avatar, channelsCover, conversationContacts,
-             imagePreview, previewLimited, pictureMotion, library, forwarded, discovery, remark, remarkOutcome, contactPrivacy,
+        case verifiedFile, verifiedVideo, verifiedPicture, kind, error, summaryText, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, directory, directoryNames, contact, roster, avatar, channelsCover, conversationContacts,
+             imagePreview, previewLimited, pictureMotion, library, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
              qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, pairingSeconds, lanState,
              privacyOutcome, contactRemoval, removalOutcome, groupCreation, groupManagement, groupAnnouncement,
-             groupEdit, threadPreferences, threadPreferenceOutcome, readOutcome, push, logout, callDecline, voiceCall
+             groupEdit, threadPreferences, threadPreferenceOutcome, readOutcome, push, heartbeat, logout, callDecline, voiceCall
         case contactChanges = "contact_changes"
         case contactObservation = "contact_observation"
         case syncTransport
@@ -180,8 +187,8 @@ struct ForegroundPushSnapshot: Decodable {
             switch self {
             case .starting: String(localized: "正在启动前台接收")
             case .listening: String(localized: "前台自动接收")
-            case .reconnecting: String(localized: "正在重连，期间会定时补拉")
-            case .polling: String(localized: "前台定时补拉消息")
+            case .reconnecting: String(localized: "正在重连，期间会检查新消息")
+            case .polling: String(localized: "前台备用心跳接收")
             }
         }
     }
@@ -197,52 +204,163 @@ struct ForegroundPushSnapshot: Decodable {
     }
 }
 
+struct ForegroundHeartbeatReply: Decodable {
+    let messagesPending: Bool
+    let nextSeconds: Int
+}
+
+/// Swift-only timers and native signals share a one-slot stream. The native
+/// bit is sticky so a simultaneous timer can never replace a Rust wake.
+final class ForegroundReceiveWake: @unchecked Sendable {
+    let events: AsyncStream<Void>
+    private let continuation: AsyncStream<Void>.Continuation
+    private let lock = NSLock()
+    private var nativePending = false
+
+    init() {
+        let pair = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        events = pair.stream
+        continuation = pair.continuation
+    }
+
+    func signalFromRust() {
+        lock.withLock { nativePending = true }
+        signal()
+    }
+
+    func takeNativeSignal() -> Bool {
+        lock.withLock {
+            let pending = nativePending
+            nativePending = false
+            return pending
+        }
+    }
+
+    func signal() { continuation.yield(()) }
+    func finish() { continuation.finish() }
+}
+
 // Hints survive a busy composer, an uncommitted read, and a lost long link.
 // Only a committed page drain clears work; retries here are read-only.
 struct ForegroundInboxPlan {
     private(set) var pending = false
     private(set) var quietCatchUp: Bool
-    private var firstObservation: ContinuousClock.Instant?
-    private var lastCommitted: ContinuousClock.Instant?
+    private(set) var liveHintPending = false
+    private var baselineChecked = false
     private var previousPushState: ForegroundPushSnapshot.State?
     private var retryAt: ContinuousClock.Instant?
     private var failureDelay = 12
+    private var nextHeartbeatAt: ContinuousClock.Instant?
+    private var heartbeatFailureDelay = 5
     var nextStart: ContinuousClock.Instant?
     var started = false
     var liveSince: Date?
+    var needsPushSnapshot = false
+    var snapshotRetryAt: ContinuousClock.Instant?
+    var unregisteredCheckAt: ContinuousClock.Instant?
+    var maintenanceAt: ContinuousClock.Instant?
     var contacts = ForegroundContactPlan()
     var directoryNames = DirectoryNameSchedule()
     var groupRosters = ForegroundRosterSchedule()
     var groupDetails = ForegroundRosterSchedule()
     var directoryNameRound: UUID?
     var nicknameAttempts = 0
+    var stickerRefreshNeeded = true
+    var stickerRevision: UUID?
+    var nextStickerRefresh: ContinuousClock.Instant?
+    var stickerRefreshFailures = 0
+    var expansions: [MessageKey: (attempts: Int, retry: ContinuousClock.Instant)] = [:]
+    var nextExpansion: ContinuousClock.Instant?
 
     init(catchUpOnReturn: Bool = false) {
         pending = catchUpOnReturn
         quietCatchUp = catchUpOnReturn
     }
 
-    mutating func observe(_ snapshot: ForegroundPushSnapshot, backlog: Bool = false, at now: ContinuousClock.Instant) {
+    mutating func observe(_ snapshot: ForegroundPushSnapshot, backlog: Bool = false, hasCursor: Bool = true,
+                          at now: ContinuousClock.Instant) {
         if snapshot.contactsPending == true { contacts.hinted = true }
         pending = pending || snapshot.messagesPending || backlog
-        if firstObservation == nil { firstObservation = now }
-        let reference = lastCommitted ?? firstObservation ?? now
-        let interval: Duration = snapshot.state == .listening ? .seconds(20) : .seconds(10)
-        // A listening socket does not establish that every hint was received.
-        // Use the same committed cursor even when no hint arrives.
-        if now >= reference + interval || (snapshot.state == .polling && previousPushState != .polling) {
+        if !quietCatchUp, snapshot.state == .listening, snapshot.messagesPending, snapshot.contactsPending != true {
+            liveHintPending = true
+        }
+        if !hasCursor, !baselineChecked {
             pending = true
+            quietCatchUp = true
+        }
+        if snapshot.state == .listening {
+            if previousPushState != .listening {
+                stickerRefreshNeeded = true
+                stickerRefreshFailures = 0
+            }
+            nextHeartbeatAt = nil
+            heartbeatFailureDelay = 5
+        } else if previousPushState != snapshot.state || nextHeartbeatAt == nil {
+            // Give the initial handshake a chance. A known disconnect can
+            // check immediately, but is never itself a message-sync hint.
+            nextHeartbeatAt = snapshot.state == .starting ? now + .seconds(10) : now
         }
         previousPushState = snapshot.state
+    }
+
+    func shouldHeartbeat(at now: ContinuousClock.Instant, busy: Bool) -> Bool {
+        !pending && !busy && nextHeartbeatAt.map { now >= $0 } == true
+    }
+
+    enum HeartbeatResult {
+        case received(ForegroundHeartbeatReply), notNeeded, busy, failed
+    }
+
+    mutating func completeHeartbeat(_ result: HeartbeatResult, at now: ContinuousClock.Instant) {
+        switch result {
+        case .received(let reply):
+            pending = pending || reply.messagesPending
+            if reply.messagesPending && !quietCatchUp { liveHintPending = true }
+            nextHeartbeatAt = now + .seconds(min(30, max(5, reply.nextSeconds)))
+            heartbeatFailureDelay = 5
+        case .notNeeded:
+            nextHeartbeatAt = now + .seconds(10)
+        case .busy:
+            nextHeartbeatAt = now + .seconds(1)
+        case .failed:
+            nextHeartbeatAt = now + .seconds(heartbeatFailureDelay)
+            heartbeatFailureDelay = min(60, heartbeatFailureDelay * 2)
+        }
     }
 
     func shouldRefresh(at now: ContinuousClock.Instant, busy: Bool) -> Bool {
         pending && !busy && (retryAt.map { now >= $0 } ?? true)
     }
 
+    mutating func scheduleMaintenance(at time: ContinuousClock.Instant) {
+        maintenanceAt = min(maintenanceAt ?? time, time)
+    }
+
+    /// No fixed status timer: sleep until actual inbox/maintenance work or
+    /// until the Rust wake stream delivers something ahead of that deadline.
+    func nextWake(at now: ContinuousClock.Instant, busy: Bool, storageLimited: Bool) -> ContinuousClock.Instant {
+        let retryFloor = busy ? now + .seconds(1) : now + .milliseconds(100)
+        // Preserve the existing local housekeeping cadence while separating
+        // it from actual network reads for messages.
+        var result = now + .seconds(20)
+        func include(_ instant: ContinuousClock.Instant?) {
+            guard let instant else { return }
+            result = min(result, max(retryFloor, instant))
+        }
+        if !started { include(nextStart ?? now) }
+        if started, needsPushSnapshot { include(snapshotRetryAt ?? now) }
+        if !storageLimited { include(pending ? retryAt ?? now : nextHeartbeatAt) }
+        include(unregisteredCheckAt)
+        include(maintenanceAt)
+        return result
+    }
+
     mutating func completed(_ committed: Bool, backlog: Bool = false, at now: ContinuousClock.Instant) {
         pending = !committed || backlog
-        if committed { lastCommitted = now }
+        if committed {
+            baselineChecked = true
+            liveHintPending = false
+        }
         if !pending { quietCatchUp = false }
         retryAt = now.advanced(by: .seconds(committed ? 2 : failureDelay))
         failureDelay = committed ? 12 : min(failureDelay * 2, 60)
@@ -329,14 +447,17 @@ private final class NativeLink: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.agentwechat.xiaomei.native-session", qos: .userInitiated)
     private let modelQueue = DispatchQueue(label: "dev.agentwechat.xiaomei.summary-model", qos: .userInitiated)
 
-    init(profile: Data, installation: UUID? = nil, directVault: Data? = nil) throws {
+    init(profile: Data, installation: UUID? = nil, directVault: Data? = nil, discovery: Bool = false) throws {
         let raw = profile.withUnsafeBytes { profileBytes in
             let bytes = profileBytes.bindMemory(to: UInt8.self)
             guard var id = installation?.uuid else {
-                return directVault == nil ? xm_session_new(bytes.baseAddress, bytes.count) : nil
+                return directVault == nil && !discovery ? xm_session_new(bytes.baseAddress, bytes.count) : nil
             }
             return withUnsafeBytes(of: &id) { value in
                 let key = value.bindMemory(to: UInt8.self)
+                if discovery {
+                    return xm_session_new_for_direct_discovery(bytes.baseAddress, bytes.count, key.baseAddress, key.count)
+                }
                 if let directVault {
                     return directVault.withUnsafeBytes { rawVault in
                         let vault = rawVault.bindMemory(to: UInt8.self)
@@ -460,10 +581,9 @@ private final class NativeLink: @unchecked Sendable {
     }
 
     enum FetchKind: Sendable {
-        case channels, voice, encodedVoice, sticker, librarySticker, packArchive
+        case voice, encodedVoice, sticker, librarySticker, packArchive
         var limit: Int {
             switch self {
-            case .channels: PrivateClip.channelsMaxBytes
             case .voice: VoiceWave.maxBytes
             case .encodedVoice: VoiceWave.maxEncodedBytes
             case .sticker, .librarySticker: StickerFrames.receiveLimit
@@ -522,12 +642,12 @@ private final class NativeLink: @unchecked Sendable {
         } onCancel: { signal.cancel() }
     }
 
-    enum StreamKind: Sendable { case file, video, originalPicture }
+    enum StreamKind: Sendable { case file, video, originalPicture, channels }
 
     func streamFile(_ object: [String: Any], into staging: AttachmentStaging,
-                    kind: StreamKind = .file) async throws -> NativeReply {
+                    kind: StreamKind = .file, signal: FileTransferSignal? = nil) async throws -> NativeReply {
         let request = try JSONSerialization.data(withJSONObject: object)
-        let cancel = try FileTransferSignal()
+        let cancel = try (signal ?? FileTransferSignal())
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
@@ -535,6 +655,8 @@ private final class NativeLink: @unchecked Sendable {
                     let reply = request.withUnsafeBytes {
                         let raw = $0.bindMemory(to: UInt8.self)
                         switch kind {
+                        case .channels:
+                            return xm_session_fetch_channels_into(handle, raw.baseAddress, raw.count, staging.descriptor, cancel.pointer)
                         case .video:
                             return xm_session_fetch_video_into(handle, raw.baseAddress, raw.count, staging.descriptor, cancel.pointer)
                         case .originalPicture:
@@ -559,12 +681,10 @@ private final class NativeLink: @unchecked Sendable {
         }
     }
 
-    func fetchMedia(_ object: [String: Any], size: UInt64? = nil, kind: FetchKind,
-                    transfer: FileTransferSignal? = nil) async throws -> Data {
+    func fetchMedia(_ object: [String: Any], size: UInt64? = nil, kind: FetchKind) async throws -> Data {
         let request = try JSONSerialization.data(withJSONObject: object)
         let signal: FileTransferSignal?
         switch kind {
-        case .channels: signal = try (transfer ?? FileTransferSignal())
         case .voice, .encodedVoice, .sticker: signal = try FileTransferSignal()
         default: signal = nil
         }
@@ -572,17 +692,28 @@ private final class NativeLink: @unchecked Sendable {
             if signal != nil { try Task.checkCancellation() }
             return try await withCheckedThrowingContinuation { continuation in
                 queue.async { [self, signal] in
+                    var stickerStatus: UInt8 = 0
+                    var stickerTrace = [UInt8](repeating: 0, count: DownloadDiagnostic.Attempt.bufferBytes)
                     let reply = request.withUnsafeBytes {
                         let raw = $0.bindMemory(to: UInt8.self)
                         switch kind {
-                        case .channels: return xm_session_fetch_channels(handle, raw.baseAddress, raw.count, signal?.pointer)
                         case .voice, .encodedVoice: return xm_session_fetch_voice(handle, raw.baseAddress, raw.count, signal?.pointer)
-                        case .sticker: return xm_session_fetch_sticker(handle, raw.baseAddress, raw.count, signal?.pointer)
+                        case .sticker:
+                            return stickerTrace.withUnsafeMutableBufferPointer { trace in
+                                xm_session_fetch_sticker(handle, raw.baseAddress, raw.count, signal?.pointer,
+                                                         &stickerStatus, trace.baseAddress, trace.count)
+                            }
                         case .librarySticker: return xm_session_library_sticker(handle, raw.baseAddress, raw.count)
                         case .packArchive: return xm_session_download_sticker_pack(handle, raw.baseAddress, raw.count)
                         }
                     }
                     defer { xm_session_reply_free(reply) }
+                    if case .sticker = kind, stickerStatus != 0 {
+                        continuation.resume(throwing: StickerReadFailure(
+                            issue: StickerDownloadIssue(rawValue: stickerStatus) ?? .download,
+                            attempts: DownloadDiagnostic.Attempt.decode(stickerTrace)))
+                        return
+                    }
                     guard let bytes = reply.bytes, reply.len > 0,
                           reply.len <= kind.limit,
                           size.map({ UInt64(reply.len) == $0 }) ?? true else {
@@ -623,8 +754,64 @@ private final class NativeLink: @unchecked Sendable {
     }
 
     func revoke() { xm_session_cancel(handle) }
+
+    #if os(iOS)
+    // These two commands are local-only. Keep them synchronous with the
+    // catalog commit so an account/scene change cannot interleave publication.
+    private func enrollmentCall(_ input: [String: String]) throws -> NativeReply {
+        let request = try JSONEncoder().encode(input)
+        let reply = request.withUnsafeBytes {
+            let raw = $0.bindMemory(to: UInt8.self)
+            return xm_session_call(handle, raw.baseAddress, raw.count)
+        }
+        defer { xm_session_reply_free(reply) }
+        guard let bytes = reply.bytes, (1...24_576).contains(reply.len) else { throw NativeIssue.invalidReply }
+        return try JSONDecoder().decode(NativeReply.self, from: Data(bytes: bytes, count: reply.len))
+    }
+
+    func acceptDiscovered(_ account: String) throws {
+        let reply = try enrollmentCall(["action": "accept_discovered", "account": account])
+        guard reply.kind == "connected", reply.account == account else { throw NativeIssue.invalidReply }
+    }
+
+    func forgetUnpublishedDiscovery() {
+        _ = try? enrollmentCall(["action": "forget"])
+    }
+    #endif
     func setPushForeground(_ foreground: Bool) -> UInt64 {
         xm_session_push_foreground(handle, foreground ? 1 : 0)
+    }
+
+    func enterPassivePush(_ generation: UInt64) -> Bool {
+        generation != 0 && xm_session_enter_passive_push(handle, generation) == 1
+    }
+
+    func setPushWake(_ wake: ForegroundReceiveWake, generation: UInt64, enabled: Bool) -> Bool {
+        let context = Unmanaged.passUnretained(wake).toOpaque()
+        let callback: XMForegroundWake = { raw in
+            guard let raw else { return }
+            Unmanaged<ForegroundReceiveWake>.fromOpaque(raw).takeUnretainedValue().signalFromRust()
+        }
+        return xm_session_set_push_wake(handle, generation, enabled ? callback : nil, context) != 0
+    }
+
+    func updatePushCursor(_ cursor: [UInt8], generation: UInt64) {
+        _ = cursor.withUnsafeBufferPointer {
+            xm_session_update_push_cursor(handle, generation, $0.baseAddress, $0.count)
+        }
+    }
+
+    func takePushEvents(generation: UInt64) -> ForegroundPushSnapshot? {
+        let bits = xm_session_take_push_events(handle, generation)
+        guard bits & 0x80 != 0 else { return nil }
+        let state: ForegroundPushSnapshot.State = switch bits & 0x03 {
+        case 1: .listening
+        case 2: .reconnecting
+        case 3: .polling
+        default: .starting
+        }
+        return .init(state: state, messagesPending: bits & 0x04 != 0,
+                     contactsPending: bits & 0x08 != 0)
     }
 
     func setSceneParked(_ parked: Bool) -> Bool {
@@ -690,6 +877,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var accountDisplayName: String { phase == .connected ? ownNickname ?? account : account }
     private let installation: UUID?
     private let phoneVault: Data?
+    private let phoneDiscovery: Bool
     var isPhoneDirectSetup: Bool { phoneVault != nil }
     let directRouteCoverage: DirectPhoneRouteCoverage?
     @ObservationIgnored private let logoutDisk: (any InboxPersistence)?
@@ -698,6 +886,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored private var accountStore: DemoStore?
     @ObservationIgnored private var libraryJournal: StickerLibraryJournal?
     @ObservationIgnored private var libraryMutationRunning = false
+    private(set) var refreshedStickerLibrary: StickerLibraryResult?
+    private(set) var stickerLibraryUpdate = UUID()
     @ObservationIgnored private var activeScopedSends = 0
     @ObservationIgnored private var readingForward = false
     @ObservationIgnored private var friendJournal: FriendRequestJournal?
@@ -718,24 +908,80 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored private var threadPreferenceEpoch = UUID()
     @ObservationIgnored private var diskFileSignal: FileTransferSignal?
     private var appInForeground = false
+    @ObservationIgnored private var passivePhoneReceive = false
+    @ObservationIgnored private var backgroundReceiveSince: Date?
+    private var directNetworkAvailable: Bool?
+    private var directSyncUnreachable = false
+    private var phoneCredentialKnown = false
+    private var needsSavedDeviceApproval = false
+    private(set) var pairingUsesSavedDevice = false
+    private(set) var connectionDiagnosticCode: String?
+    var offersSavedDeviceApproval: Bool {
+        DirectRestorePolicy.offersManualDeviceApproval(phoneDirect: isPhoneDirectSetup,
+            discovering: phoneDiscovery, hasSavedDevice: savedOnDevice, blockedByLogout: logoutRecord != nil)
+    }
+    var prefersSavedDeviceApproval: Bool { offersSavedDeviceApproval && needsSavedDeviceApproval }
+    var canRequestSavedDeviceApproval: Bool {
+        guard offersSavedDeviceApproval, appInForeground, canAccessPairingData,
+              !vaultBusy, installation != nil, directNetworkAvailable != false else { return false }
+        switch phase {
+        case .idle, .failed: return true
+        default: return false
+        }
+    }
+    var canRequestPairing: Bool {
+        phoneDiscovery || !isPhoneDirectSetup || (phoneCredentialKnown && !savedOnDevice)
+    }
+    var connectionTitle: String {
+        guard isPhoneDirectSetup else { return phase.title }
+        if directNetworkAvailable == false, savedOnDevice || phase == .connected || phase == .resuming {
+            return String(localized: "离线")
+        }
+        if phase == .resuming || (phase == .connected && directSyncUnreachable) {
+            return String(localized: "正在重连")
+        }
+        if pairingUsesSavedDevice && phase == .scanned {
+            return String(localized: "等待另一台设备确认")
+        }
+        return phase.title
+    }
     #if os(iOS)
     @ObservationIgnored private var foregroundReturnRestore = ForegroundReturnRestore()
     @ObservationIgnored private var foregroundRestoreTask: (id: UUID, task: Task<Void, Never>)?
     @ObservationIgnored private var parkedSessionLease: UUID?
+    @ObservationIgnored private var directPathMonitor: NWPathMonitor?
+    @ObservationIgnored private var directPathToken = UUID()
+    @ObservationIgnored private var directPathInterfaces: [String]?
+    @ObservationIgnored private var directRestorePaused = false
+    @ObservationIgnored private var directRenewedAfterSessionRejection = false
     #endif
     @ObservationIgnored private var receptionGeneration: UInt64 = 0
     @ObservationIgnored private var receptionTask: Task<Void, Never>?
+    @ObservationIgnored private var receptionWake: ForegroundReceiveWake?
     @ObservationIgnored private var lastKeywordWebhookProbe: ContinuousClock.Instant?
     @ObservationIgnored private var lastSummaryModelProbe: ContinuousClock.Instant?
     @ObservationIgnored private var summaryModelBusy = false
     @ObservationIgnored private var callNoticeExpiry: Task<Void, Never>?
     private var callNotices = ForegroundCallNotices()
     private(set) var decliningCall: String?
-    private(set) var callActionNotice: String?
+    @ObservationIgnored private var callToastExpiry: Task<Void, Never>?
+    private(set) var callActionNotice: String? {
+        didSet {
+            callToastExpiry?.cancel()
+            callToastExpiry = nil
+            guard callActionNotice != nil else { return }
+            callToastExpiry = Task { @MainActor [weak self] in
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                self?.callActionNotice = nil
+            }
+        }
+    }
     #if os(iOS)
     private let voiceAudio = CallDeviceAudio()
     private(set) var avatarEpoch = UUID()
-    @ObservationIgnored private var avatarCache = ContactAvatarCache<UIImage>()
+    @ObservationIgnored private var avatarCache = ContactAvatarCache<UIImage>(
+        limit: ContactAvatarMemoryPolicy.entries, byteLimit: ContactAvatarMemoryPolicy.bytes
+    )
     @ObservationIgnored private lazy var avatarDiskCache: ContactAvatarDiskCache? = {
         guard let root = try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
                                                       appropriateFor: nil, create: false) else { return nil }
@@ -743,11 +989,12 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             root.appendingPathComponent("XiaoeMei-Avatars", isDirectory: true)))
     }()
     @ObservationIgnored private var avatarInFlight = false
-    @ObservationIgnored private var channelsCoverCache = ForegroundImageCache<MessageKey, UIImage>(limit: 24)
+    @ObservationIgnored private var channelsCoverCache = ForegroundImageCache<ChannelsCoverRequest, ChannelsCoverRead<UIImage>>(limit: 24)
     @ObservationIgnored private var channelsCoverBudget = 24
     @ObservationIgnored private var voiceTask: Task<Void, Never>?
     @ObservationIgnored private var videoTask: Task<Void, Never>?
     private(set) var voiceDisplay: VoiceCallDisplay?
+    @ObservationIgnored private var reportedCallRecovery = false
     private(set) var callVideoReceiver: CallVideoReceiver?
     private(set) var callHasPicture = false
     private(set) var callVideoRotated = false
@@ -757,7 +1004,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     private(set) var callMicAllowed = false
     private(set) var callCameraAllowed = false
     private(set) var callCameraStatus: CallCameraStatus = .unavailable
-    private(set) var callCameraPreview: AVCaptureSession?
+    private(set) var callCameraPreview: AVCaptureVideoPreviewLayer?
     @ObservationIgnored private var cameraPort: CallVideoPort?
     @ObservationIgnored private var callCamera: CallCameraCapture?
     @ObservationIgnored private var cameraWanted = false
@@ -772,14 +1019,19 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored private var mediaMonitor: NWPathMonitor?
     @ObservationIgnored private var mediaMonitorToken = UUID()
     @ObservationIgnored private var automaticMediaTask: Task<Void, Never>?
+    @ObservationIgnored private var purgedVerifiedStickerRecalls: Set<MessageKey> = []
     @ObservationIgnored private var automaticMediaToken = UUID()
-    @ObservationIgnored private var automaticMediaQueue: [AutomaticMediaItem] = []
+    @ObservationIgnored private var automaticMediaQueue = AutomaticMediaQueue()
     @ObservationIgnored private var nextAutomaticMediaAfter: ContinuousClock.Instant?
     private var automaticMediaCache = AutomaticMediaCache()
+    #if os(iOS)
+    private var mediaStills: [(key: MessageKey, packet: Data, image: CGImage)] = []
+    #endif
     @ObservationIgnored private var mediaSessionBudget = 64 * MediaDownloadPolicy.mib
     private(set) var mediaNetwork = MediaDownloadNetwork()
     private(set) var automaticMediaActivity = AutomaticMediaActivity()
     private(set) var automaticMediaWaiting = 0
+    private(set) var verifiedStickerCacheRevision = UUID()
     private(set) var automaticMediaCachedBytes: UInt64 = 0
     private(set) var diskFileProgress: DiskFileProgress?
     private var completedUploadOffers: [(operation: String, deadline: ContinuousClock.Instant)] = []
@@ -794,6 +1046,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     #if os(iOS)
     @ObservationIgnored private var foregroundChatSoundPacer = ForegroundChatSoundPacer()
     @ObservationIgnored private var foregroundCallSoundPacer = ForegroundCallSoundPacer()
+    @ObservationIgnored private var foregroundRinging: (cue: ForegroundCallNotices.Ringtone, task: Task<Void, Never>)?
     #endif
     private(set) var phase: NativeConnectionPhase = .idle
     private(set) var qr: Data?
@@ -873,13 +1126,14 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     init?(profile: Data, installation: UUID? = nil, logoutDisk: (any InboxPersistence)? = nil,
-          phoneVault: Data? = nil) {
+          phoneVault: Data? = nil, phoneDiscovery: Bool = false) {
         guard !profile.isEmpty, profile.count <= 16_384,
               let binding = try? JSONDecoder().decode(ProfileAccount.self, from: profile),
               !binding.account.isEmpty, binding.account.utf8.count <= 256 else { return nil }
         self.profile = profile
         self.installation = installation
         self.phoneVault = phoneVault
+        self.phoneDiscovery = phoneDiscovery
         let routeCoverage = phoneVault == nil ? nil : DirectPhoneRouteCoverage(profile)
         self.directRouteCoverage = routeCoverage
         self.logoutDisk = logoutDisk
@@ -903,7 +1157,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     private func newNativeLink() throws -> NativeLink {
-        try NativeLink(profile: profile, installation: installation, directVault: phoneVault)
+        try NativeLink(profile: profile, installation: installation, directVault: phoneVault, discovery: phoneDiscovery)
     }
 
     private func permitsPairingWiFi(_ scope: NativePairingLAN?) -> Bool {
@@ -916,7 +1170,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     func begin(lan: NativePairingLAN? = nil, qrRenewals: Int = 0, startedOnPhone: Bool = false) async {
-        guard appInForeground, canAccessPairingData, !vaultBusy, !Task.isCancelled,
+        guard appInForeground, canAccessPairingData, !vaultBusy, !Task.isCancelled, canRequestPairing,
               (0...NativePairingWindow.maxRenewals).contains(qrRenewals) else { return }
         switch phase {
         case .idle, .failed: break
@@ -928,6 +1182,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         #if os(iOS)
         cancelAutomaticForegroundRestore()
         #endif
+        connectionDiagnosticCode = nil
         pairingLAN = lan
         pairingLANStatus = nil
         pairingStartedOnPhone = startedOnPhone
@@ -956,6 +1211,109 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
     }
 
+    func requestSavedDeviceApproval() async {
+        guard canRequestSavedDeviceApproval, !Task.isCancelled else { return }
+        do {
+            if let record = try logoutJournal().load() {
+                logoutRecord = record
+                savedOnDevice = false
+                phoneCredentialKnown = true
+                needsSavedDeviceApproval = false
+                return
+            }
+        } catch {
+            vaultMessage = String(localized: "暂时无法核对退出记录，请稍后重试")
+            return
+        }
+        #if os(iOS)
+        cancelAutomaticForegroundRestore()
+        #endif
+        connectionDiagnosticCode = nil
+        vaultMessage = nil
+        phase = .requesting
+        let request = lease
+        do {
+            let owner = try newNativeLink()
+            link = owner
+            await beginSavedDeviceApproval(owner, lease: request)
+        } catch {
+            if lease == request && phase == .requesting {
+                connectionDiagnosticCode = "AUTH-DEVICE-LOCAL"
+                retire(as: .failed(deviceApprovalIssue(nil)))
+            }
+        }
+    }
+
+    private func beginSavedDeviceApproval(_ owner: NativeLink, lease request: UUID) async {
+        guard current(owner, request), appInForeground, canAccessPairingData,
+              offersSavedDeviceApproval, !vaultBusy, !Task.isCancelled else {
+            if current(owner, request), phase == .resuming || phase == .requesting { retire(as: .idle) }
+            return
+        }
+        pairingUsesSavedDevice = true
+        pairingStartedOnPhone = true
+        phase = .requesting
+        do {
+            let reply = try await owner.call(["action": "begin_saved_device"])
+            guard current(owner, request), appInForeground, canAccessPairingData, !Task.isCancelled else {
+                if current(owner, request), phase == .requesting { retire(as: .idle) }
+                return
+            }
+            guard reply.kind == "device_approval", reply.qr == nil,
+                  let window = NativePairingWindow(deviceApproval: reply.pairingSeconds) else {
+                applyRestoreRecovery(reply.error)
+                connectionDiagnosticCode = Self.diagnosticCode(reply.connectionDiagnosticCode) ?? "AUTH-DEVICE-REQUEST"
+                retire(as: .failed(deviceApprovalIssue(reply.error)))
+                return
+            }
+            connectionDiagnosticCode = nil
+            pairingWindow = window
+            phase = .scanned
+        } catch {
+            if current(owner, request), phase == .requesting {
+                connectionDiagnosticCode = Task.isCancelled ? nil : "AUTH-DEVICE-LOCAL"
+                retire(as: Task.isCancelled ? .idle : .failed(deviceApprovalIssue(nil)))
+            }
+        }
+    }
+
+    private static func diagnosticCode(_ value: String?) -> String? {
+        guard let value, value.hasPrefix("AUTH-"), (6...44).contains(value.utf8.count),
+              value.utf8.allSatisfy({ (65...90).contains($0) || (48...57).contains($0) || $0 == 45 })
+        else { return nil }
+        return value
+    }
+
+    private func applyRestoreRecovery(_ error: String?) {
+        switch DirectRestorePolicy.recovery(for: error, phoneDirect: isPhoneDirectSetup) {
+        case .keep: break
+        case .confirmOnAnotherDevice: needsSavedDeviceApproval = true
+        case .scan:
+            savedOnDevice = false
+            phoneCredentialKnown = true
+            needsSavedDeviceApproval = false
+        }
+    }
+
+    private func deviceApprovalIssue(_ code: String?) -> String {
+        if connectionDiagnosticCode?.hasPrefix("AUTH-DEVICE-ROUTE-") == true {
+            return String(localized: "无法准备微信接入地址。确认请求未发出，本机授权已保留。")
+        }
+        return switch code {
+        case "expired": String(localized: "等待确认超时。本机授权已保留，可重新请求。")
+        case "rejected", "approval_required", "not_approved":
+            String(localized: "微信未完成本次确认。本机授权已保留，可重新请求。")
+        case "unsupported_confirmation":
+            String(localized: "当前无法完成微信要求的确认。本机授权已保留。")
+        case nil: String(localized: "未能发起设备确认，本机授权已保留。")
+        default: issue(code)
+        }
+    }
+
+    private func pairingIssue(_ code: String?) -> String {
+        pairingUsesSavedDevice ? deviceApprovalIssue(code) : issue(code)
+    }
+
     func checkApproval() async {
         guard appInForeground, canAccessPairingData, !Task.isCancelled, (phase == .waiting || phase == .scanned),
               !checking, let owner = link, var window = pairingWindow else { return }
@@ -964,7 +1322,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
         let now = ContinuousClock.now
         guard window.startPoll(at: now) else {
-            if window.step(at: now, checking: false) == .expire { retire(as: .failed(issue("expired"))) }
+            if window.step(at: now, checking: false) == .expire { retire(as: .failed(pairingIssue("expired"))) }
             return
         }
         pairingWindow = window
@@ -1001,11 +1359,16 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 if reply.error == "transport_unavailable" {
                     latest.transportFailed(at: .now)
                     pairingWindow = latest
-                } else { retire(as: .failed(issue(reply.error))) }
+                } else {
+                    if pairingUsesSavedDevice {
+                        connectionDiagnosticCode = "AUTH-DEVICE-POLL"
+                    }
+                    retire(as: .failed(pairingIssue(reply.error)))
+                }
                 return
             }
             guard latest.observe(state, remaining: reply.pairingSeconds, at: .now) else {
-                retire(as: .failed(issue("expired"))); return
+                retire(as: .failed(pairingIssue("expired"))); return
             }
             pairingWindow = latest
             pairingLANStatus = reply.lanState
@@ -1027,7 +1390,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         while appInForeground, canAccessPairingData, !Task.isCancelled,
               let window = pairingWindow, window.id == id {
             switch window.step(at: .now, checking: checking) {
-            case .expire: retire(as: .failed(issue("expired"))); return
+            case .expire: retire(as: .failed(pairingIssue("expired"))); return
             case .poll: await checkApproval()
             case .wait(let deadline):
                 do { try await ContinuousClock().sleep(until: deadline) } catch { return }
@@ -1043,7 +1406,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     func finish() async -> NativePairingOpenResult {
-        guard appInForeground, canAccessPairingData, !Task.isCancelled, phase == .approved, !checking,
+        guard !phoneDiscovery, appInForeground, canAccessPairingData, !Task.isCancelled, phase == .approved, !checking,
               let owner = link, let window = pairingWindow else { return .interrupted }
         func reject(_ message: String, accountHint: String? = nil, diagnostic: String? = nil) -> NativePairingOpenResult {
             retire(as: .failed(message))
@@ -1052,7 +1415,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         guard permitsPairingWiFi(pairingLAN) else {
             return reject(issue("lan_configuration"))
         }
-        guard window.secondsLeft() > 0 else { return reject(issue("expired")) }
+        guard window.secondsLeft() > 0 else { return reject(pairingIssue("expired")) }
         let request = lease
         pairingWindow = nil
         pairingStartedOnPhone = false
@@ -1075,10 +1438,19 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                     else { return nil }
                     return code
                 }
-                return reject(issue(error), accountHint: error == "account_mismatch" && isPhoneDirectSetup ? hint : nil,
+                if pairingUsesSavedDevice {
+                    applyRestoreRecovery(error)
+                    connectionDiagnosticCode = diagnostic ?? "AUTH-DEVICE-FINISH"
+                }
+                return reject(pairingIssue(error), accountHint: error == "account_mismatch" && isPhoneDirectSetup ? hint : nil,
                               diagnostic: diagnostic)
             }
-            if isPhoneDirectSetup {
+            if pairingUsesSavedDevice {
+                needsSavedDeviceApproval = false
+                pairingUsesSavedDevice = false
+                savedOnDevice = true
+                phoneCredentialKnown = true
+            } else if isPhoneDirectSetup {
                 let saved = await changeRememberedLogin(action: "remember", freshlyPaired: true)
                 guard current(owner, request), appInForeground, canAccessPairingData, !Task.isCancelled
                 else { return .interrupted }
@@ -1086,7 +1458,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                     vaultMessage = String(localized: "未能保存本机授权")
                 }
             }
-            try openConnectedInbox()
+            guard try await openConnectedInbox(owner, request: request, opening: .finishing) else { return .interrupted }
             // Opening the verified inbox does not wait for a potentially
             // long first history sync. Keep that work fenced to this owner.
             Task { [weak self, owner] in
@@ -1104,19 +1476,24 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     var canRestoreFromForeground: Bool {
         guard appInForeground, canAccessPairingData, savedOnDevice, !vaultBusy, installation != nil,
-              logoutRecord == nil else { return false }
+              logoutRecord == nil, !prefersSavedDeviceApproval, !isPhoneDirectSetup || directNetworkAvailable != false else { return false }
         switch phase {
         case .idle, .failed: return true
         default: return false
         }
     }
 
-    func resume() async {
+    func resume(userInitiated: Bool = false) async {
+        if userInitiated, prefersSavedDeviceApproval {
+            await requestSavedDeviceApproval()
+            return
+        }
         guard canRestoreFromForeground, !Task.isCancelled else { return }
         do {
             if let record = try logoutJournal().load() {
                 logoutRecord = record
                 savedOnDevice = false
+                phoneCredentialKnown = true
                 return
             }
         } catch {
@@ -1125,36 +1502,81 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
         phase = .resuming
         vaultMessage = nil
+        connectionDiagnosticCode = nil
+        #if os(iOS)
+        if userInitiated { cancelAutomaticForegroundRestore() }
+        directRestorePaused = false
+        #endif
         let request = lease
         do {
             let owner = try newNativeLink()
             link = owner
-            let reply = try await owner.call(["action": "resume"])
+            var attempt = 0
+            let input: [String: Any] = ["action": "resume", "cursor": accountStore?.snapshot.cursor ?? []]
+            var reply = try await owner.call(input)
+            while isPhoneDirectSetup, current(owner, request), appInForeground,
+                  canAccessPairingData, directNetworkAvailable != false, !Task.isCancelled,
+                  let delay = DirectRestorePolicy.retryDelay(after: attempt, error: reply.error) {
+                try await Task.sleep(for: delay)
+                guard current(owner, request), appInForeground, canAccessPairingData,
+                      directNetworkAvailable != false, !Task.isCancelled else { break }
+                attempt += 1
+                reply = try await owner.call(input)
+            }
             guard current(owner, request) else { return }
             guard appInForeground, canAccessPairingData, !Task.isCancelled else { retire(as: .idle); return }
             guard reply.kind == "connected", reply.account == account else {
-                if ["approval_required", "vault_missing", "vault_invalid"].contains(reply.error ?? "") {
-                    savedOnDevice = false
+                applyRestoreRecovery(reply.error)
+                if DirectRestorePolicy.shouldContinueLogin(error: reply.error, phoneDirect: isPhoneDirectSetup,
+                                                           userInitiated: userInitiated),
+                   offersSavedDeviceApproval, directNetworkAvailable != false, !vaultBusy {
+                    // The bridge returned the same owner to Ready after a
+                    // verified renewal rejection. Do not open another lease or QR.
+                    await beginSavedDeviceApproval(owner, lease: request)
+                    return
                 }
-                let detail = reply.error == "rejected" ?
+                connectionDiagnosticCode = Self.diagnosticCode(reply.connectionDiagnosticCode) ?? "AUTH-RESTORE-RESPONSE"
+                let detail = ["rejected", "transport_unavailable"].contains(reply.error ?? "") ?
                     String(localized: "暂时无法恢复连接，已保留本机授权，请稍后重试") : issue(reply.error)
                 retire(as: .failed(detail))
                 return
             }
-            try openConnectedInbox()
+            needsSavedDeviceApproval = false
+            connectionDiagnosticCode = nil
+            guard try await openConnectedInbox(owner, request: request, opening: .resuming) else { return }
             startForegroundReception(catchUpOnReturn: true)
         } catch {
-            if lease == request { retire(as: .failed(String(localized: "未能恢复授权连接"))) }
+            if lease == request {
+                connectionDiagnosticCode = appInForeground && !Task.isCancelled ? "AUTH-RESTORE-LOCAL" : nil
+                retire(as: appInForeground && !Task.isCancelled
+                    ? .failed(String(localized: "未能恢复连接，已保留本机授权")) : .idle)
+            }
         }
     }
 
-    private func openConnectedInbox() throws {
+    private func openConnectedInbox(_ owner: NativeLink, request: UUID, opening: NativeConnectionPhase) async throws -> Bool {
+        func permitted() -> Bool {
+            current(owner, request) && phase == opening && appInForeground && canAccessPairingData && !Task.isCancelled
+        }
+        guard permitted() else { return false }
         if accountStore == nil {
             let disk = try DiskInbox.appSupport(for: account)
-            accountStore = DemoStore(liveAccount: account, disk: disk)
+            guard let opened = await DemoStore.openLiveInbox(account: account, disk: disk, permitted: permitted), permitted() else {
+                if current(owner, request), phase == opening { retire(as: .idle) }
+                return false
+            }
+            accountStore = opened
         }
+        publishConnectedInbox()
+        return true
+    }
+
+    private func publishConnectedInbox() {
         inbox = accountStore
+        _ = inbox?.settlePendingVoices()
+        directSyncUnreachable = false
         phase = .connected
+        reportInterruptedCallIfNeeded()
         mediaSessionBudget = 64 * MediaDownloadPolicy.mib
         setupMediaMonitor()
     }
@@ -1208,22 +1630,86 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         return result
     }
 
-    static func installPhoneSetup(_ direct: DirectPhoneProfile, replacingSelection current: NativeWorkspace?)
-        throws -> NativeWorkspace {
-        guard bundledProfile(in: .main) == nil, UIApplication.shared.isProtectedDataAvailable else {
+    static func discoveryWorkspace(_ seed: DirectPhoneProfile) throws -> NativeWorkspace {
+        guard bundledProfile(in: .main) == nil, UIApplication.shared.isProtectedDataAvailable,
+              let pending = NativeWorkspace(profile: seed.data, installation: installationID(), phoneDiscovery: true) else {
             throw DirectPhoneProfile.Issue.storageChanged
         }
+        return pending
+    }
+
+    func finishPhoneDiscovery(replacing current: NativeWorkspace?, permitted: () -> Bool) async throws -> NativeWorkspace {
+        guard phoneDiscovery, appInForeground, canAccessPairingData, permitted(), !Task.isCancelled,
+              phase == .approved, !checking, let owner = link, let window = pairingWindow,
+              let installation, window.secondsLeft() > 0, permitsPairingWiFi(pairingLAN) else {
+            throw DirectPhoneProfile.Issue.storageChanged
+        }
+        let request = lease
+        phase = .finishing
+        pairingWindow = nil
+        pairingStartedOnPhone = false
+        pairingLAN = nil
+        pairingLANStatus = nil
+        let reply = try await owner.call(["action": "finish"])
+        guard self.current(owner, request), appInForeground, canAccessPairingData, permitted(), !Task.isCancelled else {
+            throw DirectPhoneProfile.Issue.storageChanged
+        }
+        guard reply.kind == "discovered", let data = reply.pairedProfile,
+              let direct = DirectPhoneProfile(data), direct.account == reply.account else {
+            throw DirectPhoneProfile.Issue.pairing(issue(reply.error))
+        }
+
+        // Admission precedes the only Keychain write. Never accept into an
+        // existing account slot, change the selected account on error, or
+        // regenerate the device that requested this QR.
         let disk = try DirectPhoneRoutes.appStorage()
         let catalog = try DirectPhoneRoutes.load(from: disk)
         let expected: DirectPhoneRoute?
         if let current {
-            guard current.canRemovePhoneSetup else { throw DirectPhoneProfile.Issue.storageChanged }
+            guard current.canInstallReplacement else { throw DirectPhoneProfile.Issue.storageChanged }
             expected = try current.currentPhoneRoute(in: catalog)
         } else { expected = nil }
         let route = DirectPhoneRoute(new: direct)
         let updated = try catalog.adding(route, expected: expected)
-        let workspace = try phoneWorkspace(for: route, installation: installationID())
-        try updated.save(to: disk, replacing: catalog)
+        let workspace = try Self.phoneWorkspace(for: route, installation: installation)
+        let prepared: DemoStore.PreparedLiveInbox?
+        if let inboxDisk = try? DiskInbox.appSupport(for: direct.account) {
+            prepared = await DemoStore.prepareLiveInbox(account: direct.account, disk: inboxDisk)
+        } else { prepared = nil }
+        guard self.current(owner, request), phase == .finishing, appInForeground, canAccessPairingData,
+              permitted(), !Task.isCancelled, current?.canInstallReplacement ?? true else {
+            throw DirectPhoneProfile.Issue.storageChanged
+        }
+        let journal = try workspace.logoutJournal()
+        let priorLogout = try journal.load()
+        try owner.acceptDiscovered(direct.account)
+        do {
+            try updated.save(to: disk, replacing: catalog)
+            if let priorLogout {
+                do {
+                    guard try journal.allowNewRecord(after: priorLogout) else {
+                        throw DirectPhoneProfile.Issue.storageChanged
+                    }
+                } catch {
+                    try? catalog.save(to: disk, replacing: updated)
+                    throw error
+                }
+                LocalAutomationGrant(defaults: .standard).set(false, for: direct.account)
+            }
+        } catch {
+            owner.forgetUnpublishedDiscovery()
+            throw error
+        }
+        link = nil // Ownership transfers to the verified account, not a new login.
+        workspace.savedOnDevice = true
+        workspace.phoneCredentialKnown = true
+        workspace.link = owner
+        if let prepared {
+            workspace.accountStore = DemoStore.openPreparedLiveInbox(prepared)
+            workspace.publishConnectedInbox()
+        } else {
+            workspace.retire(as: .failed(String(localized: "已保存授权，暂时无法打开账户收件箱")))
+        }
         return workspace
     }
 
@@ -1259,8 +1745,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         return renamed.entries
     }
 
-    var canRemovePhoneSetup: Bool {
-        guard isPhoneDirectSetup, appInForeground, link == nil, !vaultBusy,
+    var canRemovePhoneSetup: Bool { appInForeground && canInstallReplacement }
+
+    private var canInstallReplacement: Bool {
+        guard isPhoneDirectSetup, link == nil, !vaultBusy,
               UIApplication.shared.isProtectedDataAvailable else { return false }
         switch phase { case .idle, .failed: return true; default: return false }
     }
@@ -1541,6 +2029,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             logoutRecord = blocked
             if blocked != nil {
                 savedOnDevice = false
+                phoneCredentialKnown = true
                 if action == "saved_status" { return true }
             }
             let owner = try link ?? newNativeLink()
@@ -1562,9 +2051,13 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                     logoutRecord = nil
                 }
                 savedOnDevice = true
+                if freshlyPaired { needsSavedDeviceApproval = false }
+                phoneCredentialKnown = true
                 return true
             case "not_saved":
+                needsSavedDeviceApproval = false
                 savedOnDevice = false
+                phoneCredentialKnown = true
                 if let blocked, action == "forget" {
                     let record = try journal.markCredentialsCleared(for: blocked)
                     logoutRecord = record ?? blocked
@@ -1572,9 +2065,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 }
                 return true
             default:
-                if action == "saved_status", reply.error == "vault_invalid" {
-                    savedOnDevice = false
-                }
+                if action == "saved_status" { applyRestoreRecovery(reply.error) }
                 if action != "saved_status" || isPhoneDirectSetup { vaultMessage = issue(reply.error) }
                 return false
             }
@@ -1650,6 +2141,14 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         // A displayed ordinary QR is not an authenticated session. Keep the
         // same in-memory attempt; the inactive scene cannot start a new poll.
         if canSuspendDisplayedPairing || parkedSessionLease != nil { return }
+        if passivePhoneReceive {
+            backgroundReceiveSince = .now
+            inbox?.clearNotificationReaders()
+            inbox?.clearAttachmentDrafts()
+            inbox?.clearVoiceRetryAudio()
+            receptionWake?.signal()
+            return
+        }
         if let id = backgroundPictureInPictureCallID, voiceDisplay?.id == id,
            UIApplication.shared.isProtectedDataAvailable, systemPictureInPicture?.hasSystemWindow == true {
             return
@@ -1685,7 +2184,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     private var mayAutomaticallyRestore: Bool {
         guard isPhoneDirectSetup, appInForeground, canAccessPairingData, installation != nil,
-              logoutRecord == nil else { return false }
+              logoutRecord == nil, !prefersSavedDeviceApproval, !directRestorePaused else { return false }
         switch phase {
         case .idle, .failed: return true
         default: return false
@@ -1699,7 +2198,12 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         let request = lease, id = UUID()
         let task = Task { [weak self] in
             guard let self else { return }
-            defer { if self.foregroundRestoreTask?.id == id { self.foregroundRestoreTask = nil } }
+            defer {
+                if self.foregroundRestoreTask?.id == id {
+                    self.foregroundRestoreTask = nil
+                    self.startAutomaticForegroundRestoreIfReady()
+                }
+            }
             guard !Task.isCancelled, self.foregroundRestoreTask?.id == id,
                   self.lease == request, self.mayAutomaticallyRestore,
                   (try? self.currentPhoneRoute(in: DirectPhoneRoutes.load())) != nil else { return }
@@ -1713,7 +2217,48 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     func protectedDataDidUnlock() {
+        foregroundReturnRestore.foreground()
         startAutomaticForegroundRestoreIfReady()
+    }
+
+    private func monitorDirectPath() {
+        guard isPhoneDirectSetup, appInForeground, directPathMonitor == nil else { return }
+        let token = UUID()
+        directPathToken = token
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let available = path.status == .satisfied
+            let interfaces = path.availableInterfaces.filter { path.usesInterfaceType($0.type) }
+                .map(\.name).sorted() + ["v4:\(path.supportsIPv4)", "v6:\(path.supportsIPv6)"]
+            Task { @MainActor [weak self] in
+                guard let self, self.directPathToken == token, self.appInForeground else { return }
+                let recovered = self.directNetworkAvailable == false && available
+                let changed = available && self.directPathInterfaces.map { $0 != interfaces } == true
+                self.directNetworkAvailable = available
+                self.directPathInterfaces = available ? interfaces : nil
+                if self.phase == .connected, self.voiceDisplay == nil,
+                   !available || recovered || changed {
+                    self.stopForegroundReception()
+                    if available {
+                        self.directSyncUnreachable = true
+                        self.startForegroundReception(catchUpOnReturn: true)
+                    }
+                }
+                if recovered || changed {
+                    self.receptionWake?.signal()
+                    self.foregroundReturnRestore.foreground()
+                    self.startAutomaticForegroundRestoreIfReady()
+                }
+            }
+        }
+        directPathMonitor = monitor
+        monitor.start(queue: DispatchQueue(label: "xiaomei.direct-network"))
+    }
+
+    private func stopDirectPathMonitor() {
+        directPathToken = UUID()
+        directPathMonitor?.cancel()
+        directPathMonitor = nil
     }
 
     private func cancelAutomaticForegroundRestore() {
@@ -1747,6 +2292,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         guard appInForeground != visible else { return }
         appInForeground = visible
         if visible {
+            if passivePhoneReceive {
+                stopForegroundReception()
+                activateForeground(catchUpOnReturn: true)
+                return
+            }
             #if os(iOS)
             if backgroundPictureInPictureCallID != nil {
                 callVideoReceiver?.clearInline()
@@ -1764,8 +2314,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             activateForeground()
         } else {
             #if os(iOS)
+            stopForegroundRinging()
+            stopDirectPathMonitor()
             foregroundReturnRestore.clear()
-            let wasRestoring = foregroundRestoreTask != nil && phase == .resuming
+            let wasRestoring = phase == .resuming
             foregroundRestoreTask?.task.cancel()
             foregroundRestoreTask = nil
             if wasRestoring { retire(as: .idle); return }
@@ -1779,6 +2331,15 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             else {
                 #if os(iOS)
                 if suspendForPictureInPicture() { return }
+                if suspendingScene, isPhoneDirectSetup, phase == .connected, canAccessPairingData,
+                   logoutRecord == nil, !vaultBusy, activeScopedSends == 0, !workingContactEdit,
+                   diskFileSignal == nil, voiceDisplay == nil, receptionTask != nil,
+                   link?.enterPassivePush(receptionGeneration) == true {
+                    passivePhoneReceive = true
+                    dismissForegroundChatNotice()
+                    receptionWake?.signal()
+                    return
+                }
                 #endif
                 stopForegroundReception()
             }
@@ -1789,40 +2350,95 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         setupMediaMonitor()
         startForegroundReception(catchUpOnReturn: catchUpOnReturn)
         #if os(iOS)
+        monitorDirectPath()
+        directRenewedAfterSessionRejection = false
         foregroundReturnRestore.foreground()
         startAutomaticForegroundRestoreIfReady()
         #endif
+    }
+
+    private func endRejectedConnection(_ error: String?) {
+        #if os(iOS)
+        if isPhoneDirectSetup, error == "approval_required", savedOnDevice, logoutRecord == nil {
+            // A rejected live session doesn't prove that the separately
+            // saved renewal credential is invalid. Try that credential once
+            // per outage; a rejected renewal can still use remembered-device approval.
+            if !directRenewedAfterSessionRejection {
+                directRenewedAfterSessionRejection = true
+                foregroundReturnRestore.foreground()
+                retire(as: .failed(String(localized: "正在重连")))
+            } else {
+                retire(as: .failed(String(localized: "微信会话暂不可用，已保留本机授权")))
+            }
+            return
+        }
+        #endif
+        retire(as: .failed(issue(error)))
     }
 
     private func startForegroundReception(catchUpOnReturn: Bool = false) {
         #if os(iOS)
         guard parkedSessionLease == nil else { return }
         #endif
-        guard appInForeground, phase == .connected, receptionTask == nil, let owner = link else { return }
+        guard appInForeground, phase == .connected, receptionTask == nil, let owner = link,
+              !isPhoneDirectSetup || directNetworkAvailable != false else { return }
         let generation = owner.setPushForeground(true)
         guard generation != 0 else { return }
         let request = lease
         receptionGeneration = generation
         receptionState = .starting
+        let wake = ForegroundReceiveWake()
+        let subscribed = owner.setPushWake(wake, generation: generation, enabled: true)
+        receptionWake = wake
         #if os(iOS)
         avatarEpoch = UUID()
         #endif
-        receptionTask = Task { [weak self, owner] in
+        receptionTask = Task { [weak self, owner, wake] in
+            defer {
+                if subscribed { _ = owner.setPushWake(wake, generation: generation, enabled: false) }
+                wake.finish()
+            }
             var plan = ForegroundInboxPlan(catchUpOnReturn: catchUpOnReturn)
+            plan.liveSince = .now
+            if !subscribed { plan.unregisteredCheckAt = .now + .seconds(10) }
+            var signals = wake.events.makeAsyncIterator()
             while !Task.isCancelled {
-                guard await self?.receiveTick(owner, request: request, generation: generation, plan: &plan) == true
+                let keepGoing = await self?.receivePass(owner, request: request, generation: generation,
+                                                         nativeSignal: wake.takeNativeSignal(), plan: &plan) == true
+                guard keepGoing || (self?.passivePhoneReceive == true && self?.current(owner, request) == true)
                 else { return }
-                try? await Task.sleep(for: .seconds(1))
+                let timer = self?.nextReceptionWake(plan).map { deadline in
+                    Task {
+                        do { try await Task.sleep(until: deadline, clock: .continuous) }
+                        catch { return }
+                        if !Task.isCancelled { wake.signal() }
+                    }
+                }
+                let signal: Void? = await signals.next()
+                timer?.cancel()
+                if signal == nil { return }
             }
         }
     }
 
+    private func nextReceptionWake(_ plan: ForegroundInboxPlan) -> ContinuousClock.Instant? {
+        if passivePhoneReceive { return nil }
+        let now = ContinuousClock.now
+        if isPhoneDirectSetup, directNetworkAvailable == false { return now + .seconds(20) }
+        return plan.nextWake(at: now, busy: syncing || activeScopedSends != 0, storageLimited: inbox?.status == .storageLimit)
+    }
+
     private func stopForegroundReception(preservingCall: Bool = false) {
+        passivePhoneReceive = false
+        backgroundReceiveSince = nil
         if !preservingCall { _ = link?.setPushForeground(false) }
         inbox?.clearNotificationReaders()
         dismissForegroundChatNotice()
         #if os(iOS)
-        avatarCache = .init()
+        stopForegroundRinging()
+        avatarCache = ContactAvatarCache<UIImage>(
+            limit: ContactAvatarMemoryPolicy.entries, byteLimit: ContactAvatarMemoryPolicy.bytes
+        )
         channelsCoverCache = .init(limit: 24)
         channelsCoverBudget = 24
         avatarEpoch = UUID()
@@ -1844,6 +2460,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         callActionNotice = nil
         receptionTask?.cancel()
         receptionTask = nil
+        receptionWake?.finish()
+        receptionWake = nil
         if !preservingCall { receptionGeneration = 0 }
         receptionState = nil
         updatingContactChanges = false
@@ -1854,6 +2472,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     private func receiving(_ owner: NativeLink, _ request: UUID, _ generation: UInt64) -> Bool {
         current(owner, request) && appInForeground && phase == .connected &&
             receptionGeneration == generation && !Task.isCancelled
+    }
+
+    private func passivelyReceiving(_ owner: NativeLink, _ request: UUID, _ generation: UInt64) -> Bool {
+        passivePhoneReceive && !appInForeground && backgroundReceiveSince != nil && canAccessPairingData &&
+            current(owner, request) && phase == .connected && receptionGeneration == generation && !Task.isCancelled
     }
 
     #if os(iOS)
@@ -1960,7 +2583,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     #if os(iOS)
     func avatarRequest(peer: String, room: String?, store: DemoStore) -> ContactAvatarRequest? {
         let epoch = avatarEpoch
-        guard avatarConfigured, phase == .connected, inbox === store, appInForeground, canAccessPairingData,
+        guard avatarConfigured, !cleaningLocalStorage, phase == .connected, inbox === store, appInForeground, canAccessPairingData,
               receptionGeneration != 0, !peer.isEmpty, peer.utf8.count <= 128,
               peer.caseInsensitiveCompare(account) != .orderedSame, !store.isContactRemoved(peer),
               store.contactRemovalAttempt(for: peer) == nil else { return nil }
@@ -1977,21 +2600,24 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         return .init(key: .init(peer: peer, room: room), epoch: epoch)
     }
 
-    private func decodeAvatar(_ pixels: Data) -> UIImage? {
-        guard let image = UIImage(data: pixels), image.size.width > 0, image.size.height > 0,
-              image.size.width <= 256, image.size.height <= 256 else { return nil }
-        return image
+    private func decodeAvatar(_ pixels: Data) -> (image: UIImage, cost: Int)? {
+        guard let image = UIImage(data: pixels), let bitmap = image.cgImage,
+              let cost = ContactAvatarMemoryPolicy.cost(
+                width: bitmap.width, height: bitmap.height, bytesPerRow: bitmap.bytesPerRow
+              ) else { return nil }
+        return (image, cost)
     }
 
     func cachedAvatar(_ avatar: ContactAvatarRequest, store: DemoStore) -> UIImage? {
         let key = avatar.key
         guard avatarRequest(peer: key.peer, room: key.room, store: store) == avatar else { return nil }
-        if let image = avatarCache.get(key, at: .now)?.value { return image }
-        guard let stored = avatarDiskCache?.read(key), let image = decodeAvatar(stored.pixels) else { return nil }
+        if let hit = avatarCache.get(key, at: .now) { return hit.value }
+        guard let stored = avatarDiskCache?.read(key), let decoded = decodeAvatar(stored.pixels) else { return nil }
+        avatarDiskCache?.recordUse(key)
         if stored.refreshAfter > 0 {
-            avatarCache.put(image, for: key, at: .now, lifetime: .seconds(stored.refreshAfter))
+            avatarCache.put(decoded.image, for: key, at: .now, lifetime: .seconds(stored.refreshAfter), cost: decoded.cost)
         }
-        return image
+        return decoded.image
     }
 
     func loadAvatar(_ avatar: ContactAvatarRequest, store: DemoStore) async -> (image: UIImage?, refreshAfter: Duration) {
@@ -2022,60 +2648,70 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         guard receiving(owner, lease, generation), currentAvatar() else { return (nil, retry) }
         if let reply, !acceptsRead(reply, owner: owner, request: lease) { return (nil, retry) }
         if reply?.kind == "avatar_preview", let verified = reply?.avatar, verified.matches(key),
-           let image = decodeAvatar(verified.pixels) {
+           let decoded = decodeAvatar(verified.pixels) {
             try? avatarDiskCache?.write(verified.pixels, for: key)
             let refresh: Duration = .seconds(key.room == nil ? ContactAvatarDiskCache.refreshInterval : 900)
-            avatarCache.put(image, for: key, at: .now, lifetime: refresh)
-            return (image, refresh)
+            avatarCache.put(decoded.image, for: key, at: .now, lifetime: refresh, cost: decoded.cost)
+            return (decoded.image, refresh)
         }
         // Keep showing a cached thumbnail during transient failures.
-        let delay: Duration = reply?.error == "busy" ? .seconds(15) : retry
-        avatarCache.put(nil, for: key, at: .now, lifetime: delay)
-        return (nil, delay)
+        let temporary = reply == nil || reply?.error == "busy" || reply?.error == "transport_unavailable"
+        let delay = temporary ? ContactAvatarDiskCache.temporaryRetryInterval : retry
+        let stale = avatarDiskCache?.read(key).flatMap { decodeAvatar($0.pixels) }
+        if stale != nil { avatarDiskCache?.recordUse(key) }
+        avatarCache.put(stale?.image, for: key, at: .now, lifetime: delay, cost: stale?.cost ?? 0)
+        return (stale?.image, delay)
     }
 
     func channelsCoverRequest(_ key: MessageKey, in store: DemoStore) -> ChannelsCoverRequest? {
         let epoch = avatarEpoch
-        guard channelsCoverConfigured, phase == .connected, inbox === store, appInForeground,
-              receptionGeneration != 0, store.channelsCoverEvidence(for: key) != nil else { return nil }
-        return .init(key: key, epoch: epoch)
+        guard channelsCoverConfigured, !cleaningLocalStorage, phase == .connected, inbox === store, appInForeground,
+              receptionGeneration != 0, let evidence = store.channelsCoverEvidence(for: key) else { return nil }
+        return .init(key: key, epoch: epoch, evidence: evidence)
     }
 
-    func loadChannelsCover(_ cover: ChannelsCoverRequest, store: DemoStore, permits: () -> Bool) async -> UIImage? {
+    func loadChannelsCover(_ cover: ChannelsCoverRequest, store: DemoStore, permits: () -> Bool) async -> ChannelsCoverRead<UIImage> {
         let key = cover.key
         func currentCover() -> Bool {
             !Task.isCancelled && permits() && channelsCoverRequest(key, in: store) == cover
         }
         let deadline = ContinuousClock.now + .seconds(8)
         while currentCover() {
-            if let cached = channelsCoverCache.get(key, at: .now) { return cached.value }
-            guard channelsCoverBudget > 0 else { return nil }
+            if let cached = channelsCoverCache.get(cover, at: .now)?.value { return cached }
+            guard channelsCoverBudget > 0 else { return .unavailable }
             if !avatarInFlight, !syncing, activeScopedSends == 0, !updatingContactChanges,
                !updatingDirectoryNames, !updatingConversationMetadata, automaticMediaTask == nil,
                voiceDisplay == nil, incomingCallNotice == nil, incomingConference == nil { break }
-            guard ContinuousClock.now < deadline else { return nil }
+            guard ContinuousClock.now < deadline else { return .retry(.now + ChannelsCoverRetryPolicy.delay) }
             try? await Task.sleep(for: .milliseconds(150))
         }
-        guard currentCover(), let owner = link, let packet = store.channelsCoverEvidence(for: key) else { return nil }
+        guard currentCover(), let owner = link else { return .unavailable }
         avatarInFlight = true
         channelsCoverBudget -= 1
         defer { avatarInFlight = false }
         let lease = self.lease, generation = receptionGeneration
         let reply = try? await owner.call([
-            "action": "channels_cover", "generation": generation, "media": pictureLookup(key, packet: packet)
+            "action": "channels_cover", "generation": generation, "media": pictureLookup(key, packet: cover.evidence)
         ])
-        guard receiving(owner, lease, generation), currentCover(), store.channelsCoverEvidence(for: key) == packet else { return nil }
-        if let reply, !acceptsRead(reply, owner: owner, request: lease) { return nil }
-        let image: UIImage?
+        guard receiving(owner, lease, generation), currentCover() else { return .unavailable }
+        if let reply, !acceptsRead(reply, owner: owner, request: lease) { return .unavailable }
+        let now = ContinuousClock.now
+        let outcome: ChannelsCoverRead<UIImage>
+        let lifetime: Duration
         if reply?.kind == "channels_cover", let received = reply?.channelsCover, received.matches(key),
            let decoded = UIImage(data: received.pixels), decoded.size.width > 0, decoded.size.height > 0,
            decoded.size.width <= 512, decoded.size.height <= 512 {
-            image = decoded
+            outcome = .ready(decoded)
+            lifetime = .seconds(900)
+        } else if ChannelsCoverRetryPolicy.isTemporary(error: reply?.error, missingReply: reply == nil) {
+            outcome = .retry(now + ChannelsCoverRetryPolicy.delay)
+            lifetime = ChannelsCoverRetryPolicy.delay
         } else {
-            image = nil
+            outcome = .unavailable
+            lifetime = .seconds(90)
         }
-        channelsCoverCache.put(image, for: key, at: .now)
-        return image
+        channelsCoverCache.put(outcome, for: cover, at: now, lifetime: lifetime)
+        return outcome
     }
     #endif
 
@@ -2111,7 +2747,6 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         scheduleCallNoticeExpiry()
     }
 
-    func clearCallActionNotice() { callActionNotice = nil }
 
     #if os(iOS)
     func prepareCallMicrophone() async {
@@ -2138,13 +2773,14 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     func dialVoice(_ selection: VoiceDialSelection, for chat: Chat, in store: DemoStore, video: Bool = false,
                    reviewedID: String? = nil, admit: @escaping () -> Bool = { true }) {
-        guard voiceDialSelection(for: chat, in: store) == selection,
+        guard let current = voiceDialSelection(for: chat, in: store),
+              current.generation == selection.generation, current.account == selection.account, current.peer == selection.peer,
               AVAudioApplication.shared.recordPermission == .granted, let owner = link else { return }
         let id = reviewedID ?? VoiceDialSelection.operationID()
-        launchVoice(id: id, name: selection.name, outgoing: true, video: video, directPeer: selection.peer, owner: owner) { [weak self] in
+        launchVoice(id: id, name: current.name, outgoing: true, video: video, directPeer: selection.peer, owner: owner) { [weak self] in
             guard let self, self.inbox === store, selection.generation == self.lease,
                   selection.account == self.account, selection.peer == chat.id,
-                  selection.name == store.currentTitle(chat), self.incomingCallNotice == nil,
+                  self.incomingCallNotice == nil,
                   store.snapshot.directory?.identities.contains(selection.peer) == true,
                   store.canMessageIdentity(selection.peer), admit() else { return nil }
             return ["action":"dial_voice_call", "peer":selection.peer, "confirmed_peer":chat.id, "video":video]
@@ -2283,6 +2919,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                              prepare: @escaping @MainActor () -> [String: Any]?) {
         let generation = receptionGeneration, request = lease
         guard receiving(owner, request, generation) else { return }
+        stopForegroundRinging()
         voiceDisplay = .init(id: id, name: name, outgoing: outgoing, video: video, directPeer: directPeer,
                              conferenceGroup: conferenceGroup, invitedMembers: initialInvitees)
         callActionNotice = nil
@@ -2303,13 +2940,13 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             guard self.receiving(owner, request, generation), self.voiceDisplay?.phase == .connecting,
                   AVAudioApplication.shared.recordPermission == .granted else { return }
             guard var input = prepare() else {
-                self.callActionNotice = VoiceCallReceipt.Phase.notSubmitted.title
+                self.callActionNotice = VoiceCallReceipt.Phase.notSubmitted.title + " [CALL-SELECTION]"
                 return
             }
             do {
                 let journal = try self.callActionJournal()
                 guard let now = UInt64(exactly: Date().timeIntervalSince1970.rounded(.down)),
-                      try journal.reserve(id, now: now) else {
+                      try journal.reserve(id, now: now, trackOutcome: true) else {
                     self.callActionNotice = String(localized: "本次通话暂不可处理，不会重复提交。")
                     return
                 }
@@ -2397,7 +3034,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             guard state.call == id, let call = voiceDisplay, call.id == id, call.phase != .ending, !call.phase.terminal,
                   let owner = link, admit() else { return .notSubmitted }
             markVoiceEnding()
-            _ = try? await owner.call(["action":"end_voice_call", "generation":receptionGeneration, "id":id])
+            await requestCallEnd(id, owner: owner, generation: receptionGeneration)
             return .handedOff
         }
     }
@@ -2407,12 +3044,15 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         let initial = try? await owner.call(input)
         guard receiving(owner, request, generation) else { return }
         guard initial?.kind == "voice_call", let receipt = initial?.voiceCall, receipt.id == id else {
+            recordCallOutcome(.unconfirmed, id: id)
             callActionNotice = VoiceCallReceipt.Phase.unconfirmed.title
-            _ = try? await owner.call(["action":"end_voice_call", "generation":generation, "id":id])
+            await requestCallEnd(id, owner: owner, generation: generation)
             return
         }
         if receipt.phase.terminal {
-            callActionNotice = receipt.phase.title
+            observeTerminalReceipt(receipt.terminalReceipt, id: id)
+            recordCallPhase(receipt.phase, id: id)
+            callActionNotice = (receipt.terminalReceipt?.title ?? receipt.phase.title) + (receipt.diagnostic.map { " [\($0)]" } ?? "")
             return
         }
         let limit = ContinuousClock.now.advanced(by: .seconds(65 * 60))
@@ -2424,9 +3064,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 continue
             }
             guard state?.kind == "voice_call", let reply = state?.voiceCall, reply.id == id else {
+                recordCallOutcome(.unconfirmed, id: id)
                 callActionNotice = VoiceCallReceipt.Phase.unconfirmed.title
                 break
             }
+            observeTerminalReceipt(reply.terminalReceipt, id: id)
             var inviteNotice: String?
             if let result = reply.inviteResult, result.id == voiceDisplay?.pendingInvite {
                 voiceDisplay?.pendingInvite = nil
@@ -2447,14 +3089,19 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 callActionNotice = String(localized: "邀请结果未确认，本次通话不会再次发送邀请。")
             }
             if reply.phase.terminal {
+                recordCallPhase(reply.phase, id: id)
                 let group = voiceDisplay?.conference == true
                 let status = group && reply.phase == .noAnswer ? String(localized: "没有成员加入，群通话已结束。") : reply.phase.title
                 if voiceDisplay?.pendingInvite != nil { inviteNotice = String(localized: "最后一批邀请未确认。") }
-                callActionNotice = [status, reply.invitationSummary?.text, inviteNotice].compactMap { $0 }.joined(separator: " ")
+                let terminalText = reply.terminalReceipt?.title
+                let primary = reply.phase == .ended || reply.phase == .unconfirmed ? (terminalText ?? status) : status
+                let peerText = reply.peerOutcome?.title
+                callActionNotice = [peerText == primary ? nil : peerText, primary, terminalText == primary ? nil : terminalText,
+                    reply.diagnostic.map { "[\($0)]" }, reply.invitationSummary?.text, inviteNotice]
+                    .compactMap { $0 }.joined(separator: " ")
                 return
             }
             voiceDisplay?.invitationSummary = reply.invitationSummary
-            voiceDisplay?.relayReview = (isPhoneDirectSetup && reply.relayReview?.valid == true) ? reply.relayReview : nil
             if voiceDisplay?.roster != reply.roster {
                 voiceDisplay?.roster = reply.roster
             }
@@ -2495,23 +3142,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         if ownsCallMedia(owner, request, generation, id) {
             voiceAudio.stop()
             stopCallVideo()
-            _ = try? await owner.call(["action":"end_voice_call", "generation":generation, "id":id])
-        }
-    }
-
-    func approveCallRelay(_ review: CallRelayReview, callID: String) async {
-        guard isPhoneDirectSetup, review.valid, let call = voiceDisplay, call.id == callID,
-              call.relayReview == review, call.sentRelayReviewID == nil,
-              call.phase == .connecting || call.phase == .ringing,
-              let owner = link, AVAudioApplication.shared.recordPermission == .granted else { return }
-        let request = lease, generation = receptionGeneration
-        guard receiving(owner, request, generation) else { return }
-        voiceDisplay?.sentRelayReviewID = review.id
-        let result = try? await owner.call(["action": "approve_call_relay", "generation": generation,
-                                           "account": account, "id": callID, "ticket": review.id, "endpoint": review.endpoint])
-        guard receiving(owner, request, generation), voiceDisplay?.id == callID else { return }
-        if result?.kind == "call_relay_not_approved" {
-            callActionNotice = String(localized: "中继确认已失效。小而美不会改用其他地址。")
+            await requestCallEnd(id, owner: owner, generation: generation)
         }
     }
 
@@ -2519,13 +3150,26 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         guard let call = voiceDisplay, call.phase != .ending, let owner = link else { return }
         if !appInForeground, backgroundPictureInPictureCallID == call.id {
             // The system may suspend immediately after the window goes away.
+            observeTerminalReceipt(.endRequested, id: call.id)
             // Stop local capture and revoke the owner now, not after a reply.
             retire(as: .idle)
             return
         }
         markVoiceEnding()
         let generation = receptionGeneration
-        Task { _ = try? await owner.call(["action":"end_voice_call", "generation":generation, "id":call.id]) }
+        Task { await requestCallEnd(call.id, owner: owner, generation: generation) }
+    }
+
+    private func requestCallEnd(_ id: String, owner: NativeLink, generation: UInt64) async {
+        guard link === owner, receptionGeneration == generation,
+              voiceDisplay?.id == id, voiceDisplay?.endRequested == false else { return }
+        voiceDisplay?.endRequested = true
+        observeTerminalReceipt(.endRequested, id: id)
+        let reply = try? await owner.call(["action":"end_voice_call", "generation":generation, "id":id])
+        guard link === owner, receptionGeneration == generation, voiceDisplay?.id == id,
+              reply?.kind == "voice_call", let receipt = reply?.voiceCall, receipt.id == id else { return }
+        observeTerminalReceipt(receipt.terminalReceipt, id: id)
+        if receipt.phase.terminal { recordCallPhase(receipt.phase, id: id) }
     }
 
     private func markVoiceEnding() {
@@ -2537,8 +3181,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     func toggleVoiceMute() {
         guard let call = voiceDisplay, call.phase == .ready,
               voiceAudio.mute(!call.muted) else { return }
-        voiceDisplay?.muted.toggle()
-        if !call.conference { cameraPort?.updateMic(call.muted) }
+        let muted = !call.muted
+        voiceDisplay?.muted = muted
+        if !call.conference { cameraPort?.updateMic(!muted) }
     }
 
     func toggleCallPlayback(for id: String) {
@@ -2577,7 +3222,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     func callCameraInterrupted(_ session: AVCaptureSession?) {
-        guard let session, session === callCameraPreview, cameraWanted else { return }
+        guard let session, session === callCamera?.session, cameraWanted else { return }
         turnOffCamera(notice: String(localized: "摄像头已中断，已停止发送本机画面。"))
     }
 
@@ -2598,6 +3243,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     private func observeCamera(_ port: CallVideoPort, id: String, owner: NativeLink,
                                request: UUID, foreground: UInt64) {
+        callCamera?.reportIfDue()
         let status = port.cameraStatus
         if status == 0 {
             if cameraWanted || callCamera != nil {
@@ -2618,10 +3264,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         guard cameraWanted, status == 3, callCamera == nil, let codec = port.cameraCodec else { return }
         let generation = port.cameraGeneration
         guard generation != 0 else { return }
-        let capture = CallCameraCapture(port: port, generation: generation, codec: codec, ready: { [weak self] supportsPictureInPicture in
+        let capture = CallCameraCapture(port: port, generation: generation, codec: codec, ready: { [weak self] supportsPictureInPicture, preview in
             Task { @MainActor in
                 guard let self, self.ownsCallMedia(owner, request, foreground, id),
                       self.cameraGeneration == generation, self.voiceDisplay?.id == id else { return }
+                self.callCameraPreview = preview
                 self.cameraSupportsPictureInPicture = supportsPictureInPicture
                 self.callCameraStatus = .on
             }
@@ -2635,17 +3282,23 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
         cameraGeneration = generation
         callCamera = capture
-        callCameraPreview = capture.session
         capture.start()
+    }
+
+    func videoDiagnostic(for id: String) -> CallVideoDiagnostic? {
+        guard appInForeground, canAccessPairingData, phase == .connected,
+              let call = voiceDisplay, call.id == id, call.phase == .ready, call.video else { return nil }
+        return .init(camera: callCameraStatus, uplink: callCamera?.diagnosticSnapshot(),
+                     downlink: callVideoReceiver?.diagnostic, downlinkIsSelectedGroupStream: call.conference)
     }
 
     private func startCallVideo(id: String, owner: NativeLink, request: UUID, generation: UInt64) async {
         let port = await owner.takeCallVideo(id, generation: generation)
         guard receiving(owner, request, generation), voiceDisplay?.id == id, voiceDisplay?.phase == .ready,
               voiceDisplay?.video == true else { return }
+        guard let port else { return }
         let receiver = CallVideoReceiver()
         callVideoReceiver = receiver
-        guard let port else { return }
         cameraPort = port
         callCameraStatus = port.cameraCodec == nil ? .unavailable : .off
         videoTask = Task { @MainActor [weak self] in
@@ -2669,6 +3322,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                     } catch is CancellationError {
                         return
                     } catch {
+                        receiver.recordRejection()
                         receiver.clear()
                         self.systemPictureInPicture?.clearVideo(requestKeyframe: false)
                         self.callHasPicture = false
@@ -2747,6 +3401,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                             if Task.isCancelled { return }
                             break
                         } catch {
+                            receiver.recordRejection()
                             receiver.clear()
                             self.systemPictureInPicture?.clearVideo(requestKeyframe: false)
                             self.callHasPicture = false
@@ -2770,9 +3425,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     private func refreshCallVideoIfNeeded(_ port: CallVideoPort) {
         let pipNeedsKeyframe = systemPictureInPicture?.takeKeyframeRequest() == true
-        if resumeInlineVideo || pipNeedsKeyframe {
+        if resumeInlineVideo {
             resumeInlineVideo = false
             port.resync()
+        } else if pipNeedsKeyframe {
+            port.requestKeyframe()
         }
     }
 
@@ -2793,6 +3450,43 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         conferenceVideoUnavailable = false
     }
     #endif
+
+    private func reportInterruptedCallIfNeeded() {
+        guard !reportedCallRecovery, voiceDisplay == nil,
+              let now = UInt64(exactly: Date().timeIntervalSince1970.rounded(.down)),
+              (try? callActionJournal().hasUnconfirmed(now: now)) == true else { return }
+        reportedCallRecovery = true
+        let step = try? callActionJournal().interruptedTerminal(now: now)
+        callActionNotice = step?.title ?? String(localized: "有一通本机通话的结果未确认，不会自动重试。")
+    }
+
+    private func recordTerminalReceipt(_ receipt: CallTerminalReceipt, id: String) {
+        guard let now = UInt64(exactly: Date().timeIntervalSince1970.rounded(.down)) else { return }
+        try? callActionJournal().recordTerminal(receipt, for: id, now: now)
+    }
+
+    private func observeTerminalReceipt(_ receipt: CallTerminalReceipt?, id: String) {
+        guard let receipt, receipt.valid, voiceDisplay?.id == id,
+              voiceDisplay?.terminalReceipt != receipt else { return }
+        voiceDisplay?.terminalReceipt = receipt
+        recordTerminalReceipt(receipt, id: id)
+    }
+
+    private func recordCallOutcome(_ result: CallDeclineJournal.Result, id: String) {
+        guard let now = UInt64(exactly: Date().timeIntervalSince1970.rounded(.down)) else { return }
+        // A failed update leaves the on-disk pending fence intact.
+        try? callActionJournal().record(result, for: id, now: now)
+    }
+
+    private func recordCallPhase(_ phase: VoiceCallReceipt.Phase, id: String) {
+        guard phase.terminal else { return }
+        let result: CallDeclineJournal.Result = switch phase {
+        case .notSubmitted: .notSubmitted
+        case .unconfirmed: .unconfirmed
+        default: .settled
+        }
+        recordCallOutcome(result, id: id)
+    }
 
     private func callActionJournal() throws -> CallDeclineJournal {
         let path = try DiskInbox.appSupport(for: account).url.deletingPathExtension()
@@ -2824,7 +3518,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         do {
             let journal = try callActionJournal()
             guard let now = UInt64(exactly: Date().timeIntervalSince1970.rounded(.down)),
-                  try journal.reserve(confirmed.id, now: now) else {
+                  try journal.reserve(confirmed.id, now: now, trackOutcome: true) else {
                 hideIncomingCallNotice(confirmed.id)
                 callActionNotice = String(localized: "这通邀请已处理或暂不可处理，不会重复提交。")
                 return .notSubmitted
@@ -2833,19 +3527,38 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             callActionNotice = String(localized: "无法保存本机确认，未提交拒接。")
             return .notSubmitted
         }
+        recordTerminalReceipt(.init(action: .reject, evidence: .requested), id: confirmed.id)
         hideIncomingCallNotice(confirmed.id)
         activeScopedSends += 1
         defer { activeScopedSends -= 1 }
         let reply = try? await owner.call([
             "action":"decline_call", "generation": generation,
-            "account":account, "id":confirmed.id, "caller":confirmed.caller
+            "account":account, "id":confirmed.id, "caller":confirmed.caller, "video":confirmed.video
         ])
         if reply?.kind == "decline_call", let receipt = reply?.callDecline,
-           receipt.account == account, receipt.id == confirmed.id, receipt.caller == confirmed.caller {
-            if receiving(owner, request, generation) { callActionNotice = receipt.outcome.title }
+           receipt.account == account, receipt.id == confirmed.id, receipt.caller == confirmed.caller,
+           (receipt.video ?? false) == confirmed.video {
+            if receiving(owner, request, generation) {
+                let outcome: CallDeclineJournal.Result = switch receipt.outcome {
+                case .declined, .ended: .settled
+                case .notSubmitted: .notSubmitted
+                case .unconfirmed: .unconfirmed
+                }
+                let evidence: CallTerminalReceipt.Evidence? = switch receipt.outcome {
+                case .declined: .confirmed
+                case .ended, .notSubmitted: .notSubmitted
+                case .unconfirmed: .unconfirmed
+                }
+                if let evidence { recordTerminalReceipt(.init(action: .reject, evidence: evidence), id: confirmed.id) }
+                recordCallOutcome(outcome, id: confirmed.id)
+                callActionNotice = receipt.outcome.title
+            }
             return receipt.outcome
         } else {
-            if receiving(owner, request, generation) { callActionNotice = CallDeclineOutcome.unconfirmed.title }
+            if receiving(owner, request, generation) {
+                recordCallOutcome(.unconfirmed, id: confirmed.id)
+                callActionNotice = CallDeclineOutcome.unconfirmed.title
+            }
             return .unconfirmed
         }
     }
@@ -2856,7 +3569,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         let ringtone = callNotices.apply(events, wall: Date(), at: now)
         scheduleCallNoticeExpiry()
         #if os(iOS)
-        if let ringtone { playForegroundCallSoundIfAllowed(ringtone) }
+        if let ringtone { startForegroundRinging(ringtone) }
         #endif
     }
 
@@ -2874,12 +3587,33 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     #if os(iOS)
-    private func playForegroundCallSoundIfAllowed(_ ringtone: ForegroundCallNotices.Ringtone) {
-        guard appInForeground, phase == .connected, UIApplication.shared.applicationState == .active,
-              UIApplication.shared.isProtectedDataAvailable, voiceDisplay == nil, decliningCall == nil,
-              inbox?.permitsForegroundCallSound(ringtone) == true,
+    private func permitsForegroundRinging(_ ringtone: ForegroundCallNotices.Ringtone) -> Bool {
+        appInForeground && phase == .connected && UIApplication.shared.applicationState == .active &&
+            UIApplication.shared.isProtectedDataAvailable && voiceDisplay == nil && decliningCall == nil &&
+            inbox?.permitsForegroundCallSound(ringtone) == true
+    }
+
+    private func startForegroundRinging(_ ringtone: ForegroundCallNotices.Ringtone) {
+        guard foregroundRinging == nil, permitsForegroundRinging(ringtone),
               let sound = ForegroundNoticeSound.incomingCall, foregroundCallSoundPacer.take(ringtone) else { return }
-        sound.play()
+        let generation = receptionGeneration
+        foregroundRinging = (ringtone, Task { @MainActor [weak self] in
+            defer { if !Task.isCancelled { self?.foregroundRinging = nil } }
+            var cadence = ForegroundCallRingCadence(ringtone)
+            while !Task.isCancelled {
+                guard self?.receptionGeneration == generation,
+                      cadence.takePulse(presented: self?.callNotices.presentedRingtone,
+                                        allowed: self?.permitsForegroundRinging(ringtone) == true, at: .now)
+                else { return }
+                sound.playRingPulse()
+                do { try await Task.sleep(until: cadence.nextPulse, clock: .continuous) } catch { return }
+            }
+        })
+    }
+
+    private func stopForegroundRinging() {
+        foregroundRinging?.task.cancel()
+        foregroundRinging = nil
     }
 
     private func playForegroundChatSoundIfAllowed(_ notice: ForegroundChatNotice) {
@@ -2907,6 +3641,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     private func scheduleCallNoticeExpiry() {
+        #if os(iOS)
+        if let ringing = foregroundRinging, ringing.cue != callNotices.presentedRingtone {
+            stopForegroundRinging()
+        }
+        #endif
         callNoticeExpiry?.cancel()
         callNoticeExpiry = nil
         if let deadline = callNotices.nextDeadline {
@@ -2921,14 +3660,32 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
     }
 
-    private func receiveTick(
-        _ owner: NativeLink, request: UUID, generation: UInt64, plan: inout ForegroundInboxPlan
+    private func receivePass(
+        _ owner: NativeLink, request: UUID, generation: UInt64, nativeSignal: Bool, plan: inout ForegroundInboxPlan
     ) async -> Bool {
+        if passivePhoneReceive, current(owner, request), receptionGeneration == generation {
+            // During the inactive transition leave Rust hints untouched. The
+            // actual background event supplies the timestamp and wakes us.
+            guard let since = backgroundReceiveSince, passivelyReceiving(owner, request, generation),
+                  let inbox, !syncing, activeScopedSends == 0 else { return true }
+            if let event = owner.takePushEvents(generation: generation), event.state == .listening,
+               event.messagesPending, inbox.status != .storageLimit {
+                _ = await performRefresh(foreground: generation, announcementsSince: since, passive: true)
+            }
+            return true
+        }
         guard receiving(owner, request, generation), let inbox else { return false }
+        if nativeSignal { plan.needsPushSnapshot = true }
+        if isPhoneDirectSetup, directNetworkAvailable == false { return true }
         let now = ContinuousClock.now
+        if let at = plan.maintenanceAt, now >= at { plan.maintenanceAt = nil }
+        if let at = plan.unregisteredCheckAt, now >= at {
+            plan.needsPushSnapshot = true
+            plan.unregisteredCheckAt = now + .seconds(10)
+        }
         var current = ForegroundPushSnapshot(state: receptionState ?? .starting, messagesPending: false)
-        // Leave user actions first in the queue. A pending hint is still held
-        // by Rust if we skip this tick, not dropped or treated as a message.
+        // Leave user actions first in the queue; a hint remains sticky in
+        // Rust/Swift until this pass can consume it.
         let busy = syncing || activeScopedSends != 0
         if !busy, !plan.started, plan.nextStart.map({ now >= $0 }) ?? true {
             let reply = try? await owner.call(["action": "start_push", "generation": generation,
@@ -2937,9 +3694,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             if reply?.kind == "push_started" {
                 plan.started = true
                 plan.liveSince = .now
+                plan.needsPushSnapshot = true
             } else {
                 if reply?.error == "approval_required" || reply?.error == "account_mismatch" {
-                    retire(as: .failed(issue(reply?.error)))
+                    endRejectedConnection(reply?.error)
                     return false
                 }
                 if reply?.error != "busy" {
@@ -2948,23 +3706,49 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 plan.nextStart = now.advanced(by: .seconds(reply?.error == "busy" ? 1 : 12))
             }
         }
-        if !busy, plan.started {
-            let reply = try? await owner.call(["action": "push_snapshot", "generation": generation,
-                                               "cursor": inbox.snapshot.cursor])
-            guard receiving(owner, request, generation) else { return false }
-            if reply?.kind == "push_snapshot", let snapshot = reply?.push {
+        if plan.started, plan.needsPushSnapshot,
+           plan.snapshotRetryAt.map({ now >= $0 }) ?? true {
+            if let snapshot = owner.takePushEvents(generation: generation) {
                 current = snapshot
-            } else if reply?.error != "busy" {
+                plan.needsPushSnapshot = false
+                plan.snapshotRetryAt = nil
+            } else {
+                plan.snapshotRetryAt = now + .seconds(10)
                 current = .init(state: .reconnecting, messagesPending: false)
             }
         }
         receptionState = current.state
-        plan.observe(current, backlog: inbox.moreMessagesPending, at: ContinuousClock.now)
+        plan.observe(current, backlog: inbox.moreMessagesPending, hasCursor: !inbox.snapshot.cursor.isEmpty, at: .now)
+        if inbox.status != .storageLimit, plan.shouldHeartbeat(at: .now, busy: syncing || activeScopedSends != 0) {
+            let reply = try? await owner.call(["action": "foreground_heartbeat", "generation": generation,
+                                               "cursor": inbox.snapshot.cursor])
+            guard receiving(owner, request, generation), self.inbox === inbox else { return false }
+            if reply?.error == "approval_required" || reply?.error == "account_mismatch" {
+                endRejectedConnection(reply?.error)
+                return false
+            }
+            let result: ForegroundInboxPlan.HeartbeatResult
+            if reply?.kind == "heartbeat", let heartbeat = reply?.heartbeat {
+                directSyncUnreachable = false
+                #if os(iOS)
+                directRenewedAfterSessionRejection = false
+                #endif
+                result = .received(heartbeat)
+            } else if reply?.kind == "heartbeat_not_needed" {
+                result = .notNeeded
+            } else if reply?.error == "busy" {
+                result = .busy
+            } else {
+                if reply?.error == "transport_unavailable" { directSyncUnreachable = isPhoneDirectSetup }
+                result = .failed
+            }
+            plan.completeHeartbeat(result, at: .now)
+        }
         if inbox.status != .storageLimit, plan.shouldRefresh(at: ContinuousClock.now, busy: syncing || activeScopedSends != 0) {
             // Catch-up and manual reads still update the inbox, but only a
             // live long-link message hint can request an in-app notice.
-            let startedAt = !plan.quietCatchUp && current.state == .listening && current.messagesPending &&
-                current.contactsPending != true ? plan.liveSince : nil
+            let startedAt = !plan.quietCatchUp && plan.liveHintPending
+                ? plan.liveSince : nil
             let success = await performRefresh(foreground: generation, announcementsSince: startedAt,
                                                quietCatchUp: plan.quietCatchUp)
             guard receiving(owner, request, generation) else { return false }
@@ -2985,13 +3769,15 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             )
             guard receiving(owner, request, generation) else { return false }
             plan.directoryNames.completed(peers, received: received, at: .now)
+            if !peers.isEmpty { plan.scheduleMaintenance(at: .now + .seconds(1)) }
         }
-        if directoryInventory.due(at: .now), readyForDirectoryNames(inbox),
+        if directoryInventory.due(at: .now, cache: inbox.snapshot.directory), readyForDirectoryNames(inbox),
            receiving(owner, request, generation) {
             // One page per automatic pass keeps message sync and user
             // actions ahead of a large address book.
             await syncDirectory(owner, inbox: inbox, request: request, generation: generation, pageLimit: 1)
             guard receiving(owner, request, generation) else { return false }
+            if inbox.directoryStatus == .partial { plan.scheduleMaintenance(at: .now + .seconds(3)) }
         }
         if !syncing, activeScopedSends == 0, inbox.directoryStatus != .loading,
            let work = plan.contacts.work(inbox.snapshot.contactChanges ?? .init(),
@@ -3001,27 +3787,84 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                                                      request: request, generation: generation)
             guard receiving(owner, request, generation) else { return false }
             plan.contacts.completed(work, committed: success, at: ContinuousClock.now)
+            let checkpoint = inbox.snapshot.contactChanges
+            if checkpoint?.more == true || checkpoint?.pending.isEmpty == false {
+                plan.scheduleMaintenance(at: .now + .seconds(success ? 2 : 5))
+            }
         } else if !plan.pending, readyForDirectoryNames(inbox), receiving(owner, request, generation) {
             let requirements = (inbox.snapshot.directory?.rosterRefreshVersions ?? [:]).filter {
                 inbox.canReadLocalThread($0.key)
             }
             if let room = plan.groupRosters.take(requirements, at: .now) {
                 _ = await refreshRoster(room, foreground: generation)
+                plan.scheduleMaintenance(at: .now + .seconds(3))
                 return receiving(owner, request, generation)
             }
             let details = (inbox.snapshot.directory?.announcementRefreshVersions ?? [:]).filter {
-                inbox.canReadLocalThread($0.key)
+                inbox.canReadLocalThread($0.key) && inbox.snapshot.directory?.rosters[$0.key] != nil &&
+                    inbox.snapshot.directory?.rosterRefreshVersions?[$0.key] == nil
             }
             if let room = plan.groupDetails.take(details, at: .now) {
                 await refreshGroupAnnouncement(room, owner: owner, inbox: inbox, lease: request, generation: generation)
+                plan.scheduleMaintenance(at: .now + .seconds(3))
                 return receiving(owner, request, generation)
             }
             if ownNickname == nil, plan.nicknameAttempts < 3 {
                 await fetchOwnNickname(owner, inbox: inbox, request: request, generation: generation, plan: &plan)
+                if plan.nicknameAttempts < 3 { plan.scheduleMaintenance(at: .now + .seconds(1)) }
                 return receiving(owner, request, generation)
             }
         }
-        if receiving(owner, request, generation) { startAutomaticMediaIfAllowed() }
+        if plan.stickerRevision != inbox.snapshot.stickerRefreshRevision {
+            plan.stickerRevision = inbox.snapshot.stickerRefreshRevision
+            plan.stickerRefreshNeeded = true
+            plan.stickerRefreshFailures = 0
+        }
+        if plan.stickerRefreshNeeded, plan.stickerRefreshFailures < 3,
+           !plan.pending, !syncing, activeScopedSends == 0, !libraryMutationRunning,
+           receiving(owner, request, generation) {
+            if let next = plan.nextStickerRefresh, next > .now {
+                plan.scheduleMaintenance(at: next)
+            } else {
+                let success = await reconcileStickerLibrary(owner, inbox: inbox, request: request, generation: generation)
+                guard receiving(owner, request, generation) else { return false }
+                plan.stickerRefreshNeeded = !success
+                plan.stickerRefreshFailures = success ? 0 : plan.stickerRefreshFailures + 1
+                plan.nextStickerRefresh = .now + .seconds(success ? 15 : 10 * plan.stickerRefreshFailures)
+                if !success { plan.scheduleMaintenance(at: plan.nextStickerRefresh!) }
+            }
+        }
+        if !plan.pending, !syncing, activeScopedSends == 0,
+           receiving(owner, request, generation),
+           plan.nextExpansion.map({ $0 <= ContinuousClock.now }) ?? true {
+            let now = ContinuousClock.now
+            let pending = inbox.snapshot.messages.reversed().lazy.filter {
+                $0.pendingCardPacket != nil && !inbox.isRecalled($0.serviceKey) &&
+                inbox.canReadLocalThread($0.threadID)
+            }
+            let candidate = pending.first { row in
+                let record = plan.expansions[row.key]
+                return (record?.attempts ?? 0) < 3 && (record?.retry ?? now) <= now
+            }
+            if let candidate, plan.expansions[candidate.key] != nil || plan.expansions.count < 128 {
+                let attempts = (plan.expansions[candidate.key]?.attempts ?? 0) + 1
+                let completed = await expandCard(candidate, owner: owner, inbox: inbox, request: request, generation: generation)
+                guard receiving(owner, request, generation) else { return false }
+                let next = ContinuousClock.now
+                if completed { plan.expansions.removeValue(forKey: candidate.key) }
+                else { plan.expansions[candidate.key] = (attempts, next + .seconds(15 * attempts)) }
+                plan.nextExpansion = next + .seconds(8)
+                plan.scheduleMaintenance(at: next + .seconds(8))
+            }
+        }
+        if receiving(owner, request, generation) {
+            _ = inbox.settlePendingVoices()
+            startAutomaticMediaIfAllowed()
+            if automaticMediaWaiting > 0, automaticMediaTask == nil,
+               let eligibleAt = nextAutomaticMediaAfter, eligibleAt > .now {
+                plan.scheduleMaintenance(at: eligibleAt)
+            }
+        }
         return receiving(owner, request, generation)
     }
 
@@ -3044,6 +3887,16 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
               store.currentTitle(chat) == chat.id, !displayedNamePeers.contains(chat.id) else { return }
         if displayedNamePeers.count >= 64 { displayedNamePeers.removeFirst() }
         displayedNamePeers.append(chat.id)
+        receptionWake?.signal()
+    }
+
+    func prioritizeDirectoryBusinessTypes(in store: DemoStore) {
+        guard phase == .connected, appInForeground, inbox === store else { return }
+        let peers = store.pendingDirectoryBusinessTypes()
+        guard !peers.isEmpty else { return }
+        let preferred = Set(peers)
+        displayedNamePeers = Array((peers + displayedNamePeers.filter { !preferred.contains($0) }).prefix(64))
+        receptionWake?.signal()
     }
 
     private func readyForDirectoryNames(_ store: DemoStore, waitForAvatar: Bool = true) -> Bool {
@@ -3119,12 +3972,15 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     private func performRefresh(foreground: UInt64? = nil, announcementsSince: Date? = nil,
-                                quietCatchUp: Bool = false) async -> Bool {
-        guard appInForeground, phase == .connected, !syncing, activeScopedSends == 0,
+                                quietCatchUp: Bool = false, passive: Bool = false) async -> Bool {
+        guard (appInForeground || passive), phase == .connected, !syncing, activeScopedSends == 0,
+              passive || !isPhoneDirectSetup || directNetworkAvailable != false,
               let owner = link, let inbox else { return false }
         let request = lease
         let allowed = {
-            if let foreground { return self.receiving(owner, request, foreground) }
+            if let foreground {
+                return passive ? self.passivelyReceiving(owner, request, foreground) : self.receiving(owner, request, foreground)
+            }
             return self.appInForeground && self.current(owner, request) &&
                 self.phase == .connected && !Task.isCancelled
         }
@@ -3133,12 +3989,12 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         let catchingUp = quietCatchUp || inbox.moreMessagesPending
         let knownForAuto: Set<MessageKey>? = if !catchingUp, inbox.mediaDownloadPolicy.mode != .off,
                                                !inbox.snapshot.cursor.isEmpty {
-            Set(inbox.snapshot.messages.map(\.key))
+            Set(inbox.snapshot.messages.lazy.filter { $0.attachedVoice?.streamState != .pending }.map(\.key))
         } else { nil }
         let knownForNotices: Set<MessageKey>? = if !catchingUp, foreground != nil, announcementsSince != nil,
                                                   !inbox.snapshot.cursor.isEmpty,
                                                   inbox.foregroundChatAlertsEnabled || inbox.snapshot.keywordForwardRule?.enabledAt != nil {
-            knownForAuto ?? Set(inbox.snapshot.messages.map(\.key))
+            knownForAuto ?? Set(inbox.snapshot.messages.lazy.filter { $0.attachedVoice?.streamState != .pending }.map(\.key))
         } else { nil }
         syncing = true
         defer {
@@ -3147,11 +4003,22 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 if foreground == nil { startAutomaticMediaIfAllowed() }
             }
         }
-        let admitCallEvents = !catchingUp && foreground != nil && !inbox.snapshot.cursor.isEmpty
+        let admitCallEvents = !passive && !catchingUp && foreground != nil && !inbox.snapshot.cursor.isEmpty
         var callEvents: [ForegroundCallEvent] = []
         var keywordMatches: [KeywordForwardCandidate] = []
         var webhookMatches: [KeywordWebhookCandidate] = []
         await inbox.refreshLive(authorized: allowed, didCommit: {
+            if let foreground, allowed() {
+                owner.updatePushCursor(inbox.snapshot.cursor, generation: foreground)
+            }
+            if passive {
+                #if os(iOS)
+                if allowed(), let started = announcementsSince {
+                    self.deliverBackgroundMessageNotice(in: inbox, excluding: knownForNotices, since: started)
+                }
+                #endif
+                return
+            }
             // A catch-up burst may be followed by a recall. Do not deliver
             // historical alerts or trigger forwarding from a partial drain.
             guard !inbox.moreMessagesPending else { return }
@@ -3169,7 +4036,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             guard allowed() else { throw NativeIssue.unavailable }
             var input: [String: Any] = ["action": "sync", "cursor": cursor]
             if let foreground {
-                input["action"] = "foreground_sync"
+                input["action"] = passive ? "passive_sync" : "foreground_sync"
                 input["generation"] = foreground
             }
             let reply: NativeReply
@@ -3178,23 +4045,30 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             guard allowed() else { throw NativeIssue.unavailable }
             self.lastSyncTransport = reply.syncTransport.flatMap { ["LONG", "SHORT"].contains($0) ? $0 : nil }
             if reply.error == "approval_required" || reply.error == "account_mismatch" {
-                self.retire(as: .failed(self.issue(reply.error)))
+                if !passive { self.endRejectedConnection(reply.error) }
                 throw NativeIssue.unavailable
             }
             guard reply.kind == "page", let page = reply.page else {
                 switch reply.error {
-                case "transport_unavailable": throw InboxReceiveCode.transport
+                case "transport_unavailable":
+                    self.directSyncUnreachable = self.isPhoneDirectSetup
+                    throw InboxReceiveCode.transport
                 case "rejected": throw InboxReceiveCode.service
                 case "busy", "cancelled": throw InboxReceiveCode.busy
                 default: throw InboxReceiveCode.page
                 }
             }
+            self.directSyncUnreachable = false
+            #if os(iOS)
+            self.directRenewedAfterSessionRejection = false
+            #endif
             if admitCallEvents, let arrivals = page.callEvents, arrivals.count <= 16 {
                 callEvents.append(contentsOf: arrivals)
             }
             return page
         }
         guard allowed() else { return false }
+        if passive { return inbox.lastReceiveCode != nil }
         switch inbox.status {
         case .continuing:
             trimAutomaticMedia(inbox)
@@ -3217,6 +4091,25 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         default: return false
         }
     }
+
+    #if os(iOS)
+    private func deliverBackgroundMessageNotice(in store: DemoStore, excluding known: Set<MessageKey>?, since start: Date) {
+        guard UIApplication.shared.applicationState == .background, UIApplication.shared.isProtectedDataAvailable,
+              passivePhoneReceive, inbox === store else { return }
+        let center = UNUserNotificationCenter.current()
+        let badge = store.homeUnreadBadgeEnabled ? store.homeUnreadBadgeCount : nil
+        if let known, let key = store.newestForegroundChatAlert(excluding: known, since: start) {
+            let content = UNMutableNotificationContent()
+            content.title = String(localized: "小而美")
+            content.body = String(localized: "有一条新消息")
+            if let badge { content.badge = NSNumber(value: badge) }
+            if store.permitsForegroundChatSound(key) { content.sound = .default }
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        } else if let badge {
+            center.setBadgeCount(badge) { _ in }
+        }
+    }
+    #endif
 
     private func forwardKeywordMatches(_ matches: [KeywordForwardCandidate], in store: DemoStore,
                                        owner: NativeLink, lease request: UUID, foreground generation: UInt64) async {
@@ -3299,30 +4192,98 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     private func acceptsRead(_ reply: NativeReply, owner: NativeLink, request: UUID) -> Bool {
         guard current(owner, request), phase == .connected, !Task.isCancelled else { return false }
         if reply.error == "approval_required" || reply.error == "account_mismatch" {
-            retire(as: .failed(issue(reply.error)))
+            endRejectedConnection(reply.error)
             return false
         }
         return true
     }
 
+    private(set) var cleaningLocalStorage = false
+
     func canManageLocalStorage(in store: DemoStore) -> Bool {
         phase == .connected && appInForeground && link != nil && inbox === store && store.hasOpenLiveInbox
-    }
-
-    func localInboxBytes(in store: DemoStore) -> Int64? {
-        guard canManageLocalStorage(in: store) else { return nil }
-        return try? DiskInbox.appSupport(for: account).storedByteCount()
     }
 
     var automaticMediaCachedCount: Int { automaticMediaCache.entries.count }
 
     @discardableResult
-    func clearAutomaticMedia(in store: DemoStore) -> Bool {
+    func clearAutomaticMedia(in store: DemoStore) async -> Bool {
         guard canManageLocalStorage(in: store) else { return false }
-        // This drops only temporary copies and fences late transfer results;
-        // the user's policy and remaining connection budget stay as they are.
+        await yieldAutomaticMedia()
+        guard canManageLocalStorage(in: store) else { return false }
         resetAutomaticMedia()
-        return true
+        verifiedStickerCacheRevision = UUID()
+        let owner = account
+        let cleared = await AccountMediaCache.shared.clear(account: owner)
+        do {
+            try VerifiedStickerCache.appCache(account: owner).clear()
+            return cleared
+        } catch { return false }
+    }
+
+    struct LocalStorageUsage {
+        let inbox: LocalStorageFootprint?
+        let media: LocalStorageFootprint?
+        let stickers: LocalStorageFootprint?
+        let avatars: LocalStorageFootprint?
+        let abandoned: LocalStorageFootprint?
+        let packs: LocalStorageFootprint?
+    }
+
+    func localStorageUsage(in store: DemoStore) async -> LocalStorageUsage? {
+        guard canManageLocalStorage(in: store) else { return nil }
+        let owner = account, request = lease
+        let inboxFile = try? DiskInbox.appSupport(for: owner).url
+        #if os(iOS)
+        let avatarRoot = avatarDiskCache?.directory
+        #else
+        let avatarRoot: URL? = nil
+        #endif
+        let stickerRoot = try? VerifiedStickerCache.appCache(account: owner).root
+        let packRoot = try? StickerPackCache.appCache(account: owner).root
+        let mediaRoot = await AccountMediaCache.shared.storageDirectory(account: owner)
+        guard !Task.isCancelled, lease == request, canManageLocalStorage(in: store) else { return nil }
+        let scan = Task.detached(priority: .utility) {
+            #if os(iOS)
+            let scratch: LocalStorageFootprint? = LocalMediaStorage.abandonedUsage()
+            #else
+            let scratch: LocalStorageFootprint? = nil
+            #endif
+            return LocalStorageUsage(inbox: inboxFile.flatMap { LocalStorageFootprint.read(at: $0, directory: false) },
+                                     media: mediaRoot.flatMap { LocalStorageFootprint.read(at: $0) },
+                                     stickers: stickerRoot.flatMap { LocalStorageFootprint.read(at: $0) },
+                                     avatars: avatarRoot.flatMap { LocalStorageFootprint.read(at: $0) },
+                                     abandoned: scratch, packs: packRoot.flatMap { LocalStorageFootprint.read(at: $0) })
+        }
+        let usage = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
+        return !Task.isCancelled && lease == request && canManageLocalStorage(in: store) ? usage : nil
+    }
+
+    var completedLocalDownloadCount: Int { manualDownloadJournal.recentRows.count }
+
+    func clearAllLocalCaches(in store: DemoStore) async -> [String] {
+        guard canManageLocalStorage(in: store), !cleaningLocalStorage else { return ["当前账户不可用或正在清理"] }
+        cleaningLocalStorage = true
+        defer { cleaningLocalStorage = false }
+        var issues: [String] = []
+        if !(await clearAutomaticMedia(in: store)) { issues.append("媒体或表情") }
+        guard canManageLocalStorage(in: store) else { return issues + ["账户已切换，未继续清理"] }
+        #if os(iOS)
+        avatarCache.invalidate { _ in true }
+        channelsCoverCache.invalidate { _ in true }
+        avatarEpoch = UUID()
+        if let root = avatarDiskCache?.directory {
+            if !LocalMediaStorage.removeRoot(root) { issues.append("头像") }
+        } else { issues.append("头像") }
+        if !LocalMediaStorage.clearAbandoned() { issues.append("遗留临时文件") }
+        #endif
+        switch clearDownloadedStickerPacks(in: store) {
+        case .cleared: break
+        case .busy: issues.append("表情包正在处理")
+        case .unavailable, .incomplete: issues.append("表情包")
+        }
+        manualDownloadJournal.clearCompleted()
+        return issues
     }
 
     func localStickerPackUsage(in store: DemoStore) -> StickerPackCache.Usage? {
@@ -3361,13 +4322,13 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     func cancelAutomaticMedia() {
-        automaticMediaQueue.removeAll()
+        automaticMediaQueue.clearPending()
         automaticMediaWaiting = 0
         automaticMediaTask?.cancel()
     }
 
     private func setupMediaMonitor() {
-        guard appInForeground, phase == .connected, mediaPolicy.mode != .off else {
+        guard appInForeground, phase == .connected, mediaPolicy.visiblePolicy.mode != .off else {
             stopMediaMonitor()
             return
         }
@@ -3382,7 +4343,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             Task { @MainActor [weak self] in
                 guard let self, self.mediaMonitorToken == token else { return }
                 self.mediaNetwork = state
-                if !self.mediaPolicy.allows(state, foreground: self.appInForeground) {
+                if !self.mediaPolicy.visiblePolicy.allows(state, foreground: self.appInForeground) {
                     self.automaticMediaTask?.cancel()
                 } else {
                     self.startAutomaticMediaIfAllowed()
@@ -3403,7 +4364,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     private func resetAutomaticMedia() {
         cancelAutomaticMedia()
         automaticMediaToken = UUID()
+        automaticMediaQueue = .init()
         automaticMediaCache = .init()
+        #if os(iOS)
+        mediaStills = []
+        #endif
         automaticMediaCachedBytes = 0
         automaticMediaActivity = .init()
     }
@@ -3420,9 +4385,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         switch item.offer {
         case .file(let file): inbox.file(for: item.key) == file
         case .original(let picture, _), .preview(let picture, _, _): inbox.picture(for: item.key) == picture
-        case .movie(let movie, _): inbox.video(for: item.key) == movie
+        case .movie(let movie, _), .moviePoster(let movie, _): inbox.video(for: item.key) == movie
         case .voice(let voice, _): inbox.voice(for: item.key) == voice
-        case .sticker(let sticker, _): inbox.sticker(for: item.key) == sticker
+        case .sticker(let sticker, _, _), .stickerThumbnail(let sticker, _): inbox.sticker(for: item.key) == sticker
         }
     }
 
@@ -3462,6 +4427,22 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         manualDownloadJournal.finish(work.token, outcome: completed ? .verified : Task.isCancelled ? .cancelled : .unavailable)
     }
 
+    private func recordDownloadFailure(_ error: any Error, work: TrackedDownload?) {
+        guard let work, work.lease == lease, phase == .connected, appInForeground, !Task.isCancelled else { return }
+        manualDownloadJournal.annotate(work.token, .init(.init(work.token.subject), error: error))
+    }
+
+    private func observeDownloadFailure<T>(_ work: TrackedDownload?, _ run: () async throws -> T) async rethrows -> T {
+        do { return try await run() }
+        catch { recordDownloadFailure(error, work: work); throw error }
+    }
+
+    private func mediaRejection(_ reply: NativeReply, work: TrackedDownload?) -> DownloadDiagnostic.Failure {
+        let error = DownloadDiagnostic.Failure.bridge(reply.error)
+        recordDownloadFailure(error, work: work)
+        return error
+    }
+
     func localDownloadTasks(for store: DemoStore) -> [LocalDownloadTask] {
         guard phase == .connected, appInForeground, inbox === store else { return [] }
         let threads = Set(store.localArchiveThreads().map(\.id))
@@ -3474,12 +4455,14 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             projected.append(.init(id: .media(entry.item.slot), phase: .cached, date: nil))
         }
         if automaticMediaWaiting > 0 {
-            projected += automaticMediaQueue.filter { stillOffers($0, inbox: store) }.map {
+            projected += automaticMediaQueue.items.filter { stillOffers($0, inbox: store) }.map {
                 .init(id: .media($0.slot), phase: .queued, date: nil)
             }
         }
         projected += manualDownloadJournal.recentRows
-        projected += automaticMediaActivity.issues.map { .init(id: .media($0.id), phase: .automatic($0.phase), date: nil) }
+        projected += automaticMediaActivity.issues.map {
+            .init(id: .media($0.id), phase: .automatic($0.phase), date: nil, diagnostic: $0.diagnostic)
+        }
         var seen = Set<LocalDownloadTask.Subject>()
         return projected.filter { row in
             if let key = row.id.key {
@@ -3500,24 +4483,24 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         let key = row.key
         observation.originalAvailable = row.attachedImage != nil && originalPictureOffer(key) != nil
         #if os(iOS)
-        if row.attachedLink?.kind == .channels, channelsCoverRequest(key, in: inbox) != nil {
+        if row.attachedLink?.kind == .channels, let cover = channelsCoverRequest(key, in: inbox) {
             observation.channelsCoverAvailable = true
-            if channelsCoverCache.get(key, at: .now)?.value?.cgImage != nil {
+            if channelsCoverCache.get(cover, at: .now)?.value?.image?.cgImage != nil {
                 observation.ready.insert(.channelsCover)
             }
         }
         #endif
         for entry in automaticMediaCache.entries where entry.item.key == key &&
             stillOffers(entry.item, inbox: inbox) && entry.copy.matches(entry.item.offer) {
-            observation.ready.insert(.init(entry.item.slot.kind))
+            if let variant = LocalMediaStatus.Variant(entry.item.slot.kind) { observation.ready.insert(variant) }
         }
         if automaticMediaWaiting > 0 {
-            for item in automaticMediaQueue where item.key == key && stillOffers(item, inbox: inbox) {
-                observation.queued.insert(.init(item.slot.kind))
+            for item in automaticMediaQueue.items where item.key == key && stillOffers(item, inbox: inbox) {
+                if let variant = LocalMediaStatus.Variant(item.slot.kind) { observation.queued.insert(variant) }
             }
         }
         for entry in automaticMediaActivity.rows(for: key, matching: { stillOffers($0, inbox: inbox) }) {
-            let variant = LocalMediaStatus.Variant(entry.id.kind)
+            guard let variant = LocalMediaStatus.Variant(entry.id.kind) else { continue }
             if observation.activity[variant] == nil { observation.activity[variant] = entry.phase }
         }
         return observation
@@ -3571,6 +4554,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                                                             quoted: isQuoted, permits: current)
             }
             result = .file(.init(staging: image.staging, url: image.url, bytes: image.byteCount))
+        case .stickerThumbnail:
+            result = .preview(try await previewStickerThumbnail(key, quoted: isQuoted, permits: current))
         case .standardImage, .thumbnail, .originalPreview:
             guard case .preview(let requested) = variant.cacheSlot else { throw NativeIssue.unavailable }
             result = .preview(try await previewPicture(key, using: requested, quoted: isQuoted, permits: current))
@@ -3580,11 +4565,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             let movie: StagedVideo
             if let ready = cachedVideo(key, kind: kind) { movie = ready }
             else {
-                let staging = try offer.makeStaging()
-                let format = try await downloadVideo(key, copy: kind, into: staging, permits: current)
-                movie = try StagedVideo(staging: staging, kind: kind, format: format)
+                let staging = try offer.makeStaging(allowStandardRepresentation: true)
+                let receipt = try await downloadVideo(key, copy: kind, into: staging, permits: current)
+                movie = try StagedVideo(staging: staging, kind: kind, receipt: receipt)
             }
-            result = .file(.init(staging: movie.staging, url: movie.url, bytes: offer.byteCount))
+            result = .file(.init(staging: movie.staging, url: movie.url, bytes: movie.byteCount))
         case .voice, .voiceEncoded:
             let encoded = variant == .voiceEncoded
             let data = try await downloadVoice(key, encoded: encoded, permits: current)
@@ -3596,6 +4581,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             if data.starts(with: [0xff, 0xd8, 0xff]) { ext = "jpg" }
             else if data.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) { ext = "png" }
             else if data.starts(with: Data("GIF87a".utf8)) || data.starts(with: Data("GIF89a".utf8)) { ext = "gif" }
+            else if StickerFrames.isWebP(data) { ext = "webp" }
             else { throw NativeIssue.invalidReply }
             result = .file(try await .stage(data, name: "表情." + ext, maximum: StickerFrames.receiveLimit))
         case .channels:
@@ -3611,9 +4597,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                         in store: DemoStore) -> LocalMCPMediaCopy.Lookup {
         guard inbox === store, phase == .connected, appInForeground, !Task.isCancelled,
               store.localReadMessage(row.key, thread: row.threadID) == row else { return .missing }
+        if variant == .stickerThumbnail { return .missing }
         if variant == .channelsCover {
-            guard channelsCoverRequest(row.key, in: store) != nil,
-                  let cover = channelsCoverCache.get(row.key, at: .now)?.value?.cgImage else { return .missing }
+            guard let request = channelsCoverRequest(row.key, in: store),
+                  let cover = channelsCoverCache.get(request, at: .now)?.value?.image?.cgImage else { return .missing }
             return LocalMCPMediaCopy.read(.preview(.init(images: [cover], ends: [], cycles: nil, limited: false)))
         }
         guard let kind = variant.cacheSlot, let entry = cachedMedia(row.key, kind: kind),
@@ -3672,6 +4659,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             }
             asset = try await read(picture.staging, at: picture.url, count: picture.byteCount,
                                    name: "原图." + picture.format.rawValue, mime: mime)
+        case .stickerThumbnail: throw NativeIssue.unavailable
         case .standardImage, .thumbnail, .originalPreview:
             guard case .preview(let variant) = selection.variant.cacheSlot else { throw NativeIssue.unavailable }
             let preview = try await previewPicture(key, using: variant, quoted: selection.isQuoted, permits: current)
@@ -3688,8 +4676,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             if let cached = cachedVideo(key, kind: kind) { video = cached }
             else {
                 let staging = try offered.makeStaging()
-                let format = try await downloadVideo(key, copy: kind, into: staging, permits: current)
-                video = try StagedVideo(staging: staging, kind: kind, format: format)
+                let receipt = try await downloadVideo(key, copy: kind, into: staging, permits: current)
+                video = try StagedVideo(staging: staging, kind: kind, receipt: receipt)
             }
             let mime = video.url.pathExtension == "mov" ? "video/quicktime" : "video/mp4"
             asset = try await read(video.staging, at: video.url, count: count, name: video.url.lastPathComponent, mime: mime)
@@ -3712,7 +4700,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 else if data.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) { format = ("png", "image/png") }
                 else if data.starts(with: Data("GIF87a".utf8)) || data.starts(with: Data("GIF89a".utf8)) {
                     format = ("gif", "image/gif")
-                } else { throw NativeIssue.invalidReply }
+                } else if StickerFrames.isWebP(data) { format = ("webp", "image/webp") }
+                else { throw NativeIssue.invalidReply }
                 return try LocalMCPDownloadAsset(bytes: data, name: "表情." + format.0, mime: format.1)
             }
             asset = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
@@ -3723,7 +4712,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         case .channelsCover:
             guard let demand = channelsCoverRequest(key, in: store) else { throw NativeIssue.unavailable }
             await yieldAutomaticMedia()
-            guard let cover = await loadChannelsCover(demand, store: store, permits: current)?.cgImage else {
+            guard let cover = await loadChannelsCover(demand, store: store, permits: current).image?.cgImage else {
                 throw NativeIssue.unavailable
             }
             let worker = Task.detached(priority: .userInitiated) {
@@ -3738,9 +4727,27 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
     #endif
 
+    private func purgeRecalledStickerFiles(in inbox: DemoStore) {
+        let recalls = inbox.snapshot.recalled ?? []
+        purgedVerifiedStickerRecalls.formIntersection(recalls)
+        let pending = recalls.subtracting(purgedVerifiedStickerRecalls)
+        guard !pending.isEmpty, let cache = try? VerifiedStickerCache.appCache(account: account) else { return }
+        for key in pending {
+            do {
+                try cache.remove(key)
+                purgedVerifiedStickerRecalls.insert(key)
+                let owner = account
+                Task { await AccountMediaCache.shared.remove(account: owner, message: key) }
+            } catch { /* Retry pruning; the revoked row cannot be read. */ }
+        }
+    }
+
     private func trimAutomaticMedia(_ inbox: DemoStore) {
-        let policy = inbox.mediaDownloadPolicy
-        automaticMediaQueue = automaticMediaQueue.filter { stillOffers($0, inbox: inbox) && policy.admits($0.offer.bytes) }
+        purgeRecalledStickerFiles(in: inbox)
+        automaticMediaQueue.retain { item in
+            stillOffers(item, inbox: inbox) && item.policy(inbox.mediaDownloadPolicy).admits(item.offer.bytes) &&
+                !hasInlineMedia(item, in: inbox)
+        }
         var activity = automaticMediaActivity
         let sourceLost = activity.retain { stillOffers($0, inbox: inbox) }
         if sourceLost || activity.issues.count != automaticMediaActivity.issues.count {
@@ -3754,29 +4761,67 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         automaticMediaCachedBytes = automaticMediaCache.bytes
     }
 
-    private func enqueueAutomaticMedia(_ rows: [ChatMessage], inbox: DemoStore) {
-        let policy = inbox.mediaDownloadPolicy
+    /// The chat reports a visible row, not a URL or transport packet. Resolve
+    /// it again in the active account before scheduling the existing driver.
+    func prefetchVisibleHistoryMedia(_ key: MessageKey, reader: UUID, in store: DemoStore) {
+        guard appInForeground, phase == .connected, inbox === store, !cleaningLocalStorage,
+              store.mediaDownloadPolicy.visiblePreviewsEnabled, automaticMediaQueue.hasRoom(for: reader),
+              let row = store.localReadMessage(key, thread: key.threadID),
+              AutomaticMediaItem.supportsVisibleHistory(row) else { return }
+        enqueueAutomaticMedia([row], inbox: store, visibleReader: reader)
+        // The push-driven receiver can be asleep indefinitely on an idle chat.
+        if automaticMediaWaiting > 0 {
+            startAutomaticMediaIfAllowed()
+            receptionWake?.signal()
+        }
+    }
+
+    func withdrawVisibleHistoryMedia(reader: UUID, in store: DemoStore) {
+        guard inbox === store else { return }
+        automaticMediaQueue.removeVisible(reader: reader)
+        if automaticMediaWaiting != automaticMediaQueue.count {
+            automaticMediaWaiting = automaticMediaQueue.count
+        }
+    }
+
+    private func enqueueAutomaticMedia(_ rows: [ChatMessage], inbox: DemoStore, visibleReader: UUID? = nil) {
+        let settings = inbox.mediaDownloadPolicy
+        let trigger: AutomaticMediaItem.Trigger = visibleReader == nil ? .arrival : .visibleHistory
+        let policy = trigger == .visibleHistory ? settings.visiblePolicy : settings
         guard appInForeground, policy.mode != .off else { return }
-        var queued = Set(automaticMediaQueue.map(\.slot))
-        for row in rows.reversed() where automaticMediaQueue.count < MediaDownloadPolicy.maxQueued {
-            let candidates = AutomaticMediaItem.plans(row, policy: policy, originalBytes: {
+        for row in rows.reversed() {
+            guard automaticMediaQueue.hasRoom(for: visibleReader) else { break }
+            let candidates = AutomaticMediaItem.plans(row, policy: policy, trigger: trigger,
+                previewsOnly: settings.mode == .off, originalBytes: {
                 originalPictureOffer(row.key)?.expectedBytes
             }, reservation: { kind, packet in
-                prefetchReservation(kind, key: row.key, packet: packet)
+                prefetchReservation(kind, key: row.key, packet: packet,
+                                    limit: ["sticker", "sticker_thumbnail"].contains(kind) ? policy.limitBytes : nil)
             })
-            for item in candidates where automaticMediaQueue.count < MediaDownloadPolicy.maxQueued {
-                if queued.insert(item.slot).inserted, stillOffers(item, inbox: inbox) {
-                    automaticMediaQueue.append(item)
-                }
+            for item in candidates where automaticMediaQueue.hasRoom(for: visibleReader) {
+                guard automaticMediaActivity.active?.id != item.slot, stillOffers(item, inbox: inbox),
+                      cachedMedia(item.key, kind: item.slot.kind) == nil, !hasInlineMedia(item, in: inbox) else { continue }
+                automaticMediaQueue.enqueue(item, visibleReader: visibleReader)
             }
         }
         automaticMediaWaiting = automaticMediaQueue.count
     }
 
-    private func prefetchReservation(_ kind: String, key: MessageKey, packet: Data) -> UInt64? {
-        guard let data = try? JSONSerialization.data(withJSONObject: [
-            "account": account, "kind": kind, "media": pictureLookup(key, packet: packet)
-        ]) else { return nil }
+    private func hasInlineMedia(_ item: AutomaticMediaItem, in store: DemoStore) -> Bool {
+        #if os(iOS)
+        switch item.offer {
+        case .preview: return cachedConversationPicture(item.key, in: store) != nil
+        case .moviePoster: return cachedVideoPoster(item.key, in: store) != nil
+        default: break
+        }
+        #endif
+        return false
+    }
+
+    private func prefetchReservation(_ kind: String, key: MessageKey, packet: Data, limit: UInt64? = nil) -> UInt64? {
+        var lookup: [String: Any] = ["account": account, "kind": kind, "media": pictureLookup(key, packet: packet)]
+        if let limit { lookup["limit"] = limit }
+        guard let data = try? JSONSerialization.data(withJSONObject: lookup) else { return nil }
         let reserved = data.withUnsafeBytes { buffer in
             let raw = buffer.bindMemory(to: UInt8.self)
             return xm_media_prefetch_reservation(raw.baseAddress, raw.count)
@@ -3788,14 +4833,16 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         guard phase == .connected, let inbox, !syncing, !updatingContactChanges,
               activeScopedSends == 0, automaticMediaTask == nil,
               nextAutomaticMediaAfter.map({ .now >= $0 }) ?? true,
-              mediaPolicy.allows(mediaNetwork, foreground: appInForeground) else { return }
+              mediaPolicy.visiblePolicy.allows(mediaNetwork, foreground: appInForeground),
+              !cleaningLocalStorage else { return }
         trimAutomaticMedia(inbox)
         while let next = automaticMediaQueue.first, next.offer.bytes > mediaSessionBudget {
             automaticMediaActivity.skipForConnectionLimit(next)
-            automaticMediaQueue.removeFirst()
+            _ = automaticMediaQueue.takeFirst()
         }
-        guard !automaticMediaQueue.isEmpty else { automaticMediaWaiting = 0; return }
-        let item = automaticMediaQueue.removeFirst()
+        guard let first = automaticMediaQueue.first else { automaticMediaWaiting = 0; return }
+        guard first.policy(mediaPolicy).allows(mediaNetwork, foreground: appInForeground),
+              let item = automaticMediaQueue.takeFirst() else { return }
         automaticMediaWaiting = automaticMediaQueue.count
         mediaSessionBudget -= item.offer.bytes
         automaticMediaActivity.begin(item)
@@ -3805,25 +4852,35 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             guard let self else { return }
             defer {
                 self.automaticMediaTask = nil
-                if self.automaticMediaToken == token { self.automaticMediaActivity.finish(item, failed: false) }
+                if self.automaticMediaToken == token {
+                    self.automaticMediaActivity.finish(item, failed: false)
+                    if self.automaticMediaWaiting > 0 { self.receptionWake?.signal() }
+                }
             }
             do {
                 guard !Task.isCancelled, self.automaticMediaToken == token, self.lease == owner,
-                      self.mediaPolicy.allows(self.mediaNetwork, foreground: self.appInForeground),
+                      item.policy(self.mediaPolicy).allows(self.mediaNetwork, foreground: self.appInForeground),
                       self.stillOffers(item, inbox: inbox) else { return }
                 let copy = try await self.prefetch(item, token: token)
                 guard self.automaticMediaToken == token, self.lease == owner, self.inbox === inbox,
-                      !Task.isCancelled, self.mediaPolicy.allows(self.mediaNetwork, foreground: self.appInForeground),
+                      !Task.isCancelled, item.policy(self.mediaPolicy).allows(self.mediaNetwork, foreground: self.appInForeground),
                       self.stillOffers(item, inbox: inbox) else { return }
-                self.automaticMediaCache.insert(item, copy: copy)
-                self.automaticMediaCachedBytes = self.automaticMediaCache.bytes
+                if self.cachedMedia(item.key, kind: item.slot.kind) == nil {
+                    self.cacheAutomaticMedia(item, copy: copy)
+                }
             } catch {
                 if !Task.isCancelled, self.automaticMediaToken == token, self.lease == owner,
                    self.inbox === inbox, self.stillOffers(item, inbox: inbox) {
-                    self.automaticMediaActivity.finish(item, failed: true)
+                    self.automaticMediaActivity.finish(item, failed: true,
+                        diagnostic: .init(.init(.media(item.slot)), error: error))
                 }
             }
         }
+    }
+
+    private func cacheAutomaticMedia(_ item: AutomaticMediaItem, copy: AutomaticMediaCopy) {
+        automaticMediaCache.insert(item, copy: copy)
+        automaticMediaCachedBytes = automaticMediaCache.bytes
     }
 
     private func observePrefetch<T>(_ item: AutomaticMediaItem, token: UUID, staging: AttachmentStaging,
@@ -3855,18 +4912,37 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             return try await observePrefetch(item, token: token, staging: target) {
                 .original(try await downloadOriginalPicture(item.key, into: target, automatic: true))
             }
-        case .movie(_, let copy):
+        case .movie(let offer, let copy):
+            if let inbox, let restored = await restoreCachedVideo(item.key, kind: copy.kind, in: inbox,
+                                                                   permits: { self.stillOffers(item, inbox: inbox) }) {
+                #if os(iOS)
+                await publishCachedVideo(restored, key: item.key, kind: copy.kind) {
+                    self.inbox === inbox && inbox.video(for: item.key) == offer
+                }
+                #endif
+                return .movie(restored)
+            }
             let target = try copy.makeStaging()
             return try await observePrefetch(item, token: token, staging: target) {
-                let format = try await downloadVideo(item.key, copy: copy.kind, into: target, automatic: true)
-                return .movie(try StagedVideo(staging: target, kind: copy.kind, format: format))
+                let receipt = try await downloadVideo(item.key, copy: copy.kind, into: target, automatic: true)
+                let movie = try StagedVideo(staging: target, kind: copy.kind, receipt: receipt)
+                #if os(iOS)
+                await publishCachedVideo(movie, key: item.key, kind: copy.kind) {
+                    self.inbox?.video(for: item.key) == offer
+                }
+                #endif
+                return .movie(movie)
             }
+        case .moviePoster(let video, let budget):
+            return .preview(try await previewVideoPoster(item.key, video: video, reservation: budget))
         case .preview(_, let variant, let budget):
             return .preview(try await previewPicture(item.key, using: variant, reservation: budget))
         case .voice(_, let budget):
             return .voice(try await downloadVoice(item.key, reservation: budget))
-        case .sticker(_, let budget):
-            return .sticker(try await downloadSticker(item.key, reservation: budget))
+        case .sticker(_, let length, let reserved):
+            return .sticker(try await downloadSticker(item.key, reservation: reserved ?? length))
+        case .stickerThumbnail(_, let budget):
+            return .preview(try await previewStickerThumbnail(item.key, reservation: budget))
         }
     }
 
@@ -3875,6 +4951,179 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         if automaticMediaActivity.issues.contains(where: { $0.id == slot }) {
             automaticMediaActivity.clearIssue(slot)
         }
+    }
+
+    private func previewVideoPoster(_ key: MessageKey, video: AttachedVideo, reservation: UInt64) async throws -> PicturePresentation {
+        guard !Task.isCancelled, phase == .connected, appInForeground, let inbox, let owner = link,
+              !syncing, activeScopedSends == 0, inbox.video(for: key) == video, let packet = video.protectedPacket
+        else { throw NativeIssue.unavailable }
+        let cache = accountMediaSlot(key, "video-poster", packet)
+        let request = lease, cacheToken = automaticMediaToken
+        func allowed() -> Bool {
+            !Task.isCancelled && current(owner, request) && automaticMediaToken == cacheToken &&
+                phase == .connected && appInForeground && self.inbox === inbox && inbox.video(for: key) == video
+        }
+        let payload: PicturePreviewPayload
+        let presentation: PicturePresentation
+        if let existing = await cachedPresentation(cache) {
+            guard allowed() else { throw NativeIssue.unavailable }
+            presentation = existing
+        } else {
+            guard allowed(), !syncing, activeScopedSends == 0 else { throw NativeIssue.unavailable }
+            activeScopedSends += 1
+            defer { activeScopedSends -= 1 }
+            let reply = try await owner.picturePreview([
+                "media": pictureLookup(key, packet: packet), "variant": "video_poster", "reservation": reservation
+            ])
+            guard allowed(), acceptsRead(reply, owner: owner, request: request), reply.kind == "image",
+                  let still = reply.imagePreview else { throw NativeIssue.unavailable }
+            payload = .still(still, limited: false)
+            presentation = try await payload.presentation()
+            guard allowed() else { throw NativeIssue.unavailable }
+            await storePresentation(payload, at: cache)
+        }
+        guard allowed(), let frame = presentation.images.first else { throw NativeIssue.unavailable }
+        #if os(iOS)
+        rememberMediaStill(frame, key: key, packet: packet)
+        #endif
+        return presentation
+    }
+
+    private func accountMediaSlot(_ key: MessageKey, _ variant: String, _ packet: Data,
+                                  quoted: Bool = false) -> AccountMediaCache.Slot {
+        .init(account: account, key: key, variant: quoted ? "quote-" + variant : variant, packet: packet)
+    }
+
+    private func cachedPresentation(_ slot: AccountMediaCache.Slot) async -> PicturePresentation? {
+        guard let data = await AccountMediaCache.shared.load(slot, format: "preview", maximum: 2 * 1024 * 1024),
+              let payload = try? PropertyListDecoder().decode(PicturePreviewPayload.self, from: data) else { return nil }
+        return try? await payload.presentation()
+    }
+
+    private func storePresentation(_ payload: PicturePreviewPayload, at slot: AccountMediaCache.Slot) async {
+        if let data = try? PropertyListEncoder().encode(payload) {
+            await AccountMediaCache.shared.save(slot, data: data, format: "preview")
+        }
+    }
+
+    /// Cache hits are local and do not require enabling automatic network downloads.
+    func restoreVisibleCachedMedia(_ key: MessageKey, in store: DemoStore) async {
+        guard phase == .connected, appInForeground, inbox === store,
+              let row = store.localReadMessage(key, thread: key.threadID) else { return }
+        let owner = lease, generation = automaticMediaToken
+        var candidates: [(AutomaticMediaItem, String, Data)] = []
+        if let picture = row.attachedImage, let packet = picture.protectedPacket {
+            for variant: PictureVariant in [.standard, .thumbnail] where picture.variants.contains(variant) {
+                candidates.append((.init(key: key, offer: .preview(picture, variant, bytes: 1)),
+                                   "picture-preview-" + variant.rawValue, packet))
+            }
+        }
+        if let sticker = row.attachedSticker, let packet = sticker.thumbnailPacket {
+            candidates.append((.init(key: key, offer: .stickerThumbnail(sticker, bytes: 1)),
+                               "sticker-thumbnail", packet))
+        }
+        for (item, variant, packet) in candidates {
+            guard !Task.isCancelled, lease == owner, automaticMediaToken == generation,
+                  phase == .connected, appInForeground, inbox === store, stillOffers(item, inbox: store) else { return }
+            if cachedMedia(key, kind: item.slot.kind) != nil { continue }
+            guard let image = await cachedPresentation(accountMediaSlot(key, variant, packet)) else { continue }
+            guard !Task.isCancelled, lease == owner, automaticMediaToken == generation,
+                  phase == .connected, appInForeground, inbox === store, stillOffers(item, inbox: store) else { return }
+            cacheAutomaticMedia(item, copy: .preview(image))
+        }
+        #if os(iOS)
+        if let picture = row.attachedImage, let packet = picture.protectedPacket,
+           cachedConversationPicture(key, in: store) == nil,
+           let image = await cachedPresentation(accountMediaSlot(key, "picture-original-still", packet))?.images.first,
+           !Task.isCancelled, lease == owner, automaticMediaToken == generation, appInForeground,
+           phase == .connected, inbox === store, store.picture(for: key) == picture {
+            rememberMediaStill(image, key: key, packet: packet)
+        }
+        if let video = row.attachedVideo, let packet = video.protectedPacket,
+           cachedVideoPoster(key, in: store) == nil,
+           let image = await cachedPresentation(accountMediaSlot(key, "video-poster", packet))?.images.first,
+           !Task.isCancelled, lease == owner, automaticMediaToken == generation, appInForeground,
+           phase == .connected, inbox === store, store.video(for: key) == video {
+            rememberMediaStill(image, key: key, packet: packet)
+        }
+        #endif
+        if let voice = row.attachedVoice, let packet = voice.protectedPacket, !hasCachedVoice(key),
+           let wave = await AccountMediaCache.shared.load(accountMediaSlot(key, "voice-wave", packet),
+                                                         format: "voice", maximum: 16 * 1024 * 1024),
+           VoiceWave.accepts(wave), !Task.isCancelled, lease == owner, automaticMediaToken == generation,
+           appInForeground, phase == .connected, inbox === store, store.voice(for: key) == voice {
+            cacheAutomaticMedia(.init(key: key, offer: .voice(voice, bytes: 1)), copy: .voice(wave))
+        }
+    }
+
+    func hasCachedVoice(_ key: MessageKey) -> Bool { cachedMedia(key, kind: .voice) != nil }
+
+    #if os(iOS)
+    func cachedVideoPoster(_ key: MessageKey, in store: DemoStore) -> CGImage? {
+        guard inbox === store, phase == .connected, appInForeground, let packet = store.video(for: key)?.protectedPacket
+        else { return nil }
+        return mediaStills.first { $0.key == key && $0.packet == packet }?.image
+    }
+
+    private func rememberMediaStill(_ image: CGImage, key: MessageKey, packet: Data) {
+        mediaStills.removeAll { $0.key == key }
+        if mediaStills.count >= MediaDownloadPolicy.maxCacheItems { mediaStills.removeFirst() }
+        mediaStills.append((key, packet, image))
+    }
+
+    func publishCachedVideo(_ movie: StagedVideo, key: MessageKey, kind: VideoKind, permits: () -> Bool = { true }) async {
+        guard permits(), !Task.isCancelled, phase == .connected, appInForeground, movie.ready, let inbox,
+              let video = inbox.video(for: key), let packet = video.protectedPacket,
+              let offered = video.copies.first(where: { $0.kind == kind }) else { return }
+        let owner = lease, generation = automaticMediaToken
+        cacheAutomaticMedia(.init(key: key, offer: .movie(video, offered)), copy: .movie(movie))
+        if cachedVideoPoster(key, in: inbox) != nil { return }
+        let generator = AVAssetImageGenerator(asset: movie.asset)
+        generator.maximumSize = CGSize(width: 320, height: 320)
+        generator.appliesPreferredTrackTransform = true
+        guard let frame = try? await generator.image(at: .zero).image, permits(), !Task.isCancelled,
+              lease == owner, automaticMediaToken == generation, phase == .connected, appInForeground,
+              self.inbox === inbox, inbox.video(for: key) == video else { return }
+        rememberMediaStill(frame, key: key, packet: packet)
+        let bytes = NSMutableData()
+        guard let output = CGImageDestinationCreateWithData(bytes, "public.jpeg" as CFString, 1, nil)
+        else { return }
+        CGImageDestinationAddImage(output, frame, nil)
+        guard CGImageDestinationFinalize(output) else { return }
+        await storePresentation(.still(bytes as Data, limited: false),
+                                at: accountMediaSlot(key, "video-poster", packet))
+    }
+    #endif
+
+    func restoreCachedVideo(_ key: MessageKey, kind: VideoKind, in store: DemoStore,
+                            permits: () -> Bool) async -> StagedVideo? {
+        guard permits(), !Task.isCancelled, appInForeground, phase == .connected, inbox === store else { return nil }
+        if let ready = cachedVideo(key, kind: kind) { return ready }
+        guard let video = store.video(for: key), let packet = video.protectedPacket,
+              let offered = video.copies.first(where: { $0.kind == kind }),
+              let staging = try? offered.makeStaging(allowStandardRepresentation: true) else { return nil }
+        let owner = lease, generation = automaticMediaToken
+        guard let hit = await AccountMediaCache.shared.restore(accountMediaSlot(key, "video-" + kind.rawValue, packet),
+                  to: staging, formats: ["mp4", "mov"]),
+              let format = VideoFileReceipt.Format(rawValue: hit.format),
+              permits(), !Task.isCancelled, lease == owner, automaticMediaToken == generation, appInForeground,
+              phase == .connected, inbox === store, store.video(for: key) == video else { return nil }
+        return try? StagedVideo(staging: staging, kind: kind, receipt: .init(
+            file: .init(byteCount: hit.bytes, sha256: hit.sha256), format: format))
+    }
+
+    func restoreCachedFile(_ key: MessageKey, in store: DemoStore, permits: () -> Bool) async -> AttachmentStaging? {
+        guard permits(), !Task.isCancelled, appInForeground, phase == .connected, inbox === store else { return nil }
+        if let ready = cachedFile(key) { return ready }
+        guard let file = store.file(for: key), let packet = file.protectedPacket,
+              let stage = try? AttachmentStaging(file: file) else { return nil }
+        let owner = lease, generation = automaticMediaToken
+        guard await AccountMediaCache.shared.restore(accountMediaSlot(key, "file", packet),
+                  to: stage, formats: ["file"]) != nil,
+              permits(), !Task.isCancelled, lease == owner, automaticMediaToken == generation, appInForeground,
+              phase == .connected, inbox === store, store.file(for: key) == file else { return nil }
+        cacheAutomaticMedia(.init(key: key, offer: .file(file)), copy: .file(stage))
+        return stage
     }
 
     func cachedFile(_ key: MessageKey) -> AttachmentStaging? {
@@ -3895,14 +5144,51 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     #if os(iOS)
     func cachedConversationMediaImage(_ key: MessageKey, in store: DemoStore) -> CGImage? {
+        cachedConversationPicture(key, in: store)?.images.first
+    }
+
+    func cachedConversationPicture(_ key: MessageKey, in store: DemoStore) -> PicturePresentation? {
         guard inbox === store, store.canReadLocalThread(key.threadID) else { return nil }
-        for variant: PictureVariant in [.thumbnail, .standard] {
+        for variant: PictureVariant in [.standard, .thumbnail, .original] {
             if let entry = cachedMedia(key, kind: .preview(variant)),
-               case .preview(let presentation) = entry.copy, let image = presentation.images.first { return image }
+               case .preview(let presentation) = entry.copy { return presentation }
         }
-        return nil
+        guard phase == .connected, appInForeground, let packet = store.picture(for: key)?.protectedPacket,
+              let still = mediaStills.first(where: { $0.key == key && $0.packet == packet })?.image else { return nil }
+        return .init(images: [still], ends: [], cycles: nil, limited: false)
     }
     #endif
+
+    func cachedStickerAnimation(_ key: MessageKey, in store: DemoStore) -> Data? {
+        guard inbox === store, store.canReadLocalThread(key.threadID),
+              let entry = cachedMedia(key, kind: .sticker), case .sticker(let bytes) = entry.copy else { return nil }
+        return bytes
+    }
+
+    func restoreVerifiedStickerAnimation(_ key: MessageKey, in store: DemoStore) async -> Data? {
+        guard phase == .connected, appInForeground, inbox === store,
+              store.canReadLocalThread(key.threadID), let sticker = store.sticker(for: key),
+              let packet = sticker.protectedPacket, let digest = sticker.digest,
+              let length = prefetchReservation("sticker_length", key: key, packet: packet),
+              let cache = try? VerifiedStickerCache.appCache(account: account) else { return nil }
+        let owner = lease
+        let generation = automaticMediaToken
+        let task = Task.detached(priority: .utility) {
+            guard !Task.isCancelled else { return nil as Data? }
+            return cache.load(key, digest: digest, length: length)
+        }
+        let data = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+        guard !Task.isCancelled, phase == .connected, appInForeground, lease == owner, inbox === store,
+              automaticMediaToken == generation, store.sticker(for: key) == sticker else { return nil }
+        return data
+    }
+
+    func cachedStickerThumbnail(_ key: MessageKey, in store: DemoStore) -> CGImage? {
+        guard inbox === store, store.canReadLocalThread(key.threadID),
+              let entry = cachedMedia(key, kind: .stickerThumbnail),
+              case .preview(let still) = entry.copy else { return nil }
+        return still.images.first
+    }
 
     private func cachedMedia(_ key: MessageKey, kind: AutomaticMediaItem.Slot.Kind) -> AutomaticMediaCache.Entry? {
         guard phase == .connected, appInForeground, let inbox else { return nil }
@@ -4143,7 +5429,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             else { return .init(.needsReview) }
             let checked = result.checked(for: claim)
             if current(owner, request), result.approvalRequired {
-                retire(as: .failed(issue("approval_required")))
+                endRejectedConnection("approval_required")
             } else if current(owner, request), generation == remarkEpoch,
                       checked.status == .stale || checked.status == .confirmed {
                 remarkSnapshot = checked.observed
@@ -4204,7 +5490,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             guard reply.kind == "privacy_outcome", let result = reply.privacyOutcome else { return .init(.needsReview) }
             let checked = result.checked(for: claim)
             if current(owner, request), result.approvalRequired {
-                retire(as: .failed(issue("approval_required")))
+                endRejectedConnection("approval_required")
             } else if current(owner, request), generation == privacyEpoch,
                       checked.status == .stale || checked.status == .confirmed || checked.status == .partial {
                 privacySnapshot = checked.observed
@@ -4266,7 +5552,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             else { return .init(.needsReview) }
             let checked = result.checked(for: attempt)
             if current(owner, request), result.approvalRequired {
-                retire(as: .failed(issue("approval_required")))
+                endRejectedConnection("approval_required")
             } else if current(owner, request), generation == removalEpoch, checked.status == .stale {
                 removalSnapshot = checked.observed
             }
@@ -4300,7 +5586,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             else { return .init(.needsReview) }
             let checked = result.checked(for: attempt)
             if current(owner, request), checked.approvalRequired {
-                retire(as: .failed(issue("approval_required")))
+                endRejectedConnection("approval_required")
             }
             return checked
         } catch { return .init(.needsReview) }
@@ -4370,7 +5656,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             ]])
             guard reply.kind == "group_edit", let outcome = reply.groupEdit else { return .init(.needsReview) }
             let result = outcome.checked(for: attempt, own: account)
-            if current(owner, request), result.approvalRequired { retire(as: .failed(issue("approval_required"))) }
+            if current(owner, request), result.approvalRequired { endRejectedConnection("approval_required") }
             else if current(owner, request), generation == groupManagementEpoch,
                     result.status == .confirmed || result.status == .stale {
                 groupManagementSnapshot = result.observed
@@ -4438,7 +5724,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             guard reply.kind == "thread_preference_outcome", let result = reply.threadPreferenceOutcome
             else { return .init(.needsReview) }
             let checked = result.checked(for: attempt, own: account)
-            if current(owner, request), checked.approvalRequired { retire(as: .failed(issue("approval_required"))) }
+            if current(owner, request), checked.approvalRequired { endRejectedConnection("approval_required") }
             else if current(owner, request), generation == threadPreferenceEpoch,
                     checked.status == .confirmed || checked.status == .stale {
                 threadPreferenceSnapshot = checked.observed
@@ -4479,7 +5765,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             ]])
             guard reply.kind == "conversation_read", let outcome = reply.readOutcome else { return .init(.needsReview) }
             let checked = outcome.checked(for: attempt)
-            if current(owner, request), checked.approvalRequired { retire(as: .failed(issue("approval_required"))) }
+            if current(owner, request), checked.approvalRequired { endRejectedConnection("approval_required") }
             return checked
         } catch { return .init(.needsReview) }
     }
@@ -4561,7 +5847,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         let request = lease
         guard foreground.map({ receiving(owner, request, $0) }) ?? true else { return false }
         do {
-            let reply = try await owner.call(["action": "roster", "room": room])
+            var input: [String: Any] = ["action": "roster", "room": room]
+            if let foreground { input["generation"] = foreground }
+            let reply = try await owner.call(input)
             guard !Task.isCancelled, foreground.map({ receiving(owner, request, $0) }) ?? true,
                   self.inbox === inbox, acceptsRead(reply, owner: owner, request: request),
                   reply.kind == "roster", let roster = reply.roster else {
@@ -4579,40 +5867,65 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     func previewPicture(_ key: MessageKey, using variant: PictureVariant, reservation: UInt64? = nil,
                         quoted: Bool = false, permits: () -> Bool = { true }) async throws -> PicturePresentation {
         guard permits() else { throw NativeIssue.unavailable }
+        let slot: AutomaticMediaItem.Slot.Kind = .preview(variant)
         func source(_ store: DemoStore) -> AttachedPicture? {
-            quoted ? store.quotedMedia(for: key)?.image : store.picture(for: key)
+            return quoted ? store.quotedMedia(for: key)?.image : store.picture(for: key)
         }
         if reservation == nil {
-            if !quoted, let cached = cachedMedia(key, kind: .preview(variant)), case .preview(let image) = cached.copy { return image }
+            if !quoted, let cached = cachedMedia(key, kind: slot), case .preview(let image) = cached.copy { return image }
             await yieldAutomaticMedia()
         }
         guard permits(), !Task.isCancelled, phase == .connected, reservation == nil || (!syncing && activeScopedSends == 0),
               let owner = link, let inbox,
               let image = source(inbox), image.variants.contains(variant),
               let packet = image.protectedPacket else { throw NativeIssue.unavailable }
-        let tracked = reservation == nil ? trackDownload(.attachment(key, kind: .preview(variant), quoted: quoted)) : nil
+        let cache = accountMediaSlot(key, "picture-preview-" + variant.rawValue, packet, quoted: quoted)
+        let request = lease, generation = automaticMediaToken
+        func valid() -> Bool {
+            permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox &&
+                phase == .connected && automaticMediaToken == generation && source(inbox) == image
+        }
+        if let restored = await cachedPresentation(cache) {
+            guard valid() else { throw NativeIssue.unavailable }
+            if !quoted {
+                cacheAutomaticMedia(.init(key: key, offer: .preview(image, variant, bytes: reservation ?? 1)), copy: .preview(restored))
+            }
+            return restored
+        }
+        guard valid(), reservation == nil || (!syncing && activeScopedSends == 0) else { throw NativeIssue.unavailable }
+        let tracked = reservation == nil ? trackDownload(.attachment(key, kind: slot, quoted: quoted)) : nil
         var verifiedForTasks = false
         defer { finishDownload(tracked, completed: verifiedForTasks) }
-        let request = lease
         activeScopedSends += 1
         defer { activeScopedSends -= 1 }
         var control: [String: Any] = ["media": pictureLookup(key, packet: packet), "variant": variant.rawValue]
         if let reservation { control["reservation"] = reservation }
         let reply = try await owner.picturePreview(control)
         guard permits(), acceptsRead(reply, owner: owner, request: request), !Task.isCancelled,
-              source(inbox) == image, reply.kind == "image" else {
-            throw NativeIssue.invalidReply
-        }
+              source(inbox) == image else { throw NativeIssue.unavailable }
+        guard reply.kind == "image" else { throw mediaRejection(reply, work: tracked) }
         let payload: PicturePreviewPayload
         switch (reply.imagePreview, reply.pictureMotion) {
         case (let still?, nil): payload = .still(still, limited: reply.previewLimited == true)
         case (nil, let motion?) where reply.previewLimited != true: payload = .motion(motion)
         default: throw NativeIssue.invalidReply
         }
-        let rendered = try await payload.presentation()
+        let rendered = try await observeDownloadFailure(tracked) {
+            do { return try await payload.presentation() }
+            catch {
+                if Task.isCancelled { throw CancellationError() }
+                throw DownloadDiagnostic.Failure(stage: .decode, code: .unsupported)
+            }
+        }
         guard permits(), !Task.isCancelled, acceptsRead(reply, owner: owner, request: request),
               source(inbox) == image else { throw NativeIssue.unavailable }
-        if reservation == nil && !quoted { clearAutomaticIssue(key, kind: .preview(variant)) }
+        guard valid() else { throw NativeIssue.unavailable }
+        if !quoted {
+            clearAutomaticIssue(key, kind: slot)
+            cacheAutomaticMedia(.init(key: key, offer: .preview(image, variant, bytes: reservation ?? 1)), copy: .preview(rendered))
+        }
+        await storePresentation(payload, at: cache)
+        guard valid() else { throw NativeIssue.unavailable }
         verifiedForTasks = true
         return rendered
     }
@@ -4648,20 +5961,65 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
               !syncing, activeScopedSends == 0, staging.name == StagedOriginalPicture.stagingName,
               let offer = source(inbox), let packet = offer.protectedPacket,
               originalPictureOffer(key, quoted: quoted)?.boundary == staging.boundary else { throw NativeIssue.unavailable }
+        let disk = accountMediaSlot(key, "picture-source-original", packet, quoted: quoted)
+        let request = lease, generation = automaticMediaToken
+        func valid() -> Bool {
+            permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox &&
+                phase == .connected && automaticMediaToken == generation && source(inbox) == offer
+        }
+        if let cached = await AccountMediaCache.shared.restore(disk, to: staging, formats: ["jpg", "png", "gif", "webp", "wxgf"]),
+           let format = OriginalPictureReceipt.Format(rawValue: cached.format) {
+            guard valid() else { throw NativeIssue.unavailable }
+            let copy = try StagedOriginalPicture(staging: staging, receipt: .init(
+                file: .init(byteCount: cached.bytes, sha256: cached.sha256), format: format))
+            if !quoted { cacheAutomaticMedia(.init(key: key, offer: .original(offer, bytes: copy.byteCount)), copy: .original(copy)) }
+            return copy
+        }
+        guard valid(), !syncing, activeScopedSends == 0 else { throw NativeIssue.unavailable }
         let tracked = !automatic ? trackDownload(.attachment(key, kind: .original, quoted: quoted), staging: staging) : nil
         var verifiedForTasks = false
         defer { finishDownload(tracked, completed: verifiedForTasks) }
-        let request = lease
         activeScopedSends += 1
         defer { activeScopedSends -= 1 }
         let reply = try await owner.streamFile(pictureLookup(key, packet: packet), into: staging, kind: .originalPicture)
         guard permits(), !Task.isCancelled, acceptsRead(reply, owner: owner, request: request), self.inbox === inbox,
-              source(inbox) == offer, reply.kind == "verifiedPicture",
-              let receipt = reply.verifiedPicture else { throw NativeIssue.unavailable }
+              source(inbox) == offer else { throw NativeIssue.unavailable }
+        guard reply.kind == "verifiedPicture", let receipt = reply.verifiedPicture
+        else { throw mediaRejection(reply, work: tracked) }
         let copy = try StagedOriginalPicture(staging: staging, receipt: receipt)
-        if !automatic && !quoted { clearAutomaticIssue(key, kind: .original) }
+        guard valid() else { throw NativeIssue.unavailable }
+        if !quoted {
+            clearAutomaticIssue(key, kind: .original)
+            cacheAutomaticMedia(.init(key: key, offer: .original(offer, bytes: copy.byteCount)), copy: .original(copy))
+        }
+        await AccountMediaCache.shared.save(disk, staging: staging, url: copy.url, receipt: receipt.file, format: receipt.format.rawValue)
+        guard valid() else { throw NativeIssue.unavailable }
+        #if os(iOS)
+        if !quoted, cachedConversationPicture(key, in: inbox) == nil, let still = await copy.displayStill(), valid(),
+           let frame = (try? await PicturePreviewPayload.still(still, limited: false).presentation())?.images.first, valid() {
+            rememberMediaStill(frame, key: key, packet: packet)
+            await storePresentation(.still(still, limited: false), at: accountMediaSlot(key, "picture-original-still", packet))
+        }
+        #endif
+        guard valid() else { throw NativeIssue.unavailable }
         verifiedForTasks = true
         return copy
+    }
+
+    private func expandCard(_ original: ChatMessage, owner: NativeLink, inbox: DemoStore,
+                            request: UUID, generation: UInt64) async -> Bool {
+        guard receiving(owner, request, generation), let packet = original.pendingCardPacket,
+              inbox.snapshot.messages.contains(original), !readingForward else { return false }
+        readingForward = true
+        defer { if current(owner, request) { readingForward = false } }
+        let reply = try? await owner.call([
+            "action":"expand_card", "generation":generation, "thread":original.threadID,
+            "server_id":original.id, "packet":packet.base64EncodedString(),
+        ])
+        guard let reply, receiving(owner, request, generation), self.inbox === inbox,
+              acceptsRead(reply, owner: owner, request: request),
+              reply.kind == "expanded", let card = reply.expanded else { return false }
+        return inbox.retainExpandedCard(card, replacing: original)
     }
 
     func loadForwarded(_ key: MessageKey) async throws -> ForwardedText {
@@ -4848,20 +6206,35 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
               file.byteCount == staging.expectedBytes, file.name == staging.name, file.isValid else {
             throw NativeIssue.unavailable
         }
+        let disk = accountMediaSlot(key, "file", packet)
+        let request = lease, generation = automaticMediaToken
+        func valid() -> Bool {
+            permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox &&
+                phase == .connected && automaticMediaToken == generation && inbox.file(for: key) == file
+        }
+        if await AccountMediaCache.shared.restore(disk, to: staging, formats: ["file"]) != nil {
+            guard valid() else { throw NativeIssue.unavailable }
+            cacheAutomaticMedia(.init(key: key, offer: .file(file)), copy: .file(staging))
+            return
+        }
+        guard valid(), !syncing, activeScopedSends == 0 else { throw NativeIssue.unavailable }
         let tracked = !automatic ? trackDownload(.media(.init(key: key, kind: .file)), staging: staging) : nil
         var verifiedForTasks = false
         defer { finishDownload(tracked, completed: verifiedForTasks) }
-        let request = lease
         activeScopedSends += 1
         defer { activeScopedSends -= 1 }
         let reply = try await owner.streamFile([
             "thread":key.threadID, "server_id":key.serverOrLocalID, "packet":packet.base64EncodedString()
         ], into: staging)
         guard permits(), acceptsRead(reply, owner: owner, request: request), self.inbox === inbox,
-              inbox.file(for: key) == file, !Task.isCancelled,
-              reply.kind == "verifiedFile", let verified = reply.verifiedFile,
-              staging.matches(verified) else { throw NativeIssue.unavailable }
-        if !automatic { clearAutomaticIssue(key, kind: .file) }
+              inbox.file(for: key) == file, !Task.isCancelled else { throw NativeIssue.unavailable }
+        guard reply.kind == "verifiedFile", let verified = reply.verifiedFile, staging.matches(verified)
+        else { throw mediaRejection(reply, work: tracked) }
+        guard valid() else { throw NativeIssue.unavailable }
+        clearAutomaticIssue(key, kind: .file)
+        cacheAutomaticMedia(.init(key: key, offer: .file(file)), copy: .file(staging))
+        await AccountMediaCache.shared.save(disk, staging: staging, url: staging.url, receipt: verified, format: "file")
+        guard valid() else { throw NativeIssue.unavailable }
         verifiedForTasks = true
     }
 
@@ -4906,14 +6279,27 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
               !syncing, activeScopedSends == 0, let card = inbox.channelsCard(for: key),
               let source = ChannelsVideoSource(account: account, key: key, card: card)
         else { throw NativeIssue.unavailable }
-        let tracked = trackDownload(.channels(key))
-        var verifiedForTasks = false
-        defer { finishDownload(tracked, completed: verifiedForTasks) }
-        let request = lease, generation = receptionGeneration
+        let request = lease, generation = receptionGeneration, cacheGeneration = automaticMediaToken
         func ownsCopy() -> Bool {
             permits() && receiving(owner, request, generation) && self.inbox === inbox &&
+                automaticMediaToken == cacheGeneration &&
                 source.matches(account: account, key: key, card: inbox.channelsCard(for: key))
         }
+        let disk = accountMediaSlot(key, "channels-video", source.packet)
+        if let stage = try? StagedChannelsVideo.makeStaging(),
+           let hit = await AccountMediaCache.shared.restore(disk, to: stage, formats: ["mp4"]) {
+            guard ownsCopy(), !Task.isCancelled else { throw NativeIssue.unavailable }
+            let receipt = AttachmentReceipt(byteCount: hit.bytes, sha256: hit.sha256)
+            if let copy = try? await StagedChannelsVideo.validate(stage, receipt: receipt, source: source) {
+                guard ownsCopy(), !Task.isCancelled else { throw NativeIssue.unavailable }
+                return copy
+            }
+        }
+        guard ownsCopy(), !Task.isCancelled, !syncing, activeScopedSends == 0 else { throw NativeIssue.unavailable }
+        let stage = try StagedChannelsVideo.makeStaging()
+        let tracked = trackDownload(.channels(key), staging: stage)
+        var verifiedForTasks = false
+        defer { finishDownload(tracked, completed: verifiedForTasks) }
         activeScopedSends += 1
         defer { activeScopedSends -= 1 }
         let signal = try FileTransferSignal()
@@ -4930,51 +6316,75 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             }
         }
         defer { monitor.cancel() }
-        let bytes = try await owner.fetchMedia([
-            "thread": key.threadID, "server_id": key.serverOrLocalID, "packet": source.packet.base64EncodedString()
-        ], kind: .channels, transfer: signal)
+        let reply = try await observeDownloadFailure(tracked) {
+            try await owner.streamFile([
+                "thread": key.threadID, "server_id": key.serverOrLocalID, "packet": source.packet.base64EncodedString()
+            ], into: stage, kind: .channels, signal: signal)
+        }
         guard ownsCopy() else { throw NativeIssue.unavailable }
-        let worker = Task.detached(priority: .userInitiated) {
-            try await StagedChannelsVideo.stageFromVerifiedResponse(bytes, source: source)
+        guard reply.kind == "verifiedFile", let receipt = reply.verifiedFile else {
+            throw mediaRejection(reply, work: tracked)
         }
-        let copy = try await withTaskCancellationHandler {
-            try await worker.value
-        } onCancel: {
-            worker.cancel()
+        let copy = try await observeDownloadFailure(tracked) {
+            try await StagedChannelsVideo.validate(stage, receipt: receipt, source: source)
         }
-        guard ownsCopy(), copy.staging.ready else { throw NativeIssue.unavailable }
+        guard ownsCopy(), copy.ready else { throw NativeIssue.unavailable }
+        await AccountMediaCache.shared.save(disk, staging: stage, url: copy.url, receipt: receipt, format: "mp4")
+        guard ownsCopy(), !Task.isCancelled else { throw NativeIssue.unavailable }
         verifiedForTasks = true
         return copy
     }
 
     func downloadVideo(_ key: MessageKey, copy: VideoKind, into staging: AttachmentStaging, automatic: Bool = false, permits: () -> Bool = { true }) async throws
-        -> VideoFileReceipt.Format {
+        -> VideoFileReceipt {
         guard permits() else { throw NativeIssue.unavailable }
         if !automatic { await yieldAutomaticMedia() }
         guard permits(), !Task.isCancelled, phase == .connected, let owner = link, let inbox,
               !syncing, activeScopedSends == 0,
               let video = inbox.video(for: key), let packet = video.protectedPacket,
               let offered = video.copies.first(where: { $0.kind == copy }),
-              offered.byteCount == staging.expectedBytes, staging.name == "movie.part" else {
-            throw NativeIssue.unavailable
+              staging.name == "movie.part" else { throw NativeIssue.unavailable }
+        let standardCap: UInt64?
+        switch staging.boundary {
+        case .exact(let length) where length == offered.byteCount: standardCap = nil
+        case .atMost(let cap) where !automatic && copy == .standard &&
+                cap >= offered.byteCount && cap <= AttachedVideo.maxReceiveBytes: standardCap = cap
+        default: throw NativeIssue.unavailable
         }
+        let disk = accountMediaSlot(key, "video-" + copy.rawValue, packet)
+        let request = lease, generation = automaticMediaToken
+        func valid() -> Bool {
+            permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox &&
+                phase == .connected && automaticMediaToken == generation && inbox.video(for: key) == video
+        }
+        if let cached = await AccountMediaCache.shared.restore(disk, to: staging, formats: ["mp4", "mov"]),
+           let format = VideoFileReceipt.Format(rawValue: cached.format) {
+            guard valid() else { throw NativeIssue.unavailable }
+            return .init(file: .init(byteCount: cached.bytes, sha256: cached.sha256), format: format)
+        }
+        guard valid(), !syncing, activeScopedSends == 0 else { throw NativeIssue.unavailable }
         let tracked = !automatic ? trackDownload(.media(.init(key: key, kind: .movie(copy))), staging: staging) : nil
         var verifiedForTasks = false
         defer { finishDownload(tracked, completed: verifiedForTasks) }
-        let request = lease
         activeScopedSends += 1
         defer { activeScopedSends -= 1 }
-        let reply = try await owner.streamFile([
+        var control: [String: Any] = [
             "thread": key.threadID, "server_id": key.serverOrLocalID, "packet": packet.base64EncodedString(),
             "copy": copy.rawValue
-        ], into: staging, kind: .video)
+        ]
+        if let standardCap { control["standard_cap"] = standardCap }
+        let reply = try await owner.streamFile(control, into: staging, kind: .video)
         guard permits(), acceptsRead(reply, owner: owner, request: request), self.inbox === inbox,
-              inbox.video(for: key) == video, !Task.isCancelled,
-              reply.kind == "verifiedVideo", let verified = reply.verifiedVideo,
-              staging.matches(verified.file) else { throw NativeIssue.unavailable }
+              inbox.video(for: key) == video, !Task.isCancelled else { throw NativeIssue.unavailable }
+        guard reply.kind == "verifiedVideo", let verified = reply.verifiedVideo,
+              verified.file.isValid, staging.ready(at: staging.url, confirmedBytes: verified.file.byteCount)
+        else { throw mediaRejection(reply, work: tracked) }
+        guard valid() else { throw NativeIssue.unavailable }
+        await AccountMediaCache.shared.save(disk, staging: staging, url: staging.url, receipt: verified.file, format: verified.format.rawValue)
+        guard valid() else { throw NativeIssue.unavailable }
         if !automatic { clearAutomaticIssue(key, kind: .movie(copy)) }
         verifiedForTasks = true
-        return verified.format
+        return verified
     }
 
     func cancelDiskFileSend(in thread: String) {
@@ -5139,20 +6549,40 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
               let voice = inbox.voice(for: key), let packet = voice.protectedPacket else {
             throw NativeIssue.unavailable
         }
+        let disk = accountMediaSlot(key, encoded ? "voice-silk" : "voice-wave", packet)
+        let request = lease, generation = automaticMediaToken
+        func valid() -> Bool {
+            permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox &&
+                phase == .connected && automaticMediaToken == generation && inbox.voice(for: key) == voice
+        }
+        if let data = await AccountMediaCache.shared.load(disk, format: "voice", maximum: 16 * 1024 * 1024),
+           (encoded ? VoiceWave.acceptsEncoded(data) : VoiceWave.accepts(data)) {
+            guard valid() else { throw NativeIssue.unavailable }
+            if !encoded { cacheAutomaticMedia(.init(key: key, offer: .voice(voice, bytes: reservation ?? 1)), copy: .voice(data)) }
+            return data
+        }
+        guard valid(), reservation == nil || (!syncing && activeScopedSends == 0) else { throw NativeIssue.unavailable }
         let tracked = reservation == nil ? trackDownload(encoded ? .encodedVoice(key) : .media(.init(key: key, kind: .voice))) : nil
         var verifiedForTasks = false
         defer { finishDownload(tracked, completed: verifiedForTasks) }
-        let request = lease
         activeScopedSends += 1
         defer { activeScopedSends -= 1 }
         var control: [String: Any] = ["media": pictureLookup(key, packet: packet)]
         if let reservation { control["reservation"] = reservation }
         if encoded { control["encoded"] = true }
-        let data = try await owner.fetchMedia(control, kind: encoded ? .encodedVoice : .voice)
+        let data = try await observeDownloadFailure(tracked) {
+            try await owner.fetchMedia(control, kind: encoded ? .encodedVoice : .voice)
+        }
         guard permits(), current(owner, request), phase == .connected, self.inbox === inbox,
               inbox.voice(for: key) == voice, !Task.isCancelled,
               (encoded ? VoiceWave.acceptsEncoded(data) : VoiceWave.accepts(data)) else { throw NativeIssue.unavailable }
-        if reservation == nil && !encoded { clearAutomaticIssue(key, kind: .voice) }
+        guard valid() else { throw NativeIssue.unavailable }
+        if !encoded {
+            clearAutomaticIssue(key, kind: .voice)
+            cacheAutomaticMedia(.init(key: key, offer: .voice(voice, bytes: reservation ?? 1)), copy: .voice(data))
+        }
+        await AccountMediaCache.shared.save(disk, data: data, format: "voice")
+        guard valid() else { throw NativeIssue.unavailable }
         verifiedForTasks = true
         return data
     }
@@ -5189,20 +6619,144 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         } catch { return .needsReview }
     }
 
+    /// One extra attempt for user-initiated sticker reads only, never for
+    /// automatic reads which have already reserved a single bounded transfer.
+    private func fetchStickerMedia(_ control: [String: Any], owner: NativeLink,
+                                   allowRetry: Bool, permits: () -> Bool) async throws -> Data {
+        guard permits(), !Task.isCancelled else { throw StickerDownloadIssue.cancelled }
+        do {
+            return try await owner.fetchMedia(control, kind: .sticker)
+        } catch let first as StickerReadFailure where allowRetry && first.issue.shouldRetry {
+            try await Task.sleep(for: .milliseconds(600))
+            guard permits(), !Task.isCancelled else { throw StickerDownloadIssue.cancelled }
+            do { return try await owner.fetchMedia(control, kind: .sticker) }
+            catch let last as StickerReadFailure {
+                throw StickerReadFailure(issue: last.issue, attempts: Array((first.attempts + last.attempts).suffix(32)))
+            }
+        }
+    }
+
+    func previewStickerThumbnail(_ key: MessageKey, reservation: UInt64? = nil, quoted: Bool = false,
+                                 recoverLength: Bool = false, permits: () -> Bool = { true },
+                                 display: (PicturePresentation) -> Void = { _ in }) async throws -> PicturePresentation {
+        guard permits(), !Task.isCancelled else { throw StickerDownloadIssue.cancelled }
+        if reservation == nil {
+            if !quoted, let cached = cachedMedia(key, kind: .stickerThumbnail),
+               case .preview(let still) = cached.copy { display(still); return still }
+            let slot = AutomaticMediaItem.Slot(key: key, kind: .stickerThumbnail)
+            if !quoted, automaticMediaActivity.active?.id == slot, let same = automaticMediaTask {
+                await same.value
+                guard permits(), !Task.isCancelled else { throw StickerDownloadIssue.cancelled }
+                if let cached = cachedMedia(key, kind: .stickerThumbnail), case .preview(let still) = cached.copy {
+                    display(still)
+                    return still
+                }
+            }
+            await yieldAutomaticMedia()
+        }
+        func source(_ store: DemoStore) -> AttachedSticker? {
+            quoted ? store.quotedMedia(for: key)?.sticker : store.sticker(for: key)
+        }
+        guard permits(), !Task.isCancelled, phase == .connected, appInForeground else {
+            throw StickerDownloadIssue.cancelled
+        }
+        guard reservation == nil || (!syncing && activeScopedSends == 0) else { throw StickerDownloadIssue.busy }
+        guard let owner = link, let inbox, let sticker = source(inbox), sticker.isValid,
+              let packet = sticker.thumbnailPacket ?? sticker.protectedPacket else { throw StickerDownloadIssue.noSource }
+        guard !recoverLength || reservation == nil else { throw StickerDownloadIssue.integrity }
+        let kind = recoverLength ? "sticker_recovery" : "sticker_thumbnail"
+        guard let cap = prefetchReservation(kind, key: key, packet: packet, limit: reservation) else {
+            throw StickerDownloadIssue.noSource
+        }
+        guard reservation == nil || reservation == cap else { throw StickerDownloadIssue.integrity }
+        let disk = accountMediaSlot(key, "sticker-thumbnail", packet, quoted: quoted)
+        let request = lease, generation = automaticMediaToken
+        func valid() -> Bool {
+            permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox && appInForeground &&
+                phase == .connected && automaticMediaToken == generation && source(inbox) == sticker
+        }
+        if let restored = await cachedPresentation(disk) {
+            guard valid() else { throw StickerDownloadIssue.cancelled }
+            if !quoted {
+                cacheAutomaticMedia(.init(key: key, offer: .stickerThumbnail(sticker, bytes: cap)), copy: .preview(restored))
+            }
+            display(restored)
+            return restored
+        }
+        guard valid(), reservation == nil || (!syncing && activeScopedSends == 0) else { throw StickerDownloadIssue.cancelled }
+        let tracked = reservation == nil ? trackDownload(.attachment(key, kind: .stickerThumbnail, quoted: quoted)) : nil
+        var verified = false
+        defer { finishDownload(tracked, completed: verified) }
+        activeScopedSends += 1
+        defer { activeScopedSends -= 1 }
+        let data = try await observeDownloadFailure(tracked) {
+            try await fetchStickerMedia(
+                ["media": pictureLookup(key, packet: packet), "preview": true, "reservation": cap,
+                 "recover_length": recoverLength],
+                owner: owner, allowRetry: reservation == nil && !recoverLength
+            ) {
+                permits() && self.current(owner, request) && self.phase == .connected &&
+                    self.inbox === inbox && self.appInForeground && source(inbox) == sticker
+            }
+        }
+        let rendered: PicturePresentation
+        do { rendered = try await PicturePreviewPayload.still(data, limited: false).presentation() }
+        catch { throw Task.isCancelled ? StickerDownloadIssue.cancelled : StickerDownloadIssue.format }
+        guard permits(), current(owner, request), phase == .connected, self.inbox === inbox, appInForeground,
+              source(inbox) == sticker, !Task.isCancelled else { throw StickerDownloadIssue.cancelled }
+        guard valid() else { throw StickerDownloadIssue.cancelled }
+        if !quoted {
+            clearAutomaticIssue(key, kind: .stickerThumbnail)
+            cacheAutomaticMedia(.init(key: key, offer: .stickerThumbnail(sticker, bytes: cap)), copy: .preview(rendered))
+        }
+        display(rendered)
+        await storePresentation(.still(data, limited: false), at: disk)
+        guard valid() else { throw StickerDownloadIssue.cancelled }
+        verified = true
+        return rendered
+    }
+
     func downloadSticker(_ key: MessageKey, reservation: UInt64? = nil, quoted: Bool = false,
                          permits: () -> Bool = { true }) async throws -> Data {
-        guard permits() else { throw NativeIssue.unavailable }
+        guard permits(), !Task.isCancelled else { throw StickerDownloadIssue.cancelled }
         func source(_ store: DemoStore) -> AttachedSticker? {
             quoted ? store.quotedMedia(for: key)?.sticker : store.sticker(for: key)
         }
         if reservation == nil {
             if !quoted, let cached = cachedMedia(key, kind: .sticker), case .sticker(let bytes) = cached.copy { return bytes }
+            let slot = AutomaticMediaItem.Slot(key: key, kind: .sticker)
+            if !quoted, automaticMediaActivity.active?.id == slot, let same = automaticMediaTask {
+                await same.value
+                guard permits(), !Task.isCancelled else { throw StickerDownloadIssue.cancelled }
+                if let cached = cachedMedia(key, kind: .sticker), case .sticker(let bytes) = cached.copy { return bytes }
+            }
             await yieldAutomaticMedia()
         }
-        guard permits(), !Task.isCancelled, phase == .connected, reservation == nil || (!syncing && activeScopedSends == 0),
-              let owner = link, let inbox,
-              let sticker = source(inbox), let packet = sticker.protectedPacket,
-              let digest = sticker.digest else { throw NativeIssue.unavailable }
+        guard permits(), !Task.isCancelled, phase == .connected, appInForeground else {
+            throw StickerDownloadIssue.cancelled
+        }
+        guard reservation == nil || (!syncing && activeScopedSends == 0) else { throw StickerDownloadIssue.busy }
+        guard let owner = link, let inbox, let sticker = source(inbox), sticker.isValid,
+              let packet = sticker.protectedPacket, let digest = sticker.digest else { throw StickerDownloadIssue.noSource }
+        if !quoted, let cached = await restoreVerifiedStickerAnimation(key, in: inbox) {
+            guard permits(), !Task.isCancelled, source(inbox) == sticker else { throw StickerDownloadIssue.cancelled }
+            return cached
+        }
+        let quotedDisk = accountMediaSlot(key, "sticker-original", packet, quoted: true)
+        let cacheOwner = lease, cacheGeneration = automaticMediaToken
+        if quoted, let cached = await AccountMediaCache.shared.load(quotedDisk, format: "sticker",
+                                                                    maximum: StickerFrames.receiveLimit),
+           AttachedSticker.identity(cached) == digest,
+           prefetchReservation("sticker_length", key: key, packet: packet) == UInt64(cached.count) {
+            guard permits(), !Task.isCancelled, lease == cacheOwner, automaticMediaToken == cacheGeneration,
+                  self.inbox === inbox, self.link === owner, appInForeground, phase == .connected,
+                  source(inbox) == sticker else { throw StickerDownloadIssue.cancelled }
+            return cached
+        }
+        guard permits(), !Task.isCancelled, phase == .connected, self.inbox === inbox,
+              self.link === owner, source(inbox) == sticker else { throw StickerDownloadIssue.cancelled }
+        guard reservation == nil || (!syncing && activeScopedSends == 0) else { throw StickerDownloadIssue.busy }
+        let generation = automaticMediaToken
         let tracked = reservation == nil ? trackDownload(.attachment(key, kind: .sticker, quoted: quoted)) : nil
         var verifiedForTasks = false
         defer { finishDownload(tracked, completed: verifiedForTasks) }
@@ -5211,11 +6765,29 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         defer { activeScopedSends -= 1 }
         var control: [String: Any] = ["media": pictureLookup(key, packet: packet)]
         if let reservation { control["reservation"] = reservation }
-        let data = try await owner.fetchMedia(control, kind: .sticker)
-        guard permits(), current(owner, request), phase == .connected, self.inbox === inbox,
-              source(inbox) == sticker, !Task.isCancelled, AttachedSticker.identity(data) == digest
-        else { throw NativeIssue.unavailable }
-        if reservation == nil && !quoted { clearAutomaticIssue(key, kind: .sticker) }
+        let data = try await observeDownloadFailure(tracked) {
+            try await fetchStickerMedia(control, owner: owner, allowRetry: reservation == nil) {
+                permits() && self.current(owner, request) && self.phase == .connected &&
+                    self.inbox === inbox && self.appInForeground && source(inbox) == sticker
+            }
+        }
+        guard permits(), current(owner, request), phase == .connected, self.inbox === inbox, appInForeground,
+              source(inbox) == sticker, !Task.isCancelled else { throw StickerDownloadIssue.cancelled }
+        guard AttachedSticker.identity(data) == digest else { throw StickerDownloadIssue.integrity }
+        if !quoted, automaticMediaToken == generation,
+           let length = prefetchReservation("sticker_length", key: key, packet: packet),
+           let cache = try? VerifiedStickerCache.appCache(account: account) {
+            try? cache.save(data, key: key, digest: digest, length: length)
+        }
+        if !quoted {
+            clearAutomaticIssue(key, kind: .sticker)
+            cacheAutomaticMedia(.init(key: key, offer: .sticker(sticker, bytes: UInt64(data.count))), copy: .sticker(data))
+        } else if automaticMediaToken == generation {
+            await AccountMediaCache.shared.save(quotedDisk, data: data, format: "sticker")
+            guard permits(), !Task.isCancelled, current(owner, request), automaticMediaToken == generation,
+                  self.inbox === inbox, appInForeground, phase == .connected, source(inbox) == sticker
+            else { throw StickerDownloadIssue.cancelled }
+        }
         verifiedForTasks = true
         return data
     }
@@ -5294,6 +6866,25 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         } catch { return .needsReview }
     }
 
+    private func reconcileStickerLibrary(_ owner: NativeLink, inbox: DemoStore,
+                                         request: UUID, generation: UInt64) async -> Bool {
+        guard receiving(owner, request, generation), self.inbox === inbox else { return false }
+        let reply = try? await owner.call(["action":"sticker_library", "generation":generation,
+                                           "query":["command":"reconcile"]])
+        guard let reply, receiving(owner, request, generation), self.inbox === inbox,
+              acceptsRead(reply, owner: owner, request: request),
+              reply.kind == "library", let result = reply.library, result.isValid,
+              result.saved != nil, result.packs != nil, result.addedFeed == true, result.complete == true
+        else { return false }
+        if !libraryMutationRunning {
+            try? stickerJournal().reconcile(result)
+            refreshedStickerLibrary = result
+            stickerLibraryUpdate = UUID()
+            return true
+        }
+        return false
+    }
+
     private func stickerJournal() throws -> StickerLibraryJournal {
         if let libraryJournal { return libraryJournal }
         let inboxFile = try DiskInbox.appSupport(for: account)
@@ -5307,7 +6898,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         guard phase == .connected, let owner = link, permitted() else { throw NativeIssue.unavailable }
         let request = lease
         let reply = try await owner.call(["action": "sticker_library", "query": query])
-        guard current(owner, request), phase == .connected, !Task.isCancelled, permitted(),
+        guard permitted(), acceptsRead(reply, owner: owner, request: request),
               reply.kind == "library", let record = reply.library, record.isValid else { throw NativeIssue.unavailable }
         // The Rust reply only exposes complete Saved and Added snapshots.
         if !libraryMutationRunning { try? stickerJournal().reconcile(record) }
@@ -5529,6 +7120,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     func close() {
         #if os(iOS)
+        directRestorePaused = true
         cancelAutomaticForegroundRestore()
         #endif
         retire(as: .idle)
@@ -5554,6 +7146,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         manualDownloadJournal = .init()
         guard phase != .closing else { return }
         stopForegroundReception()
+        refreshedStickerLibrary = nil
         lease = UUID()
         ownNickname = nil
         displayedNamePeers.removeAll()
@@ -5568,6 +7161,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         forgetThreadPreferenceSelection()
         qr = nil
         pairingWindow = nil
+        pairingUsesSavedDevice = false
         pairingStartedOnPhone = false
         pairingLAN = nil
         pairingLANStatus = nil
@@ -5575,6 +7169,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         inbox?.clearVoiceRetryAudio()
         inbox = nil
         vaultBusy = false
+        readingForward = false
         checking = false
         syncing = false
         guard let owner = link else { phase = next; return }
@@ -5595,6 +7190,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     private func issue(_ code: String?) -> String {
         switch code {
         case "approval_required": String(localized: "需要重新授权")
+        case "saved_device_approval_required": String(localized: "当前会话已失效，可以请求另一台设备确认登录")
+        case "saved_device_trust_rejected":
+            String(localized: "没有可用的本机设备授权，请重新扫码")
         case "account_mismatch": String(localized: "账号与授权范围不符")
         case "transport_unavailable": String(localized: "无法连接授权服务")
         case "unsupported_confirmation": String(localized: "微信需要局域网确认；启用后请重新扫码")

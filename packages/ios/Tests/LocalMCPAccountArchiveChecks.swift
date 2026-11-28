@@ -57,6 +57,20 @@ private enum LocalMCPAccountArchiveChecks {
         let byTitle = Dictionary(uniqueKeysWithValues: archiveThreads.map { ($0["title"] as! String, $0["id"] as! String) })
         let mainArchiveID = byTitle[selected]!, archiveID = byTitle[extra]!
         precondition(selectedID != mainArchiveID)
+        let asyncHistory = await asyncCall(service, "wechat_history", ["threadId": selectedID])
+        precondition(rows(asyncHistory).count == 1 && asyncHistory?.object["scope"] == nil)
+        let asyncSearch = await asyncCall(service, "wechat_archive_search", ["query": "FIXTURE", "limit": 1])
+        let asyncCursor = asyncSearch?.object["nextCursor"] as! String
+        precondition(rows(asyncSearch).count == 1 && asyncSearch?.object["scope"] as? String == "account_archive")
+        let asyncPage = await asyncCall(service, "wechat_archive_search", ["query": "FIXTURE", "cursor": asyncCursor])
+        precondition(rows(asyncPage).count == 1 && messageID(rows(asyncPage)[0]) != messageID(rows(asyncSearch)[0]))
+        let wrongCursor = await asyncCall(service, "wechat_search_messages", ["query": "FIXTURE", "cursor": asyncCursor])
+        let wrongThread = await asyncCall(service, "wechat_history", ["threadId": archiveID])
+        let wrongAccount = await asyncCall(service, "wechat_archive_search", ["query": "FIXTURE"], account: "other")
+        let absentGrant = await asyncCall(noArchive, "wechat_archive_search", ["query": "FIXTURE"])
+        let absentThread = await asyncCall(service, "wechat_search", ["query": "FIXTURE"])
+        let invalidLimit = await asyncCall(service, "wechat_archive_search", ["query": "FIXTURE", "limit": 50])
+        precondition([wrongCursor, wrongThread, wrongAccount, absentGrant, absentThread, invalidLimit].allSatisfy { $0 == nil })
         precondition(rows(call(service, "wechat_archive_threads", ["query": extra])).count == 1)
         precondition(call(service, "wechat_history", ["threadId": archiveID]) == nil)
         precondition(call(service, "wechat_archive_history", ["threadId": selectedID]) == nil)
@@ -107,6 +121,8 @@ private enum LocalMCPAccountArchiveChecks {
         precondition(call(service, "wechat_archive_media", transfer) == nil)
         service.stop()
         precondition(call(service, "wechat_archive_threads") == nil)
+        let stopped = await asyncCall(service, "wechat_archive_search", ["query": "FIXTURE"])
+        precondition(stopped == nil)
         print("MCP archive checks passed: distinct scopes, cursor isolation, frozen membership, reviewed media and unchanged unread state.")
     }
 
@@ -125,8 +141,19 @@ private enum LocalMCPAccountArchiveChecks {
     private static func call(_ service: LocalMCPService, _ name: String, _ args: [String: Any] = [:]) -> Reply? {
         var input = args
         input["accountId"] = "iphone"
-        guard let result = rpc(service, "tools/call", ["name": name, "arguments": input]),
-              result["isError"] as? Bool != true, let blocks = result["content"] as? [[String: Any]],
+        return toolReply(rpc(service, "tools/call", ["name": name, "arguments": input]))
+    }
+
+    private static func asyncCall(_ service: LocalMCPService, _ name: String, _ args: [String: Any],
+                                  account: String = "iphone") async -> Reply? {
+        var input = args
+        input["accountId"] = account
+        let response = await service.respondAsynchronously(to: request("tools/call", ["name": name, "arguments": input]))
+        return toolReply(rpcResult(response))
+    }
+
+    private static func toolReply(_ input: [String: Any]?) -> Reply? {
+        guard let result = input, result["isError"] as? Bool != true, let blocks = result["content"] as? [[String: Any]],
               let text = blocks.first?["text"] as? String,
               let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
         else { return nil }
@@ -134,9 +161,16 @@ private enum LocalMCPAccountArchiveChecks {
     }
 
     private static func rpc(_ service: LocalMCPService, _ method: String, _ params: [String: Any]) -> [String: Any]? {
-        let response = service.respond(to: try! JSONSerialization.data(withJSONObject: [
+        rpcResult(service.respond(to: request(method, params)))
+    }
+
+    private static func request(_ method: String, _ params: [String: Any]) -> Data {
+        try! JSONSerialization.data(withJSONObject: [
             "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
-        ]))
+        ])
+    }
+
+    private static func rpcResult(_ response: (status: Int, body: Data)) -> [String: Any]? {
         guard response.status == 200, let object = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any]
         else { return nil }
         return object["result"] as? [String: Any]

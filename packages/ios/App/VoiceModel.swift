@@ -15,8 +15,25 @@ struct AttachedVoice: Codable, Equatable {
     let durationMS: UInt32?
     let protectedPacket: Data?
     var localPart: VoicePart? = nil
+    enum StreamState: String, Codable { case pending, incomplete, cancelled }
+    var streamState: StreamState? = nil
+    var settleAt: TimeInterval? = nil
+    var unreadOnSettlement: Bool? = nil
+
+    var isHiddenStream: Bool { streamState == .pending || streamState == .cancelled }
 
     var isValid: Bool {
+        guard let streamState else {
+            return settleAt == nil && unreadOnSettlement == nil && validPlayback
+        }
+        guard localPart == nil, protectedPacket == nil, durationMS == nil else { return false }
+        if streamState == .pending {
+            return settleAt.map { $0.isFinite && $0 > 0 } ?? (unreadOnSettlement == nil)
+        }
+        return settleAt == nil && unreadOnSettlement == nil
+    }
+
+    private var validPlayback: Bool {
         (durationMS.map { (1...300_000).contains($0) } ?? true) &&
             (protectedPacket.map { !$0.isEmpty && $0.count <= 24 * 1024 } ?? true) &&
             (localPart.map { $0.isValid && protectedPacket == nil &&
@@ -485,6 +502,7 @@ final class VoiceCapture {
         guard approvedRequest == request, !Task.isCancelled else { throw VoiceIssue.interrupted }
         guard allowed else { throw VoiceIssue.denied }
 
+        LocalMediaStorage.captureAbandoned()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("xiaomei-voice-" + request.uuidString,
                                                                                     isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,

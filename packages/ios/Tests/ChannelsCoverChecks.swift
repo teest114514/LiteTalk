@@ -46,10 +46,30 @@ private enum ChannelsCoverChecks {
         let exact = ChannelsCoverReply(thread: thread, serverId: video.id, pixels: Data([1]))
         precondition(exact.matches(video.key))
         precondition(!exact.matches(.init(threadID: "foreign", serverOrLocalID: video.id)))
+        let epoch = UUID()
+        let request = ChannelsCoverRequest(key: video.key, epoch: epoch, evidence: payload)
+        let changed = ChannelsCoverRequest(key: video.key, epoch: epoch, evidence: Data([0x99]))
+        let reopened = ChannelsCoverRequest(key: video.key, epoch: UUID(), evidence: payload)
+        var cache = ForegroundImageCache<ChannelsCoverRequest, ChannelsCoverRead<String>>(limit: 2)
+        let clock = ContinuousClock.now
+        let retryAt = clock + ChannelsCoverRetryPolicy.delay
+        cache.put(.retry(retryAt), for: request, at: clock, lifetime: ChannelsCoverRetryPolicy.delay)
+        if case .retry(let deadline) = cache.get(request, at: clock)?.value {
+            precondition(deadline == retryAt)
+        } else { preconditionFailure("temporary cover error is not reusable as a retry") }
+        precondition(cache.get(changed, at: clock) == nil && cache.get(reopened, at: clock) == nil)
+        precondition(cache.get(request, at: retryAt) == nil, "retry must be eligible on its deadline")
+        precondition(ChannelsCoverRetryPolicy.visibleAttempts == 2)
+        precondition(ChannelsCoverRetryPolicy.isTemporary(error: "busy", missingReply: false))
+        precondition(ChannelsCoverRetryPolicy.isTemporary(error: "transport_unavailable", missingReply: false))
+        precondition(ChannelsCoverRetryPolicy.isTemporary(error: nil, missingReply: true))
+        for terminal in ["media_unavailable", "cancelled", "approval_required", "invalid_request"] {
+            precondition(!ChannelsCoverRetryPolicy.isTemporary(error: terminal, missingReply: false))
+        }
         await store.refreshLive(authorized: { true }) { _ in
             .init(cursor: [3], hasMore: false, messages: [], deferred: [], recalls: [video.serviceKey])
         }
         precondition(store.channelsCoverEvidence(for: video.key) == nil)
-        print("Channels cover evidence enrichment, cache budget, exact reply and recall passed.")
+        print("Channels cover checks passed: exact evidence, retry expiry, account epoch, budget and recall.")
     }
 }

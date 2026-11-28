@@ -207,6 +207,7 @@ final class AttachmentStaging: @unchecked Sendable, Identifiable {
 
     init(name: String, boundary: Boundary, readable: Bool) throws {
         #if os(iOS)
+        LocalMediaStorage.captureAbandoned()
         _ = Self.removedAbandonedDownloads
         #endif
         guard AttachedFile.validName(name), (1...AttachedFile.maxDownloadBytes).contains(boundary.limit) else {
@@ -933,6 +934,16 @@ struct ConversationAttachmentDraft: Identifiable {
         self.stagedBytes = staged
     }
 
+    var containsOriginalMedia: Bool {
+        items.contains { item in
+            switch item {
+            case .picture(let photo): return photo.picture.original != nil
+            case .video(let video): return video.payload.original != nil
+            case .file: return false
+            }
+        }
+    }
+
     func reviewing(_ order: [UUID]) -> Self? {
         let source = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
         let selected = order.compactMap { source[$0] }
@@ -1013,8 +1024,15 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
     static let maxCacheItems = 12
 
     var mode: Mode = .off
+    var loadVisiblePreviews: Bool? = nil
     var limitBytes: UInt64 = 2 * Self.mib
     var isValid: Bool { Self.limits.contains(limitBytes) }
+    var visiblePreviewsEnabled: Bool { loadVisiblePreviews != false }
+
+    var visiblePolicy: Self {
+        if mode == .off && visiblePreviewsEnabled { return .init(mode: .wifi, limitBytes: Self.mib) }
+        return self
+    }
 
     func allows(_ network: MediaDownloadNetwork, foreground: Bool) -> Bool {
         guard foreground, isValid, mode != .off, network.available, !network.constrained else { return false }
@@ -1024,6 +1042,15 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
     func admits(_ size: UInt64?) -> Bool {
         guard mode != .off, isValid, let size else { return false }
         return (1...limitBytes).contains(size)
+    }
+}
+
+enum ConversationMediaTileSize {
+    static let landscape = CGSize(width: 210, height: 145)
+    static let portrait = CGSize(width: 145, height: 200)
+
+    static func fitting(width: Int, height: Int) -> CGSize {
+        width > 0 && height > width ? portrait : landscape
     }
 }
 
@@ -1039,23 +1066,26 @@ enum AutomaticMediaOffer: Equatable {
     case file(AttachedFile)
     case original(AttachedPicture, bytes: UInt64)
     case movie(AttachedVideo, VideoCopy)
+    case moviePoster(AttachedVideo, bytes: UInt64)
     case preview(AttachedPicture, PictureVariant, bytes: UInt64)
     case voice(AttachedVoice, bytes: UInt64)
-    case sticker(AttachedSticker, bytes: UInt64)
+    case sticker(AttachedSticker, bytes: UInt64, reserved: UInt64? = nil)
+    case stickerThumbnail(AttachedSticker, bytes: UInt64)
 
     var bytes: UInt64 {
         switch self {
         case .file(let file): file.byteCount ?? 0
         case .original(_, let bytes): bytes
         case .movie(_, let copy): copy.byteCount
-        case .preview(_, _, let bytes), .voice(_, let bytes), .sticker(_, let bytes): bytes
+        case .sticker(_, let bytes, let reserved): reserved ?? bytes
+        case .preview(_, _, let bytes), .moviePoster(_, let bytes), .voice(_, let bytes), .stickerThumbnail(_, let bytes): bytes
         }
     }
 
     var exactTransferLength: UInt64? {
         switch self {
         case .file, .original, .movie: bytes > 0 ? bytes : nil
-        case .preview, .voice, .sticker: nil
+        case .preview, .moviePoster, .voice, .sticker, .stickerThumbnail: nil
         }
     }
 }
@@ -1063,7 +1093,7 @@ enum AutomaticMediaOffer: Equatable {
 struct AutomaticMediaItem: Equatable {
     struct Slot: Hashable {
         enum Kind: Hashable {
-            case file, original, movie(VideoKind), preview(PictureVariant), voice, sticker
+            case file, original, movie(VideoKind), moviePoster, preview(PictureVariant), voice, sticker, stickerThumbnail
 
             var title: String {
                 switch self {
@@ -1071,8 +1101,10 @@ struct AutomaticMediaItem: Equatable {
                 case .original: String(localized: "原图")
                 case .movie(let copy): copy == .original ? String(localized: "原始视频") : String(localized: "标准视频")
                 case .preview: String(localized: "图片预览")
+                case .moviePoster: String(localized: "视频封面")
                 case .voice: String(localized: "语音")
                 case .sticker: String(localized: "表情")
+                case .stickerThumbnail: String(localized: "表情缩略图")
                 }
             }
         }
@@ -1088,49 +1120,148 @@ struct AutomaticMediaItem: Equatable {
         case .file: kind = .file
         case .original: kind = .original
         case .movie(_, let copy): kind = .movie(copy.kind)
+        case .moviePoster: kind = .moviePoster
         case .preview(_, let variant, _): kind = .preview(variant)
         case .voice: kind = .voice
         case .sticker: kind = .sticker
+        case .stickerThumbnail: kind = .stickerThumbnail
         }
         return .init(key: key, kind: kind)
     }
 
-    static func plans(_ row: ChatMessage, policy: MediaDownloadPolicy,
-                      originalBytes: () -> UInt64?, reservation: (String, Data) -> UInt64? = { _, _ in nil }) -> [Self] {
-        guard !row.isLocal, !row.outgoing, TextDelivery.validServerID(row.id),
+    enum Trigger { case arrival, visibleHistory }
+
+    var isInlinePreview: Bool {
+        switch offer {
+        case .preview, .moviePoster, .sticker, .stickerThumbnail: true
+        default: false
+        }
+    }
+
+    func policy(_ settings: MediaDownloadPolicy) -> MediaDownloadPolicy {
+        isInlinePreview ? settings.visiblePolicy : settings
+    }
+
+    static func visibleEnough(_ frame: CGRect, in viewport: CGSize) -> Bool {
+        guard frame.height > 0, viewport.height > 0 else { return false }
+        let clipped = frame.intersection(CGRect(origin: .zero, size: viewport))
+        return !clipped.isEmpty && clipped.height >= min(frame.height, viewport.height) * 0.35
+    }
+
+    static func supportsVisibleHistory(_ row: ChatMessage) -> Bool {
+        guard !row.isLocal, TextDelivery.validServerID(row.id) else { return false }
+        return (row.attachedImage.map {
+            $0.protectedPacket != nil && !$0.variants.isEmpty
+        } ?? false) || (row.attachedVideo.map {
+            $0.protectedPacket != nil && !$0.copies.isEmpty
+        } ?? false) || row.attachedVoice?.protectedPacket != nil || row.attachedSticker?.hasRenderableSource == true
+    }
+
+    static func plans(_ row: ChatMessage, policy: MediaDownloadPolicy, trigger: Trigger = .arrival,
+                      previewsOnly: Bool = false, originalBytes: () -> UInt64?, reservation: (String, Data) -> UInt64? = { _, _ in nil }) -> [Self] {
+        guard !row.isLocal, !row.outgoing || trigger == .visibleHistory, TextDelivery.validServerID(row.id),
               policy.mode != .off, policy.isValid, ConversationReadBoundary.validThread(row.threadID) else { return [] }
         func selected(_ offer: AutomaticMediaOffer) -> Self { .init(key: row.key, offer: offer) }
         if let file = row.attachedFile, file.isValid, file.protectedPacket != nil, policy.admits(file.byteCount) {
-            return [selected(.file(file))]
+            return trigger == .arrival ? [selected(.file(file))] : []
         }
         if let picture = row.attachedImage, picture.isValid, let packet = picture.protectedPacket {
             var results: [Self] = []
-            let previews: [PictureVariant] = [.standard, .thumbnail]
+            let previews: [PictureVariant] = trigger == .visibleHistory ? [.thumbnail, .standard, .original] : [.standard, .thumbnail]
             for variant in previews where picture.variants.contains(variant) {
                 if let bytes = reservation(variant.rawValue, packet), policy.admits(bytes) {
                     results.append(selected(.preview(picture, variant, bytes: bytes)))
-                    break
+                    if trigger == .arrival { break }
                 }
             }
-            if let bytes = originalBytes(), policy.admits(bytes) {
+            if trigger == .arrival, let bytes = originalBytes(), policy.admits(bytes) {
                 results.append(selected(.original(picture, bytes: bytes)))
             }
             return results
         }
-        if let movie = row.attachedVideo, movie.isValid, movie.protectedPacket != nil,
-           let copy = movie.copies.first(where: { $0.kind == .standard && policy.admits($0.byteCount) })
-                ?? movie.copies.first(where: { $0.kind == .original && policy.admits($0.byteCount) }) {
-            return [selected(.movie(movie, copy))]
+        if let movie = row.attachedVideo, movie.isValid, let packet = movie.protectedPacket {
+            if trigger == .visibleHistory, let bytes = reservation("video_poster", packet), policy.admits(bytes) {
+                return [selected(.moviePoster(movie, bytes: bytes))]
+            }
+            guard !previewsOnly else { return [] }
+            let candidate = movie.copies.first(where: { $0.kind == .standard && policy.admits($0.byteCount) })
+                ?? (trigger == .arrival ? movie.copies.first(where: { $0.kind == .original && policy.admits($0.byteCount) }) : nil)
+            return candidate.map { [selected(.movie(movie, $0))] } ?? []
         }
-        if let voice = row.attachedVoice, voice.isValid, let packet = voice.protectedPacket,
+        if !previewsOnly, let voice = row.attachedVoice, voice.isValid, let packet = voice.protectedPacket,
            let bytes = reservation("voice", packet), policy.admits(bytes) {
             return [selected(.voice(voice, bytes: bytes))]
         }
-        if let sticker = row.attachedSticker, sticker.isValid, let packet = sticker.protectedPacket,
-           let bytes = reservation("sticker", packet), policy.admits(bytes) {
-            return [selected(.sticker(sticker, bytes: bytes))]
+        if let sticker = row.attachedSticker, sticker.isValid {
+            var plans: [Self] = []
+            if let packet = sticker.thumbnailPacket, let bytes = reservation("sticker_thumbnail", packet), policy.admits(bytes) {
+                plans.append(selected(.stickerThumbnail(sticker, bytes: bytes)))
+            }
+            if let packet = sticker.protectedPacket, let reserved = reservation("sticker", packet), policy.admits(reserved),
+               let length = reservation("sticker_length", packet), (1...reserved).contains(length) {
+                plans.append(selected(.sticker(sticker, bytes: length, reserved: reserved)))
+            }
+            return plans
         }
         return []
+    }
+}
+
+/// A visible history request is withdrawn if its row leaves the viewport
+/// before work starts. Live arrivals keep their existing priority. Remember
+/// a bounded set of attempted slots to avoid loops while scrolling.
+struct AutomaticMediaQueue {
+    private struct Waiting {
+        let item: AutomaticMediaItem
+        let visibleReader: UUID?
+    }
+
+    static let maxHistoryAttempts = 256
+    private var waiting: [Waiting] = []
+    private var attempted: Set<AutomaticMediaItem.Slot> = []
+    private var attemptOrder: [AutomaticMediaItem.Slot] = []
+    var items: [AutomaticMediaItem] { waiting.map(\.item) }
+    var first: AutomaticMediaItem? { waiting.first?.item }
+    var count: Int { waiting.count }
+
+    func hasRoom(for reader: UUID?) -> Bool {
+        count < MediaDownloadPolicy.maxQueued || (reader == nil && waiting.last?.visibleReader != nil)
+    }
+
+    mutating func enqueue(_ item: AutomaticMediaItem, visibleReader: UUID?) {
+        guard !attempted.contains(item.slot) else { return }
+        if let i = waiting.firstIndex(where: { $0.item.slot == item.slot }) {
+            guard visibleReader == nil, waiting[i].visibleReader != nil else { return }
+            waiting.remove(at: i)
+        }
+        guard hasRoom(for: visibleReader) else { return }
+        if count == MediaDownloadPolicy.maxQueued { waiting.removeLast() }
+        let entry = Waiting(item: item, visibleReader: visibleReader)
+        if visibleReader == nil, let firstHistory = waiting.firstIndex(where: { $0.visibleReader != nil }) {
+            waiting.insert(entry, at: firstHistory)
+        } else {
+            waiting.append(entry)
+        }
+    }
+
+    mutating func takeFirst() -> AutomaticMediaItem? {
+        guard !waiting.isEmpty else { return nil }
+        let next = waiting.removeFirst().item
+        if attempted.insert(next.slot).inserted {
+            attemptOrder.append(next.slot)
+            if attemptOrder.count > Self.maxHistoryAttempts { attempted.remove(attemptOrder.removeFirst()) }
+        }
+        return next
+    }
+
+    mutating func removeVisible(reader: UUID) {
+        waiting.removeAll { $0.visibleReader == reader }
+    }
+
+    mutating func clearPending() { waiting.removeAll() }
+
+    mutating func retain(_ keep: (AutomaticMediaItem) -> Bool) {
+        waiting.removeAll { !keep($0.item) }
     }
 }
 
@@ -1148,18 +1279,22 @@ struct AutomaticMediaActivity {
     struct Row: Identifiable, Equatable {
         let id: AutomaticMediaItem.Slot
         let phase: Phase
+        var diagnostic: DownloadDiagnostic? = nil
     }
 
     private var activeItem: AutomaticMediaItem?
     private var activePhase: Phase = .fetching
-    private var recent: [(item: AutomaticMediaItem, phase: Phase)] = []
+    private var recent: [(item: AutomaticMediaItem, phase: Phase, diagnostic: DownloadDiagnostic?)] = []
     var active: Row? { activeItem.map { .init(id: $0.slot, phase: activePhase) } }
-    var issues: [Row] { recent.map { .init(id: $0.item.slot, phase: $0.phase) } }
+    var issues: [Row] { recent.map { .init(id: $0.item.slot, phase: $0.phase, diagnostic: $0.diagnostic) } }
 
     func rows(for key: MessageKey, matching: (AutomaticMediaItem) -> Bool = { _ in true }) -> [Row] {
-        let rows = activeItem.map { [($0, activePhase)] } ?? []
-        return (rows + recent).compactMap { item, phase in
-            item.key == key && matching(item) ? .init(id: item.slot, phase: phase) : nil
+        var rows: [Row] = []
+        if let item = activeItem, item.key == key, matching(item) {
+            rows.append(.init(id: item.slot, phase: activePhase))
+        }
+        return rows + recent.compactMap { item, phase, diagnostic in
+            item.key == key && matching(item) ? .init(id: item.slot, phase: phase, diagnostic: diagnostic) : nil
         }
     }
 
@@ -1177,10 +1312,10 @@ struct AutomaticMediaActivity {
         activePhase = stagedBytes == total ? .verifying : .receiving(bytes: stagedBytes, total: total)
     }
 
-    mutating func finish(_ item: AutomaticMediaItem, failed: Bool) {
+    mutating func finish(_ item: AutomaticMediaItem, failed: Bool, diagnostic: DownloadDiagnostic? = nil) {
         guard activeItem == item else { return }
         activeItem = nil
-        if failed { recordIssue(item, .unavailable) }
+        if failed { recordIssue(item, .unavailable, diagnostic: diagnostic) }
     }
 
     mutating func skipForConnectionLimit(_ item: AutomaticMediaItem) {
@@ -1199,9 +1334,9 @@ struct AutomaticMediaActivity {
         return true
     }
 
-    private mutating func recordIssue(_ item: AutomaticMediaItem, _ phase: Phase) {
+    private mutating func recordIssue(_ item: AutomaticMediaItem, _ phase: Phase, diagnostic: DownloadDiagnostic? = nil) {
         clearIssue(item.slot)
-        recent.insert((item, phase), at: 0)
+        recent.insert((item, phase, diagnostic), at: 0)
         if recent.count > MediaDownloadPolicy.maxQueued { recent.removeLast() }
     }
 }
@@ -1229,7 +1364,7 @@ enum AutomaticMediaCopy {
         switch self {
         case .file(let copy): copy.expectedBytes
         case .original(let copy): copy.byteCount
-        case .movie(let copy): copy.staging.expectedBytes
+        case .movie(let copy): copy.byteCount
         case .preview(let image):
             image.images.reduce(0) { $0 + UInt64($1.bytesPerRow) * UInt64($1.height) }
         case .voice(let bytes), .sticker(let bytes): UInt64(bytes.count)
@@ -1244,11 +1379,14 @@ enum AutomaticMediaCopy {
         case (.original(let copy), .original(_, let bytes)):
             return copy.byteCount == bytes
         case (.movie(let movie), .movie(_, let copy)):
-            return movie.staging.expectedBytes == copy.byteCount
+            return copy.kind == .standard ? (1...AttachedVideo.maxReceiveBytes).contains(movie.byteCount)
+                : movie.byteCount == copy.byteCount
         case (.preview, .preview), (.voice, .voice):
             return true
-        case (.sticker(let bytes), .sticker(_, let encoded)):
-            return UInt64(bytes.count) == encoded
+        case (.preview(let frames), .stickerThumbnail), (.preview(let frames), .moviePoster):
+            return frames.images.count == 1
+        case (.sticker(let bytes), .sticker(_, let length, _)):
+            return UInt64(bytes.count) == length
         default: return false
         }
     }
@@ -1274,4 +1412,315 @@ struct AutomaticMediaCache {
                 bytes + stored > MediaDownloadPolicy.maxCacheBytes) { entries.removeFirst() }
         entries.append(.init(item: item, copy: copy))
     }
+}
+
+/// A disposable, per-account copy of verified receive-side media. A slot
+/// includes the exact message, offered variant and authenticated packet digest.
+/// Staging/verification still own the bytes used for presentation or export.
+actor AccountMediaCache {
+    static let shared = AccountMediaCache()
+    static let maxBytes: UInt64 = 768 * 1024 * 1024
+    static let maxEntries = 256
+    static let maxAge: TimeInterval = 14 * 24 * 3600
+    private let testRoot: URL?
+    private let entryLimit: Int
+
+    init(root: URL? = nil, entryLimit: Int = AccountMediaCache.maxEntries) {
+        testRoot = root
+        self.entryLimit = min(Self.maxEntries, max(1, entryLimit))
+    }
+
+    struct Slot: Sendable {
+        fileprivate let account: String
+        fileprivate let name: String
+
+        init(account: String, key: MessageKey, variant: String, packet: Data) {
+            self.account = Self.hash(Data(account.utf8))
+            self.name = Self.prefix(key) + Self.hash(Data(variant.utf8) + Data([0]) + packet)
+        }
+
+        fileprivate static func prefix(_ key: MessageKey) -> String {
+            hash(Data("\(key.threadID.utf8.count):\(key.threadID)\(key.serverOrLocalID)".utf8)) + "-"
+        }
+
+        fileprivate static func hash(_ bytes: Data) -> String { MCPFileIdentity.digest(bytes) }
+    }
+
+    struct Receipt: Codable, Sendable {
+        let bytes: UInt64
+        let sha256: String
+        let format: String
+    }
+
+    private func folder(_ account: String) throws -> URL {
+        let root = try testRoot ?? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
+            appropriateFor: nil, create: false).appendingPathComponent("XiaoeMeiAccountMedia-v1", isDirectory: true)
+        return root.appendingPathComponent(account, isDirectory: true)
+    }
+
+    private var attributes: [FileAttributeKey: Any] {
+        #if os(iOS)
+        return [.posixPermissions: 0o700, .protectionKey: FileProtectionType.complete]
+        #else
+        return [.posixPermissions: 0o700]
+        #endif
+    }
+
+    private func open(_ url: URL, count: UInt64) -> FileHandle? {
+        let fd = url.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) } ?? -1
+        }
+        guard fd >= 0 else { return nil }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+              UInt64(exactly: info.st_size) == count else { return nil }
+        return file
+    }
+
+    /// The immutable receipt anchors payload freshness. Never let an access
+    /// update (including creating the marker) extend the verification lifetime.
+    private func receipt(in directory: URL, at now: Date) -> (Receipt, Date)? {
+        let metadata = directory.appendingPathComponent("receipt")
+        guard let size = try? metadata.resourceValues(forKeys: [.fileSizeKey]).fileSize, (1...512).contains(size),
+              let handle = open(metadata, count: UInt64(size)) else { return nil }
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0 else { return nil }
+        let written = Self.date(info.st_mtimespec)
+        guard (0...Self.maxAge).contains(now.timeIntervalSince(written)),
+              let data = try? handle.read(upToCount: size + 1), data.count == size,
+              let receipt = try? PropertyListDecoder().decode(Receipt.self, from: data),
+              (1...AttachedFile.maxDownloadBytes).contains(receipt.bytes),
+              AttachedFile.validDigest(receipt.sha256) else { return nil }
+        return (receipt, written)
+    }
+
+    private static func date(_ time: timespec) -> Date {
+        Date(timeIntervalSince1970: TimeInterval(time.tv_sec) + TimeInterval(time.tv_nsec) / 1_000_000_000)
+    }
+
+    /// A zero-byte, per-entry access marker. Its timestamp is not a receipt or
+    /// authorization; failures only affect eviction priority. Open relative
+    /// to the verified directory, without following marker symlinks.
+    @discardableResult
+    private func access(in directory: URL, touch: Bool = false) -> Date? {
+        let parent = directory.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } ?? -1
+        }
+        guard parent >= 0 else { return nil }
+        defer { Darwin.close(parent) }
+        let mode = (touch ? O_WRONLY | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+        let descriptor = Darwin.openat(parent, "access", mode, 0o600)
+        guard descriptor >= 0 else { return nil }
+        defer { Darwin.close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_nlink == 1, info.st_size == 0 else { return nil }
+        if touch {
+            guard Darwin.futimens(descriptor, nil) == 0, fstat(descriptor, &info) == 0 else { return nil }
+        }
+        return Self.date(info.st_mtimespec)
+    }
+
+    private func entry(_ slot: Slot, formats: Set<String>, cap: UInt64) -> (URL, Receipt)? {
+        guard !Task.isCancelled, let dir = try? folder(slot.account).appendingPathComponent(slot.name),
+              let info = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              info.isDirectory == true, info.isSymbolicLink == false,
+              let (receipt, _) = receipt(in: dir, at: Date()),
+              receipt.bytes <= cap, formats.contains(receipt.format) else { return nil }
+        return (dir.appendingPathComponent("payload"), receipt)
+    }
+
+    private func transfer(_ input: FileHandle, count: UInt64, to output: FileHandle) throws -> String {
+        var remaining = count
+        var hash = SHA256()
+        while remaining > 0 {
+            try Task.checkCancellation()
+            let length = Int(min(remaining, 256 * 1024))
+            guard let data = try input.read(upToCount: length), !data.isEmpty, data.count <= length
+            else { throw FileChoiceError.changed }
+            hash.update(data: data)
+            try output.write(contentsOf: data)
+            remaining -= UInt64(data.count)
+        }
+        guard (try input.read(upToCount: 1))?.isEmpty ?? true else { throw FileChoiceError.changed }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    func load(_ slot: Slot, format: String, maximum: Int) -> Data? {
+        guard maximum > 0, maximum <= 32 * 1024 * 1024,
+              let (path, info) = entry(slot, formats: [format], cap: UInt64(maximum)),
+              let handle = open(path, count: info.bytes),
+              let data = try? handle.read(upToCount: Int(info.bytes) + 1), data.count == Int(info.bytes),
+              MCPFileIdentity.digest(data) == info.sha256, !Task.isCancelled else { return nil }
+        access(in: path.deletingLastPathComponent(), touch: true)
+        return data
+    }
+
+    func restore(_ slot: Slot, to staging: AttachmentStaging, formats: Set<String>) -> Receipt? {
+        guard staging.currentBytes == 0,
+              let (path, info) = entry(slot, formats: formats, cap: staging.boundary.limit),
+              staging.expectedBytes == 0 || info.bytes == staging.expectedBytes,
+              let handle = open(path, count: info.bytes) else { return nil }
+        let output = FileHandle(fileDescriptor: staging.descriptor, closeOnDealloc: false)
+        var ok = false
+        defer {
+            if !ok {
+                try? output.truncate(atOffset: 0)
+                try? output.seek(toOffset: 0)
+            }
+        }
+        guard (try? transfer(handle, count: info.bytes, to: output)) == info.sha256,
+              !Task.isCancelled, staging.ready(at: staging.url, confirmedBytes: info.bytes) else { return nil }
+        ok = true
+        access(in: path.deletingLastPathComponent(), touch: true)
+        return info
+    }
+
+    func save(_ slot: Slot, data: Data, format: String) {
+        guard (1...32 * 1024 * 1024).contains(data.count) else { return }
+        try? write(slot, bytes: UInt64(data.count), format: format) { output in
+            try output.write(contentsOf: data)
+            return MCPFileIdentity.digest(data)
+        }
+    }
+
+    func save(_ slot: Slot, staging: AttachmentStaging, url: URL, receipt: AttachmentReceipt, format: String) {
+        guard receipt.isValid, staging.ready(at: url, confirmedBytes: receipt.byteCount),
+              let input = open(url, count: receipt.byteCount) else { return }
+        try? write(slot, bytes: receipt.byteCount, format: format) { output in
+            let digest = try transfer(input, count: receipt.byteCount, to: output)
+            guard digest == receipt.sha256, staging.ready(at: url, confirmedBytes: receipt.byteCount)
+            else { throw FileChoiceError.changed }
+            return digest
+        }
+    }
+
+    private func write(_ slot: Slot, bytes: UInt64, format: String,
+                       copy: (FileHandle) throws -> String) throws {
+        try Task.checkCancellation()
+        guard (1...AttachedFile.maxDownloadBytes).contains(bytes) else { return }
+        let directory = try folder(slot.account), manager = FileManager.default
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: attributes)
+        let temporary = directory.appendingPathComponent(".pending-" + UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(at: temporary, withIntermediateDirectories: false, attributes: attributes)
+        defer { try? manager.removeItem(at: temporary) }
+        let payload = temporary.appendingPathComponent("payload")
+        let fd = payload.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL, 0o600) } ?? -1
+        }
+        guard fd >= 0 else { throw FileChoiceError.notRegular }
+        let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        #if os(iOS)
+        try manager.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: payload.path)
+        #endif
+        let sha = try copy(output)
+        try output.close()
+        let encoded = try PropertyListEncoder().encode(Receipt(bytes: bytes, sha256: sha, format: format))
+        let receipt = temporary.appendingPathComponent("receipt")
+        #if os(iOS)
+        try encoded.write(to: receipt, options: [.atomic, .completeFileProtection])
+        #else
+        try encoded.write(to: receipt, options: .atomic)
+        #endif
+        try Task.checkCancellation()
+        let target = directory.appendingPathComponent(slot.name)
+        if manager.fileExists(atPath: target.path) { try manager.removeItem(at: target) }
+        try prune(directory, reserving: bytes, excluding: temporary)
+        try manager.moveItem(at: temporary, to: target)
+    }
+
+    private func prune(_ directory: URL, reserving bytes: UInt64, excluding temporary: URL) throws {
+        let manager = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        let entries = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
+        let now = Date()
+        var valid: [(URL, Date, UInt64)] = []
+        for item in entries where item.lastPathComponent != temporary.lastPathComponent {
+            let name = item.lastPathComponent
+            guard name.hasPrefix(".pending-") || name.utf8.count == 129 else { continue }
+            if !name.hasPrefix(".pending-"),
+               let values = try? item.resourceValues(forKeys: keys),
+               values.isDirectory == true, values.isSymbolicLink == false,
+               let (receipt, written) = receipt(in: item, at: now),
+               open(item.appendingPathComponent("payload"), count: receipt.bytes) != nil {
+                let lastUsed = access(in: item).flatMap { (written...now).contains($0) ? $0 : nil } ?? written
+                valid.append((item, lastUsed, receipt.bytes))
+            } else { try? manager.removeItem(at: item) }
+        }
+        valid.sort { ($0.1, $0.0.lastPathComponent) < ($1.1, $1.0.lastPathComponent) }
+        var total = valid.reduce(bytes) { $0 + $1.2 }
+        var count = valid.count + 1
+        for (path, _, size) in valid where count > entryLimit || total > Self.maxBytes {
+            try manager.removeItem(at: path)
+            total -= size
+            count -= 1
+        }
+    }
+
+    func remove(account: String, message: MessageKey) {
+        guard let directory = try? folder(Slot.hash(Data(account.utf8))),
+              let entries = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        else { return }
+        let prefix = Slot.prefix(message)
+        for item in entries where item.lastPathComponent.hasPrefix(prefix) { try? FileManager.default.removeItem(at: item) }
+    }
+
+    func storageDirectory(account: String) -> URL? {
+        try? folder(Slot.hash(Data(account.utf8)))
+    }
+
+    func storageUsage(account: String) -> LocalStorageFootprint? {
+        storageDirectory(account: account).flatMap { LocalStorageFootprint.read(at: $0) }
+    }
+
+    func clear(account: String) -> Bool {
+        do {
+            try FileManager.default.removeItem(at: folder(Slot.hash(Data(account.utf8))))
+            return true
+        } catch let error as CocoaError where error.code == .fileNoSuchFile { return true }
+        catch { return false }
+    }
+}
+
+/// Storage settings enumerate only app-owned, rebuildable roots.
+enum LocalMediaStorage {
+    static func removeRoot(_ root: URL) -> Bool {
+        do { try FileManager.default.removeItem(at: root); return true }
+        catch let error as CocoaError where error.code == .fileNoSuchFile { return true }
+        catch { return false }
+    }
+
+    #if os(iOS)
+    // Snapshotted before any of our three staging constructors create a file.
+    // Files created this run may belong to a draft, a call, or an export.
+    private static let abandoned: [URL] = {
+        let fm = FileManager.default
+        let prefixes = ["xiaomei-attachment-", "xiaomei-video-", "xiaomei-voice-"]
+        return ((try? fm.contentsOfDirectory(at: fm.temporaryDirectory,
+                     includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])) ?? []).filter { url in
+            let name = url.lastPathComponent
+            guard let prefix = prefixes.first(where: { name.hasPrefix($0) }),
+                  UUID(uuidString: String(name.dropFirst(prefix.count))) != nil,
+                  let meta = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            else { return false }
+            return meta.isDirectory == true && meta.isSymbolicLink == false
+        }
+    }()
+
+    static func captureAbandoned() { _ = abandoned }
+    static func abandonedUsage() -> LocalStorageFootprint {
+        var result = LocalStorageFootprint()
+        let deadline = ContinuousClock.now + .milliseconds(350)
+        for root in abandoned {
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard !Task.isCancelled, remaining > .zero else { result.merge(nil); break }
+            result.merge(LocalStorageFootprint.read(at: root, timeLimit: remaining))
+        }
+        return result
+    }
+    static func clearAbandoned() -> Bool {
+        abandoned.map { removeRoot($0) }.allSatisfy { $0 }
+    }
+    #endif
 }

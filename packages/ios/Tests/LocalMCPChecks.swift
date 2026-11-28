@@ -10,6 +10,26 @@ private final class MCPFixtureDisk: InboxPersistence {
     }
 }
 
+@MainActor
+private final class SlowMCPFixture: LocalMCPResponder {
+    let requests: LocalMCPRequests? = nil
+    private(set) var began = false
+    private(set) var cancelled = false
+    private(set) var stopped = false
+
+    func respond(to body: Data) -> (status: Int, body: Data) {
+        preconditionFailure("Listener used the synchronous responder")
+    }
+
+    func respondAsynchronously(to body: Data) async -> (status: Int, body: Data) {
+        began = true
+        do { try await Task.sleep(for: .seconds(10)) } catch { cancelled = Task.isCancelled }
+        return (200, Data("fixture".utf8))
+    }
+
+    func stop() { stopped = true }
+}
+
 @main
 @MainActor
 private enum LocalMCPChecks {
@@ -122,8 +142,42 @@ private enum LocalMCPChecks {
         precondition(service.respond(to: Data()).status == 403)
         server.stop()
         precondition(server.status == .stopped && server.endpoint == nil && server.token == nil)
+        try await checkStopCancelsRead()
+        if CommandLine.arguments.contains("--listener-only") {
+            print("MCP listener checks passed: authenticated loopback, background history, exact scope and in-flight cancellation.")
+            return
+        }
         try await checkReviewedRequests()
         print("Local MCP checks passed: authenticated loopback, scoped reads, one-use approval, durable deduplication, summary preview, and revocation.")
+    }
+
+    private static func checkStopCancelsRead() async throws {
+        let service = SlowMCPFixture()
+        let listener = LocalMCPListener()
+        try listener.start(mode: .loopback, service: service, permitted: { true })
+        defer { listener.stop() }
+        let ready = ContinuousClock.now + .seconds(2)
+        while listener.status == .starting && ContinuousClock.now < ready { try await Task.sleep(for: .milliseconds(10)) }
+        guard let url = listener.endpoint.flatMap(URL.init(string:)), let token = listener.token else {
+            preconditionFailure("No loopback listener for cancellation fixture")
+        }
+        var request = URLRequest(url: url, timeoutInterval: 3)
+        request.httpMethod = "POST"
+        request.httpBody = Data(#"{"jsonrpc":"2.0","method":"ping","id":1}"#.utf8)
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let client = Task { try? await session.data(for: request) }
+        let entered = ContinuousClock.now + .seconds(2)
+        while !service.began && ContinuousClock.now < entered { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(service.began)
+        listener.stop()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !service.cancelled && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(service.stopped && service.cancelled && listener.status == .stopped)
+        let output = await client.value
+        precondition(output == nil, "a stopped listener returned its pending payload")
     }
 
     private static func checkReviewedRequests() async throws {

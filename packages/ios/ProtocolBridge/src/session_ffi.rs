@@ -4,8 +4,9 @@
 
 use crate::{
     checked_bytes,
-    foreground_push::{Foreground, PushError},
+    foreground_push::{Foreground, PushError, WakeCallback},
     native_session::{
+        ConnectionStep,
         NativeConnector, NativePairing, NativeSession, PairingCompletion, PairingObservation, PairingRenewal, RecallIntent, SessionError,
     },
     native_transport::{
@@ -19,15 +20,16 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
+    ffi::c_void,
     net::{Ipv4Addr, SocketAddr},
     os::fd::BorrowedFd,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     time::Duration,
 };
-use wechat_protocol::{DeviceProfile, LoginStatus, NativeOptions};
+use wechat_protocol::{AccountState, DeviceProfile, LoginStatus, NativeOptions};
 
 const MAX_PROFILE: usize = 16 * 1024;
 const MAX_REQUEST: usize = 64 * 1024;
@@ -69,6 +71,8 @@ const DIRECT_CHANNELS_COVER_HOSTS: &[&str] = &["finder.video.qq.com", "wxapp.tc.
 const DIRECT_STICKER_DOWNLOAD_HOST: &str = "vweixinf.tc.qq.com";
 const DIRECT_SHORT_HOST: &str = "short.weixin.qq.com";
 const DIRECT_LONG_HOST: &str = "long.weixin.qq.com";
+// Reserved for an in-memory QR attempt, never for an installed account.
+const DIRECT_DISCOVERY_ACCOUNT: &str = "xiaomei-pending-7c0c1fb91aa54440";
 
 fn direct_hosts() -> Vec<(&'static str, u16)> {
     let mut names = vec![(DIRECT_SHORT_HOST, 80), (DIRECT_LONG_HOST, 80)];
@@ -88,6 +92,11 @@ fn direct_account(value: &str) -> bool {
 }
 
 fn direct_ip(host: &str, addr: SocketAddr, port: u16) -> bool {
+    if port == 80 && matches!(host, DIRECT_SHORT_HOST | DIRECT_LONG_HOST) {
+        // User-requested direct login routes may traverse private networks
+        // or VPN Fake-IP DNS; the protocol authenticates the actual service.
+        return crate::native_transport::usable_login_address(addr, port);
+    }
     crate::native_transport::valid_public_pin(host, addr, port)
 }
 
@@ -96,7 +105,7 @@ fn choose_direct_pin(host: &str, port: u16, answers: Vec<SocketAddr>) -> Option<
         return None;
     }
     // The OS sorts bootstrap addresses for its current network. Trust that
-    // order only after validating every answer, then pin exactly one address.
+    // order after socket validation, without classifying login addresses as public.
     // Keep the existing selection policy for other services and media.
     if port == 80 && matches!(host, DIRECT_SHORT_HOST | DIRECT_LONG_HOST) {
         return answers.first().copied();
@@ -155,6 +164,21 @@ fn valid_direct_profile(profile: &Provisioning) -> bool {
 
 fn decode_direct(bytes: &[u8]) -> Option<Provisioning> {
     serde_json::from_slice(bytes).ok().filter(valid_direct_profile)
+}
+
+fn discovered_profile(seed: &[u8], accepted: &AccountState) -> Option<Vec<u8>> {
+    let mut profile = decode_direct(seed)?;
+    if profile.account != DIRECT_DISCOVERY_ACCOUNT
+        || !direct_account(&accepted.own_username)
+        || accepted.own_username.eq_ignore_ascii_case(DIRECT_DISCOVERY_ACCOUNT)
+        || profile.device.device_id != accepted.device.device_id
+        || profile.device.device_type != accepted.device.device_type
+        || profile.device.client_version != accepted.device.client_version
+    {
+        return None;
+    }
+    profile.account.clone_from(&accepted.own_username);
+    valid_direct_profile(&profile).then(|| serde_json::to_vec(&profile).ok()).flatten()
 }
 
 fn direct_bootstrap_transport(profile: &Provisioning) -> Option<ApprovedTcp> {
@@ -339,8 +363,13 @@ struct OriginalPictureLookup {
 enum PrefetchKind {
     Thumbnail,
     Standard,
+    Original,
+    VideoPoster,
     Voice,
     Sticker,
+    StickerLength,
+    StickerThumbnail,
+    StickerRecovery,
 }
 
 #[derive(Deserialize)]
@@ -349,6 +378,7 @@ struct PrefetchLookup {
     account: String,
     media: FileLookupInput,
     kind: PrefetchKind,
+    limit: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -356,6 +386,10 @@ struct PrefetchLookup {
 struct BudgetedRead {
     media: FileLookupInput,
     reservation: Option<u64>,
+    #[serde(default)]
+    preview: bool,
+    #[serde(default)]
+    recover_length: bool,
 }
 
 #[derive(Deserialize)]
@@ -390,6 +424,7 @@ struct VideoLookupInput {
     server_id: String,
     copy: crate::videos::CopyKind,
     packet: String,
+    standard_cap: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -428,12 +463,14 @@ enum Request {
         #[serde(default)]
         qr_refreshes: u8,
     },
+    BeginSavedDevice {},
     Poll {},
     Finish {},
+    AcceptDiscovered { account: String },
     SavedStatus {},
     Remember {},
     Forget {},
-    Resume {},
+    Resume { #[serde(default)] cursor: Vec<u8> },
     Logout {
         account: String,
         operation: String,
@@ -443,6 +480,8 @@ enum Request {
         account: String,
         id: String,
         caller: String,
+        #[serde(default)]
+        video: bool,
     },
     AnswerCall {
         generation: u64,
@@ -494,13 +533,6 @@ enum Request {
         generation: u64,
         id: String,
     },
-    ApproveCallRelay {
-        generation: u64,
-        account: String,
-        id: String,
-        ticket: String,
-        endpoint: SocketAddr,
-    },
     EndVoiceCall {
         generation: u64,
         id: String,
@@ -509,6 +541,14 @@ enum Request {
         cursor: Vec<u8>,
     },
     ForegroundSync {
+        generation: u64,
+        cursor: Vec<u8>,
+    },
+    PassiveSync {
+        generation: u64,
+        cursor: Vec<u8>,
+    },
+    ForegroundHeartbeat {
         generation: u64,
         cursor: Vec<u8>,
     },
@@ -589,6 +629,7 @@ enum Request {
     },
     Roster {
         room: String,
+        generation: Option<u64>,
     },
     GroupAnnouncement {
         room: String,
@@ -635,6 +676,9 @@ enum Request {
     AcceptIncomingFriend {
         intent: crate::friend_inbox::Intent,
     },
+    ExpandCard {
+        generation: u64, thread: String, server_id: String, packet: String,
+    },
     Forwarded {
         thread: String,
         server_id: String,
@@ -642,6 +686,7 @@ enum Request {
     },
     StickerLibrary {
         query: crate::sticker_library::Command,
+        generation: Option<u64>,
     },
     Recall {
         intent: RecallIntent,
@@ -677,8 +722,15 @@ enum Request {
 enum SessionState {
     Ready(NativeConnector, String),
     Pairing(NativePairing),
+    Discovered(Box<DiscoveredPhone>),
     Active(NativeSession),
     Closed,
+}
+
+struct DiscoveredPhone {
+    pairing: NativePairing,
+    accepted: AccountState,
+    profile: Vec<u8>,
 }
 
 /// A unique handle. Do not free it while any call or cancel is using it.
@@ -688,6 +740,8 @@ pub struct XMNativeSession {
     scene: Mutex<SceneParking>,
     allowed: Arc<AtomicBool>,
     vault: Option<Arc<Remembered>>,
+    discovery_seed: Option<Vec<u8>>,
+    discovery_vault: OnceLock<Arc<Remembered>>,
     installation: Option<[u8; 16]>,
     call_relays: crate::call_voice::RelayRules,
     avatar_allowed: bool,
@@ -717,7 +771,8 @@ impl Drop for SceneRead<'_> {
 
 impl XMNativeSession {
     fn provision_refreshed_direct(route: &[u8], vault: &[u8], id: [u8; 16]) -> Option<Self> {
-        if !direct_routes_match(&decode_direct(vault)?, &decode_direct(route)?) {
+        let active = decode_direct(route)?;
+        if active.account == DIRECT_DISCOVERY_ACCOUNT || !direct_routes_match(&decode_direct(vault)?, &active) {
             return None;
         }
         let mut session = Self::provision_routes(route, None, true)?;
@@ -725,7 +780,21 @@ impl XMNativeSession {
         // Keep the original app-private slot. No credential data is copied
         // or exposed, and the original pins are never used for transport.
         session.vault = Some(Arc::new(Remembered::new(vault, id, session.allowed.clone())));
-        session.call_relays = crate::call_voice::RelayRules::phone_review();
+        session.call_relays = crate::call_voice::RelayRules::phone_direct();
+        Some(session)
+    }
+
+    fn provision_discovery(seed: &[u8], id: [u8; 16]) -> Option<Self> {
+        let profile = decode_direct(seed)?;
+        if profile.account != DIRECT_DISCOVERY_ACCOUNT
+            || !profile.summary_model_urls.is_empty() || !profile.keyword_webhook_urls.is_empty()
+        {
+            return None;
+        }
+        let mut session = Self::provision_routes(seed, None, true)?;
+        session.installation = Some(id);
+        session.discovery_seed = Some(seed.to_vec());
+        session.call_relays = crate::call_voice::RelayRules::phone_direct();
         Some(session)
     }
 
@@ -757,7 +826,7 @@ impl XMNativeSession {
                 .filter(|host| tcp.permits(host, 443)).map(str::to_owned).collect()
         } else { Vec::new() };
         let cover_hosts = if direct { &direct_cover_hosts } else { &profile.channels_cover_hosts };
-        let channels_covers = tcp
+        let mut channels_covers = tcp
             .channels_covers(
                 cover_hosts,
                 &options.short_host,
@@ -787,6 +856,7 @@ impl XMNativeSession {
                 .map_or(account.clone(), |host| account.without_host(&host))
                 .with_phone_regions(allowed.clone())
         } else { tcp };
+        if direct { channels_covers.use_direct_recovery(&tcp); }
         let connector =
             NativeConnector::with_approved_tcp(options, tcp, profile.device, profile.account)
                 .ok()?;
@@ -817,6 +887,8 @@ impl XMNativeSession {
             scene: Mutex::default(),
             allowed: Arc::new(AtomicBool::new(true)),
             vault: None,
+            discovery_seed: None,
+            discovery_vault: OnceLock::new(),
             installation: None,
             call_relays: crate::call_voice::RelayRules::default(),
             avatar_allowed: false,
@@ -833,12 +905,66 @@ impl XMNativeSession {
         self.allowed.load(Ordering::Acquire)
     }
 
+    fn finish_saved_device(
+        &self,
+        pairing: &mut NativePairing,
+        previous: &AccountState,
+    ) -> Result<(NativeSession, String), Value> {
+        let vault = self.remembered().ok_or_else(|| vault_problem(VaultError::Unavailable))?;
+        vault.check_device_approval(previous).map_err(vault_problem)?;
+        let result = self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.pairing_cancelled() => Err(SessionError::Terminal),
+                result = pairing.finish_exchange() => result,
+            }
+        });
+        if !self.is_allowed() {
+            return Err(problem("cancelled"));
+        }
+        let accepted = match result.map_err(session_problem)? {
+            Ok(accepted) => accepted,
+            Err(failure) => {
+                let mut reply = problem(failure.error);
+                reply["pairingDiagnosticCode"] = json!(failure.code);
+                return Err(reply);
+            }
+        };
+        if !crate::session_vault::same_device(previous, &accepted) {
+            return Err(problem("account_mismatch"));
+        }
+        if accepted.validate().is_err() || accepted.auto_auth_key.is_empty() {
+            return Err(problem("login_exchange_unverified"));
+        }
+        let mut session = pairing.bind_verified(accepted.clone(), &previous.own_username, Some(vault.clone()))
+            .map_err(session_problem)?;
+        let result = session.bound_account().map(str::to_owned).map_err(session_problem)
+            .and_then(|account| {
+                vault.replace_after_device_approval(previous, &accepted).map_err(vault_problem)?;
+                Ok(account)
+            });
+        match result {
+            Ok(account) => {
+                session.enable_direct_cdn(self.allowed.clone());
+                Ok((session, account))
+            }
+            Err(reply) => {
+                let _ = self.runtime.block_on(session.shutdown());
+                Err(reply)
+            }
+        }
+    }
+
+    fn remembered(&self) -> Option<&Arc<Remembered>> {
+        self.vault.as_ref().or_else(|| self.discovery_vault.get())
+    }
+
     // Admission is checked with the session lock held. A call-only handoff
     // cannot race a new non-call request (including binary media FFI).
     fn lock_operation(&self) -> Option<std::sync::MutexGuard<'_, SessionState>> {
         let scene = self.scene.lock().ok()?;
         let state = self.state.try_lock().ok()?;
-        (!scene.paused && self.is_allowed() && !self.foreground.call_only()).then_some(state)
+        (!scene.paused && self.is_allowed() && !self.foreground.call_only() && !self.foreground.is_passive()).then_some(state)
     }
 
     // Pause only an active idle owner or one with a cancellable read. Never
@@ -884,6 +1010,69 @@ impl XMNativeSession {
         }
     }
 
+    fn finish_direct_discovery(&self, state: &mut SessionState, seed: &[u8]) -> Value {
+        if !matches!(state, SessionState::Pairing(_)) {
+            return problem("invalid_state");
+        }
+        let SessionState::Pairing(mut pairing) = std::mem::replace(state, SessionState::Closed) else {
+            return problem("invalid_state");
+        };
+        let result = self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = self.pairing_cancelled() => Err(SessionError::Terminal),
+                result = pairing.finish_exchange() => result,
+            }
+        });
+        if !self.is_allowed() {
+            return problem("cancelled");
+        }
+        let accepted = match result {
+            Ok(Ok(accepted)) => accepted,
+            Ok(Err(failure)) => {
+                let mut result = problem(failure.error);
+                result["pairingDiagnosticCode"] = json!(failure.code);
+                return result;
+            }
+            Err(error) => return session_problem(error),
+        };
+        let Some(profile) = discovered_profile(seed, &accepted) else {
+            return problem("account_mismatch");
+        };
+        let reply = json!({"kind":"discovered", "account":accepted.own_username, "pairedProfile":STANDARD.encode(&profile)});
+        *state = SessionState::Discovered(Box::new(DiscoveredPhone { pairing, accepted, profile }));
+        reply
+    }
+
+    /// Local-only finalization. The app calls it only after rejecting duplicate
+    /// catalog identities. No credential write happens during discovery itself.
+    fn accept_discovery(&self, state: &mut SessionState, account: &str) -> Value {
+        let (Some(id), Some(_)) = (self.installation, &self.discovery_seed) else {
+            return problem("invalid_state");
+        };
+        let SessionState::Discovered(staged) = state else {
+            return problem("invalid_state");
+        };
+        if !direct_account(account) || account != staged.accepted.own_username {
+            return problem("account_mismatch");
+        }
+        let vault = Arc::new(Remembered::new(&staged.profile, id, self.allowed.clone()));
+        let mut session = match staged.pairing.bind_verified(staged.accepted.clone(), account, Some(vault.clone())) {
+            Ok(session) => session,
+            Err(error) => return session_problem(error),
+        };
+        if let Err(error) = vault.remember_new(&staged.accepted) {
+            return vault_problem(error);
+        }
+        if self.discovery_vault.set(vault.clone()).is_err() {
+            let _ = vault.forget();
+            return problem("invalid_state");
+        }
+        session.enable_direct_cdn(self.allowed.clone());
+        *state = SessionState::Active(session);
+        json!({"kind":"connected", "account":account})
+    }
+
     fn logout(&self, state: &mut SessionState, account: &str, operation: &str) -> Value {
         if !valid_logout_operation(operation) {
             return problem("invalid_request");
@@ -904,8 +1093,7 @@ impl XMNativeSession {
         };
         let pending = session.reserve_logout();
         let cleared = self
-            .vault
-            .as_ref()
+            .remembered()
             .is_none_or(|vault| vault.forget().is_ok());
         let result = match pending {
             Ok(terminal) if cleared && self.is_allowed() => {
@@ -950,6 +1138,7 @@ impl XMNativeSession {
         cursor: &[u8],
         scope: Option<Arc<AtomicBool>>,
         generation: Option<(u64, Option<u64>)>,
+        long_only: bool,
     ) -> Value {
         let SessionState::Active(session) = state else {
             return problem("invalid_state");
@@ -963,9 +1152,14 @@ impl XMNativeSession {
             let batch = if let Some((generation, _)) = generation {
                 self.foreground.sync_page(generation, cursor).await
             } else { None };
+            if batch.is_none() && (long_only || self.foreground.is_passive()) {
+                return (Err(SessionError::TransportUnavailable), "LONG");
+            }
             let transport = if batch.is_some() { "LONG" } else { "SHORT" };
             let metadata = generation.and_then(|(generation, started)| started.map(|at| (generation, at)));
-            (session.sync_json(cursor, self.allowed.clone(), scope.clone(), metadata, batch).await,
+            let ringing = metadata.and_then(|(generation, _)| self.foreground.launch_call_permit(generation))
+                .map(|permit| (permit, self.call_relays.clone()));
+            (session.sync_json(cursor, self.allowed.clone(), scope.clone(), metadata, batch, ringing).await,
              transport)
         });
         match result {
@@ -1175,6 +1369,7 @@ impl XMNativeSession {
         };
         let outcome = self.runtime.block_on(session.download_video_into(
             (&input.thread, &input.server_id, input.copy, &packet),
+            input.standard_cap,
             file,
             self.allowed.clone(),
             allowed.clone(),
@@ -1417,35 +1612,28 @@ impl XMNativeSession {
             intent,
             gif,
             self.allowed.clone(),
+            Some(&self.foreground),
         )))
     }
 
-    fn fetch_sticker(&self, scoped: BudgetedRead, allowed: Arc<AtomicBool>) -> Option<Vec<u8>> {
+    fn fetch_sticker(&self, scoped: BudgetedRead, allowed: Arc<AtomicBool>, trace: &crate::stickers::ReadTrace) -> Result<Vec<u8>, crate::stickers::ReadError> {
+        use crate::stickers::ReadError;
         let input = scoped.media;
-        if tokio::runtime::Handle::try_current().is_ok()
-            || !self.is_allowed()
-            || !allowed.load(Ordering::Acquire)
-            || input.packet.len() > crate::stickers::MAX_PACKET.div_ceil(3) * 4
-        {
-            return None;
+        if tokio::runtime::Handle::try_current().is_ok() || !self.is_allowed() || !allowed.load(Ordering::Acquire) {
+            return Err(ReadError::Cancelled);
         }
-        let mut state = self.lock_operation()?;
-        let SessionState::Active(session) = &mut *state else {
-            return None;
-        };
-        let packet = STANDARD.decode(input.packet).ok()?;
-        let bytes = self
-            .runtime
-            .block_on(session.download_sticker(
-                &input.thread,
-                &input.server_id,
-                &packet,
-                self.allowed.clone(),
-                allowed.clone(),
-                scoped.reservation,
-            ))
-            .ok()?;
-        (self.is_allowed() && allowed.load(Ordering::Acquire)).then_some(bytes)
+        if input.packet.len() > crate::stickers::MAX_PACKET.div_ceil(3) * 4 { return Err(ReadError::NoSource); }
+        let mut state = self.lock_operation().ok_or_else(|| {
+            if self.is_allowed() && allowed.load(Ordering::Acquire) { ReadError::Busy }
+            else { ReadError::Cancelled }
+        })?;
+        let SessionState::Active(session) = &mut *state else { return Err(ReadError::Cancelled); };
+        let packet = STANDARD.decode(input.packet).map_err(|_| ReadError::NoSource)?;
+        let bytes = self.runtime.block_on(session.download_sticker(
+            &input.thread, &input.server_id, &packet, self.allowed.clone(), allowed.clone(),
+            scoped.reservation, (scoped.preview, scoped.recover_length), trace,
+        ))?;
+        if self.is_allowed() && allowed.load(Ordering::Acquire) { Ok(bytes) } else { Err(ReadError::Cancelled) }
     }
 
     fn fetch_picture(&self, input: PictureRead, allowed: Arc<AtomicBool>) -> Value {
@@ -1482,31 +1670,56 @@ impl XMNativeSession {
         }
     }
 
-    fn fetch_channels(&self, input: ChannelsLookupInput, transfer: &XMFileTransfer) -> Option<Vec<u8>> {
-        if tokio::runtime::Handle::try_current().is_ok()
-            || !self.is_allowed()
-            || !transfer.0.load(Ordering::Acquire)
-            || input.packet.len() > crate::channels_playback::MAX_PACKET.div_ceil(3) * 4
-        {
-            return None;
+    fn fetch_channels_into(
+        &self,
+        input: ChannelsLookupInput,
+        file: std::fs::File,
+        transfer: &XMFileTransfer,
+    ) -> Value {
+        let current = || self.is_allowed() && transfer.0.load(Ordering::Acquire);
+        if tokio::runtime::Handle::try_current().is_ok() || !current() {
+            return problem("cancelled");
         }
-        let state = self.lock_operation()?;
-        let SessionState::Active(session) = &*state else {
-            return None;
+        if input.packet.len() > crate::channels_playback::MAX_PACKET.div_ceil(3) * 4 {
+            return problem("invalid_request");
+        }
+        let Ok(packet) = STANDARD.decode(input.packet) else {
+            return problem("invalid_request");
         };
-        let packet = STANDARD.decode(input.packet).ok()?;
-        let bytes = self
-            .runtime
-            .block_on(session.download_channels(
-                &input.thread,
-                &input.server_id,
-                &packet,
-                self.allowed.clone(),
-                transfer.0.clone(),
-                transfer.1.clone(),
-            ))
-            .ok()?;
-        (self.is_allowed() && transfer.0.load(Ordering::Acquire)).then_some(bytes)
+        let Some(state) = self.lock_operation() else {
+            return problem("busy");
+        };
+        let SessionState::Active(session) = &*state else {
+            return problem("invalid_state");
+        };
+        let Ok(mut sink) = crate::attachment_sink::AttachmentSink::new(
+            file,
+            crate::channels_playback::MAX_BYTES as u64,
+        ) else {
+            return problem("invalid_request");
+        };
+        let outcome = self.runtime.block_on(async {
+            let verified = session
+                .download_channels(
+                    &input.thread,
+                    &input.server_id,
+                    &packet,
+                    self.allowed.clone(),
+                    transfer.0.clone(),
+                    transfer.1.clone(),
+                )
+                .await?;
+            let receipt = crate::channels_playback::stage_verified(&verified, &mut sink, current).await;
+            if !current() {
+                sink.discard().await;
+                return Err(SessionError::Terminal);
+            }
+            receipt.map_err(|_| SessionError::MediaUnavailable)
+        });
+        self.read_result(
+            outcome.map(|(length, sha)| json!({"byteCount":length,"sha256":sha})),
+            "verifiedFile",
+        )
     }
 
     fn fetch_video(&self, input: VideoLookupInput) -> Option<Vec<u8>> {
@@ -1541,7 +1754,7 @@ impl XMNativeSession {
         let Ok(mut scene) = self.scene.lock() else { return problem("cancelled"); };
         if scene.paused || !self.is_allowed() || (self.foreground.call_only() && !matches!(
             &request, Request::VoiceCallState { .. } | Request::EndVoiceCall { .. }
-        )) {
+        )) || (self.foreground.is_passive() && !matches!(&request, Request::PassiveSync { .. })) {
             return problem("cancelled");
         }
         let Ok(mut state) = self.state.try_lock() else {
@@ -1551,7 +1764,7 @@ impl XMNativeSession {
         // and roster reads use the read's own one-way permit instead.
         let scene_read = if matches!(&*state, SessionState::Active(_)) && matches!(
             &request,
-            Request::Sync { .. } | Request::ForegroundSync { .. } |
+            Request::Sync { .. } | Request::ForegroundSync { .. } | Request::PassiveSync { .. } | Request::ForegroundHeartbeat { .. } |
             Request::StartPush { .. } | Request::PushSnapshot { .. } |
             Request::ContactChanges { .. } | Request::ContactChangeLookup { .. } |
             Request::Directory { .. } |
@@ -1608,6 +1821,50 @@ impl XMNativeSession {
                     Err(error) => session_problem(error),
                 }
             }
+            Request::BeginSavedDevice {} => {
+                if !self.direct_cdn || self.discovery_seed.is_some() {
+                    return problem("invalid_state");
+                }
+                let SessionState::Ready(connector, label) = &*state else {
+                    return problem("invalid_state");
+                };
+                let Some(vault) = self.remembered() else {
+                    return vault_problem(VaultError::Unavailable);
+                };
+                let accepted = match vault.load() {
+                    Ok(accepted) => accepted,
+                    Err(error) => return vault_problem(error),
+                };
+                let result = self.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = self.pairing_cancelled() => Err((SessionError::Terminal, ConnectionStep::DeviceRequest)),
+                        result = tokio::time::timeout(Duration::from_secs(35),
+                            connector.request_saved_device(&accepted, label, self.allowed.clone())) =>
+                            result.unwrap_or(Err((SessionError::TransportUnavailable, ConnectionStep::DeviceRequest))),
+                    }
+                });
+                if !self.is_allowed() {
+                    *state = SessionState::Closed;
+                    return problem("cancelled");
+                }
+                match result {
+                    Ok(pairing) => match device_approval_challenge(&pairing) {
+                        Ok(reply) => {
+                            *state = SessionState::Pairing(pairing);
+                            reply
+                        }
+                        Err(code) => problem(code),
+                    },
+                    Err((SessionError::SavedDeviceTrustRejected, step)) => {
+                        match vault.forget_rejected_device(&accepted) {
+                            Ok(()) => connection_problem(SessionError::SavedDeviceTrustRejected, step, None),
+                            Err(error) => vault_problem(error),
+                        }
+                    }
+                    Err((error, step)) => connection_problem(error, step, None),
+                }
+            }
             Request::Poll {} => {
                 let SessionState::Pairing(pairing) = &mut *state else {
                     return problem("invalid_state");
@@ -1640,11 +1897,7 @@ impl XMNativeSession {
                             *state = SessionState::Closed;
                             return problem("expired");
                         };
-                        let (kind, remaining) = match status {
-                            LoginStatus::Pending => ("waiting", scan),
-                            LoginStatus::Scanned => ("scanned", approve),
-                            _ => ("approved", approve),
-                        };
+                        let (kind, remaining) = pairing_poll_status(pairing.saved_device().is_some(), status, scan, approve);
                         // A pending reply can land exactly at the scan
                         // deadline. Let the opted-in client make its one
                         // bounded expiry check; don't show an expired QR.
@@ -1666,12 +1919,27 @@ impl XMNativeSession {
                 }
             }
             Request::Finish {} => {
+                if let Some(seed) = &self.discovery_seed {
+                    return self.finish_direct_discovery(&mut state, seed);
+                }
                 let SessionState::Pairing(pairing) = &mut *state else {
                     return problem("invalid_state");
                 };
+                if let Some(previous) = pairing.saved_device().cloned() {
+                    let reply = self.finish_saved_device(pairing, &previous);
+                    return match reply {
+                        Ok((session, account)) => {
+                            *state = SessionState::Active(session);
+                            json!({"kind":"connected","account":account})
+                        }
+                        Err(reply) => {
+                            *state = SessionState::Closed;
+                            reply
+                        }
+                    };
+                }
                 let persistence = self
-                    .vault
-                    .as_ref()
+                    .remembered()
                     .map(|item| item.clone() as Arc<dyn wechat_protocol::AccountPersistence>);
                 match self.runtime.block_on(pairing.finish(persistence)) {
                     Ok(PairingCompletion::Bound(mut session)) if self.is_allowed() => {
@@ -1708,8 +1976,9 @@ impl XMNativeSession {
                     }
                 }
             }
+            Request::AcceptDiscovered { account } => self.accept_discovery(&mut state, &account),
             Request::SavedStatus {} => {
-                let Some(vault) = &self.vault else {
+                let Some(vault) = self.remembered() else {
                     return vault_problem(VaultError::Unavailable);
                 };
                 match vault.status() {
@@ -1725,7 +1994,7 @@ impl XMNativeSession {
                 }
             }
             Request::Remember {} => {
-                let Some(vault) = &self.vault else {
+                let Some(vault) = self.remembered() else {
                     return vault_problem(VaultError::Unavailable);
                 };
                 let SessionState::Active(session) = &*state else {
@@ -1737,7 +2006,7 @@ impl XMNativeSession {
                 }
             }
             Request::Forget {} => {
-                let Some(vault) = &self.vault else {
+                let Some(vault) = self.remembered() else {
                     return vault_problem(VaultError::Unavailable);
                 };
                 match vault.forget() {
@@ -1745,8 +2014,8 @@ impl XMNativeSession {
                     Err(error) => vault_problem(error),
                 }
             }
-            Request::Resume {} => {
-                let Some(vault) = &self.vault else {
+            Request::Resume { cursor } => {
+                let Some(vault) = self.remembered() else {
                     return vault_problem(VaultError::Unavailable);
                 };
                 if !matches!(&*state, SessionState::Ready(_, _)) {
@@ -1775,6 +2044,7 @@ impl XMNativeSession {
                     &label,
                     vault.clone(),
                     self.allowed.clone(),
+                    self.direct_cdn.then_some(cursor.as_slice()),
                 )) {
                     Ok(mut session) if self.is_allowed() => {
                         let Ok(account) = session.bound_account() else {
@@ -1790,13 +2060,29 @@ impl XMNativeSession {
                         let _ = self.runtime.block_on(session.shutdown());
                         problem("cancelled")
                     }
-                    Err(SessionError::AccountMismatch | SessionError::ServiceRequiresApproval) => {
+                    Err((SessionError::ServiceRequiresApproval, step @ ConnectionStep::RestoreRenew))
+                        if self.direct_cdn =>
+                    {
+                        if !self.is_allowed() { return problem("cancelled"); }
+                        *state = SessionState::Ready(connector, label);
+                        connection_problem(SessionError::ServiceRequiresApproval, step,
+                                           Some("saved_device_approval_required"))
+                    }
+                    Err((SessionError::ServiceRequiresApproval, _)) if !self.direct_cdn => {
                         if let Err(error) = vault.forget() {
                             return vault_problem(error);
                         }
                         problem("approval_required")
                     }
-                    Err(error) => session_problem(error),
+                    Err((error, step)) => {
+                        // A temporary failure must leave the exact same route,
+                        // device and vault available for a bounded resume.
+                        if self.is_allowed() && matches!(error, SessionError::TransportUnavailable) {
+                            *state = SessionState::Ready(connector, label);
+                        }
+                        if self.direct_cdn { connection_problem(error, step, None) }
+                        else { session_problem(error) }
+                    }
                 }
             }
             Request::Logout { account, operation } => self.logout(&mut state, &account, &operation),
@@ -1946,10 +2232,10 @@ impl XMNativeSession {
                 if let Some(installation) = self.installation {
                     session.bind_call_installation(installation);
                 }
-                let phase =
+                let result =
                     self.foreground
                         .launch_call_permit(generation)
-                        .map_or(Phase::NotSubmitted, |scope| {
+                        .map_or(Err("CALL-FOREGROUND"), |scope| {
                             session.dial_voice(
                                 generation,
                                 &account,
@@ -1963,7 +2249,8 @@ impl XMNativeSession {
                                 self.call_relays.clone(),
                             )
                         });
-                json!({"kind":"voice_call","voiceCall":{"id":id,"phase":phase}})
+                let phase = if result.is_ok() { Phase::Connecting } else { Phase::NotSubmitted };
+                json!({"kind":"voice_call","voiceCall":{"id":id,"phase":phase,"diagnostic":result.err()}})
             }
             Request::VoiceCallState { generation, id } => {
                 if !valid_call_id(&id) || !self.foreground.may_observe_call(generation, &id) {
@@ -1975,20 +2262,9 @@ impl XMNativeSession {
                 let Some(call) = session.voice_call(&id, generation) else {
                     return problem("invalid_state");
                 };
-                json!({"kind":"voice_call","voiceCall":{"id":id,"phase":call.phase(),
+                json!({"kind":"voice_call","voiceCall":{"id":id,"phase":call.phase(),"diagnostic":call.diagnostic(),
                     "invitationSummary":call.invitation_summary(), "inviteResult":call.invite_result(),
-                    "roster":call.roster(), "relayReview":call.relay_review()}})
-            }
-            Request::ApproveCallRelay { generation, account, id, ticket, endpoint } => {
-                let SessionState::Active(session) = &*state else { return problem("invalid_state"); };
-                if !valid_call_id(&id) || ticket.len() != 32 || session.bound_account() != Ok(account.as_str()) {
-                    return problem("invalid_request");
-                }
-                let approved = self.foreground.permit(generation).is_some_and(|scope| {
-                    scope.load(Ordering::Acquire) && self.is_allowed() &&
-                    session.voice_call(&id, generation).is_some_and(|call| call.approve_relay(&ticket, endpoint))
-                });
-                json!({"kind": if approved { "call_relay_approved" } else { "call_relay_not_approved" }})
+                    "roster":call.roster(), "terminalReceipt":call.terminal_receipt(), "peerOutcome":call.peer_outcome()}})
             }
             Request::EndVoiceCall { generation, id } => {
                 if !valid_call_id(&id) {
@@ -2004,13 +2280,14 @@ impl XMNativeSession {
                     return problem("invalid_state");
                 };
                 call.stop();
-                json!({"kind":"voice_call","voiceCall":{"id":id,"phase":call.phase()}})
+                json!({"kind":"voice_call","voiceCall":{"id":id,"phase":call.phase(), "terminalReceipt":call.terminal_receipt()}})
             }
             Request::DeclineCall {
                 generation,
                 account,
                 id,
                 caller,
+                video,
             } => {
                 use crate::call_signaling::DeclineOutcome;
                 if id.len() != 64
@@ -2034,14 +2311,16 @@ impl XMNativeSession {
                             &account,
                             &id,
                             &caller,
+                            video,
                             self.allowed.clone(),
                             scope,
+                            self.call_relays.uses_restored_phone_session(),
                         )
                     },
                 );
-                json!({"kind":"decline_call","callDecline":{ "account":account, "id":id, "caller":caller, "outcome":result }})
+                json!({"kind":"decline_call","callDecline":{ "account":account, "id":id, "caller":caller, "outcome":result, "video":video }})
             }
-            Request::Sync { cursor } => self.sync(&mut state, &cursor, scene_read.as_ref().map(|read| read.1.clone()), None),
+            Request::Sync { cursor } => self.sync(&mut state, &cursor, scene_read.as_ref().map(|read| read.1.clone()), None, false),
             Request::ForegroundSync { generation, cursor } => {
                 let Some((scope, started_at)) = self.foreground.sync_permit(generation) else {
                     return problem("cancelled");
@@ -2051,7 +2330,37 @@ impl XMNativeSession {
                     &cursor,
                     Some(scope),
                     Some((generation, started_at)),
+                    false,
                 )
+            }
+            Request::PassiveSync { generation, cursor } => {
+                let Some(scope) = self.foreground.passive_permit(generation) else { return problem("cancelled"); };
+                self.sync(&mut state, &cursor, Some(scope), Some((generation, None)), true)
+            }
+            Request::ForegroundHeartbeat { generation, cursor } => {
+                let Some((scope, mut stop, listening)) = self.foreground.heartbeat_scope(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
+                if listening {
+                    return json!({"kind":"heartbeat_not_needed"});
+                }
+                let result = self.runtime.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = stop.changed() => Err(SessionError::Terminal),
+                        beat = session.inbox_heartbeat(&cursor, self.allowed.clone(), scope.clone()) => beat,
+                    }
+                });
+                if !self.is_allowed() || !scope.load(Ordering::Acquire) {
+                    return problem("cancelled");
+                }
+                match result {
+                    Ok(heartbeat) => json!({"kind":"heartbeat","heartbeat":heartbeat}),
+                    Err(error) => session_problem(error),
+                }
             }
             Request::ContactChanges {
                 generation,
@@ -2354,17 +2663,26 @@ impl XMNativeSession {
                     Err(_) => problem("transport_unavailable"),
                 }
             }
-            Request::Roster { room } => {
+            Request::Roster { room, generation } => {
+                let scope = match generation {
+                    Some(generation) => match self.foreground.permit(generation) {
+                        Some(scope) => Some(scope), None => return problem("cancelled"),
+                    },
+                    None => None,
+                };
+                let allow_result = scope.clone();
                 let SessionState::Active(session) = &mut *state else {
                     return problem("invalid_state");
                 };
                 let Some(read) = scene_read.as_ref() else { return problem("cancelled"); };
                 let allowed = self.allowed.clone();
                 let permit = read.1.clone();
-                let result = self.runtime.block_on(session.room_roster(&room, move || {
+                let result = self.runtime.block_on(session.room_roster(&room, generation.is_some(), move || {
                     allowed.load(Ordering::Acquire) && permit.load(Ordering::Acquire)
+                        && scope.as_ref().is_none_or(|gate| gate.load(Ordering::Acquire))
                 }));
-                if !read.1.load(Ordering::Acquire) { return problem("cancelled"); }
+                if !read.1.load(Ordering::Acquire)
+                    || allow_result.is_some_and(|gate| !gate.load(Ordering::Acquire)) { return problem("cancelled"); }
                 self.read_result(result, "roster")
             }
             Request::AvatarPreview {
@@ -2434,7 +2752,7 @@ impl XMNativeSession {
                     }),
                     Ok(Err(error)) => session_problem(error),
                     Ok(Ok(_)) => problem("cancelled"),
-                    Err(_) => problem("media_unavailable"),
+                    Err(_) => problem("transport_unavailable"),
                 }
             }
             Request::KeywordWebhook { generation, account, url, event, message } => {
@@ -2547,6 +2865,17 @@ impl XMNativeSession {
                     json!({"kind":outcome.kind()})
                 }
             }
+            Request::ExpandCard { generation, thread, server_id, packet } => {
+                let Some(scope) = self.foreground.permit(generation) else { return problem("cancelled"); };
+                let SessionState::Active(session) = &*state else { return problem("invalid_state"); };
+                if packet.len() > crate::forwarded_card::MAX_PACKET.div_ceil(3) * 4 {
+                    return problem("invalid_request");
+                }
+                let Ok(packet) = STANDARD.decode(packet) else { return problem("invalid_request"); };
+                self.read_result(self.runtime.block_on(session.expand_big_xml(
+                    &thread, &server_id, &packet, self.allowed.clone(), scope,
+                )), "expanded")
+            }
             Request::Forwarded {
                 thread,
                 server_id,
@@ -2568,13 +2897,21 @@ impl XMNativeSession {
                     "forwarded",
                 )
             }
-            Request::StickerLibrary { query } => {
+            Request::StickerLibrary { query, generation } => {
+                let scope = match (&query, generation) {
+                    (crate::sticker_library::Command::Reconcile {}, Some(g)) => match self.foreground.permit(g) {
+                        Some(scope) => Some(scope),
+                        None => return problem("cancelled"),
+                    },
+                    (crate::sticker_library::Command::Reconcile {}, None) | (_, Some(_)) => return problem("invalid_request"),
+                    (_, None) => None,
+                };
                 let SessionState::Active(session) = &mut *state else {
                     return problem("invalid_state");
                 };
                 self.read_result(
                     self.runtime
-                        .block_on(session.sticker_library(query, self.allowed.clone())),
+                        .block_on(session.sticker_library(query, self.allowed.clone(), scope)),
                     "library",
                 )
             }
@@ -2730,6 +3067,20 @@ fn delivery_result(result: TextOutcome) -> Value {
     }
 }
 
+fn device_approval_challenge(pairing: &NativePairing) -> Result<Value, &'static str> {
+    let (_, remaining) = pairing.remaining_seconds()
+        .filter(|(_, remaining)| (1..=900).contains(remaining)).ok_or("expired")?;
+    Ok(json!({"kind":"device_approval", "pairingSeconds":remaining}))
+}
+
+fn pairing_poll_status(saved_device: bool, status: LoginStatus, scan: u32, approve: u32) -> (&'static str, u32) {
+    match status {
+        LoginStatus::Pending if !saved_device => ("waiting", scan),
+        LoginStatus::Pending | LoginStatus::Scanned => ("scanned", approve),
+        _ => ("approved", approve),
+    }
+}
+
 fn pairing_challenge(pairing: &NativePairing, kind: &str) -> Result<Value, &'static str> {
     let qr = pairing.qr_png()
         .filter(|png| !png.is_empty() && png.len() <= 192 * 1024)
@@ -2743,6 +3094,12 @@ fn pairing_challenge(pairing: &NativePairing, kind: &str) -> Result<Value, &'sta
 
 fn problem(code: &str) -> Value {
     json!({"kind":"error","error":code})
+}
+
+fn connection_problem(error: SessionError, step: ConnectionStep, code: Option<&str>) -> Value {
+    let mut reply = code.map_or_else(|| session_problem(error), problem);
+    reply["connectionDiagnosticCode"] = json!(step.diagnostic(error));
+    reply
 }
 
 fn valid_logout_operation(operation: &str) -> bool {
@@ -2788,6 +3145,7 @@ fn session_problem(error: SessionError) -> Value {
         SessionError::AccountMismatch => "account_mismatch",
         SessionError::TransportUnavailable => "transport_unavailable",
         SessionError::ServiceRequiresApproval => "approval_required",
+        SessionError::SavedDeviceTrustRejected => "saved_device_trust_rejected",
         SessionError::UnsupportedConfirmation => "unsupported_confirmation",
         SessionError::LanConfirmationFailed => "lan_confirmation_failed",
         SessionError::InvalidPage => "invalid_page",
@@ -2827,6 +3185,12 @@ pub unsafe extern "C" fn xm_session_prepare_direct_profile(input: *const u8, len
         .and_then(|b| std::str::from_utf8(b).ok()).filter(|s| direct_account(s))
     else { return envelope(problem("invalid_account")); };
     direct_profile_reply(|endpoints| direct_profile(account, endpoints))
+}
+
+/// Resolve only built-in routes for a new unbound phone QR attempt.
+#[no_mangle]
+pub extern "C" fn xm_session_prepare_direct_discovery() -> XMNativeReply {
+    direct_profile_reply(|endpoints| direct_profile(DIRECT_DISCOVERY_ACCOUNT, endpoints))
 }
 
 fn direct_profile_reply(build: impl FnOnce(Vec<Endpoint>) -> Option<Provisioning>) -> XMNativeReply {
@@ -3012,6 +3376,23 @@ pub unsafe extern "C" fn xm_session_new_with_direct_route(
     let route = unsafe { checked_bytes(route, route_len, MAX_PROFILE) };
     let vault = unsafe { checked_bytes(vault, vault_len, MAX_PROFILE) };
     route.zip(vault).and_then(|(route, vault)| XMNativeSession::provision_refreshed_direct(route, vault, id))
+        .map_or(std::ptr::null_mut(), |session| Box::into_raw(Box::new(session)))
+}
+
+/// Construct a fresh phone pairing owner, with no credential slot until
+/// the accepted WeChat identity has been verified and locally admitted.
+///
+/// # Safety
+/// Inputs must be readable for the declared lengths.
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_new_for_direct_discovery(
+    input: *const u8, len: usize, installation: *const u8, installation_len: usize,
+) -> *mut XMNativeSession {
+    let Some(id) = (unsafe { checked_bytes(installation, installation_len, 16) })
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok()).filter(|id| *id != [0; 16])
+    else { return std::ptr::null_mut(); };
+    unsafe { checked_bytes(input, len, MAX_PROFILE) }
+        .and_then(|seed| XMNativeSession::provision_discovery(seed, id))
         .map_or(std::ptr::null_mut(), |session| Box::into_raw(Box::new(session)))
 }
 
@@ -3622,19 +4003,29 @@ pub unsafe extern "C" fn xm_media_prefetch_reservation(control: *const u8, len: 
         input.media.server_id.as_str(),
     );
     match input.kind {
-        PrefetchKind::Thumbnail | PrefetchKind::Standard => {
-            let variant = if matches!(input.kind, PrefetchKind::Thumbnail) {
-                crate::pictures::Variant::Thumbnail
-            } else {
-                crate::pictures::Variant::Standard
+        PrefetchKind::Thumbnail | PrefetchKind::Standard | PrefetchKind::Original | PrefetchKind::VideoPoster => {
+            let variant = match input.kind {
+                PrefetchKind::Thumbnail => crate::pictures::Variant::Thumbnail,
+                PrefetchKind::Standard => crate::pictures::Variant::Standard,
+                PrefetchKind::Original => crate::pictures::Variant::Original,
+                _ => crate::pictures::Variant::VideoPoster,
             };
             crate::pictures::plan_for(&bytes, account, thread, id, variant)
                 .and_then(|plan| crate::pictures::preview_reservation(&plan, variant))
         }
         PrefetchKind::Voice => crate::voices::offered(&bytes, account, thread, id)
             .and_then(|offer| offer.prefetch_reservation()),
-        PrefetchKind::Sticker => crate::stickers::descriptor_for(&bytes, account, thread, id)
-            .map(|offer| offer.expected_bytes),
+        PrefetchKind::Sticker => crate::stickers::original_for(&bytes, account, thread, id)
+            .map(|offer| match input.limit {
+                Some(limit) => offer.bounded_reservation(limit),
+                None => offer.reservation(),
+            }),
+        PrefetchKind::StickerLength => crate::stickers::original_for(&bytes, account, thread, id)
+            .map(|offer| offer.expected_length()),
+        PrefetchKind::StickerThumbnail => crate::stickers::thumbnails_for(&bytes, account, thread, id)
+            .map(|offer| input.limit.map_or_else(|| offer.reservation(), |limit| offer.bounded_reservation(limit))),
+        PrefetchKind::StickerRecovery => crate::stickers::scoped_thumbnails(&bytes, account, thread, id, true)
+            .map(|offer| offer.reservation()),
     }
     .unwrap_or(0)
 }
@@ -3695,23 +4086,36 @@ pub unsafe extern "C" fn xm_session_fetch_original_picture_into(
     envelope(handle.fetch_original_picture_into(input, owned.into(), transfer.0.clone()))
 }
 
-/// Returns a verified Channels MP4 or a null reply. No playback credential is returned.
+/// Write a verified Channels MP4 to an empty private descriptor. No URL or playback credential is returned.
 /// # Safety
-/// Keep the handle, transfer and control readable and free the returned reply once.
+/// All inputs must stay live. No other reader or writer may access the descriptor during transfer.
+/// The caller discards it on failure and frees the returned receipt exactly once.
 #[no_mangle]
-pub unsafe extern "C" fn xm_session_fetch_channels(
+pub unsafe extern "C" fn xm_session_fetch_channels_into(
     handle: *const XMNativeSession,
     control: *const u8,
     len: usize,
+    fd: i32,
     transfer: *const XMFileTransfer,
 ) -> XMNativeReply {
-    let bytes = (|| {
-        let handle = unsafe { handle.as_ref() }?;
-        let transfer = unsafe { transfer.as_ref() }?;
-        let control = unsafe { checked_bytes(control, len, MAX_REQUEST) }?;
-        handle.fetch_channels(serde_json::from_slice::<ChannelsLookupInput>(control).ok()?, transfer)
-    })();
-    raw_reply(bytes, crate::channels_playback::MAX_BYTES)
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return envelope(problem("invalid_handle"));
+    };
+    let Some(transfer) = (unsafe { transfer.as_ref() }) else {
+        return envelope(problem("invalid_request"));
+    };
+    let Some(request) = (unsafe { checked_bytes(control, len, MAX_REQUEST) })
+        .and_then(|bytes| serde_json::from_slice::<ChannelsLookupInput>(bytes).ok())
+    else {
+        return envelope(problem("invalid_request"));
+    };
+    if fd < 0 || !transfer.0.load(Ordering::Acquire) {
+        return envelope(problem("cancelled"));
+    }
+    let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
+        return envelope(problem("invalid_request"));
+    };
+    envelope(handle.fetch_channels_into(request, owned.into(), transfer))
 }
 
 /// Returns a verified movie or a null reply. Never returns partial bytes.
@@ -3809,26 +4213,48 @@ pub unsafe extern "C" fn xm_session_send_sticker(
     }
 }
 
-/// Return verified image bytes or an empty reply.
+/// Return verified original bytes or a separate bounded preview. The
+/// status is a fixed local diagnostic, never raw server or transport detail.
 /// # Safety
-/// Keep pointers readable during the call; free the returned reply once.
+/// Keep input readable, status writable and non-null trace storage writable for 256 bytes; free the reply once.
 #[no_mangle]
 pub unsafe extern "C" fn xm_session_fetch_sticker(
-    handle: *const XMNativeSession,
-    control: *const u8,
-    len: usize,
-    transfer: *const XMFileTransfer,
+    handle: *const XMNativeSession, control: *const u8, len: usize,
+    transfer: *const XMFileTransfer, status: *mut u8, trace_out: *mut u8, trace_len: usize,
 ) -> XMNativeReply {
-    let media = (|| {
-        let handle = unsafe { handle.as_ref() }?;
-        let transfer = unsafe { transfer.as_ref() }?;
-        let control = unsafe { checked_bytes(control, len, MAX_REQUEST) }?;
+    use crate::stickers::{ReadError, ReadTrace};
+    let trace = ReadTrace::default();
+    let result = (|| {
+        let handle = unsafe { handle.as_ref() }.ok_or(ReadError::Cancelled)?;
+        let transfer = unsafe { transfer.as_ref() }.ok_or(ReadError::Cancelled)?;
+        let control = unsafe { checked_bytes(control, len, MAX_REQUEST) }.ok_or(ReadError::NoSource)?;
         handle.fetch_sticker(
-            serde_json::from_slice::<BudgetedRead>(control).ok()?,
-            transfer.0.clone(),
+            serde_json::from_slice::<BudgetedRead>(control).map_err(|_| ReadError::NoSource)?,
+            transfer.0.clone(), &trace,
         )
     })();
-    raw_reply(media, crate::stickers::MAX_DOWNLOAD)
+    if !trace_out.is_null() && trace_len == crate::stickers::TRACE_BYTES {
+        trace.copy_into(unsafe { std::slice::from_raw_parts_mut(trace_out, trace_len) });
+    }
+    let result = result.and_then(|bytes| {
+        if (1..=crate::stickers::MAX_DOWNLOAD).contains(&bytes.len()) { Ok(bytes) }
+        else { Err(ReadError::Integrity) }
+    });
+    if let Some(out) = unsafe { status.as_mut() } {
+        *out = result.as_ref().err().map_or(0, |error| *error as u8);
+    }
+    raw_reply(result.ok(), crate::stickers::MAX_DOWNLOAD)
+}
+
+/// Decode a bounded still from already verified sticker bytes; never
+/// substitute the converted bytes for the caller's original.
+/// # Safety
+/// Keep input readable for the call and free the owned reply once.
+#[no_mangle]
+pub unsafe extern "C" fn xm_sticker_still_preview(input: *const u8, len: usize) -> XMNativeReply {
+    let still = unsafe { checked_bytes(input, len, crate::stickers::MAX_DOWNLOAD) }
+        .and_then(|bytes| crate::stickers::still_preview(bytes).ok());
+    raw_reply(still, crate::stickers::MAX_DOWNLOAD)
 }
 
 /// Read a verified media original from a known Saved item or added pack.
@@ -4027,6 +4453,76 @@ pub unsafe extern "C" fn xm_session_push_foreground(
     }
 }
 
+/// Subscribe a foreground generation to local wake signals. Passing a null
+/// callback removes only one matching context.
+///
+/// # Safety
+/// Keep the handle live for the call, and the callback/context live until
+/// removal or scope revocation returns. The callback must not reenter the bridge.
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_set_push_wake(
+    handle: *const XMNativeSession,
+    generation: u64,
+    callback: Option<WakeCallback>,
+    context: *mut c_void,
+) -> u8 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    u8::from((callback.is_none() || handle.is_allowed())
+        && handle.foreground.set_wake(generation, callback, context as usize))
+}
+
+/// Keep the already-live phone socket through a normal scene transition.
+/// No socket is opened and no background execution is requested.
+///
+/// # Safety
+/// The handle must remain live until this returns.
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_enter_passive_push(handle: *const XMNativeSession, generation: u64) -> u8 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return 0; };
+    u8::from(handle.scene.lock().is_ok_and(|scene| !scene.paused && handle.is_allowed() && handle.direct_cdn
+        && handle.foreground.enter_passive(generation)))
+}
+
+/// Consume coalesced local events without updating the committed cursor.
+///
+/// # Safety
+/// Keep the handle live until this returns.
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_take_push_events(
+    handle: *const XMNativeSession,
+    generation: u64,
+) -> u8 {
+    (unsafe { handle.as_ref() })
+        .filter(|owner| owner.is_allowed())
+        .and_then(|owner| owner.foreground.take_events(generation).ok())
+        .map_or(0, |snapshot| snapshot.event_bits())
+}
+
+/// Supply a committed cursor to heartbeat without acknowledging any hints.
+///
+/// # Safety
+/// Keep the handle live, and make a nonempty buffer readable until return.
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_update_push_cursor(
+    handle: *const XMNativeSession,
+    generation: u64,
+    cursor: *const u8,
+    len: usize,
+) -> u8 {
+    let Some(handle) = (unsafe { handle.as_ref() }).filter(|owner| owner.is_allowed()) else {
+        return 0;
+    };
+    let bytes = if len == 0 { &[] } else {
+        let Some(bytes) = (unsafe { checked_bytes(cursor, len, crate::MAX_CURSOR) }) else {
+            return 0;
+        };
+        bytes
+    };
+    u8::from(handle.foreground.set_cursor(generation, bytes.to_vec()).is_ok())
+}
+
 /// Park or reopen the same in-memory owner without network I/O.
 ///
 /// # Safety
@@ -4169,7 +4665,7 @@ mod tests {
         assert!(!bootstrap.permits(DIRECT_SHORT_HOST, 443));
         assert!(!bootstrap.permits("finder.video.qq.com", 443));
 
-        profile.endpoints[0].address = "127.0.0.1:80".parse().unwrap();
+        profile.endpoints[0].address = "0.0.0.0:80".parse().unwrap();
         let invalid = serde_json::to_vec(&profile).unwrap();
         let reply = unsafe { xm_session_probe_direct_routes(invalid.as_ptr(), invalid.len()) };
         let body = unsafe { std::slice::from_raw_parts(reply.bytes, reply.len) };
@@ -4192,7 +4688,44 @@ mod tests {
     }
 
     #[test]
-    fn phone_direct_profile_uses_only_fixed_public_bootstrap_routes() {
+    fn direct_discovery_publishes_only_verified_account_with_the_qr_device() {
+        let seed = direct_profile(
+            DIRECT_DISCOVERY_ACCOUNT,
+            vec![
+                Endpoint { host: DIRECT_SHORT_HOST.into(), address: "8.8.8.8:80".parse().unwrap() },
+                Endpoint { host: DIRECT_LONG_HOST.into(), address: "1.1.1.1:80".parse().unwrap() },
+            ],
+        ).unwrap();
+        let bytes = serde_json::to_vec(&seed).unwrap();
+        let pending = XMNativeSession::provision_discovery(&bytes, [4; 16]).unwrap();
+        assert!(pending.remembered().is_none());
+        assert!(XMNativeSession::provision_refreshed_direct(&bytes, &bytes, [4; 16]).is_none());
+        assert_eq!(
+            pending.call(Request::AcceptDiscovered { account: "wxid_fixture".into() }),
+            problem("invalid_state")
+        );
+        assert_eq!(pending.call(Request::Finish {}), problem("invalid_state"));
+        assert_eq!(pending.call(Request::SavedStatus {}), problem("vault_unavailable"));
+
+        let mut verified = crate::session_vault::tests::accepted();
+        verified.own_username = "wxid_verified".into();
+        assert!(discovered_profile(&bytes, &verified).is_none());
+        verified.device = seed.device.clone();
+        let final_bytes = discovered_profile(&bytes, &verified).unwrap();
+        let mut final_profile = decode_direct(&final_bytes).unwrap();
+        assert_eq!(final_profile.account, "wxid_verified");
+        assert!(XMNativeSession::provision_discovery(&final_bytes, [4; 16]).is_none());
+        assert!(XMNativeSession::provision_refreshed_direct(&final_bytes, &final_bytes, [4; 16]).is_some());
+        final_profile.account = DIRECT_DISCOVERY_ACCOUNT.into();
+        assert_eq!(serde_json::to_vec(&final_profile).unwrap(), bytes);
+        for invalid in ["", "someone@example.test", DIRECT_DISCOVERY_ACCOUNT] {
+            verified.own_username = invalid.into();
+            assert!(discovered_profile(&bytes, &verified).is_none());
+        }
+    }
+
+    #[test]
+    fn phone_direct_profile_accepts_system_login_routes_without_public_ip_filter() {
         let seed = |host: &str, addr: &str| Endpoint { host: host.into(), address: addr.parse().unwrap() };
         let endpoint = |host, port, addresses: &[&str]| {
             choose_direct_pin(host, port, addresses.iter().map(|v| v.parse().unwrap()).collect())
@@ -4203,8 +4736,12 @@ mod tests {
             assert_eq!(endpoint(host, 80, &[v6, v4]), Some(v6.parse().unwrap()));
             assert_eq!(endpoint(host, 80, &[v4, v6]), Some(v4.parse().unwrap()));
             assert_eq!(endpoint(host, 80, &[v6]), Some(v6.parse().unwrap()));
-            for mixed in ["127.0.0.1:80", "10.0.0.1:80", "100.64.0.1:80", "192.0.2.1:80",
-                "[::ffff:8.8.8.8]:80", "[fe80::1%1]:80", "8.8.8.8:443"]
+            for address in ["127.0.0.1:80", "10.0.0.1:80", "100.64.0.1:80", "198.18.0.1:80",
+                "192.0.2.1:80", "[::ffff:8.8.8.8]:80", "[fe80::1%1]:80"] {
+                assert_eq!(endpoint(host, 80, &[address]), Some(address.parse().unwrap()));
+                assert_eq!(endpoint(host, 80, &[address, v6]), Some(address.parse().unwrap()));
+            }
+            for mixed in ["0.0.0.0:80", "224.0.0.1:80", "255.255.255.255:80", "[::]:80", "8.8.8.8:443"]
             {
                 assert!(endpoint(host, 80, &[v6, mixed]).is_none());
                 assert!(endpoint(host, 80, &[mixed, v6]).is_none());
@@ -4497,7 +5034,7 @@ mod tests {
             xm_session_fetch_voice(std::ptr::null(), std::ptr::null(), 0, std::ptr::null())
         };
         let sticker = unsafe {
-            xm_session_fetch_sticker(std::ptr::null(), std::ptr::null(), 0, std::ptr::null())
+            xm_session_fetch_sticker(std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
         };
         for reply in [file, video, voice, sticker] {
             assert!(reply.bytes.is_null());
@@ -4508,16 +5045,17 @@ mod tests {
 
     #[test]
     fn prefetch_reservation_comes_from_the_bound_media_not_the_caller() {
-        let lookup = |xml: &str, ty, kind: &str, peer: &str| {
+        let lookup_with_limit = |xml: &str, ty, kind: &str, peer: &str, limit: Option<u64>| {
             let packet = crate::fixture_message_kind("peer", "account", xml, 17, 100, ty);
             let data = serde_json::to_vec(&json!({
-                "account":"account", "kind":kind, "media":{
+                "account":"account", "kind":kind, "limit":limit, "media":{
                     "thread":peer, "server_id":"17", "packet":STANDARD.encode(packet)
                 }
             }))
             .unwrap();
             unsafe { xm_media_prefetch_reservation(data.as_ptr(), data.len()) }
         };
+        let lookup = |xml: &str, ty, kind: &str, peer: &str| lookup_with_limit(xml, ty, kind, peer, None);
         let photo = "<msg><img cdnmidimgurl='fixture' length='360' cdnthumburl='small' aeskey='000102030405060708090a0b0c0d0e0f' cdnthumbaeskey='000102030405060708090a0b0c0d0e0f'/></msg>";
         assert_eq!(lookup(photo, 3, "standard", "peer"), 360);
         assert_eq!(lookup(photo, 3, "thumbnail", "peer"), 512 * 1024);
@@ -4536,6 +5074,23 @@ mod tests {
         let sticker = "<msg><emoji len='123' md5='0123456789abcdef0123456789abcdef' cdnurl='https://wxapp.tc.qq.com/fixture'/></msg>";
         assert_eq!(lookup(sticker, 47, "sticker", "peer"), 123);
         assert_eq!(lookup(sticker, 47, "voice", "peer"), 0);
+        let alternate = sticker.replace("/fixture'/", "/fixture' externurl='https://wxapp.tc.qq.com/spare'/");
+        assert_eq!(lookup(&alternate, 47, "sticker", "peer"), 246);
+        assert_eq!(lookup_with_limit(&alternate, 47, "sticker", "peer", Some(160)), 123);
+        assert_eq!(lookup_with_limit(&alternate, 47, "sticker", "peer", Some(122)), 0);
+        assert_eq!(lookup_with_limit(&alternate, 47, "sticker", "other", Some(160)), 0);
+        assert_eq!(lookup(&alternate, 47, "sticker_length", "peer"), 123);
+        let video = "<msg><videomsg cdnvideourl='fixture' length='12000000' aeskey='000102030405060708090a0b0c0d0e0f' cdnthumburl='poster' cdnthumblength='350' cdnthumbaeskey='000102030405060708090a0b0c0d0e0f'/></msg>";
+        assert_eq!(lookup(video, 43, "video_poster", "peer"), 350);
+        assert_eq!(lookup(video, 62, "video_poster", "peer"), 350);
+        assert_eq!(lookup(video, 43, "video_poster", "other"), 0);
+        assert_eq!(lookup(video, 43, "thumbnail", "peer"), 0);
+        assert_eq!(lookup(&video.replace("cdnthumblength='350'", "cdnthumblength='524289'"), 43, "video_poster", "peer"), 0);
+        assert_eq!(lookup(&video.replace("poster'", "https://example.invalid/poster'"), 43, "video_poster", "peer"), 0);
+        assert_eq!(lookup(&video.replace("cdnthumblength='350'", ""), 43, "video_poster", "peer"), 512 * 1024);
+        let original = "<msg><img cdnbigimgurl='fixture' hdlength='360' aeskey='000102030405060708090a0b0c0d0e0f'/></msg>";
+        assert_eq!(lookup(original, 3, "original", "peer"), 360);
+        assert_eq!(lookup(&original.replace("hdlength='360'", ""), 3, "original", "peer"), 0);
     }
 
     #[test]
@@ -4636,11 +5191,21 @@ mod tests {
 
     #[test]
     fn foreground_push_ffi_needs_an_active_account_and_rejects_revoked_generations() {
+        unsafe extern "C" fn unexpected(_: *mut c_void) {
+            std::process::abort(); // No worker is admitted by this fixture.
+        }
+        let mut context = 0u8;
+        let context = (&mut context as *mut u8).cast::<c_void>();
         let handle = Box::into_raw(Box::new(
             XMNativeSession::new(SessionState::Closed).unwrap(),
         ));
         let generation = unsafe { xm_session_push_foreground(handle, 1) };
         assert_ne!(generation, 0);
+        assert_eq!(unsafe { xm_session_set_push_wake(handle, generation + 1, Some(unexpected), context) }, 0);
+        assert_eq!(unsafe { xm_session_enter_passive_push(handle, generation) }, 0);
+        assert_eq!(unsafe { xm_session_set_push_wake(handle, generation, Some(unexpected), context) }, 1);
+        assert_eq!(unsafe { xm_session_take_push_events(handle, generation) }, 0);
+        assert_eq!(unsafe { xm_session_update_push_cursor(handle, generation, std::ptr::null(), 0) }, 0);
         let call = |action: &str, epoch| {
             let body = serde_json::to_vec(&json!({"action":action,"generation":epoch,"cursor":[]}))
                 .unwrap();
@@ -4653,19 +5218,25 @@ mod tests {
         };
         assert_eq!(announcement(generation), problem("invalid_state"));
         assert_eq!(call("start_push", generation), problem("invalid_state"));
+        assert_eq!(call("foreground_heartbeat", generation), problem("invalid_state"));
+        assert_eq!(call("passive_sync", generation), problem("cancelled"));
         assert_eq!(
             call("foreground_sync", generation),
             problem("invalid_state")
         );
         assert_eq!(unsafe { xm_session_push_foreground(handle, 0) }, 0);
         assert_eq!(call("foreground_sync", generation), problem("cancelled"));
+        assert_eq!(call("foreground_heartbeat", generation), problem("cancelled"));
         assert_eq!(announcement(generation), problem("cancelled"));
         let latest = unsafe { xm_session_push_foreground(handle, 1) };
         assert_ne!(latest, generation);
+        assert_eq!(unsafe { xm_session_take_push_events(handle, generation) }, 0);
+        assert_eq!(unsafe { xm_session_set_push_wake(handle, generation, Some(unexpected), context) }, 0);
         assert_eq!(call("foreground_sync", generation), problem("cancelled"));
         unsafe { xm_session_cancel(handle) };
         assert_eq!(unsafe { xm_session_push_foreground(handle, 1) }, 0);
         assert_eq!(call("foreground_sync", latest), problem("cancelled"));
+        assert_eq!(call("foreground_heartbeat", latest), problem("cancelled"));
         unsafe {
             xm_session_drain_push(handle);
             xm_session_free(handle);
@@ -4792,6 +5363,95 @@ mod tests {
     }
 
     #[test]
+    fn saved_device_approval_uses_only_the_existing_direct_vault_and_falls_back_on_typed_rejection() {
+        use crate::session_vault::tests::{accepted, Memory};
+        use std::sync::atomic::AtomicUsize;
+        use wechat_protocol::{Service, ServiceRejected};
+        use wechat_protocol::transport::{
+            AsyncByteStream, HttpRequest, HttpResponse, HttpTransport, ProtocolTransport,
+            StreamTransport, SystemClock, TransportError, TransportFuture,
+        };
+
+        #[derive(Clone, Copy)]
+        enum Failure { Revoked, OtherService, Offline, DnsAddress }
+        struct Rejected(AtomicUsize, Failure);
+        impl StreamTransport for Rejected {
+            fn connect<'a>(
+                &'a self, _: &'a str, _: u16, _: Duration,
+            ) -> TransportFuture<'a, anyhow::Result<Box<dyn AsyncByteStream>>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move {
+                    Err(match self.1 {
+                        Failure::Revoked => ServiceRejected::new(Service::SavedDeviceLogin, -2017).into(),
+                        Failure::OtherService => ServiceRejected::new(Service::LoginPoll, -2017).into(),
+                        Failure::Offline => TransportError::Disconnected.into(),
+                        Failure::DnsAddress => panic!("an invalid route must not connect"),
+                    })
+                })
+            }
+
+            fn prepare_authenticated_region<'a>(&'a self, _: &'a str, _: &'a str)
+                -> TransportFuture<'a, anyhow::Result<()>> {
+                Box::pin(async move {
+                    if matches!(self.1, Failure::DnsAddress) {
+                        return Err(anyhow::Error::new(crate::native_transport::EndpointError::NotApproved)
+                            .context(crate::native_transport::PhoneRegionBlock::DnsAddress));
+                    }
+                    Ok(())
+                })
+            }
+        }
+        impl HttpTransport for Rejected {
+            fn send(&self, _: HttpRequest) -> TransportFuture<'_, anyhow::Result<HttpResponse>> {
+                panic!("closed socket fixture must not proceed to HTTP")
+            }
+        }
+
+        for (direct, wrong_device, failure, expected, sent, kept) in [
+            (false, false, Failure::Revoked, "invalid_state", 0, true),
+            (true, true, Failure::Revoked, "account_mismatch", 0, true),
+            (true, false, Failure::Offline, "transport_unavailable", 1, true),
+            (true, false, Failure::OtherService, "rejected", 1, true),
+            (true, false, Failure::DnsAddress, "rejected", 0, true),
+            (true, false, Failure::Revoked, "saved_device_trust_rejected", 1, false),
+        ] {
+            let socket = Arc::new(Rejected(AtomicUsize::new(0), failure));
+            let transport = ProtocolTransport::new(socket.clone(), socket.clone(), Arc::new(SystemClock::new()));
+            let saved = accepted();
+            let mut device = saved.device.clone();
+            if wrong_device { device.device_id[0] ^= 1; }
+            let connector = NativeConnector::new(NativeOptions::default(), transport, device, saved.own_username.clone()).unwrap();
+            let mut owner = XMNativeSession::new(SessionState::Ready(connector, "Test".into())).unwrap();
+            let vault = Arc::new(Remembered::with_backend(
+                b"device-approval-fixture", [1; 16], owner.allowed.clone(), Arc::new(Memory::default()),
+            ));
+            owner.vault = Some(vault.clone());
+            owner.direct_cdn = direct;
+            if direct {
+                assert_eq!(owner.call(Request::BeginSavedDevice {}), problem("vault_missing"));
+            }
+            vault.remember(&saved).unwrap();
+            let reply = owner.call(Request::BeginSavedDevice {});
+            assert_eq!(reply["error"], expected);
+            if direct {
+                let diagnostic = match (wrong_device, failure) {
+                    (true, _) => "AUTH-DEVICE-STATE-IDENTITY",
+                    (_, Failure::Offline) => "AUTH-DEVICE-REQUEST-NETWORK",
+                    (_, Failure::OtherService) => "AUTH-DEVICE-REQUEST-REPLY",
+                    (_, Failure::DnsAddress) => "AUTH-DEVICE-ROUTE-DNS-ADDRESS",
+                    (_, Failure::Revoked) => "AUTH-DEVICE-TRUST-REJECTED",
+                };
+                assert_eq!(reply["connectionDiagnosticCode"], diagnostic);
+            }
+            assert_eq!(socket.0.load(Ordering::Relaxed), sent);
+            assert_eq!(vault.status().is_ok(), kept);
+        }
+        assert_eq!(pairing_poll_status(false, LoginStatus::Pending, 20, 90), ("waiting", 20));
+        assert_eq!(pairing_poll_status(true, LoginStatus::Pending, 0, 90), ("scanned", 90));
+        assert_eq!(pairing_poll_status(true, LoginStatus::Approved, 0, 44), ("approved", 44));
+    }
+
+    #[test]
     fn device_vault_ffi_restores_only_on_request_and_never_exposes_credentials() {
         use crate::session_vault::tests::{accepted, Memory};
         use std::sync::atomic::AtomicUsize;
@@ -4800,8 +5460,7 @@ mod tests {
             StreamTransport, SystemClock, TransportError, TransportFuture,
         };
 
-        #[derive(Default)]
-        struct Closed(AtomicUsize);
+        struct Closed(AtomicUsize, bool);
         impl StreamTransport for Closed {
             fn connect<'a>(
                 &'a self,
@@ -4810,7 +5469,16 @@ mod tests {
                 _: Duration,
             ) -> TransportFuture<'a, anyhow::Result<Box<dyn AsyncByteStream>>> {
                 self.0.fetch_add(1, Ordering::Relaxed);
-                Box::pin(async { Err(TransportError::Disconnected.into()) })
+                Box::pin(async move {
+                    if self.1 {
+                        return Err(wechat_protocol::ServiceRejected::new(
+                            wechat_protocol::Service::AccountAuthentication,
+                            wechat_protocol::ServiceRejected::SESSION_REJECTED,
+                        )
+                        .into());
+                    }
+                    Err(TransportError::Disconnected.into())
+                })
             }
         }
         impl HttpTransport for Closed {
@@ -4819,15 +5487,16 @@ mod tests {
             }
         }
 
-        for (wrong_device, try_resume, corrupt) in [
-            (true, true, false), (false, false, false), (false, true, false), (false, true, true),
+        for (wrong_device, try_resume, corrupt, rejected) in [
+            (true, true, false, false),
+            (false, false, false, false),
+            (false, true, false, false),
+            (false, true, true, false),
+            (false, true, false, true),
         ] {
-            let closed = Arc::new(Closed::default());
-            let transport = ProtocolTransport::new(
-                closed.clone(),
-                closed.clone(),
-                Arc::new(SystemClock::new()),
-            );
+            let closed = Arc::new(Closed(AtomicUsize::new(0), rejected));
+            let transport =
+                ProtocolTransport::new(closed.clone(), closed.clone(), Arc::new(SystemClock::new()));
             let state = accepted();
             let mut device = state.device.clone();
             if wrong_device {
@@ -4861,10 +5530,12 @@ mod tests {
                 owner.call(Request::SavedStatus {}),
                 json!({"kind":"not_saved"})
             );
-            assert_eq!(owner.call(Request::Resume {}), problem("vault_missing"));
+            assert_eq!(owner.call(Request::Resume { cursor: vec![] }), problem("vault_missing"));
             assert_eq!(owner.call(Request::Remember {}), problem("invalid_state"));
             seed.remember(&state).unwrap();
-            if corrupt { backend.corrupt_record(); }
+            if corrupt {
+                backend.corrupt_record();
+            }
             assert_eq!(owner.call(Request::SavedStatus {}), json!({"kind":"saved"}));
             assert_eq!(
                 owner.call(Request::Sync { cursor: vec![] }),
@@ -4872,18 +5543,22 @@ mod tests {
             );
             assert_eq!(closed.0.load(Ordering::Relaxed), 0);
             if try_resume {
-                let reply = owner.call(Request::Resume {});
+                let reply = owner.call(Request::Resume { cursor: vec![] });
+                let (code, diagnostic) = if corrupt {
+                    ("vault_invalid", None)
+                } else if wrong_device {
+                    ("account_mismatch", Some("AUTH-RESTORE-STATE-IDENTITY"))
+                } else if rejected {
+                    ("saved_device_approval_required", Some("AUTH-RESTORE-RENEW-APPROVAL"))
+                } else {
+                    ("transport_unavailable", Some("AUTH-RESTORE-HEARTBEAT-NETWORK"))
+                };
+                assert_eq!(reply["error"], code);
+                assert_eq!(reply["connectionDiagnosticCode"], json!(diagnostic));
                 assert_eq!(
-                    reply,
-                    if corrupt {
-                        problem("vault_invalid")
-                    } else if wrong_device {
-                        problem("approval_required")
-                    } else {
-                        problem("transport_unavailable")
-                    }
+                    owner.call(Request::Resume { cursor: vec![] })["error"],
+                    if corrupt { "vault_missing" } else if wrong_device { "invalid_state" } else { code }
                 );
-                assert_eq!(owner.call(Request::Resume {}), problem(if corrupt { "vault_missing" } else { "invalid_state" }));
                 assert_eq!(
                     owner.call(Request::Sync { cursor: vec![] }),
                     problem("invalid_state")
@@ -4891,16 +5566,20 @@ mod tests {
             }
             assert_eq!(
                 closed.0.load(Ordering::Relaxed),
-                usize::from(!wrong_device && try_resume && !corrupt)
+                if !wrong_device && try_resume && !corrupt {
+                    if rejected { 4 } else { 2 }
+                } else {
+                    0
+                }
             );
-            assert_eq!(real.status().is_ok(), !wrong_device && !corrupt);
+            assert_eq!(real.status().is_ok(), !corrupt);
             assert_eq!(owner.call(Request::Forget {}), json!({"kind":"not_saved"}));
             assert_eq!(
                 owner.call(Request::SavedStatus {}),
                 json!({"kind":"not_saved"})
             );
             owner.close();
-            assert_eq!(owner.call(Request::Resume {}), problem("cancelled"));
+            assert_eq!(owner.call(Request::Resume { cursor: vec![] }), problem("cancelled"));
         }
     }
 }

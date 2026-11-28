@@ -276,6 +276,7 @@ fn correlation_scope(domain: &[u8], account: &str, source: &str, room: u64, key:
 
 pub(crate) struct DeclineOffer {
     pub invite: InviteNotification,
+    pub prepared: bool,
     pub deadline: Instant,
     pub current: Arc<AtomicBool>,
 }
@@ -290,6 +291,7 @@ struct Entry<T> {
     deadline: Instant,
     offer: Option<T>,
     current: Arc<AtomicBool>,
+    prepared: bool,
 }
 
 fn withdraw<T>(entries: &mut HashMap<String, Entry<T>>, id: &str, deadline: Instant) {
@@ -304,6 +306,7 @@ fn withdraw<T>(entries: &mut HashMap<String, Entry<T>>, id: &str, deadline: Inst
                 deadline,
                 offer: None,
                 current: Arc::new(AtomicBool::new(false)),
+                prepared: false,
             },
         );
     }
@@ -321,7 +324,9 @@ pub(crate) struct Offers {
 impl Offers {
     pub(crate) fn observe(&mut self, generation: u64, now: u64, at: Instant, events: &mut [Event]) {
         if self.generation != generation {
-            self.entries.clear();
+            for (_, entry) in self.entries.drain() {
+                entry.current.store(false, Ordering::Release);
+            }
             for (_, entry) in self.conferences.drain() {
                 entry.current.store(false, Ordering::Release);
             }
@@ -359,6 +364,7 @@ impl Offers {
                                     deadline,
                                     offer: Some(context),
                                     current: Arc::new(AtomicBool::new(true)),
+                                    prepared: false,
                                 },
                             );
                             event.can_join = true;
@@ -372,7 +378,7 @@ impl Offers {
                     offer.caller_username.as_deref() == Some(caller.as_str())
                         && offer.room_type == Some(room_type)
                 });
-                event.can_decline = event.can_answer && room_type == 2;
+                event.can_decline = event.can_answer;
                 continue;
             }
             if self.entries.len() >= MAX_OFFERS {
@@ -391,11 +397,37 @@ impl Offers {
                     deadline,
                     offer: Some(offer),
                     current: Arc::new(AtomicBool::new(true)),
+                    prepared: false,
                 },
             );
             event.can_answer = true;
-            event.can_decline = room_type == 2;
+            event.can_decline = true;
         }
+    }
+
+    /// Reserve at most one preparation from the current page, without consuming
+    /// the separately confirmed Answer or Reject intent.
+    pub(crate) fn prepare(
+        &mut self, events: &[Event], at: Instant,
+    ) -> Option<(String, String, DeclineOffer)> {
+        for event in events.iter().filter(|event| event.can_answer) {
+            let Some(entry) = self.entries.get_mut(&event.id) else { continue };
+            if entry.prepared || entry.deadline <= at || !entry.current.load(Ordering::Acquire) {
+                continue;
+            }
+            let Some(invite) = &entry.offer else { continue };
+            let Some(caller) = invite.caller_username.clone() else { continue };
+            entry.prepared = true;
+            return Some((event.id.clone(), caller, DeclineOffer {
+                invite: invite.clone(), deadline: entry.deadline, current: entry.current.clone(),
+                prepared: true,
+            }));
+        }
+        None
+    }
+
+    pub(crate) fn clear_unsent_preparation(&mut self, id: &str) {
+        if let Some(entry) = self.entries.get_mut(id) { entry.prepared = false; }
     }
 
     pub(crate) fn claim_conference(
@@ -427,6 +459,7 @@ impl Offers {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn claim(
         &mut self,
         generation: u64,
@@ -451,6 +484,7 @@ impl Offers {
         let entry = self.entries.get_mut(id)?;
         let invite = entry.offer.as_ref()?;
         if entry.deadline <= now
+            || !entry.current.load(Ordering::Acquire)
             || invite.caller_username.as_deref() != Some(caller)
             || invite.room_type != Some(room_type)
         {
@@ -458,6 +492,7 @@ impl Offers {
         }
         Some(DeclineOffer {
             invite: entry.offer.take()?,
+            prepared: entry.prepared,
             deadline: entry.deadline,
             current: entry.current.clone(),
         })
@@ -746,7 +781,37 @@ mod tests {
     }
 
     #[test]
-    fn ios_call_video_may_answer_but_cannot_claim_as_voice() {
+    fn ios_call_preparation_is_once_and_revoked_without_consuming_answer() {
+        let at = Instant::now();
+        let invite = || events(
+            &batch(vec![control("system", "self", "self", 100, 1, 2)]),
+            "self", 100, 100, &[0; 32],
+        );
+        let mut offers = Offers::default();
+        let mut page = invite();
+        offers.observe(1, 100, at, &mut page);
+        let (id, caller, prepared) = offers.prepare(&page, at).unwrap();
+        assert!(offers.prepare(&page, at).is_none());
+        assert!(offers.claim(1, &id, &caller, at).unwrap().prepared);
+        assert!(prepared.current.load(Ordering::Acquire));
+
+        let mut cancel = events(
+            &batch(vec![control("system", "self", "self", 101, 1, 0)]),
+            "self", 100, 101, &[0; 32],
+        );
+        offers.observe(1, 101, at, &mut cancel);
+        assert!(!prepared.current.load(Ordering::Acquire));
+        assert!(offers.claim(1, &id, &caller, at).is_none());
+
+        let mut page = invite();
+        offers.observe(2, 100, at, &mut page);
+        let (_, _, prepared) = offers.prepare(&page, at).unwrap();
+        offers.observe(3, 100, at, &mut []);
+        assert!(!prepared.current.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ios_call_video_may_answer_or_decline_but_cannot_claim_as_voice() {
         let at = Instant::now();
         let mut offers = Offers::default();
         let mut received = events(
@@ -758,11 +823,12 @@ mod tests {
         );
         let id = received[0].id.clone();
         offers.observe(1, 100, at, &mut received);
-        assert!(received[0].can_answer && !received[0].can_decline);
+        assert!(received[0].can_answer && received[0].can_decline);
         assert!(offers.claim(1, &id, "peer", at).is_none());
         assert!(offers.claim_kind(1, &id, "wrong", 1, at).is_none());
         let offer = offers.claim_kind(1, &id, "peer", 1, at).unwrap();
         assert_eq!(offer.invite.room_type, Some(1));
+        assert!(offers.claim_kind(1, &id, "peer", 1, at).is_none(), "Answer and Reject share one claim");
         let mut cancel = events(
             &batch(vec![control("system", "self", "self", 101, 1, 0)]),
             "self",

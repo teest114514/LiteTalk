@@ -70,6 +70,12 @@ impl Observed {
 }
 
 pub(crate) fn relationship_flags(record: &ContactRecord, own: &str) -> Option<u32> {
+    flags_covering(record, own, u32::MAX)
+}
+
+// Full snapshots remain mandatory for mutations. A reader can require just
+// the relationship bits it consumes, provided the server supplied those bits.
+pub(crate) fn flags_covering(record: &ContactRecord, own: &str, required: u32) -> Option<u32> {
     if !valid_peer(&record.username, own) || record.raw.len() > 256 * 1024 {
         return None;
     }
@@ -81,7 +87,7 @@ pub(crate) fn relationship_flags(record: &ContactRecord, own: &str) -> Option<u3
         _ => return None,
     };
     if verified_service
-        || p::scalar(&fields, 7).ok()? != u64::from(u32::MAX)
+        || (u32::try_from(p::scalar(&fields, 7).ok()?).ok()? & required) != required
         || wechat_protocol::controlled_contact_fields(&record.raw)
             .ok()?
             .contains(&8)

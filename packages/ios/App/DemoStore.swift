@@ -4,7 +4,7 @@ import Darwin
 import Foundation
 import Observation
 
-struct MessageKey: Codable, Hashable {
+struct MessageKey: Codable, Hashable, Sendable {
     let threadID: String
     let serverOrLocalID: String
 }
@@ -95,7 +95,7 @@ struct EmbeddedQuoteExcerpt: Codable, Equatable {
 
     var isValid: Bool {
         if let image, kind != .image || !image.isValid || image.protectedPacket == nil { return false }
-        if let sticker, kind != .sticker || !sticker.isValid || sticker.protectedPacket == nil { return false }
+        if let sticker, kind != .sticker || !sticker.isValid || !sticker.hasRenderableSource { return false }
         if let link {
             guard kind == .link, link.kind != .channels, link.isValid, link.destination != nil,
                   link.thumbnailURL == nil, link.channelsPacket == nil, link.channelsCoverPacket == nil,
@@ -115,7 +115,7 @@ struct EmbeddedQuoteExcerpt: Codable, Equatable {
     }
 
     var label: String { text.map { $0 + (truncated ? "…" : "") } ?? kind.title }
-    var mediaBytes: Int { image?.protectedPacket?.count ?? sticker?.protectedPacket?.count ?? 0 }
+    var mediaBytes: Int { image?.protectedPacket?.count ?? sticker?.packetBytes ?? 0 }
     var textBudget: Int { 64 + (text?.utf8.count ?? 0) }
     var linkBudget: Int {
         guard let link else { return 0 }
@@ -123,26 +123,58 @@ struct EmbeddedQuoteExcerpt: Codable, Equatable {
     }
     var mediaVariants: [LocalMediaStatus.Variant] {
         if let image {
-            return image.variants.flatMap { variant in
-                variant == .original ? [.originalPreview, .originalImage] : [.init(.preview(variant))]
+            return image.variants.flatMap { variant -> [LocalMediaStatus.Variant] in
+                switch variant {
+                case .original: return [.originalPreview, .originalImage]
+                case .standard: return [.standardImage]
+                case .thumbnail: return [.thumbnail]
+                }
             }
         }
-        return sticker == nil ? [] : [.sticker]
+        guard let sticker else { return [] }
+        return (sticker.protectedPacket == nil ? [] : [.sticker]) +
+            (sticker.thumbnailPacket == nil ? [] : [.stickerThumbnail])
     }
 
     func mergingEvidence(from other: Self) -> Self? {
         guard kind == other.kind, text == other.text, truncated == other.truncated,
               image == nil || other.image == nil || image == other.image,
-              sticker == nil || other.sticker == nil || sticker == other.sticker,
+              sticker == nil || other.sticker == nil || sticker == other.sticker ||
+                other.sticker.map({ candidate in sticker.map { candidate.enriches($0) } == true }) == true,
               link == nil || other.link == nil || link == other.link else { return nil }
         var result = self
         result.image = image ?? other.image
-        result.sticker = sticker ?? other.sticker
+        result.sticker = other.sticker ?? sticker
         result.link = link ?? other.link
         return result
     }
 
     mutating func removeMedia() { image = nil; sticker = nil }
+}
+
+struct ApplicationMessageProjection: Codable, Equatable {
+    static let unsupportedBody = "暂不支持的消息"
+
+    let subtype: UInt32
+    let placeholder: Bool
+    var expansionPacket: Data? = nil
+
+    func validates(body: String) -> Bool {
+        guard (1...UInt32(Int32.max)).contains(subtype) else { return false }
+        if let expansionPacket {
+            guard placeholder, subtype == 40, !expansionPacket.isEmpty, expansionPacket.count <= 32 * 1024 else { return false }
+        }
+        if placeholder { return body == Self.unsupportedBody }
+        guard [1, 17, 74, 87].contains(subtype),
+              !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, body.utf8.count <= 16 * 1024 + 64
+        else { return false }
+        return !body.unicodeScalars.contains { scalar in
+            let value = scalar.value
+            return (scalar.properties.generalCategory == .control && ![9, 10].contains(value)) ||
+                [0x061C, 0x200E, 0x200F].contains(value) ||
+                (0x202A...0x202E).contains(value) || (0x2066...0x2069).contains(value)
+        }
+    }
 }
 
 struct ChatMessage: Codable, Identifiable, Equatable {
@@ -170,6 +202,24 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var attachedLocation: StaticLocationCard? = nil
     var systemNoticeType: Int? = nil
     var callHistory: CallHistorySummary? = nil
+    var applicationMessage: ApplicationMessageProjection? = nil
+    var expandedFromBigXML: Bool? = nil
+
+    var pendingCardPacket: Data? {
+        applicationMessage?.expansionPacket ?? attachedForward?.protectedPacket
+    }
+
+    var isUnsupportedApplicationMessage: Bool { applicationMessage?.placeholder == true }
+
+    var validApplicationMessage: Bool {
+        guard let applicationMessage else { return true }
+        return applicationMessage.validates(body: body) && !isLocal && TextDelivery.validServerID(id) &&
+            DirectoryCache.validID(threadID) && delivery == nil && !isSystemNotice && callHistory == nil &&
+            quoteServerID == nil && embeddedQuote == nil && localMentionEveryone == nil && localPicture == nil &&
+            originalPhotoSource == nil && attachedImage == nil && attachedFile == nil && attachedVideo == nil &&
+            attachedVoice == nil && attachedSticker == nil && attachedLink == nil && attachedForward == nil &&
+            !hasStaticCard
+    }
 
     var validCallHistory: Bool {
         guard let callHistory else { return true }
@@ -221,8 +271,8 @@ struct ChatMessage: Codable, Identifiable, Equatable {
 
     var nonQuoteAttachmentBytes: Int {
         [attachedImage?.protectedPacket, attachedFile?.protectedPacket, attachedVideo?.protectedPacket,
-         attachedVoice?.protectedPacket, attachedSticker?.protectedPacket, attachedForward?.protectedPacket,
-         attachedLink?.channelsPacket].compactMap { $0?.count }.reduce(0, +)
+         attachedVoice?.protectedPacket, attachedForward?.protectedPacket,
+         attachedLink?.channelsPacket, applicationMessage?.expansionPacket].compactMap { $0?.count }.reduce(0, +) + (attachedSticker?.packetBytes ?? 0)
     }
 
     var date: Date { Date(timeIntervalSince1970: timestamp) }
@@ -377,7 +427,7 @@ struct ConversationReadingPositions: Codable, Equatable {
     }
 }
 
-struct Chat: Identifiable, Hashable {
+struct Chat: Identifiable, Hashable, Sendable {
     static let fileTransferID = "filehelper"
     static let fileTransfer = Self(id: fileTransferID, title: "文件传输助手",
                                    symbol: "arrow.left.arrow.right", tint: 0, group: false)
@@ -391,7 +441,7 @@ struct Chat: Identifiable, Hashable {
     var isFileTransfer: Bool { id == Self.fileTransferID }
 }
 
-enum ConversationCategory: String, CaseIterable, Identifiable, Hashable {
+enum ConversationCategory: String, CaseIterable, Identifiable, Hashable, Sendable {
     case direct, group, official, service
     var id: Self { self }
 
@@ -427,7 +477,7 @@ struct ConversationListing {
     let messageMatchCount: Int
 }
 
-enum InboxSearchScope: String, CaseIterable, Identifiable {
+enum InboxSearchScope: String, CaseIterable, Identifiable, Sendable {
     case all, contacts, groups, messages, others
     var id: Self { self }
 
@@ -439,13 +489,28 @@ enum InboxSearchScope: String, CaseIterable, Identifiable {
     }
 }
 
-struct InboxFriendSearchHit: Identifiable {
+struct InboxSearchRequest: Hashable, Sendable {
+    let term: String
+    let scope: InboxSearchScope
+    let categories: Set<ConversationCategory>
+    let messageLimit: Int
+
+    init?(_ input: String, scope: InboxSearchScope, categories: Set<ConversationCategory>, messageLimit: Int) {
+        guard let term = InboxSearchScope.term(input) else { return nil }
+        self.term = term
+        self.scope = scope
+        self.categories = categories
+        self.messageLimit = max(1, min(messageLimit, InboxSnapshot.maxMessages))
+    }
+}
+
+struct InboxFriendSearchHit: Identifiable, Sendable {
     let id: String
     let peer: String
     let greeting: String
 }
 
-struct InboxSearchResults {
+struct InboxSearchResults: Sendable {
     var contacts: [Chat] = []
     var groups: [Chat] = []
     var others: [Chat] = []
@@ -458,14 +523,14 @@ struct InboxSearchResults {
     }
 }
 
-struct ConversationSearchHit: Identifiable {
+struct ConversationSearchHit: Identifiable, Sendable {
     let id: MessageKey
     let chat: Chat
     let title: String
     let timestamp: Date
     let snippet: Snippet
 
-    struct Snippet: Equatable {
+    struct Snippet: Equatable, Sendable {
         let before: String
         let match: String
         let after: String
@@ -608,6 +673,13 @@ struct ForegroundCallNotices {
     private(set) var active: Notice?
     private(set) var conferences: [Conference] = []
     var conference: Conference? { conferences.first }
+    var presentedRingtone: Ringtone? {
+        if let active {
+            return .init(key: .init(kind: .direct, id: active.id), thread: active.caller, deadline: active.deadline)
+        }
+        guard let conference else { return nil }
+        return .init(key: .init(kind: .group, id: conference.id), thread: conference.groupID, deadline: conference.deadline)
+    }
     var nextDeadline: ContinuousClock.Instant? {
         (conferences.map(\.deadline) + [active?.deadline].compactMap { $0 }).min()
     }
@@ -670,19 +742,18 @@ struct ForegroundCallNotices {
             consumed[event.id] = deadline
             if active == nil {
                 active = .init(id: event.id, caller: caller, video: event.kind == .video,
-                               canDecline: event.kind == .voice && event.canDecline == true,
+                               canDecline: event.canDecline == true,
                                canAnswer: event.canAnswer ?? (event.kind == .voice && event.canDecline == true),
                                deadline: deadline)
             }
         }
         // Resolve the entire batch first, including cancellation. Sound only
         // the new banner that actually won presentation, not a hidden queue.
-        if let active {
-            guard active.id != previous else { return nil }
-            return .init(key: .init(kind: .direct, id: active.id), thread: active.caller, deadline: active.deadline)
+        guard let ringtone = presentedRingtone else { return nil }
+        switch ringtone.key.kind {
+        case .direct: return ringtone.key.id != previous ? ringtone : nil
+        case .group: return previousConferences.contains(ringtone.key.id) ? nil : ringtone
         }
-        guard let conference, !previousConferences.contains(conference.id) else { return nil }
-        return .init(key: .init(kind: .group, id: conference.id), thread: conference.groupID, deadline: conference.deadline)
     }
 
     mutating func hide(id: String) {
@@ -718,6 +789,39 @@ struct CallDeclineReceipt: Decodable {
     let id: String
     let caller: String
     let outcome: CallDeclineOutcome
+    var video: Bool? = nil
+}
+
+struct CallTerminalReceipt: Codable, Equatable {
+    enum Action: String, Codable { case end, cancel, exit, reject }
+    enum Evidence: String, Codable {
+        case requested, unconfirmed, confirmed
+        case notSubmitted = "not_submitted"
+    }
+
+    let action: Action
+    let evidence: Evidence
+
+    static let endRequested = Self(action: .end, evidence: .requested)
+
+    var valid: Bool {
+        action != .end || evidence == .requested
+    }
+
+    var title: String? {
+        switch (action, evidence) {
+        case (.cancel, .confirmed): String(localized: "微信已确认取消呼叫。")
+        case (.exit, .confirmed): String(localized: "微信已确认退出通话。")
+        case (.reject, .confirmed): String(localized: "微信已确认拒接。")
+        case (.cancel, .notSubmitted): String(localized: "未向微信提交取消呼叫。")
+        case (.exit, .notSubmitted): String(localized: "未向微信提交退出通话。")
+        case (.reject, .notSubmitted): String(localized: "未向微信提交拒接。")
+        case (.cancel, .unconfirmed): String(localized: "取消呼叫的结果未确认，不会自动重试。")
+        case (.exit, .unconfirmed): String(localized: "退出通话的结果未确认，不会自动重试。")
+        case (.reject, .unconfirmed): String(localized: "拒接结果未确认，不会自动重试。")
+        default: nil
+        }
+    }
 }
 
 struct VoiceCallReceipt: Decodable {
@@ -754,25 +858,27 @@ struct VoiceCallReceipt: Decodable {
     }
     let id: String
     let phase: Phase
+    var diagnostic: String? = nil
     var invitationSummary: GroupVoiceInvitationSummary? = nil
     var inviteResult: GroupVoiceInviteResult? = nil
     var roster: CallRosterSnapshot? = nil
-    var relayReview: CallRelayReview?
-}
-
-struct CallRelayReview: Decodable, Equatable {
-    let id: String
-    let endpoint: String
-
-    var valid: Bool {
-        func hex(_ byte: UInt8) -> Bool { (48...57).contains(byte) || (97...102).contains(byte) }
-        return id.utf8.count == 32 && id.utf8.allSatisfy(hex) &&
-            (3...64).contains(endpoint.utf8.count) && endpoint.contains(":") &&
-            endpoint.utf8.allSatisfy { hex($0) || [46, 58, 91, 93].contains($0) }
-    }
+    var terminalReceipt: CallTerminalReceipt? = nil
+    var peerOutcome: Phase? = nil
 }
 
 struct CallRosterSnapshot: Decodable, Equatable {
+    enum PeerProgress: String, Decodable {
+        case invited, acknowledged, joined
+
+        var title: String {
+            switch self {
+            case .invited: String(localized: "邀请已发出，等待对方设备确认…")
+            case .acknowledged: String(localized: "对方设备已收到邀请，等待接听…")
+            case .joined: String(localized: "对方已加入，正在连接音视频…")
+            }
+        }
+    }
+
     struct Member: Decodable, Equatable, Identifiable {
         enum Membership: String, Decodable { case joined, invited }
         let memberId: UInt16
@@ -786,6 +892,7 @@ struct CallRosterSnapshot: Decodable, Equatable {
     let groupMembers: [Member]?
     let peerMicrophoneMuted: Bool?
     let peerCameraEnabled: Bool?
+    let peerProgress: PeerProgress?
 }
 
 struct GroupVoiceInvitationSummary: Decodable {
@@ -822,6 +929,16 @@ struct VoiceCallDisplay {
     var conferenceGroup: String? = nil
     var conference: Bool { conferenceGroup != nil }
     var phase: VoiceCallReceipt.Phase = .connecting
+    var endRequested = false
+    var terminalReceipt: CallTerminalReceipt?
+    var statusTitle: String {
+        if phase == .ready && muted { return String(localized: "已连接 · 麦克风静音") }
+        if conference && phase == .ringing { return String(localized: "等待群成员加入…") }
+        if !conference, phase == .connecting || phase == .ringing, let progress = roster?.peerProgress {
+            return progress.title
+        }
+        return phase.title
+    }
     var muted = true
     var playbackMuted = false
     var roster: CallRosterSnapshot? = nil
@@ -830,8 +947,6 @@ struct VoiceCallDisplay {
     var pendingInvite: String?
     var pendingInviteDeadline: ContinuousClock.Instant?
     var invitationsHeld = false
-    var relayReview: CallRelayReview?
-    var sentRelayReviewID: String?
 }
 
 struct GroupVoiceSelection: Equatable {
@@ -874,30 +989,88 @@ struct VoiceDialSelection: Equatable {
 /// A private no-retry fence, not a call history. No call secrets or request data
 /// are written. The incoming ID or the outgoing operation ID survives reconnect.
 struct CallDeclineJournal {
+    enum Result: String, Codable { case pending, unconfirmed, settled, notSubmitted }
+
     private struct Stored: Codable {
         var version = 1
         let account: String
         var consumed: [String: UInt64] = [:]
+        var outcomes: [String: Result]? // absent in older journals
+        var terminal: [String: CallTerminalReceipt]?
     }
 
     let account: String
     let disk: any InboxPersistence
 
-    func reserve(_ id: String, now: UInt64) throws -> Bool {
-        guard Self.valid(id), now > 0, now <= UInt64(UInt32.max) else { throw InboxError.invalidPayload }
-        var stored = Stored(account: account)
-        if let existing = try disk.load() {
-            guard existing.count <= 24 * 1024 else { throw InboxError.invalidSnapshot }
-            stored = try JSONDecoder().decode(Stored.self, from: existing)
-            guard stored.version == 1, stored.account == account, stored.consumed.count <= 256,
-                  stored.consumed.allSatisfy({ Self.valid($0.key) && (1...(UInt64(UInt32.max) + 300)).contains($0.value) })
-            else { throw InboxError.invalidSnapshot }
-        }
+    private func load(now: UInt64) throws -> Stored {
+        guard now > 0, now <= UInt64(UInt32.max) else { throw InboxError.invalidPayload }
+        guard let data = try disk.load() else { return Stored(account: account) }
+        guard data.count <= 96 * 1024 else { throw InboxError.invalidSnapshot }
+        var stored = try JSONDecoder().decode(Stored.self, from: data)
+        guard stored.version == 1, stored.account == account, stored.consumed.count <= 256,
+              stored.consumed.allSatisfy({ Self.valid($0.key) && (1...(UInt64(UInt32.max) + 4200)).contains($0.value) }),
+              stored.outcomes?.keys.allSatisfy({ stored.consumed[$0] != nil }) ?? true,
+              stored.terminal?.allSatisfy({ stored.outcomes?[$0.key] != nil && $0.value.valid }) ?? true
+        else { throw InboxError.invalidSnapshot }
         stored.consumed = stored.consumed.filter { $0.value > now }
+        stored.outcomes = stored.outcomes?.filter { stored.consumed[$0.key] != nil }
+        stored.terminal = stored.terminal?.filter { stored.consumed[$0.key] != nil }
+        return stored
+    }
+
+    func reserve(_ id: String, now: UInt64, trackOutcome: Bool = false) throws -> Bool {
+        guard Self.valid(id) else { throw InboxError.invalidPayload }
+        var stored = try load(now: now)
         guard stored.consumed[id] == nil, stored.consumed.count < 256 else { return false }
-        stored.consumed[id] = now + 300
+        // Keep the fence across interruption for the full maximum call duration.
+        stored.consumed[id] = now + (trackOutcome ? 4200 : 300)
+        if trackOutcome {
+            stored.outcomes = stored.outcomes ?? [:]
+            stored.outcomes?[id] = .pending
+        }
         try disk.save(JSONEncoder().encode(stored))
         return true
+    }
+
+    func record(_ result: Result, for id: String, now: UInt64) throws {
+        guard Self.valid(id), result != .pending else { throw InboxError.invalidPayload }
+        var stored = try load(now: now)
+        guard let prior = stored.outcomes?[id], prior == .pending || prior == .unconfirmed else { return }
+        stored.outcomes?[id] = result
+        if result == .settled || result == .notSubmitted { stored.consumed[id] = now + 300 }
+        try disk.save(JSONEncoder().encode(stored))
+    }
+
+    func recordTerminal(_ receipt: CallTerminalReceipt, for id: String, now: UInt64) throws {
+        guard Self.valid(id), receipt.valid else { throw InboxError.invalidPayload }
+        var stored = try load(now: now)
+        guard stored.outcomes?[id] != nil else { return }
+        if let prior = stored.terminal?[id] {
+            guard prior != receipt, prior.evidence != .confirmed, prior.evidence != .notSubmitted,
+                  receipt.evidence != .requested,
+                  prior.evidence != .unconfirmed || receipt.evidence == .confirmed,
+                  prior.evidence == .requested || prior.action == receipt.action
+            else { return }
+        }
+        stored.terminal = stored.terminal ?? [:]
+        stored.terminal?[id] = receipt
+        try disk.save(JSONEncoder().encode(stored))
+    }
+
+    func terminalReceipt(for id: String, now: UInt64) throws -> CallTerminalReceipt? {
+        guard Self.valid(id) else { throw InboxError.invalidPayload }
+        return try load(now: now).terminal?[id]
+    }
+
+    func interruptedTerminal(now: UInt64) throws -> CallTerminalReceipt? {
+        let stored = try load(now: now)
+        return stored.terminal?.filter { entry in
+            stored.outcomes?[entry.key] == .pending || stored.outcomes?[entry.key] == .unconfirmed
+        }.max(by: { (stored.consumed[$0.key] ?? 0) < (stored.consumed[$1.key] ?? 0) })?.value
+    }
+
+    func hasUnconfirmed(now: UInt64) throws -> Bool {
+        try load(now: now).outcomes?.values.contains { $0 == .unconfirmed || $0 == .pending } ?? false
     }
 
     static func valid(_ id: String) -> Bool {
@@ -918,6 +1091,7 @@ struct SyncPage: Decodable {
     var callEvents: [ForegroundCallEvent]? = nil
     var rosterVersions: [String: UInt32]? = nil
     var announcementVersions: [String: UInt32]? = nil
+    var stickerLibraryChanged: Bool? = nil
 }
 
 enum InboxError: Error {
@@ -1107,6 +1281,7 @@ struct InboxSnapshot: Codable, Equatable {
     var contactChanges: ContactChangeCheckpoint?
     var mediaDownloadPolicy: MediaDownloadPolicy?
     var syncJournal: LocalSyncJournal?
+    var stickerRefreshRevision: UUID?
     var keywordForwardRule: KeywordForwardRule?
     var keywordWebhookReceipts: [KeywordWebhookReceipt]?
     var foregroundChatAlerts: Bool?
@@ -1379,7 +1554,7 @@ struct InboxSnapshot: Codable, Equatable {
                           $0.isValid && message.body == "表情" && message.quoteServerID == nil &&
                               message.attachedImage == nil && message.attachedFile == nil &&
                               message.attachedVideo == nil && message.attachedVoice == nil && message.localPicture == nil &&
-                              (!message.isLocal || ($0.protectedPacket == nil && $0.digest != nil &&
+                              (!message.isLocal || (!$0.hasRenderableSource && $0.digest != nil &&
                                   message.delivery != nil && message.delivery?.phase != .queued))
                       } ?? true) &&
                       (message.attachedLink.map {
@@ -1399,6 +1574,7 @@ struct InboxSnapshot: Codable, Equatable {
                               message.localPicture == nil && message.quoteServerID == nil
                       } ?? true) &&
                       message.validStaticCard && message.validSystemNotice && message.validCallHistory &&
+                      message.validApplicationMessage &&
                       (!(recalled?.contains(message.serviceKey) ?? false) || message == message.redacted())
               }) else { throw InboxError.invalidSnapshot }
         try directory?.validate()
@@ -1476,7 +1652,7 @@ enum InboxStorageEnvelope {
     }
 }
 
-struct DiskInbox: InboxPersistence {
+struct DiskInbox: InboxPersistence, Sendable {
     let url: URL
     let liveCheckpoint: Bool
 
@@ -1584,7 +1760,16 @@ final class DemoStore {
     private let disk: (any InboxPersistence)?
     private let oldPreferences: UserDefaults?
     private let oldKey = "xiaomei.offline-demo.messages.v1"
-    private(set) var snapshot: InboxSnapshot
+    private(set) var snapshot: InboxSnapshot {
+        didSet {
+            inboxSearchRevision = UUID()
+            if mentionIndex != nil && !LocalMentionIndex.sharesRows(oldValue.messages, snapshot.messages) {
+                mentionIndex = nil
+            }
+        }
+    }
+    private(set) var inboxSearchRevision = UUID()
+    @ObservationIgnored private var mentionIndex: LocalMentionIndex?
     private(set) var status: InboxStatus = .ready
     private(set) var lastReceiveCode: InboxReceiveCode?
     private var isOpen = false
@@ -1625,24 +1810,78 @@ final class DemoStore {
         self.disk = disk
         self.oldPreferences = oldPreferences
         self.snapshot = .init(account: boundAccount)
-        open()
+        open { try Self.loadSnapshot(for: source.account, from: disk) }
     }
 
-    init(liveAccount: String, disk: any InboxPersistence) {
+    convenience init(liveAccount: String, disk: any InboxPersistence) {
+        self.init(liveAccount: liveAccount, disk: disk) {
+            try Self.loadSnapshot(for: liveAccount, from: disk)
+        }
+    }
+
+    private init(liveAccount: String, disk: any InboxPersistence, load: () throws -> InboxSnapshot?) {
         self.source = nil
         self.boundAccount = liveAccount
         self.disk = disk
         self.oldPreferences = nil
         self.snapshot = .init(account: boundAccount)
-        open()
+        open(load)
+    }
+
+    /// A validated value-only checkpoint, transferred from the loader. The
+    /// worker never captures a mutable DemoStore and never writes to disk.
+    struct PreparedLiveInbox: @unchecked Sendable {
+        fileprivate let account: String
+        fileprivate let disk: DiskInbox
+        fileprivate let loaded: Result<InboxSnapshot?, InboxError>
+    }
+
+    @MainActor
+    static func openLiveInbox(account: String, disk: DiskInbox, permitted: () -> Bool) async -> DemoStore? {
+        guard !Task.isCancelled, permitted() else { return nil }
+        let prepared = await prepareLiveInbox(account: account, disk: disk)
+        // Reconciliation may write to disk. Do not run it when the account,
+        // connection lease or foreground permission changed during the read.
+        guard !Task.isCancelled, permitted() else { return nil }
+        return openPreparedLiveInbox(prepared)
+    }
+
+    static func prepareLiveInbox(account: String, disk: DiskInbox) async -> PreparedLiveInbox {
+        let worker = Task.detached(priority: .userInitiated) {
+            let loaded: Result<InboxSnapshot?, InboxError>
+            do {
+                try Task.checkCancellation()
+                loaded = .success(try loadSnapshot(for: account, from: disk))
+            } catch {
+                loaded = .failure(.invalidSnapshot)
+            }
+            return PreparedLiveInbox(account: account, disk: disk, loaded: loaded)
+        }
+        return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+    }
+
+    /// The caller must hold the matching authenticated connection; this step
+    /// can persist recovered state and is deliberately separate from the read.
+    @MainActor
+    static func openPreparedLiveInbox(_ prepared: PreparedLiveInbox) -> DemoStore {
+        DemoStore(liveAccount: prepared.account, disk: prepared.disk) { try prepared.loaded.get() }
+    }
+
+    private static func loadSnapshot(for account: String, from disk: (any InboxPersistence)?) throws -> InboxSnapshot? {
+        guard let disk else { throw InboxError.invalidSnapshot }
+        guard let stored = try disk.load() else { return nil }
+        let loaded = try JSONDecoder().decode(InboxSnapshot.self, from: stored)
+        try loaded.validate(for: account)
+        return loaded
     }
 
     private func open() {
+        open { try Self.loadSnapshot(for: boundAccount, from: disk) }
+    }
+
+    private func open(_ load: () throws -> InboxSnapshot?) {
         do {
-            guard let disk else { throw InboxError.invalidSnapshot }
-            if let stored = try disk.load() {
-                let loaded = try JSONDecoder().decode(InboxSnapshot.self, from: stored)
-                try loaded.validate(for: boundAccount)
+            if let loaded = try load() {
                 snapshot = loaded
                 var recovered = loaded
                 for i in recovered.messages.indices where recovered.messages[i].delivery?.phase == .submitting {
@@ -1729,6 +1968,32 @@ final class DemoStore {
             let comparison = $0.title.localizedStandardCompare($1.title)
             return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
         }
+    }
+
+    /// Address-book presentation only. A category never grants membership
+    /// or changes the checks for opening or sending to a conversation.
+    func categorizedDirectory(_ query: String = "") -> [ConversationCategory: [Chat]] {
+        var buckets: [ConversationCategory: [Chat]] = [:]
+        for row in directoryMatches(query) where
+            !row.isFileTransfer && row.id.caseInsensitiveCompare(boundAccount) != .orderedSame {
+            let profile = snapshot.directory?.contacts[row.id]
+            guard let category = ConversationCategory.classify(row.id, business: profile?.businessKind) else { continue }
+            let chat = if category == .group && !row.group {
+                Chat(id: row.id, title: row.title, symbol: "person.2.fill", tint: row.tint, group: true)
+            } else { row }
+            buckets[category, default: []].append(chat)
+        }
+        return buckets
+    }
+
+    func pendingDirectoryBusinessTypes(limit: Int = 32) -> [String] {
+        guard source == nil, isOpen else { return [] }
+        let directory = snapshot.directory ?? .init()
+        let peers = directoryNamePeers(directory)
+        return Array(peers.sorted().lazy.filter {
+            directory.contacts[$0]?.businessKind == nil && ConversationCategory.peerFamily($0) == 3 &&
+                self.permitsDirectoryNameLookup($0, knownPeers: peers)
+        }.prefix(max(0, min(limit, 64))))
     }
 
     private func canOpenNewDirectChat(_ id: String) -> Bool {
@@ -1819,7 +2084,8 @@ final class DemoStore {
     private func eligibleDirectoryName(_ id: String, in directory: DirectoryCache, knownPeers: Set<String>) -> Bool {
         let known = directory.contacts[id]
         let legacyAlias = known.map { $0.remark == nil && $0.displayName == $0.alias && $0.displayName != id } ?? false
-        return (known == nil || known?.preferredName == id || legacyAlias) &&
+        let needsType = known?.businessKind == nil && ConversationCategory.peerFamily(id) == 3
+        return (known == nil || known?.preferredName == id || legacyAlias || needsType) &&
             (known != nil || directory.contacts.count < 10_000) && permitsDirectoryNameLookup(id, knownPeers: knownPeers)
     }
 
@@ -1858,10 +2124,22 @@ final class DemoStore {
         let knownPeers = directoryNamePeers(directory)
         guard peers.allSatisfy({ permitsDirectoryNameLookup($0, knownPeers: knownPeers) }) else { return false }
         var changed = false
-        for row in rows where eligibleDirectoryName(row.id, in: directory, knownPeers: knownPeers) &&
-            directory.contacts[row.id] != row {
-            directory.contacts[row.id] = row
-            changed = true
+        for row in rows where eligibleDirectoryName(row.id, in: directory, knownPeers: knownPeers) {
+            let previous = directory.contacts[row.id]
+            var updated = row
+            if var previous, previous.preferredName != row.id,
+               previous.displayName != previous.alias || previous.remark != nil {
+                // A classification-only lookup must not replace a saved name
+                // with a sparse business record.
+                previous.businessKind = row.businessKind ?? previous.businessKind
+                updated = previous
+            } else if updated.businessKind == nil {
+                updated.businessKind = previous?.businessKind
+            }
+            if previous != updated {
+                directory.contacts[row.id] = updated
+                changed = true
+            }
         }
         return !changed || edit { $0.directory = directory }
     }
@@ -2096,7 +2374,11 @@ final class DemoStore {
         var next = snapshot
         for event in page.events {
             switch event.kind {
-            case .lookup: checkpoint.pending.insert(event.peer)
+            case .lookup:
+                checkpoint.pending.insert(event.peer)
+                if GroupCreationDraft.validRoom(event.peer) {
+                    next.unmutedObservedAt?.removeValue(forKey: event.peer)
+                }
             case .remove:
                 checkpoint.pending.remove(event.peer)
                 Self.confirmContactRemoval(event.peer, in: &next)
@@ -2104,8 +2386,12 @@ final class DemoStore {
         }
         guard checkpoint.valid(own: boundAccount) else { return false }
         next.contactChanges = checkpoint
-        if next == snapshot { return true }
-        do { try commit(next); return true } catch { return false }
+        do {
+            try Self.applyGroupHints(page.rosterVersions, page.announcementVersions, to: &next,
+                                     threads: next.messages.map(\.threadID))
+            if next != snapshot { try commit(next) }
+            return true
+        } catch { return false }
     }
 
     @discardableResult
@@ -2129,7 +2415,10 @@ final class DemoStore {
                 directory.contacts[peer] = row.profile
                 state.directory = directory
             }
-            if let preferences = row.preferences, directory.removedContacts?.contains(peer) != true {
+            if let preferences = row.preferences, directory.removedContacts?.contains(peer) != true,
+               directory.departedRooms?.contains(peer) != true,
+               (!GroupCreationDraft.validRoom(peer) || canMessageIdentity(peer)),
+               activeThreadPreference?.thread != peer {
                 var saved = state.threadPreferences ?? [:]
                 saved[peer] = preferences
                 state.threadPreferences = saved
@@ -2519,6 +2808,7 @@ final class DemoStore {
                 try staged.validate()
                 if !page.more { break }
             }
+            if !staged.more { staged.lastFullSync = .now }
             guard snapshot.directory == baseline, edit({ $0.directory = staged }) else {
                 throw InboxError.conflictingReplay
             }
@@ -2713,6 +3003,7 @@ final class DemoStore {
     private var visibleMessages: [ChatMessage] {
         let synced = syncedMessagesByKey
         return snapshot.messages.filter { message in
+            guard message.attachedVoice?.isHiddenStream != true else { return false }
             guard message.delivery?.phase == .accepted, let canonical = synced[message.serviceKey],
                   canonical.outgoing else {
                 return true
@@ -2863,12 +3154,34 @@ final class DemoStore {
 
     func localArchiveThreads() -> [Chat] {
         guard isOpen else { return [] }
-        let removed = snapshot.directory?.removedContacts ?? []
-        let departed = snapshot.directory?.departedRooms ?? []
-        let pending = Set((snapshot.contactRemovalAttempts ?? []).map(\.peer))
-            .union((snapshot.groupEditAttempts ?? []).filter { $0.change.kind == .leave }.map { $0.change.room })
-        return chats.filter { $0.id != boundAccount && !removed.contains($0.id) &&
-            !departed.contains($0.id) && !pending.contains($0.id) }
+        let hidden = localArchiveHiddenThreads()
+        return chats.filter { !hidden.contains($0.id) }
+    }
+
+    private func localArchiveHiddenThreads() -> Set<String> {
+        var hidden = snapshot.directory?.removedContacts ?? []
+        hidden.formUnion(snapshot.directory?.departedRooms ?? [])
+        hidden.formUnion((snapshot.contactRemovalAttempts ?? []).lazy.map(\.peer))
+        hidden.formUnion((snapshot.groupEditAttempts ?? []).lazy.filter { $0.change.kind == .leave }.map { $0.change.room })
+        hidden.insert(boundAccount)
+        return hidden
+    }
+
+    func localMentionCandidates() -> LocalMentionIndex? {
+        guard isOpen else { return nil }
+        if let mentionIndex { return mentionIndex }
+        let index = LocalMentionIndex(rows: snapshot.messages, account: boundAccount)
+        mentionIndex = index
+        return index
+    }
+
+    func localMentionThreads(in indexedRooms: Set<String>, scopedTo scope: Set<String>?) -> [String: Chat] {
+        guard isOpen else { return [:] }
+        let rooms = (scope.map { indexedRooms.intersection($0) } ?? indexedRooms)
+            .subtracting(localArchiveHiddenThreads())
+        return Dictionary(uniqueKeysWithValues: rooms.map { id in
+            (id, (source == nil ? nil : knownChats.first { $0.id == id }) ?? describe(id))
+        })
     }
 
     func localArchiveRows(in threads: Set<String>) -> [ChatMessage] {
@@ -3024,7 +3337,7 @@ final class DemoStore {
 
     func copyableChatText(_ row: ChatMessage) -> String? {
         guard isOpen, !isRecalled(row.key), !isRecalled(row.serviceKey),
-              !row.isSystemNotice, row.callHistory == nil,
+              !row.isSystemNotice, row.callHistory == nil, !row.isUnsupportedApplicationMessage,
               row.localPicture != true, row.protectedAttachmentBytes == 0,
               row.attachedImage == nil, row.attachedFile == nil, row.attachedVideo == nil,
               row.attachedVoice == nil, row.attachedSticker == nil, row.attachedLink == nil,
@@ -3103,7 +3416,7 @@ final class DemoStore {
               snapshot.quoteBlockedThreads?.contains(key.threadID) != true,
               TextDelivery.validServerID(key.serverOrLocalID),
               let message = snapshot.messages.first(where: { !$0.isLocal && $0.key == key }),
-              !message.isSystemNotice, message.callHistory == nil,
+              !message.isSystemNotice, message.callHistory == nil, message.applicationMessage == nil,
               message.quoteServerID == nil, message.attachedImage == nil, message.attachedFile == nil, message.attachedVideo == nil, message.attachedVoice == nil,
               message.attachedSticker == nil, message.attachedLink == nil, message.attachedForward == nil,
               !message.hasStaticCard, let time = UInt32(exactly: message.timestamp), time > 0 && time <= UInt32(Int32.max) else {
@@ -3145,6 +3458,27 @@ final class DemoStore {
                   state.messages[index].attachedForward != verified else { return }
             state.messages[index].attachedForward = verified
             if source == nil { state.recordSyncActivity([.init(kind: .messageUpdated, message: key)]) }
+        }
+    }
+
+    @discardableResult
+    func retainExpandedCard(_ card: ChatMessage, replacing original: ChatMessage) -> Bool {
+        guard hasOpenLiveInbox, original.pendingCardPacket != nil, card.pendingCardPacket == nil,
+              card.key == original.key, !card.isLocal, !isRecalled(card.serviceKey),
+              original.timestamp == card.timestamp, original.outgoing == card.outgoing,
+              original.groupSenderID == card.groupSenderID, original.mentionIDs == card.mentionIDs,
+              !card.isUnsupportedApplicationMessage, card.expandedFromBigXML == nil, card.delivery == nil,
+              !card.isSystemNotice, card.callHistory == nil,
+              let index = snapshot.messages.firstIndex(of: original)
+        else { return false }
+        return edit { state in
+            var verified = card
+            verified.expandedFromBigXML = true
+            if verified.quoteKey.map({ state.recalled?.contains($0) == true }) == true {
+                verified.embeddedQuote = nil
+            }
+            state.messages[index] = verified
+            state.recordSyncActivity([.init(kind: .messageUpdated, message: card.key)])
         }
     }
 
@@ -3293,25 +3627,64 @@ final class DemoStore {
         conversationListing(query, categories: []).chats
     }
 
+    /// Only value-backed data crosses to the worker. The isolated search
+    /// evaluator has no persistence or live packet source and never escapes.
+    private struct InboxSearchCapture: @unchecked Sendable {
+        let committed: InboxSnapshot
+        let demo: Bool
+        let open: Bool
+    }
+
+    private init(searchCapture: InboxSearchCapture) {
+        source = searchCapture.demo ? FixturePacketSource() : nil
+        boundAccount = searchCapture.committed.account
+        disk = nil
+        oldPreferences = nil
+        snapshot = searchCapture.committed
+        isOpen = searchCapture.open
+    }
+
+    @MainActor
+    func searchInboxInBackground(_ request: InboxSearchRequest, revision: UUID,
+                                 permitted: () -> Bool) async -> InboxSearchResults? {
+        await readInboxInBackground(revision: revision, permitted: permitted) { reader in
+            reader.inboxSearch(request.term, scope: request.scope, messageCategories: request.categories,
+                               messageLimit: request.messageLimit)
+        }
+    }
+
+    @MainActor
+    func readInboxInBackground<T: Sendable>(revision: UUID, permitted: () -> Bool,
+                                           read: @escaping @Sendable (DemoStore) -> T) async -> T? {
+        guard !Task.isCancelled, permitted(), inboxSearchRevision == revision else { return nil }
+        let capture = InboxSearchCapture(committed: snapshot, demo: source != nil, open: isOpen)
+        let worker = Task.detached(priority: .userInitiated) {
+            read(DemoStore(searchCapture: capture))
+        }
+        let result = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, permitted(), inboxSearchRevision == revision else { return nil }
+        return result
+    }
+
     /// Search only this inbox. A directory hit is not proof of a sendable
     /// identity; opening a result goes through the ordinary write guards.
     func inboxSearch(_ input: String, scope: InboxSearchScope, messageCategories: Set<ConversationCategory>,
                      messageLimit: Int) -> InboxSearchResults {
-        guard let term = InboxSearchScope.term(input) else { return .init() }
+        guard !Task.isCancelled, let term = InboxSearchScope.term(input) else { return .init() }
         var results = InboxSearchResults()
         if scope.includes(.messages) {
             let listing = conversationListing(term, categories: messageCategories, messageLimit: max(1, messageLimit))
             results.messages = listing.messageHits
             results.messageCount = listing.messageMatchCount
         }
-        guard scope != .messages else { return results }
+        guard scope != .messages, !Task.isCancelled else { return results }
         let directory = snapshot.directory?.identities ?? []
         let rows = directoryRows(adding: chats, includeFileTransfer: scope.includes(.others))
         let pendingContactRemoval = Set((snapshot.contactRemovalAttempts ?? []).map(\.peer))
         let leaving = Set((snapshot.groupEditAttempts ?? []).filter { $0.change.kind == .leave }.map { $0.change.room })
         let peerQuery = PeerSearchQuery(term)
         let matching = rows.filter {
-            $0.id.caseInsensitiveCompare(boundAccount) != .orderedSame &&
+            !Task.isCancelled && $0.id.caseInsensitiveCompare(boundAccount) != .orderedSame &&
                 !isGroupDeparted($0.id) && !isContactRemoved($0.id) &&
                 !leaving.contains($0.id) && !pendingContactRemoval.contains($0.id) &&
                 self.matchesIdentity($0, query: peerQuery)
@@ -3379,6 +3752,7 @@ final class DemoStore {
             var found = matchesIdentity(chat, query: peerQuery)
             if limit == 0 && found { return true }
             for row in lookup[chat.id, default: []] {
+                if Task.isCancelled { break }
                 guard let result = messageSearchMatch(row, term: term) else { continue }
                 found = true
                 if limit == 0 { break }
@@ -3440,9 +3814,15 @@ final class DemoStore {
 
     @MainActor
     func refreshLive(authorized: () -> Bool, didCommit: () -> Void = {}, fetch: ([UInt8]) async throws -> SyncPage) async {
-        guard source == nil, authorized() else { return }
+        guard source == nil, !Task.isCancelled, authorized() else { return }
         lastReceiveCode = nil
-        if !isOpen { open() }
+        if !isOpen {
+            if let disk = disk as? DiskInbox {
+                let prepared = await Self.prepareLiveInbox(account: boundAccount, disk: disk)
+                guard !Task.isCancelled, authorized() else { return }
+                if !isOpen { open { try prepared.loaded.get() } }
+            } else { open() }
+        }
         guard isOpen else { lastReceiveCode = .localData; return }
         let baseline = snapshot
         var staged = baseline
@@ -3509,8 +3889,9 @@ final class DemoStore {
         let before = Self.index(baseline)
         let recalled = staged.recalled ?? []
         var changes: [LocalSyncEvent.Change] = []
-        for row in staged.messages where !row.isLocal && !recalled.contains(row.serviceKey) {
-            guard var old = before[row.key] else {
+        for row in staged.messages where !row.isLocal && !recalled.contains(row.serviceKey) &&
+            row.attachedVoice?.isHiddenStream != true {
+            guard var old = before[row.key], old.attachedVoice?.isHiddenStream != true else {
                 changes.append(.init(kind: .messageCommitted, message: row.key))
                 continue
             }
@@ -3628,6 +4009,77 @@ final class DemoStore {
                         addedMessages: after.messages.count - before.messages.count, remaining: after.deferredCount)
     }
 
+    @discardableResult
+    func settlePendingVoices(at now: TimeInterval = Date.now.timeIntervalSince1970) -> Int {
+        guard source == nil, isOpen else { return 0 }
+        let due = snapshot.messages.indices.filter {
+            let voice = snapshot.messages[$0].attachedVoice
+            return voice?.streamState == .pending && (voice?.settleAt ?? 0) <= now
+        }
+        guard !due.isEmpty else { return 0 }
+        let saved = edit { state in
+            var unread = Self.exactUnread(in: state)
+            var changes: [LocalSyncEvent.Change] = []
+            for index in due {
+                let row = state.messages[index]
+                if row.attachedVoice?.unreadOnSettlement == true,
+                   state.readCutoffs?[row.threadID].map({ row.timestamp > TimeInterval($0) }) ?? true {
+                    unread.insert(row.key)
+                }
+                state.messages[index].attachedVoice?.streamState = .incomplete
+                state.messages[index].attachedVoice?.settleAt = nil
+                state.messages[index].attachedVoice?.unreadOnSettlement = nil
+                changes.append(.init(kind: .messageCommitted, message: row.key))
+            }
+            state.recordSyncActivity(changes)
+            Self.storeUnread(unread, in: &state)
+        }
+        return saved ? due.count : 0
+    }
+
+    private static func applyGroupHints(_ roster: [String: UInt32]?, _ detail: [String: UInt32]?,
+                                        to staged: inout InboxSnapshot, threads: [String]) throws {
+        let rosters = roster ?? [:], details = detail ?? [:]
+        let rooms = Set(rosters.keys).union(details.keys)
+        guard !rooms.isEmpty else { return }
+        guard rooms.count <= 256, rooms.allSatisfy(GroupCreationDraft.validRoom),
+              rosters.values.allSatisfy({ $0 > 0 }), details.values.allSatisfy({ $0 > 0 })
+        else { throw InboxError.invalidPayload }
+        var directory = staged.directory ?? .init()
+        var rosterRequirements = directory.rosterRefreshVersions ?? [:]
+        var detailRequirements = directory.announcementRefreshVersions ?? [:]
+        let knownRooms = Set(threads).union(directory.identities).union(directory.createdRooms ?? [])
+        var changes: [LocalSyncEvent.Change] = []
+        for room in rooms.sorted() where knownRooms.contains(room) && directory.departedRooms?.contains(room) != true {
+            var changed = false
+            if let version = rosters[room], version > (directory.rosters[room]?.version ?? 0),
+               version > (rosterRequirements[room] ?? 0),
+               rosterRequirements[room] != nil || rosterRequirements.count < 256 {
+                rosterRequirements[room] = version
+                changed = true
+            }
+            if let version = details[room], version > (directory.groupAnnouncements?[room]?.version ?? 0),
+               version > (detailRequirements[room] ?? 0),
+               detailRequirements[room] != nil || detailRequirements.count < 256 {
+                detailRequirements[room] = version
+                changed = true
+                // Announcement custody requires a roster. A detail-only
+                // notification may be the first evidence on this device.
+                if directory.rosters[room] == nil, rosterRequirements[room] == nil,
+                   rosterRequirements.count < 256 {
+                    rosterRequirements[room] = 1
+                }
+            }
+            if changed { changes.append(.init(kind: .groupUpdated, thread: room)) }
+        }
+        if !changes.isEmpty {
+            directory.rosterRefreshVersions = rosterRequirements.isEmpty ? nil : rosterRequirements
+            directory.announcementRefreshVersions = detailRequirements.isEmpty ? nil : detailRequirements
+            staged.directory = directory
+            staged.recordSyncActivity(changes)
+        }
+    }
+
     private func apply(
         _ page: SyncPage, to staged: inout InboxSnapshot,
         known: inout [MessageKey: ChatMessage], countUnread: Bool, keepRecallCopies: Bool = true
@@ -3639,40 +4091,9 @@ final class DemoStore {
             }) else { throw InboxError.invalidPayload }
             for peer in removed { Self.confirmContactRemoval(peer, in: &staged) }
         }
-        let rosterHints = page.rosterVersions ?? [:]
-        let detailHints = page.announcementVersions ?? [:]
-        if !rosterHints.isEmpty || !detailHints.isEmpty {
-            let rooms = Set(rosterHints.keys).union(detailHints.keys)
-            guard rooms.count <= 256, rooms.allSatisfy(GroupCreationDraft.validRoom),
-                  rosterHints.values.allSatisfy({ $0 > 0 }), detailHints.values.allSatisfy({ $0 > 0 })
-            else { throw InboxError.invalidPayload }
-            if var directory = staged.directory {
-                var rosterRequirements = directory.rosterRefreshVersions ?? [:]
-                var detailRequirements = directory.announcementRefreshVersions ?? [:]
-                var changes: [LocalSyncEvent.Change] = []
-                for room in rooms.sorted() {
-                    guard let previous = directory.rosters[room] else { continue }
-                    var changed = false
-                    if let version = rosterHints[room], version > previous.version,
-                       version > (rosterRequirements[room] ?? 0) {
-                        rosterRequirements[room] = version
-                        changed = true
-                    }
-                    if let version = detailHints[room], version > (directory.groupAnnouncements?[room]?.version ?? 0),
-                       version > (detailRequirements[room] ?? 0) {
-                        detailRequirements[room] = version
-                        changed = true
-                    }
-                    if changed { changes.append(.init(kind: .groupUpdated, thread: room)) }
-                }
-                if !changes.isEmpty {
-                    directory.rosterRefreshVersions = rosterRequirements.isEmpty ? nil : rosterRequirements
-                    directory.announcementRefreshVersions = detailRequirements.isEmpty ? nil : detailRequirements
-                    staged.directory = directory
-                    staged.recordSyncActivity(changes)
-                }
-            }
-        }
+        if page.stickerLibraryChanged == true { staged.stickerRefreshRevision = UUID() }
+        try Self.applyGroupHints(page.rosterVersions, page.announcementVersions, to: &staged,
+                                 threads: known.keys.map(\.threadID) + page.messages.map(\.threadID))
         if let events = page.friendRequests, !events.isEmpty {
             try Self.mergeFriendRequests(events, into: &staged)
         }
@@ -3691,13 +4112,57 @@ final class DemoStore {
         for raw in page.messages {
             guard !raw.isLocal, raw.delivery == nil, raw.localPicture == nil, raw.originalPhotoSource == nil,
                   raw.localMentionEveryone == nil,
-                  raw.attachedFile?.sourceSHA256 == nil else { throw InboxError.invalidPayload }
+                  raw.attachedFile?.sourceSHA256 == nil, raw.attachedVoice?.settleAt == nil,
+                  raw.attachedVoice?.unreadOnSettlement == nil, raw.attachedVoice?.streamState != .incomplete,
+                  raw.expandedFromBigXML == nil
+            else { throw InboxError.invalidPayload }
             let redacted = staged.recalled?.contains(raw.serviceKey) ?? false
             var message = redacted ? raw.redacted() : raw
             if message.quoteKey.map({ staged.recalled?.contains($0) == true }) == true {
                 message.embeddedQuote = nil
             }
+            let wantsUnread = countUnread && !redacted && !message.isSystemNotice && !message.outgoing &&
+                (staged.readCutoffs?[message.threadID].map { message.timestamp > TimeInterval($0) } ?? true)
+            if message.attachedVoice?.streamState == .pending {
+                let now = Date.now.timeIntervalSince1970
+                let deadline = min(now, message.timestamp) + 90
+                if deadline > now {
+                    message.attachedVoice?.settleAt = deadline
+                    message.attachedVoice?.unreadOnSettlement = wantsUnread
+                } else {
+                    message.attachedVoice?.streamState = .incomplete
+                }
+            }
             if let previous = known[message.key] {
+                if previous.expandedFromBigXML == true, message.pendingCardPacket != nil,
+                   previous.timestamp == message.timestamp, previous.outgoing == message.outgoing,
+                   previous.groupSenderID == message.groupSenderID { continue }
+                if let oldVoice = previous.attachedVoice, let newVoice = message.attachedVoice,
+                   oldVoice.streamState != nil || newVoice.streamState != nil,
+                   previous.outgoing == message.outgoing,
+                   previous.groupSenderID == message.groupSenderID,
+                   previous.body == "语音", message.body == previous.body,
+                   !redacted, newVoice.isValid {
+                    // Once completed, stale chunks and earlier cancel packets
+                    // cannot overwrite valid playback. Keep the original row
+                    // identity and timestamp even when the final packet differs.
+                    if oldVoice.streamState == .pending || oldVoice.streamState == .incomplete {
+                        let final = newVoice.streamState == nil && newVoice.protectedPacket != nil
+                        if final || newVoice.streamState == .cancelled,
+                           let index = staged.messages.firstIndex(where: { $0.key == previous.key }) {
+                            var updated = previous
+                            updated.attachedVoice = newVoice
+                            staged.messages[index] = updated
+                            known[updated.key] = updated
+                            if !final { unreadKeys.remove(updated.key) }
+                            else if (oldVoice.unreadOnSettlement == true || (oldVoice.streamState == .pending && wantsUnread)),
+                               staged.readCutoffs?[updated.threadID].map({ updated.timestamp > TimeInterval($0) }) ?? true {
+                                unreadKeys.insert(updated.key)
+                            }
+                        }
+                    }
+                    continue
+                }
                 // Earlier app builds did not project these optional fields.
                 // Enrich a replay only if its already-known content agrees.
                 var merged = previous
@@ -3708,6 +4173,11 @@ final class DemoStore {
                 if confirmed.groupSenderID == nil { confirmed.groupSenderID = previous.groupSenderID }
                 if confirmed.mentionIDs == nil { confirmed.mentionIDs = previous.mentionIDs }
                 if confirmed.embeddedQuote == nil { confirmed.embeddedQuote = previous.embeddedQuote }
+                if previous.applicationMessage?.subtype == 40, previous.isUnsupportedApplicationMessage,
+                   previous.applicationMessage?.expansionPacket == nil, message.pendingCardPacket != nil,
+                   message.applicationMessage?.subtype == 40 {
+                    merged.applicationMessage = message.applicationMessage
+                }
                 if let older = previous.embeddedQuote, let newer = message.embeddedQuote,
                    let resolved = older.mergingEvidence(from: newer) {
                     merged.embeddedQuote = resolved
@@ -3720,6 +4190,28 @@ final class DemoStore {
                    let combined = card.mergingChannelsEvidence(from: candidate) {
                     merged.attachedLink = combined
                     confirmed.attachedLink = combined
+                }
+                let sameContext = previous.timestamp == confirmed.timestamp && previous.outgoing == confirmed.outgoing &&
+                    merged.groupSenderID == confirmed.groupSenderID && merged.mentionIDs == confirmed.mentionIDs
+                if let stub = previous.applicationMessage, stub.placeholder, sameContext,
+                   confirmed.validApplicationMessage, !confirmed.isUnsupportedApplicationMessage,
+                   confirmed.applicationMessage?.subtype == stub.subtype ||
+                       (stub.subtype == 8 && confirmed.attachedSticker != nil) ||
+                       ([3, 4, 5, 51].contains(stub.subtype) && confirmed.attachedLink != nil) ||
+                       ([19, 40].contains(stub.subtype) && confirmed.attachedForward != nil) ||
+                       (stub.subtype == 6 && confirmed.attachedFile != nil) ||
+                       (stub.subtype == 57 && confirmed.quoteServerID != nil) {
+                    merged = confirmed
+                }
+                // A still-unresolved command can never replace a recognized
+                // row from the same application-message subtype.
+                if let stub = confirmed.applicationMessage, stub.placeholder, sameContext,
+                   previous.applicationMessage?.subtype == stub.subtype, !previous.isUnsupportedApplicationMessage {
+                    continue
+                }
+                if let sticker = previous.attachedSticker, let enriched = confirmed.attachedSticker,
+                   enriched.enriches(sticker) {
+                    merged.attachedSticker = enriched
                 }
                 if let file = previous.attachedFile, file.protectedPacket == nil,
                    let enriched = confirmed.attachedFile, enriched.protectedPacket != nil,
@@ -3743,10 +4235,7 @@ final class DemoStore {
             }
             known[message.key] = message
             staged.messages.append(message)
-            if countUnread && !redacted && !message.isSystemNotice && !message.outgoing &&
-                (staged.readCutoffs?[message.threadID].map { message.timestamp > TimeInterval($0) } ?? true) {
-                unreadKeys.insert(message.key)
-            }
+            if wantsUnread && message.attachedVoice?.isHiddenStream != true { unreadKeys.insert(message.key) }
         }
         if let readCutoffs = page.readCutoffs, !readCutoffs.isEmpty {
             guard readCutoffs.count <= 256,

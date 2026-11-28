@@ -61,6 +61,7 @@ private enum VideoChecks {
         let elsewhere = MessageKey(threadID: "demo_lin", serverOrLocalID: "1014")
         precondition((try? demo.demoVideo(for: elsewhere, copy: .standard)) == nil)
         try await checkVerifiedStaging(movie)
+        if CommandLine.arguments.contains("--download-only") { return }
         try await checkCachedVariantUpgrade()
         try await checkOriginalDraft(movie, in: demo)
 
@@ -245,6 +246,21 @@ private enum VideoChecks {
         precondition(!tracks.isEmpty)
         staged = nil
         precondition(!FileManager.default.fileExists(atPath: path.deletingLastPathComponent().path))
+        let offer = VideoCopy(kind: .standard, byteCount: UInt64(bytes.count - 1))
+        let bounded = try offer.makeStaging(allowStandardRepresentation: true)
+        let handle = try FileHandle(forWritingTo: bounded.url)
+        try handle.write(contentsOf: bytes)
+        try handle.close()
+        let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let wrong = VideoFileReceipt(file: .init(byteCount: offer.byteCount, sha256: digest), format: .mp4)
+        let receipt = VideoFileReceipt(file: .init(byteCount: UInt64(bytes.count), sha256: digest), format: .mp4)
+        precondition((try? StagedVideo(staging: bounded, kind: .standard, receipt: wrong)) == nil)
+        precondition((try? StagedVideo(staging: bounded, kind: .original, receipt: receipt)) == nil)
+        let movie = try StagedVideo(staging: bounded, kind: .standard, receipt: receipt)
+        precondition(movie.byteCount == UInt64(bytes.count) && movie.ready)
+        let original = try VideoCopy(kind: .original, byteCount: UInt64(bytes.count))
+            .makeStaging(allowStandardRepresentation: true)
+        precondition(original.boundary == .exact(UInt64(bytes.count)))
         let tooLarge = VideoCopy(kind: .original, byteCount: AttachedVideo.maxReceiveBytes + 1)
         precondition((try? tooLarge.makeStaging()) == nil)
     }

@@ -41,6 +41,12 @@ struct StickerLibraryPanel: View {
         .onChange(of: workspace.phase) { _, phase in
             if phase != .connected { data = nil; message = String(localized: "账户已断开。") }
         }
+        .onChange(of: workspace.stickerLibraryUpdate) { _, _ in
+            guard tab != .catalog, !mutating, !loadingMore, workspace.phase == .connected,
+                  let current = workspace.refreshedStickerLibrary else { return }
+            data = current
+            message = nil
+        }
         .refreshable { await load() }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -48,9 +54,9 @@ struct StickerLibraryPanel: View {
                     .accessibilityLabel("刷新表情库").disabled(mutating)
             }
         }
-        .confirmationDialog("从微信收藏中移除此表情？", isPresented: Binding(
+        .alert("从微信收藏中移除此表情？", isPresented: Binding(
             get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
-        ), titleVisibility: .visible) {
+        )) {
             Button("移除", role: .destructive) {
                 if let id = pendingRemoval { mutate(.remove(id)) }
                 pendingRemoval = nil
@@ -202,8 +208,8 @@ private struct StickerPackPanel: View {
                         }
                         .disabled(busy)
                     }
-                    .confirmationDialog(isAdded ? String(localized: "移除此表情包？") : String(localized: "添加这个免费表情包？"),
-                                        isPresented: $ask, titleVisibility: .visible) {
+                    .alert(isAdded ? String(localized: "移除此表情包？") : String(localized: "添加这个免费表情包？"),
+                                        isPresented: $ask) {
                         Button(isAdded ? String(localized: "移除") : String(localized: "免费添加"), role: isAdded ? .destructive : nil) {
                             change(added: !isAdded)
                         }
@@ -241,7 +247,7 @@ private struct StickerPackPanel: View {
         .onChange(of: scene) { if scene == .background { cancelExport() } }
         .onDisappear { if exportTask != nil { cancelExport() } }
         .refreshable { await load() }
-        .confirmationDialog("导出这个免费表情包？", isPresented: $askExport, titleVisibility: .visible) {
+        .alert("导出这个免费表情包？", isPresented: $askExport) {
             Button("准备 ZIP") { startExport() }
             Button("取消", role: .cancel) {}
         } message: {
@@ -262,7 +268,7 @@ private struct StickerPackPanel: View {
                 ContentUnavailableView("导出副本已不可用", systemImage: "lock")
             }
         }
-        .confirmationDialog("清除本机整包缓存？", isPresented: $askCacheRemoval, titleVisibility: .visible) {
+        .alert("清除本机整包缓存？", isPresented: $askCacheRemoval) {
             Button("清除", role: .destructive) {
                 Task {
                     guard !busy else { return }
@@ -340,6 +346,7 @@ private struct StickerPackPanel: View {
                 }
                 if let downloadStatus, downloadStatus != .ready {
                     Text(downloadStatus.title).font(.caption).foregroundStyle(.secondary)
+                    if let diagnostic = downloadStatus.downloadDiagnostic { DownloadLogButton(diagnostic: diagnostic) }
                 }
             }
             if let cached {
@@ -453,6 +460,7 @@ private struct StickerLibraryAssetPanel: View {
     @State private var draft: OutgoingSticker?
     @State private var failed = false
     @State private var retry = 0
+    @State private var failureLog: DownloadDiagnostic?
 
     var body: some View {
         VStack(spacing: 16) {
@@ -468,6 +476,7 @@ private struct StickerLibraryAssetPanel: View {
                 }
             } else if failed {
                 Button("重新加载表情") { retry += 1 }.buttonStyle(.bordered)
+                if let failureLog { DownloadLogButton(diagnostic: failureLog) }
             } else { ProgressView("正在获取表情…") }
         }
         .padding()
@@ -475,6 +484,8 @@ private struct StickerLibraryAssetPanel: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: retry) {
             failed = false
+            failureLog = nil
+            var stage = DownloadDiagnostic.Stage.request
             do {
                 let bytes: Data
                 if let cached {
@@ -485,6 +496,7 @@ private struct StickerLibraryAssetPanel: View {
                 } else {
                     bytes = try await workspace.librarySticker(id: id, pack: pack)
                 }
+                stage = .decode
                 let result = try await Task.detached {
                     (try StickerFrames.decode(bytes, onlyGIF: false), try? OutgoingSticker(bytes))
                 }.value
@@ -492,7 +504,10 @@ private struct StickerLibraryAssetPanel: View {
                 frames = result.0
                 draft = result.1
             } catch {
-                if !Task.isCancelled { failed = true }
+                if !Task.isCancelled {
+                    failed = true
+                    failureLog = .init(.sticker, error: error, stage: stage)
+                }
             }
         }
         .onChange(of: workspace.phase) { _, phase in

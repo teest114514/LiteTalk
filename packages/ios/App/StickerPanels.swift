@@ -37,9 +37,7 @@ struct AnimatedSticker: View {
             content(0)
         } else {
             TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { context in
-                let elapsed = max(0, context.date.timeIntervalSince(start))
-                let position = elapsed.truncatingRemainder(dividingBy: max(0.04, frames.duration))
-                content(frames.ends.firstIndex(where: { $0 > position }) ?? 0)
+                content(frames.frameIndex(at: max(0, context.date.timeIntervalSince(start))))
             }
         }
     }
@@ -47,6 +45,87 @@ struct AnimatedSticker: View {
     private func content(_ index: Int) -> some View {
         Image(decorative: frames.images[index], scale: 1)
             .resizable().scaledToFit()
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func mediaRowVisibility(_ changed: @escaping (Bool) -> Void) -> some View {
+        if #available(iOS 18, macOS 15, *) {
+            onScrollVisibilityChange(threshold: 0.1, changed)
+        } else {
+            onGeometryChange(for: Bool.self) { proxy in
+                guard let viewport = proxy.bounds(of: .scrollView(axis: .vertical)) else { return false }
+                return AutomaticMediaItem.visibleEnough(proxy.frame(in: .scrollView(axis: .vertical)), in: viewport.size)
+            } action: { changed($0) }
+        }
+    }
+}
+
+/// The existing visible-media queue owns network work. This view decodes
+/// only a scoped cached original, keeps a still fallback, and releases its
+/// small frame set as soon as the row leaves the screen.
+@MainActor
+struct InlineStickerBubble: View {
+    let key: MessageKey
+    let sticker: AttachedSticker
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    @Environment(\.scenePhase) private var scene
+    @State private var visible = false
+    @State private var decoded: Decoded?
+
+    private struct Demand: Equatable {
+        let source: AttachedSticker
+        let data: Data?
+        let cacheRevision: UUID?
+    }
+
+    private struct Decoded {
+        let demand: Demand
+        let frames: StickerFrames
+    }
+
+    var body: some View {
+        let onScreen = visible && scene == .active && store.sticker(for: key) == sticker
+        let original = onScreen ? workspace?.cachedStickerAnimation(key, in: store) : nil
+        let demand: Demand? = onScreen && (original != nil || sticker.protectedPacket != nil)
+            ? .init(source: sticker, data: original, cacheRevision: workspace?.verifiedStickerCacheRevision) : nil
+        let still = onScreen ? workspace?.cachedStickerThumbnail(key, in: store) : nil
+        Group {
+            if let decoded, decoded.demand == demand, onScreen {
+                AnimatedSticker(frames: decoded.frames)
+            } else if let still {
+                Image(decorative: still, scale: 1).resizable().scaledToFit()
+            } else {
+                Image(systemName: "face.smiling").font(.title2).foregroundStyle(.teal)
+            }
+        }
+        .frame(width: 100, height: 100)
+        .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .accessibilityLabel(String(localized: "表情"))
+        .mediaRowVisibility { showing in
+            visible = showing
+            if !showing { decoded = nil }
+        }
+        .task(id: demand) {
+            guard !Task.isCancelled else { return }
+            decoded = nil
+            guard let demand else { return }
+            do {
+                let bytes: Data
+                if let cached = demand.data { bytes = cached }
+                else if let workspace {
+                    guard let cached = await workspace.restoreVerifiedStickerAnimation(key, in: store) else { return }
+                    bytes = cached
+                } else { bytes = try store.demoSticker(for: key) }
+                let frames = try await StickerFrames.presentation(bytes, maxDisplayEdge: 144)
+                guard !Task.isCancelled, visible, scene == .active, store.sticker(for: key) == demand.source else { return }
+                decoded = .init(demand: demand, frames: frames)
+            } catch { /* Keep the thumbnail or the manual-open placeholder. */ }
+        }
+        .onDisappear { visible = false; decoded = nil }
     }
 }
 
@@ -208,17 +287,20 @@ struct StickerPreviewPanel: View {
     var quoted = false
     var permits: () -> Bool = { true }
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scene
     @State private var frames: StickerFrames?
+    @State private var showingOriginal = false
     @State private var retry = 0
     @State private var saving = false
     @State private var saveOutcome: StickerLibraryOutcome?
-    @State private var failed = false
+    @State private var problem: StickerDownloadIssue?
+    @State private var failureLog: DownloadDiagnostic?
 
     private var available: AttachedSticker? {
-        guard permits() else { return nil }
+        guard scene == .active, permits() else { return nil }
         if let workspace, workspace.phase != .connected || workspace.inbox !== store { return nil }
         guard let sticker = quoted ? store.quotedMedia(for: key)?.sticker : store.sticker(for: key),
-              sticker.protectedPacket != nil else { return nil }
+              sticker.hasRenderableSource else { return nil }
         return sticker
     }
 
@@ -233,7 +315,7 @@ struct StickerPreviewPanel: View {
                             .frame(maxWidth: 240, maxHeight: 240)
                             .clipShape(RoundedRectangle(cornerRadius: 18))
                             .accessibilityLabel("表情预览")
-                        if allowsLibraryChanges, !quoted, let workspace, let digest = available?.digest {
+                        if showingOriginal, allowsLibraryChanges, !quoted, let workspace, let digest = available?.digest {
                             Button {
                                 guard allowsLibraryChanges, permits(), !saving, saveOutcome != .accepted else { return }
                                 saving = true
@@ -255,10 +337,20 @@ struct StickerPreviewPanel: View {
                         }
                     }
                     .padding()
-                } else if failed {
+                } else if let problem {
                     VStack(spacing: 12) {
-                        Label("暂时无法查看表情", systemImage: "face.smiling")
-                        Button("重新加载") { retry += 1 }.buttonStyle(.borderedProminent)
+                        Label(problem.title, systemImage: "face.smiling")
+                        if let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                        if problem == .addressNotApproved {
+                            Text("微信表情地址会自动识别。这个来源无法安全访问，请让对方重新发送。")
+                                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        } else if problem == .expired {
+                            Text("如果这台 iPhone 从未校验过该表情，请让对方重新发送。")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                        if problem != .noSource && problem != .cancelled && problem != .expired {
+                            Button("重新加载") { retry += 1 }.buttonStyle(.borderedProminent)
+                        }
                     }
                 } else { ProgressView("正在校验表情…") }
             }
@@ -267,20 +359,80 @@ struct StickerPreviewPanel: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
         }
-        .task(id: retry) {
+        .task(id: Load(source: available, retry: retry)) {
+            guard !Task.isCancelled else { return }
+            frames = nil
+            showingOriginal = false
+            problem = nil
+            failureLog = nil
             guard let source = available else { return }
-            failed = false
-            do {
-                let data: Data
-                if let workspace { data = try await workspace.downloadSticker(key, quoted: quoted, permits: permits) }
-                else { data = try store.demoSticker(for: key) }
-                guard !Task.isCancelled, available == source else { return }
-                let decoded = try await Task.detached { try StickerFrames.decode(data, onlyGIF: false) }.value
-                if !Task.isCancelled, available == source { frames = decoded }
-            } catch {
-                if !Task.isCancelled, available == source { failed = true }
+            var issue: StickerDownloadIssue = .noSource
+            var originalTrace: [DownloadDiagnostic.Attempt] = []
+            var previewTrace: [DownloadDiagnostic.Attempt] = []
+            var attemptedThumbnail = false
+            var originalIssue: StickerDownloadIssue?
+            @MainActor func current() -> Bool { !Task.isCancelled && available == source }
+            @MainActor func fetchThumbnail(recoverLength: Bool) async {
+                guard current(), let workspace else { return }
+                attemptedThumbnail = true
+                do {
+                    _ = try await workspace.previewStickerThumbnail(key, quoted: quoted, recoverLength: recoverLength,
+                                                                       permits: current, display: { copy in
+                        guard current(), !showingOriginal, let still = copy.images.first else { return }
+                        frames = .init(images: [still], ends: [0.12])
+                    })
+                } catch {
+                    guard current(), frames == nil else { return }
+                    issue = .strongest(issue, .classify(error))
+                    previewTrace = Array((previewTrace + ((error as? StickerReadFailure)?.attempts ?? [])).suffix(32))
+                }
+            }
+
+            // If a small preview is offered, publish its first frame
+            // immediately, then try upgrading it to the verified original.
+            // A cached animation does not need a network thumbnail first.
+            let cachedAnimation = quoted ? nil : workspace?.cachedStickerAnimation(key, in: store)
+            if source.thumbnailPacket != nil, cachedAnimation == nil {
+                await fetchThumbnail(recoverLength: false)
+            }
+            guard current() else { return }
+            if source.protectedPacket != nil {
+                do {
+                    let data: Data
+                    if let workspace { data = try await workspace.downloadSticker(key, quoted: quoted, permits: current) }
+                    else { data = try store.demoSticker(for: key) }
+                    let decoded = try await StickerFrames.presentation(data)
+                    guard current() else { return }
+                    frames = decoded
+                    showingOriginal = !StickerFrames.isWXGF(data)
+                    return
+                } catch {
+                    if !current() { return }
+                    let failure = StickerDownloadIssue.classify(error)
+                    originalIssue = failure
+                    issue = .strongest(issue, failure)
+                    originalTrace = (error as? StickerReadFailure)?.attempts ?? []
+                }
+            }
+            // Preserve a usable first frame if the animation cannot load.
+            // Recovery may find a verified still in older original packets.
+            if frames == nil && (!attemptedThumbnail || originalIssue == .integrity) {
+                await fetchThumbnail(recoverLength: originalIssue == .integrity)
+            }
+            if current(), frames == nil {
+                problem = issue
+                let trace = previewTrace.isEmpty ? originalTrace :
+                    Array(originalTrace.suffix(16)) + Array(previewTrace.suffix(16))
+                let kind: DownloadDiagnostic.Kind = source.protectedPacket == nil ? .stickerPreview : .sticker
+                failureLog = .init(kind, issue == .format ? .decode : .request, .init(sticker: issue), attempts: trace)
             }
         }
-        .onChange(of: available) { _, _ in frames = nil }
+        .onDisappear { frames = nil; showingOriginal = false }
+
+    }
+
+    private struct Load: Equatable {
+        let source: AttachedSticker?
+        let retry: Int
     }
 }

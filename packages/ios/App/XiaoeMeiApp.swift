@@ -17,6 +17,8 @@ private final class UITestInboxPersistence: InboxPersistence {
 @main
 @MainActor
 struct XiaoeMeiApp: App {
+    private let startupUptime = ProcessInfo.processInfo.systemUptime
+    @State private var firstInterfaceSeconds: TimeInterval?
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
     @State private var store = makeInbox()
@@ -61,6 +63,7 @@ struct XiaoeMeiApp: App {
     var body: some Scene {
         WindowGroup {
             RootView(store: store, connection: connection, native: native, directAccounts: directAccounts,
+                     firstInterfaceSeconds: firstInterfaceSeconds,
                      configureDirect: configureDirect, selectDirect: selectDirect,
                      refreshDirect: refreshDirect, removeDirect: removeDirect,
                      renameDirect: renameDirect,
@@ -69,12 +72,22 @@ struct XiaoeMeiApp: App {
                      incomingChatLink: $incomingChatLink,
                      appearance: Binding(get: { AppAppearance(saved: appearance) }, set: { appearance = $0.rawValue }))
                 .id(native.map(ObjectIdentifier.init))
+                .onAppear {
+                    if firstInterfaceSeconds == nil {
+                        firstInterfaceSeconds = ProcessInfo.processInfo.systemUptime - startupUptime
+                    }
+                    if !Self.offlineUITest { _ = LocalDiskWriteReports.shared }
+                }
                 .tint(AppPalette.accent)
-                .sheet(isPresented: $setupDirect, onDismiss: { setupOwner = nil }) {
+                .sheet(isPresented: $setupDirect, onDismiss: {
+                    setupOwner = nil
+                    native?.setForeground(scenePhase == .active)
+                }) {
                     let expected = setupOwner
-                    DirectPhoneSetupPanel(existingAccounts: directAccounts.map(\.id)) { profile in
-                        guard native === expected, scenePhase == .active else { throw DirectPhoneProfile.Issue.storageChanged }
-                        let next = try NativeWorkspace.installPhoneSetup(profile, replacingSelection: expected)
+                    DirectPhoneSetupPanel(previous: expected, permitted: {
+                        setupDirect && native === expected && scenePhase == .active
+                    }) { next in
+                        setupDirect = false
                         useWorkspace(next)
                     }
                 }
@@ -93,7 +106,7 @@ struct XiaoeMeiApp: App {
                         if native == nil, !setupDirect { native = NativeWorkspace.provisioned() }
                         directAccounts = NativeWorkspace.configuredPhoneAccounts()
                     }
-                    native?.setForeground(phase == .active, suspendingScene: phase == .inactive || phase == .background)
+                    native?.setForeground(phase == .active && !setupDirect, suspendingScene: phase != .active)
                     if phase == .background {
                         incomingChatLink = nil
                         let shortcutDrafts = ShortcutDraftInbox.shared
@@ -125,6 +138,7 @@ struct XiaoeMeiApp: App {
               native?.canRemovePhoneSetup ?? true,
               directAccounts.count < DirectPhoneRoutes.maxAccounts else { return }
         setupOwner = native
+        native?.setForeground(false)
         setupDirect = true
     }
 
@@ -237,6 +251,7 @@ private struct RootView: View {
     let connection: AccountConnection
     let native: NativeWorkspace?
     let directAccounts: [DirectPhoneAccountEntry]
+    let firstInterfaceSeconds: TimeInterval?
     let configureDirect: () -> Void
     let selectDirect: (String, NativeWorkspace) -> Void
     let refreshDirect: () -> Void
@@ -595,9 +610,8 @@ private struct RootView: View {
             defer { requestingBadgePermission = false }
             let center = UNUserNotificationCenter.current()
             var settings = await center.notificationSettings()
-            // Never request alert or sound permission for the badge.
             if settings.authorizationStatus == .notDetermined {
-                _ = try? await center.requestAuthorization(options: [.badge])
+                _ = try? await center.requestAuthorization(options: [.alert, .sound, .badge])
                 settings = await center.notificationSettings()
             }
             guard !Task.isCancelled, UIApplication.shared.isProtectedDataAvailable,
@@ -605,6 +619,10 @@ private struct RootView: View {
             guard settings.badgeSetting == .enabled else { badgePermissionDenied = true; return }
             failedNoticeSetting = !inbox.setHomeUnreadBadge(true)
         }
+    }
+
+    private func requestMessageNotificationPermissions() {
+        Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) }
     }
 
     private func inviteToActiveGroup(_ call: VoiceCallDisplay, native: NativeWorkspace) {
@@ -691,7 +709,8 @@ private struct RootView: View {
                             NavigationLink {
                                 AuthorizedSessionPanel(workspace: native) { openVerifiedInbox(for: native) }
                             } label: {
-                                LabeledContent("授权连接", value: native.phase == .connected ? native.accountDisplayName : native.phase.title)
+                                LabeledContent("授权连接", value: native.phase == .connected && native.connectionTitle == native.phase.title
+                                    ? native.accountDisplayName : native.connectionTitle)
                             }
                             NavigationLink {
                                 LocalAutomationSettings(workspace: native)
@@ -706,15 +725,17 @@ private struct RootView: View {
                                 } label: {
                                     LabeledContent("直连账号", value: String(localized: "auth.accounts.count", defaultValue: "\(directAccounts.count) 个"))
                                 }
-                                Button { confirmRefreshDirect = true } label: {
-                                    Label("更新微信地址", systemImage: "arrow.clockwise")
-                                }
-                                .disabled(!native.canRemovePhoneSetup)
-                                .confirmationDialog("更新直连地址？", isPresented: $confirmRefreshDirect, titleVisibility: .visible) {
-                                    Button("重新解析地址", action: refreshDirect)
-                                    Button("取消", role: .cancel) {}
-                                } message: {
-                                    Text("只更新此设备的内置微信地址。不会清除本机授权或自动重连。")
+                                DisclosureGroup("高级诊断") {
+                                    Button { confirmRefreshDirect = true } label: {
+                                        Label("更新微信地址", systemImage: "arrow.clockwise")
+                                    }
+                                    .disabled(!native.canRemovePhoneSetup)
+                                    .confirmationDialog("更新直连地址？", isPresented: $confirmRefreshDirect, titleVisibility: .visible) {
+                                        Button("重新解析地址", action: refreshDirect)
+                                        Button("取消", role: .cancel) {}
+                                    } message: {
+                                        Text("只更新此设备的内置微信地址。不会清除本机授权或自动重连。")
+                                    }
                                 }
                                 Button { confirmDirectDeepSeek = true } label: {
                                     LabeledContent(String(localized: "DeepSeek 接入"), value: native.isDirectDeepSeekEnabled ? String(localized: "已启用") : String(localized: "未启用"))
@@ -740,7 +761,7 @@ private struct RootView: View {
                                 }
                                 Button("移除 iPhone 直连配置", role: .destructive) { confirmRemoveDirect = true }
                                     .disabled(!native.canRemovePhoneSetup)
-                                    .confirmationDialog("移除当前账号的直连配置？", isPresented: $confirmRemoveDirect, titleVisibility: .visible) {
+                                    .alert("移除当前账号的直连配置？", isPresented: $confirmRemoveDirect) {
                                         Button("移除配置和本机授权", role: .destructive, action: removeDirect)
                                         Button("取消", role: .cancel) {}
                                     } message: {
@@ -866,11 +887,12 @@ private struct RootView: View {
                     }
                     if let inbox = liveInbox {
                         Section {
-                            Toggle("前台消息提醒", isOn: Binding(get: {
+                            Toggle("新消息提醒", isOn: Binding(get: {
                                 inbox.foregroundChatAlertsEnabled
                             }, set: { enabled in
                                 guard scenePhase == .active, liveInbox === inbox else { return }
                                 failedNoticeSetting = !inbox.setForegroundChatAlerts(enabled)
+                                if enabled && !failedNoticeSetting { requestMessageNotificationPermissions() }
                                 if !enabled && !inbox.foregroundChatAlertsEnabled { native?.dismissForegroundChatNotice() }
                             }))
                             Toggle("消息提示音", systemImage: "speaker.wave.2", isOn: Binding(get: {
@@ -879,6 +901,7 @@ private struct RootView: View {
                                 guard scenePhase == .active, UIApplication.shared.isProtectedDataAvailable,
                                       liveInbox === inbox else { return }
                                 failedNoticeSetting = !inbox.setForegroundChatSound(enabled)
+                                if enabled && !failedNoticeSetting { requestMessageNotificationPermissions() }
                             }))
                             .disabled(!inbox.foregroundChatAlertsEnabled && !inbox.foregroundChatSoundEnabled)
                             Toggle("主屏幕未读角标", systemImage: "app.badge", isOn: Binding(get: {
@@ -891,6 +914,11 @@ private struct RootView: View {
                                 Text("系统未允许角标。可在 iPhone 的小而美设置中开启。")
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
+                            Button("打开系统通知设置", systemImage: "bell.badge") {
+                                if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                                    UIApplication.shared.open(url)
+                                }
+                            }
                             Toggle("前台来电铃声", systemImage: "phone.arrow.down.left", isOn: Binding(get: {
                                 inbox.foregroundCallSoundEnabled
                             }, set: { enabled in
@@ -899,7 +927,7 @@ private struct RootView: View {
                                 failedNoticeSetting = !inbox.setForegroundCallSound(enabled)
                             }))
                         } footer: {
-                            Text("消息和来电只在前台提醒，不显示正文。角标只显示当前账号已同步且未静音的未读数；后台不接收新消息。")
+                            Text("前台显示应用内横幅。若 iOS 还在运行且原连接仍可用，后台用系统通知和角标提示；挂起后不会持续收信。系统横幅、声音和角标可分别设置。")
                         }
                     }
                     if let native, let inbox = liveInbox {
@@ -932,6 +960,13 @@ private struct RootView: View {
                     }
                     Section("设备") {
                         NavigationLink {
+                            LocalPerformancePanel(firstInterfaceSeconds: firstInterfaceSeconds,
+                                                  settingsVisible: selectedWorkspaceTab == .settings && videoLayout != .fullscreen,
+                                                  workspace: native, store: liveInbox)
+                        } label: {
+                            Label("本机性能", systemImage: "gauge.with.dots.needle.33percent")
+                        }
+                        NavigationLink {
                             CallAudioPreviewPanel()
                         } label: {
                             Label("通话音频自检", systemImage: "waveform")
@@ -942,7 +977,7 @@ private struct RootView: View {
                 .alert("未能保存提醒设置", isPresented: $failedNoticeSetting) {
                     Button("好", role: .cancel) {}
                 }
-                .confirmationDialog("清除你输入的演示消息？", isPresented: $confirmReset, titleVisibility: .visible) {
+                .alert("清除你输入的演示消息？", isPresented: $confirmReset) {
                     Button("清除", role: .destructive) { store.reset() }
                 }
             }
@@ -972,8 +1007,6 @@ private struct RootView: View {
                             roster: rosterCallID == display.id ? { openCallRoster(display.id) } : nil,
                             invite: native.groupVoiceInviteChat == nil ? nil : {
                                 inviteToActiveGroup(display, native: native)
-                            }, approveRelay: { review in
-                                Task { await native.approveCallRelay(review, callID: display.id) }
                             })
                     } else if let notice = native.incomingCallNotice {
                         IncomingCallBanner(name: native.incomingCallName(notice), video: notice.video,
@@ -1009,31 +1042,20 @@ private struct RootView: View {
                         foregroundMessageBanner(native: native, notice: notice, name: inbox.currentTitle(chat),
                                                 hideName: chat.id == inbox.currentTitle(chat))
                     }
-                    if let status = native.callActionNotice {
-                        HStack {
-                            Text(status).font(.footnote).frame(maxWidth: .infinity, alignment: .leading)
-                            Button { native.clearCallActionNotice() } label: {
-                                Image(systemName: "xmark")
-                                    .frame(width: 44, height: 44)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("关闭通话结果提示")
-                        }
-                        .padding(.leading, 12)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-                        .padding(.horizontal, 14)
-                    } else if native.decliningCall != nil {
+                    if native.decliningCall != nil {
                         ProgressView("正在处理拒接…").font(.footnote)
                             .padding(10).background(.regularMaterial, in: Capsule())
                     }
                 }
             }
         }
-        .confirmationDialog(callConfirmation?.answer == true
+        .overlay(alignment: .top) {
+            if let status = native?.callActionNotice { CallResultToast(text: status) }
+        }
+        .alert(callConfirmation?.answer == true
                             ? (callConfirmation?.notice.video == true ? String(localized: "接听视频通话？") : String(localized: "接听这通语音邀请？"))
                             : String(localized: "拒接这通来电？"),
-                            isPresented: $confirmCallAction,
-                            titleVisibility: .visible, presenting: callConfirmation) { choice in
+                            isPresented: $confirmCallAction, presenting: callConfirmation) { choice in
             Button(choice.answer ? String(localized: "确认接听") : String(localized: "确认拒接"), role: choice.answer ? nil : .destructive) {
                 callConfirmation = nil
                 if let native {
@@ -1051,8 +1073,7 @@ private struct RootView: View {
                     : String(localized: "call.incoming.answer.audio", defaultValue: "\(name)。连接后麦克风默认静音，可手动开启。"))
                  : String(localized: "call.incoming.decline", defaultValue: "\(name)。确认会向微信提交拒接；隐藏提示不会提交。"))
         }
-        .confirmationDialog("加入群通话？", isPresented: $confirmConference,
-                            titleVisibility: .visible, presenting: conferenceConfirmation) { invite in
+        .alert("加入群通话？", isPresented: $confirmConference, presenting: conferenceConfirmation) { invite in
             Button("仅语音") {
                 conferenceConfirmation = nil
                 native?.joinConference(invite)
@@ -1244,7 +1265,6 @@ private struct ForegroundQuickReplyPanel: View {
     @Environment(\.scenePhase) private var scenePhase
     @FocusState private var editing: Bool
     @State private var draft = ""
-    @State private var reviewed: String?
     @State private var sending: Task<Void, Never>?
     @State private var result: DeliveryPhase?
     @State private var notSubmitted = false
@@ -1286,32 +1306,16 @@ private struct ForegroundQuickReplyPanel: View {
                             }
                         }
                     }
-                    if let reviewed {
-                        Section(String(localized: "将发送的文字")) {
-                            Text(verbatim: reviewed).textSelection(.enabled)
-                        }
-                        Section {
-                            Button(String(localized: "确认发送")) { send(reviewed) }.fontWeight(.semibold)
-                                .disabled(workspace.summaryDeliveryScope(store: store) != scope)
-                            Button(String(localized: "返回编辑")) { self.reviewed = nil }
-                        } footer: {
-                            Text(String(localized: "只发送文字，不引用原消息，也不改变未读状态。"))
-                        }
-                    } else {
-                        Section(String(localized: "回复内容")) {
-                            TextField(String(localized: "输入回复"), text: $draft, axis: .vertical)
-                                .lineLimit(3...8).focused($editing)
-                        }
-                        Section {
-                            Button(String(localized: "核对回复")) {
-                                guard self.target != nil, let body = ForegroundReplyReview.body(draft) else { return }
-                                editing = false
-                                reviewed = body
-                            }
-                            .disabled(ForegroundReplyReview.body(draft) == nil)
-                        } footer: {
-                            Text(String(localized: "先核对文字与收件人，再确认发送。回复最多 4096 字节。"))
-                        }
+                    Section(String(localized: "回复内容")) {
+                        TextField(String(localized: "输入回复"), text: $draft, axis: .vertical)
+                            .lineLimit(3...8).focused($editing)
+                    }
+                    Section {
+                        Button(String(localized: "发送"), action: send).fontWeight(.semibold)
+                            .disabled(ForegroundReplyReview.body(draft) == nil ||
+                                      workspace.summaryDeliveryScope(store: store) != scope)
+                    } footer: {
+                        Text(String(localized: "只发送文字，不引用原消息，也不改变未读状态。"))
                     }
                 }
             }
@@ -1331,17 +1335,16 @@ private struct ForegroundQuickReplyPanel: View {
             do { try await ContinuousClock().sleep(until: review.deadline) } catch { return }
             expired = true
             draft = ""
-            reviewed = nil
         }
     }
 
-    private func send(_ body: String) {
-        guard sending == nil, reviewed == body, target != nil,
+    private func send() {
+        guard sending == nil, target != nil, let body = ForegroundReplyReview.body(draft),
               workspace.summaryDeliveryScope(store: store) == scope else { return }
+        editing = false
         sending = Task { @MainActor in
             let outcome = await workspace.submitForegroundReply(body, review: review, scope: scope, in: store)
             draft = ""
-            reviewed = nil
             result = outcome
             notSubmitted = outcome == nil
             sending = nil
@@ -1523,7 +1526,6 @@ private struct LiveVoiceBar: View {
     let playback: () -> Void
     let roster: (() -> Void)?
     let invite: (() -> Void)?
-    let approveRelay: (CallRelayReview) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1532,8 +1534,7 @@ private struct LiveVoiceBar: View {
                     .font(.title2).foregroundStyle(.teal).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(call.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text(call.phase == .ready && call.muted ? String(localized: "已连接 · 麦克风静音") :
-                         call.conference && call.phase == .ringing ? String(localized: "等待群成员加入…") : call.phase.title)
+                    Text(call.statusTitle)
                         .font(.caption).foregroundStyle(.secondary)
                     if let summary = call.invitationSummary, summary.rejected > 0 || summary.unknown > 0 || summary.verificationRequired {
                         Text(summary.text).font(.caption2).foregroundStyle(.secondary)
@@ -1573,20 +1574,6 @@ private struct LiveVoiceBar: View {
                 .disabled(call.phase == .ending)
                 .accessibilityLabel(call.outgoing && (call.phase == .connecting || call.phase == .ringing) ? String(localized: "取消呼叫") :
                     call.conference ? String(localized: "离开群通话") : String(localized: "结束通话"))
-            }
-            if let review = call.relayReview, call.phase == .connecting || call.phase == .ringing {
-                Divider()
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("确认本次通话的网络地址", systemImage: "network").font(.footnote.weight(.semibold))
-                    Text(verbatim: review.endpoint).font(.caption.monospaced()).foregroundStyle(.secondary)
-                    Button(call.sentRelayReviewID == nil ? String(localized: "仅本次连接") : String(localized: "已核对，等待连接…")) {
-                        approveRelay(review)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .font(.footnote)
-                    .disabled(call.sentRelayReviewID != nil)
-                }
-                .padding(.vertical, 4)
             }
         }
         .buttonStyle(.borderless)
@@ -1656,9 +1643,12 @@ private struct CallRosterPanel: View {
             } else {
                 Section {
                     row(call.name,
-                        state: call.phase == .ready ? micLabel(call.roster?.peerMicrophoneMuted.map { !$0 }) : String(localized: "等待接通"),
+                        state: call.phase == .ready ? micLabel(call.roster?.peerMicrophoneMuted.map { !$0 }) : call.statusTitle,
                         camera: call.video ? call.roster?.peerCameraEnabled : nil)
                 }
+            }
+            if call.video && call.phase == .ready {
+                CallVideoDiagnosticSection(native: native, id: call.id)
             }
         }
         .listStyle(.insetGrouped)
@@ -1686,6 +1676,76 @@ private struct CallRosterPanel: View {
         }
         .frame(minHeight: 48)
         .accessibilityElement(children: .combine)
+    }
+}
+
+@MainActor
+private struct CallVideoDiagnosticSection: View {
+    let native: NativeWorkspace
+    let id: String
+    @Environment(\.scenePhase) private var scene
+    @State private var expanded = false
+    @State private var copied = false
+    @State private var snapshot: CallVideoDiagnostic?
+
+    private var observing: Bool { expanded && scene == .active }
+
+    private func cameraLabel(_ status: CallCameraStatus) -> String {
+        switch status {
+        case .unavailable: String(localized: "本机镜头不可用")
+        case .off: String(localized: "镜头未开启")
+        case .waiting: String(localized: "正在开启本机镜头")
+        case .on: String(localized: "摄像头开启")
+        case .failed: String(localized: "本机镜头启动失败")
+        }
+    }
+
+    var body: some View {
+        Section {
+            DisclosureGroup("视频诊断", isExpanded: $expanded) {
+                if observing, let snapshot {
+                    LabeledContent("本机镜头", value: cameraLabel(snapshot.camera))
+                    if let outbound = snapshot.uplink {
+                        LabeledContent("采集帧", value: outbound.captured.formatted())
+                        LabeledContent("已编码帧", value: outbound.encoded.formatted())
+                        LabeledContent("已进入上行队列的帧", value: outbound.queued.formatted())
+                        LabeledContent("本机已发送的 UDP 包", value: outbound.packets.formatted())
+                    } else {
+                        Text("暂无本机视频上行数据").foregroundStyle(.secondary)
+                    }
+                    if let inbound = snapshot.downlink {
+                        if snapshot.downlinkIsSelectedGroupStream {
+                            Text("下行仅统计当前选中的视频").foregroundStyle(.secondary)
+                        }
+                        LabeledContent("已提交渲染的帧", value: inbound.submitted.formatted())
+                        LabeledContent("未能提交渲染的帧", value: inbound.rejected.formatted())
+                    } else {
+                        Text("暂无视频下行数据").foregroundStyle(.secondary)
+                    }
+                    Button {
+                        guard observing, let current = native.videoDiagnostic(for: id) else { return }
+                        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+                        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: current.report(build: build)]],
+                                                     options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(600)])
+                        copied = true
+                    } label: {
+                        Label(copied ? String(localized: "已复制日志") : String(localized: "复制视频诊断"),
+                              systemImage: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    Text("本机发送或提交渲染，不代表对端已收到或画面已显示。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .task(id: observing) {
+            copied = false
+            guard observing else { snapshot = nil; return }
+            while !Task.isCancelled {
+                let current = native.videoDiagnostic(for: id)
+                if snapshot != current { snapshot = current }
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
     }
 }
 
@@ -1895,7 +1955,7 @@ private struct FullscreenVideoCall: View {
                 .clipped()
                 .overlay(alignment: .bottomTrailing) {
                     if let preview = native.callCameraPreview, native.callCameraStatus == .on {
-                        CameraPreviewSurface(session: preview)
+                        CameraPreviewSurface(preview: preview)
                             .frame(width: 88, height: 115)
                             .clipShape(RoundedRectangle(cornerRadius: 13))
                             .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(.white.opacity(0.6)) }
@@ -1908,10 +1968,6 @@ private struct FullscreenVideoCall: View {
                                     select: native.focusConferenceVideo)
                     .padding(.horizontal, 14)
             }
-            if let notice = native.callActionNotice {
-                Text(notice).font(.footnote).foregroundStyle(.orange)
-                    .multilineTextAlignment(.center).lineLimit(2).padding(.horizontal, 16)
-            }
             callControls
         }
         .padding(.vertical, 6)
@@ -1919,6 +1975,9 @@ private struct FullscreenVideoCall: View {
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
         .background(Color.black.ignoresSafeArea())
+        .overlay(alignment: .top) {
+            if let status = native.callActionNotice { CallResultToast(text: status) }
+        }
         .accessibilityAction(.escape, minimize)
     }
 
@@ -1997,7 +2056,7 @@ private struct ConferenceVideoStage: View {
     let unavailable: Bool
     let select: (UInt32) -> Void
     let camera: CallCameraStatus
-    let preview: AVCaptureSession?
+    let preview: AVCaptureVideoPreviewLayer?
     let toggleCamera: () -> Void
 
     var body: some View {
@@ -2032,7 +2091,7 @@ private struct LiveVideoStage: View {
     let playing: Bool
     let rotated: Bool
     let camera: CallCameraStatus
-    let preview: AVCaptureSession?
+    let preview: AVCaptureVideoPreviewLayer?
     let toggleCamera: () -> Void
 
     var body: some View {
@@ -2058,14 +2117,14 @@ private struct LiveVideoStage: View {
 @MainActor
 private struct CallCameraOverlay: ViewModifier {
     let camera: CallCameraStatus
-    let preview: AVCaptureSession?
+    let preview: AVCaptureVideoPreviewLayer?
     let toggle: () -> Void
 
     func body(content: Content) -> some View {
         content
         .overlay(alignment: .topTrailing) {
             if let preview, camera == .on {
-                CameraPreviewSurface(session: preview)
+                CameraPreviewSurface(preview: preview)
                     .frame(width: 62, height: 81)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(.white.opacity(0.7)) }
@@ -2102,26 +2161,56 @@ private extension CallCameraStatus {
     }
 }
 
+private struct CallResultToast: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.subheadline.weight(.medium)).multilineTextAlignment(.center)
+            .foregroundStyle(.white).padding(.horizontal, 16).padding(.vertical, 10)
+            .background(.black.opacity(0.86), in: RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal, 20).padding(.top, 8)
+            .allowsHitTesting(false)
+    }
+}
+
 private struct CameraPreviewSurface: UIViewRepresentable {
-    let session: AVCaptureSession
+    let preview: AVCaptureVideoPreviewLayer
 
     final class Surface: UIView {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-        var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        weak var preview: AVCaptureVideoPreviewLayer?
+
+        func mount(_ next: AVCaptureVideoPreviewLayer) {
+            guard preview !== next else { return }
+            unmount()
+            preview = next
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.addSublayer(next)
+            next.frame = bounds
+            CATransaction.commit()
+        }
+
+        func unmount() {
+            if let preview, preview.superlayer === layer { preview.removeFromSuperlayer() }
+            preview = nil
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard let preview, preview.superlayer === layer else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            preview.frame = bounds
+            CATransaction.commit()
+        }
     }
 
     func makeUIView(context: Context) -> Surface {
         let view = Surface()
-        view.preview.videoGravity = .resizeAspectFill
-        view.preview.session = session
+        view.mount(preview)
         return view
     }
-    func updateUIView(_ view: Surface, context: Context) {
-        if view.preview.session !== session { view.preview.session = session }
-    }
-    static func dismantleUIView(_ view: Surface, coordinator: ()) {
-        view.preview.session = nil
-    }
+    func updateUIView(_ view: Surface, context: Context) { view.mount(preview) }
+    static func dismantleUIView(_ view: Surface, coordinator: ()) { view.unmount() }
 }
 
 private struct VideoOutputSurface: UIViewRepresentable {
@@ -2171,7 +2260,7 @@ private struct VideoOutputSurface: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view: Host, context: Context) {
-        if pictureInPictureSource != nil || view.frameLayer !== frameLayer { view.show(frameLayer) }
+        if view.frameLayer !== frameLayer { view.show(frameLayer) }
         if view.rotated != rotated { view.rotated = rotated; view.setNeedsLayout() }
     }
     static func dismantleUIView(_ view: Host, coordinator: ()) {
@@ -2342,8 +2431,7 @@ private struct GroupVoicePicker: View {
                 .padding(.horizontal, 20).padding(.vertical, 8)
                 .background(.bar)
             }
-            .confirmationDialog("向选中的群成员发出邀请？", isPresented: $confirming,
-                                titleVisibility: .visible, presenting: confirmedSelection) { target in
+            .alert("向选中的群成员发出邀请？", isPresented: $confirming, presenting: confirmedSelection) { target in
                 Button(callID == nil ? String(localized: "发起语音") : String(localized: "call.group.invite", defaultValue: "确认邀请 \(target.members.count) 人")) {
                     guard workspace.groupVoiceSelection(selected, for: chat, in: store, callID: callID) == target else {
                         confirmedSelection = nil
@@ -2404,7 +2492,15 @@ private struct PhoneConnectionGate: View {
     }
 
     private var showsRestore: Bool {
-        guard workspace.savedOnDevice, workspace.logoutRecord == nil else { return false }
+        guard workspace.savedOnDevice, workspace.logoutRecord == nil, !workspace.prefersSavedDeviceApproval else { return false }
+        switch workspace.phase {
+        case .idle, .failed: return true
+        default: return false
+        }
+    }
+
+    private var showsDeviceApproval: Bool {
+        guard workspace.offersSavedDeviceApproval else { return false }
         switch workspace.phase {
         case .idle, .failed: return true
         default: return false
@@ -2417,13 +2513,18 @@ private struct PhoneConnectionGate: View {
                 Label(headline, systemImage: symbol)
             } description: {
                 VStack(spacing: 9) {
-                    Text(workspace.phase.title).font(.subheadline.weight(.semibold))
+                    Text(workspace.connectionTitle).font(.subheadline.weight(.semibold))
                     if entry == .inboxUnavailable {
                         Text("微信已连接，但这台 iPhone 上的收件箱暂不可用。重试不会删除记录。")
-                    } else if showsRestore {
-                        Text("这台 iPhone 有本机授权记录。请手动恢复；无需电脑驻留。")
+                    } else if workspace.prefersSavedDeviceApproval {
+                        Text("当前会话已失效，可以请求另一台设备确认，无需重新扫码。")
+                    } else if showsRestore || workspace.phase == .resuming {
+                        Text("这台 iPhone 的授权仍保留。网络恢复后可以继续连接，无需电脑驻留。")
                     } else {
                         Text("消息和通讯录只显示你明确授权的账户。此页面不会自动登录。")
+                    }
+                    if case .failed = workspace.phase, let diagnostic = workspace.connectionDiagnosticCode {
+                        Text(verbatim: diagnostic).monospaced().textSelection(.enabled)
                     }
                 }
             } actions: {
@@ -2438,18 +2539,29 @@ private struct PhoneConnectionGate: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(scene != .active || workspace.syncing)
-                    } else if showsRestore {
-                        Button {
-                            guard scene == .active, workspace.canRestoreFromForeground else { return }
-                            Task { await workspace.resume() }
-                        } label: {
-                            Label("恢复本机授权", systemImage: "arrow.clockwise.circle")
+                    } else {
+                        if showsRestore {
+                            NavigationLink {
+                                AuthorizedSessionPanel(workspace: workspace, onInboxOpened: openVerifiedInbox,
+                                                       initialSignIn: .restore)
+                            } label: {
+                                Label("恢复本机授权", systemImage: "arrow.clockwise.circle")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(scene != .active || !workspace.canRestoreFromForeground)
+                        } else if workspace.vaultBusy {
+                            ProgressView("正在检查本机授权").font(.footnote)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(scene != .active || !workspace.canRestoreFromForeground)
-                    } else if workspace.vaultBusy {
-                        ProgressView("正在检查本机授权")
-                            .font(.footnote)
+                        if showsDeviceApproval {
+                            NavigationLink {
+                                AuthorizedSessionPanel(workspace: workspace, onInboxOpened: openVerifiedInbox,
+                                                       initialSignIn: .savedDevice)
+                            } label: {
+                                Label("请求其他设备确认", systemImage: "checkmark.shield")
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(scene != .active || !workspace.canRequestSavedDeviceApproval)
+                        }
                     }
                     NavigationLink {
                         AuthorizedSessionPanel(workspace: workspace, onInboxOpened: openVerifiedInbox)
@@ -2471,6 +2583,10 @@ private struct PhoneConnectionGate: View {
 private struct AuthorizedSessionPanel: View {
     let workspace: NativeWorkspace
     var onInboxOpened: (() -> Void)? = nil
+    enum InitialSignIn { case restore, savedDevice }
+    var initialSignIn: InitialSignIn? = nil
+    @State private var initialSignInStarted = false
+    @State private var explicitRestore: Task<Void, Never>?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     @State private var allowsPairingLAN = false
@@ -2481,6 +2597,7 @@ private struct AuthorizedSessionPanel: View {
     @State private var confirmLogout = false
     @State private var logoutSelection: UUID?
     @State private var confirmingAccount = false
+    @State private var authPanelVisible = false
     @State private var pairingFailure: PairingFailure?
 
     private struct PairingFailure {
@@ -2492,7 +2609,7 @@ private struct AuthorizedSessionPanel: View {
     var body: some View {
         List {
             Section {
-                Label(workspace.phase.title, systemImage: "person.badge.shield.checkmark")
+                Label(workspace.connectionTitle, systemImage: "person.badge.shield.checkmark")
                     .font(.headline)
                 if let failure = pairingFailure {
                     VStack(alignment: .leading, spacing: 8) {
@@ -2508,53 +2625,78 @@ private struct AuthorizedSessionPanel: View {
                             LabeledContent("扫码账号的实际标识") {
                                 Text(verbatim: hint).monospaced().textSelection(.enabled)
                             }
-                            Text("该标识与配置不同，未打开任何收件箱。请先核对扫码账号，再用实际标识配置直连。")
+                            Text("扫码账号不是原账号。请用原账号重新扫码；不会覆盖原授权和聊天记录。要连接其他账号，请到「直连账号」添加。")
                                 .font(.footnote)
                         }
                     }
                     .foregroundStyle(.secondary)
                 }
+                if pairingFailure?.diagnostic == nil, case .failed = workspace.phase,
+                   let diagnostic = workspace.connectionDiagnosticCode {
+                    LabeledContent("诊断代码") {
+                        Text(verbatim: diagnostic).monospaced().textSelection(.enabled)
+                    }
+                }
                 switch workspace.phase {
                 case .idle, .failed:
-                    if workspace.savedOnDevice, workspace.logoutRecord == nil {
+                    if workspace.offersSavedDeviceApproval {
                         Button {
-                            Task { await workspace.resume() }
+                            pairingFailure = nil
+                            Task { await workspace.requestSavedDeviceApproval() }
+                        } label: {
+                            Label("请求其他设备确认", systemImage: "checkmark.shield")
+                        }
+                        .disabled(scenePhase != .active || !workspace.canRequestSavedDeviceApproval)
+                    }
+                    if workspace.savedOnDevice, workspace.logoutRecord == nil, !workspace.prefersSavedDeviceApproval {
+                        Button {
+                            pairingFailure = nil
+                            explicitRestore?.cancel()
+                            explicitRestore = Task { await workspace.resume(userInitiated: true) }
                         } label: {
                             Label("恢复本机授权", systemImage: "arrow.clockwise.circle")
                         }
                         .disabled(scenePhase != .active || !workspace.canRestoreFromForeground)
                     }
-                    Picker("未扫码到期后换码", selection: $qrRenewals) {
-                        Text("不自动换码").tag(0)
-                        ForEach(1...NativePairingWindow.maxRenewals, id: \.self) { count in
-                            Text(String(localized: "auth.qr.renewal.count", defaultValue: "\(count) 次")).tag(count)
+                    if workspace.canRequestPairing {
+                        Picker("未扫码到期后换码", selection: $qrRenewals) {
+                            Text("不自动换码").tag(0)
+                            ForEach(1...NativePairingWindow.maxRenewals, id: \.self) { count in
+                                Text(String(localized: "auth.qr.renewal.count", defaultValue: "\(count) 次")).tag(count)
+                            }
                         }
-                    }
-                    Toggle("允许本次局域网确认", isOn: $allowsPairingLAN)
-                    if allowsPairingLAN {
-                        TextField("扫码设备的 Wi-Fi IPv4 地址", text: $scannerIP)
-                            .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                        if let peer = lanCandidate {
-                            LabeledContent("这台 iPhone", value: peer.local)
+                        Toggle("允许本次局域网确认", isOn: $allowsPairingLAN)
+                        if allowsPairingLAN {
+                            TextField("扫码设备的 Wi-Fi IPv4 地址", text: $scannerIP)
+                                .keyboardType(.numbersAndPunctuation).autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            if let peer = lanCandidate {
+                                LabeledContent("这台 iPhone", value: peer.local)
+                            }
+                            Text("请使用可信的同一 Wi-Fi。可在扫码设备的 Wi-Fi 详情中查看 IP；只有微信要求额外确认时才启用临时接收。")
+                                .font(.footnote).foregroundStyle(.secondary)
                         }
-                        Text("请使用可信的同一 Wi-Fi。可在扫码设备的 Wi-Fi 详情中查看 IP；只有微信要求额外确认时才启用临时接收。")
-                            .font(.footnote).foregroundStyle(.secondary)
+                        Button(workspace.savedOnDevice ? String(localized: "改用扫码授权") : String(localized: "请求授权扫码")) {
+                            guard scenePhase == .active else { return }
+                            let peer = allowsPairingLAN ? lanCandidate : nil
+                            guard !allowsPairingLAN || peer != nil else { return }
+                            pairingFailure = nil
+                            let renewals = qrRenewals
+                            Task { await workspace.begin(lan: peer, qrRenewals: renewals, startedOnPhone: true) }
+                        }
+                        .disabled(scenePhase != .active || workspace.vaultBusy || (allowsPairingLAN && lanCandidate == nil))
+                    } else if !workspace.savedOnDevice, !workspace.vaultBusy {
+                        Button("检查本机授权") { Task { await workspace.readRememberedLogin() } }
+                            .disabled(scenePhase != .active)
                     }
-                    Button(workspace.savedOnDevice ? String(localized: "改用扫码授权") : String(localized: "请求授权扫码")) {
-                        guard scenePhase == .active else { return }
-                        let peer = allowsPairingLAN ? lanCandidate : nil
-                        guard !allowsPairingLAN || peer != nil else { return }
-                        pairingFailure = nil
-                        let renewals = qrRenewals
-                        Task { await workspace.begin(lan: peer, qrRenewals: renewals, startedOnPhone: true) }
-                    }
-                    .disabled(scenePhase != .active || workspace.vaultBusy || (allowsPairingLAN && lanCandidate == nil))
                 case .requesting, .finishing, .resuming, .loggingOut, .closing:
-                    ProgressView(workspace.phase.title)
+                    ProgressView(workspace.connectionTitle)
                 case .waiting, .scanned:
                     if workspace.phase == .waiting {
                         Text("用另一台已登录同一账号的设备打开微信扫一扫。").font(.subheadline)
+                    } else if workspace.pairingUsesSavedDevice {
+                        Label("请在另一台已登录同一账号的设备上打开微信并确认登录", systemImage: "checkmark.circle")
+                            .foregroundStyle(.secondary)
                     } else {
                         Label("请在扫码设备上确认登录", systemImage: "checkmark.circle")
                             .foregroundStyle(.secondary)
@@ -2568,8 +2710,7 @@ private struct AuthorizedSessionPanel: View {
                 case .approved:
                     LabeledContent("将核对的账号", value: workspace.account)
                     pairingCountdown
-                    Button("确认并打开此账户", action: confirmAndOpenInbox)
-                        .disabled(scenePhase != .active || confirmingAccount || workspace.checking)
+                    ProgressView("正在核对并打开账号…")
                 case .connected:
                     LabeledContent("当前微信账号", value: workspace.accountDisplayName)
                     if workspace.accountDisplayName != workspace.account {
@@ -2588,17 +2729,23 @@ private struct AuthorizedSessionPanel: View {
                             .foregroundStyle(.secondary)
                     }
                     if let diagnostic = workspace.receiveDiagnostic {
-                        LabeledContent("诊断代码") { Text(verbatim: diagnostic).monospaced() }
+                        DisclosureGroup("高级诊断") {
+                            LabeledContent("诊断代码") { Text(verbatim: diagnostic).monospaced() }
+                        }
                     }
                 }
                 switch workspace.phase {
                 case .requesting, .waiting, .scanned, .approved, .finishing, .resuming, .connected:
-                    Button("断开授权连接", role: .destructive) { workspace.close() }
+                    if workspace.pairingUsesSavedDevice {
+                        Button("取消本次确认", role: .cancel) { workspace.cancelPairingIfActive() }
+                    } else {
+                        Button("断开授权连接", role: .destructive) { workspace.close() }
+                    }
                 default: EmptyView()
                 }
             } footer: {
                 Text(workspace.isPhoneDirectSetup
-                     ? String(localized: "只连接本机固定的微信地址。请用已登录同一账号的另一台设备扫码。")
+                     ? String(localized: "自动恢复受支持的微信连接。仅在没有可用授权时，需要另一台已登录同一账号的设备扫码。")
                      : String(localized: "只连接构建时预先批准的服务，不会自动重连。"))
             }
 
@@ -2675,7 +2822,7 @@ private struct AuthorizedSessionPanel: View {
                         }
                     } footer: {
                         Text(workspace.isPhoneDirectSetup
-                             ? String(localized: "通话前请授权麦克风。直连通话需要额外确认一次公网中继；确认前不发送音视频。")
+                             ? String(localized: "通话前请授权麦克风。发起或接听后，小而美会自动选择本次通话可用的公网中继地址。")
                              : String(localized: "请在通话前完成授权。通话仅在前台可用，接通后默认静音和关闭镜头。权限也可在系统设置中修改。"))
                     }
                 }
@@ -2702,32 +2849,46 @@ private struct AuthorizedSessionPanel: View {
         .navigationTitle("授权连接")
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await workspace.refresh() }
+        .task {
+            guard let initialSignIn, !initialSignInStarted, scenePhase == .active, !Task.isCancelled else { return }
+            initialSignInStarted = true
+            switch initialSignIn {
+            case .restore: await workspace.resume(userInitiated: true)
+            case .savedDevice: await workspace.requestSavedDeviceApproval()
+            }
+        }
         .task(id: workspace.activePairingPollID) {
             guard let id = workspace.activePairingPollID else { return }
             await workspace.followPairing(id)
         }
+        .onAppear { authPanelVisible = true; confirmAndOpenInbox() }
+        .onChange(of: workspace.phase) { _, _ in confirmAndOpenInbox() }
+        .onChange(of: scenePhase) { _, _ in confirmAndOpenInbox() }
         .onDisappear {
+            authPanelVisible = false
             // Do not treat a system-driven disappearance as leaving the
             // authorization page in the app's navigation hierarchy.
             guard scenePhase == .active, UIApplication.shared.applicationState == .active else { return }
+            explicitRestore?.cancel()
+            explicitRestore = nil
             workspace.cancelPairingIfActive()
             allowsPairingLAN = false
             scannerIP = ""
             qrRenewals = 0
         }
-        .confirmationDialog("记住此设备？", isPresented: $confirmRemember, titleVisibility: .visible) {
+        .alert("记住此设备？", isPresented: $confirmRemember) {
             Button("存入本机钥匙串") { Task { await workspace.rememberLogin() } }
             Button("取消", role: .cancel) {}
         } message: {
             Text("需设置锁屏密码。记录只在这台设备解锁时可用，不会同步到其他设备。下次仍需手动恢复。")
         }
-        .confirmationDialog("删除本机授权记录？", isPresented: $confirmForget, titleVisibility: .visible) {
+        .alert("删除本机授权记录？", isPresented: $confirmForget) {
             Button("删除记录", role: .destructive) { Task { await workspace.forgetLogin() } }
             Button("取消", role: .cancel) {}
         } message: {
             Text("下次连接需要扫码。不会清除聊天记录，也不会结束当前已经连接的会话。")
         }
-        .confirmationDialog("退出此账户的微信登录？", isPresented: $confirmLogout, titleVisibility: .visible) {
+        .alert("退出此账户的微信登录？", isPresented: $confirmLogout) {
             Button("退出微信登录", role: .destructive) {
                 guard let selection = logoutSelection else { return }
                 let account = workspace.account
@@ -2745,7 +2906,8 @@ private struct AuthorizedSessionPanel: View {
     }
 
     private func confirmAndOpenInbox() {
-        guard scenePhase == .active, !confirmingAccount else { return }
+        guard authPanelVisible, scenePhase == .active, workspace.phase == .approved,
+              !workspace.checking, !confirmingAccount else { return }
         confirmingAccount = true
         pairingFailure = nil
         Task {
@@ -2785,7 +2947,7 @@ private struct AuthorizedSessionPanel: View {
                     LabeledContent(title, value: String(localized: "auth.qr.seconds", defaultValue: "\(seconds) 秒"))
                         .monospacedDigit()
                 } else if stillChecking {
-                    ProgressView("正在核对最后一次扫码状态…")
+                    ProgressView(workspace.pairingUsesSavedDevice ? String(localized: "正在核对确认状态…") : String(localized: "正在核对最后一次扫码状态…"))
                 }
                 if window.stage == .waiting && window.generation > 0 {
                     Label("二维码已换新，请扫描当前二维码", systemImage: "arrow.clockwise")
@@ -2797,7 +2959,7 @@ private struct AuthorizedSessionPanel: View {
                 }
                 if window.stage != .approved {
                     if window.transientFailures > 0 {
-                        Text("暂时无法检查扫码；网络错误不会触发换码。")
+                        Text(workspace.pairingUsesSavedDevice ? String(localized: "暂时无法检查确认；网络恢复后会继续核对。") : String(localized: "暂时无法检查扫码；网络错误不会触发换码。"))
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Button {
@@ -2813,14 +2975,97 @@ private struct AuthorizedSessionPanel: View {
 }
 
 @MainActor
+private struct LocalPerformancePanel: View {
+    let firstInterfaceSeconds: TimeInterval?
+    let settingsVisible: Bool
+    let workspace: NativeWorkspace?
+    let store: DemoStore?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var visible = false
+    @State private var sample: LocalPerformanceSample?
+    @State private var cpuUsage: Double?
+    @State private var diskWrites: LocalDiskWriteInterval?
+
+    private var sampling: Bool { visible && settingsVisible && scenePhase == .active }
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("CPU 占用", value: sampling ? cpuUsage?.formatted(.percent.precision(.fractionLength(1))) ?? "—" : "—")
+                LabeledContent("驻留内存", value: format(sampling ? sample?.residentBytes : nil))
+                LabeledContent("物理内存占用", value: format(sampling ? sample?.footprintBytes : nil))
+                LabeledContent("首次界面就绪", value: firstInterfaceSeconds.map {
+                    Duration.seconds($0).formatted(.units(allowed: [.seconds, .milliseconds], width: .abbreviated))
+                } ?? "—")
+            } header: {
+                Text("小而美进程")
+            } footer: {
+                Text("仅在查看此页时每 2 秒采样，单核满载为 100%。不读取其他 App，不保存或上传测量结果。")
+            }
+            Section {
+                if sampling, let diskWrites {
+                    LabeledContent("逻辑写入量", value: format(diskWrites.bytes, style: .file))
+                    LabeledContent("报告时段", value: (diskWrites.start..<diskWrites.end)
+                        .formatted(.interval.year().month().day().hour().minute()))
+                } else {
+                    Text("iOS 暂未提供写入报告").foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("小而美磁盘写入")
+            } footer: {
+                Text("iOS 定期提供逻辑写入量，不是实时读写量，也不等于实际写入存储设备的字节数。")
+            }
+            if let store, let workspace, workspace.canManageLocalStorage(in: store) {
+                Section {
+                    NavigationLink {
+                        LocalStorageSettings(store: store, workspace: workspace)
+                            .id(ObjectIdentifier(store))
+                    } label: {
+                        Label("本机存储", systemImage: "internaldrive")
+                    }
+                }
+            }
+        }
+        .navigationTitle("本机性能")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { visible = true }
+        .onDisappear { visible = false; sample = nil; cpuUsage = nil; diskWrites = nil }
+        .task(id: sampling) {
+            guard !Task.isCancelled else { return }
+            sample = nil
+            cpuUsage = nil
+            diskWrites = nil
+            guard sampling else { return }
+            var previous: LocalPerformanceSample?
+            while !Task.isCancelled {
+                let next = LocalPerformanceSample.read()
+                cpuUsage = previous.flatMap { next.cpuUsage(since: $0) }
+                sample = next
+                previous = next
+                let report = LocalDiskWriteReports.shared.sample()
+                if diskWrites != report { diskWrites = report }
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+        }
+    }
+
+    private func format(_ bytes: UInt64?, style: ByteCountFormatter.CountStyle = .memory) -> String {
+        guard let bytes, let count = Int64(exactly: bytes) else { return "—" }
+        return ByteCountFormatter.string(fromByteCount: count, countStyle: style)
+    }
+}
+
+@MainActor
 private struct LocalStorageSettings: View {
     let store: DemoStore
     let workspace: NativeWorkspace
     @Environment(\.scenePhase) private var scenePhase
-    @State private var inboxBytes: Int64?
     @State private var packUsage: StickerPackCache.Usage?
+    @State private var usage: NativeWorkspace.LocalStorageUsage?
     @State private var confirmMedia = false
     @State private var confirmPacks = false
+    @State private var confirmRecalls = false
+    @State private var refreshToken = UUID()
     @State private var feedback: String?
 
     private var available: Bool {
@@ -2831,35 +3076,49 @@ private struct LocalStorageSettings: View {
         Form {
             if available {
                 Section {
-                    LabeledContent("收件箱文件", value: inboxBytes.map(size) ?? "暂不可读取")
+                    footprint("收件箱文件", usage?.inbox)
                     LabeledContent("本机会话", value: "\(store.chats.count) 个")
                     LabeledContent("已同步消息", value: "\(store.syncedMessageCount) 条")
                     LabeledContent("本机记录额度", value: "\(store.snapshot.messages.count) / \(InboxSnapshot.maxMessages)")
+                    if store.status == .storageLimit {
+                        Label("已触及本机记录存储上限", systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.orange)
+                    }
                 } header: {
                     Text("本机聊天")
                 } footer: {
-                    Text("以下清理操作不会删除聊天、草稿、待发送内容或已保存到「文件」的副本。")
+                    Text("额度按当前账户的全部会话合计，包含已同步消息和本机发送记录，不是媒体大小。触及记录数或收件箱容量上限时，新的同步批次不会写入，进度停在上一次成功的位置；不会覆盖旧消息。清理媒体缓存不会减少记录数。")
                 }
                 Section {
-                    LabeledContent("自动下载暂存", value: size(Int64(workspace.automaticMediaCachedBytes)))
-                    LabeledContent("已暂存", value: "\(workspace.automaticMediaCachedCount) 项")
-                    Button("清理自动下载暂存", role: .destructive) { confirmMedia = true }
-                        .disabled(workspace.automaticMediaCachedCount == 0 &&
-                                  workspace.automaticMediaWaiting == 0 && workspace.automaticMediaActivity.active == nil)
-                        .confirmationDialog("清理自动下载暂存？", isPresented: $confirmMedia, titleVisibility: .visible) {
-                            Button("清理暂存", role: .destructive) {
-                                feedback = workspace.clearAutomaticMedia(in: store)
-                                    ? "已清理自动下载暂存。" : "当前账号不可用，未清理。"
+                    footprint("媒体文件缓存", usage?.media)
+                    footprint("聊天表情原件", usage?.stickers)
+                    footprint("头像缓存", usage?.avatars)
+                    footprint("遗留临时文件", usage?.abandoned)
+                    LabeledContent("当前内存媒体", value: size(Int64(workspace.automaticMediaCachedBytes)))
+                    LabeledContent("已结束的下载记录", value: "\(workspace.completedLocalDownloadCount) 条")
+                    Button("清理全部可重建缓存", role: .destructive) { confirmMedia = true }
+                        .disabled(workspace.cleaningLocalStorage)
+                        .alert("清理本机缓存？", isPresented: $confirmMedia) {
+                            Button("清理缓存", role: .destructive) {
+                                Task {
+                                    let issues = await workspace.clearAllLocalCaches(in: store)
+                                    guard available else { return }
+                                    feedback = issues.isEmpty ? "已清理可重建缓存。" : "未完成：" + issues.joined(separator: "、")
+                                    refresh()
+                                }
                             }
                             Button("取消", role: .cancel) {}
                         } message: {
-                            Text("将停止这轮自动下载并清理临时副本。不会更改自动下载设置，也不会重置本次连接的下载额度。")
+                            Text("清理当前账户的媒体、聊天表情、已下载表情包、头像及下载记录，并移除 App 遗留临时文件。保留聊天、登录、草稿、在用文件和待确认的表情包。")
                         }
                 } header: {
-                    Text("临时媒体")
+                    Text("可重建缓存")
+                } footer: {
+                    Text("不会删除微信中的内容、收藏或已导出到「文件」和「照片」的副本。缓存会在需要时重新生成。")
+                    Text("磁盘占用按系统分配的文件块统计，不等于清理时可释放的空间。")
                 }
                 Section {
-                    LabeledContent("本机表情包", value: packUsage.map { size($0.bytes) } ?? String(localized: "暂不可读取"))
+                    footprint("本机表情包", usage?.packs)
                     if let packUsage {
                         LabeledContent("已下载", value: String(localized: "stickers.local.count", defaultValue: "\(packUsage.count) 个"))
                         if packUsage.protectedCount > 0 {
@@ -2868,7 +3127,7 @@ private struct LocalStorageSettings: View {
                     }
                     Button("清理已下载的表情包", role: .destructive) { confirmPacks = true }
                         .disabled(packUsage.map { $0.count <= $0.protectedCount } ?? true)
-                        .confirmationDialog("清理本机表情包副本？", isPresented: $confirmPacks, titleVisibility: .visible) {
+                        .alert("清理本机表情包副本？", isPresented: $confirmPacks) {
                             Button("清理本机副本", role: .destructive, action: clearPacks)
                             Button("取消", role: .cancel) {}
                         } message: {
@@ -2876,6 +3135,21 @@ private struct LocalStorageSettings: View {
                         }
                 } header: {
                     Text("表情包")
+                }
+                if store.localRecallHistoryEnabled {
+                    Section("本机撤回快照") {
+                        LabeledContent("已保留副本", value: "\(store.localRecallSnapshotCount) 条")
+                        Button("清理撤回快照", role: .destructive) { confirmRecalls = true }
+                            .disabled(store.localRecallSnapshotCount == 0 || workspace.cleaningLocalStorage)
+                            .alert("清理撤回快照？", isPresented: $confirmRecalls) {
+                                Button("清理快照", role: .destructive) {
+                                    guard available else { return }
+                                    feedback = store.clearLocalRecallHistory() ? "已清理本机撤回快照。" : "未能清理撤回快照。"
+                                    refresh()
+                                }
+                                Button("取消", role: .cancel) {}
+                            } message: { Text("只删除此设备保存的撤回内容副本，不会恢复或删除会话中的消息。") }
+                    }
                 }
                 if let feedback {
                     Section { Text(feedback).foregroundStyle(.secondary) }
@@ -2897,11 +3171,34 @@ private struct LocalStorageSettings: View {
         .onChange(of: available, initial: true) { _, isAvailable in
             if isAvailable { refresh() }
             else {
-                inboxBytes = nil
                 packUsage = nil
+                usage = nil
                 confirmMedia = false
                 confirmPacks = false
+                confirmRecalls = false
                 feedback = nil
+            }
+        }
+        .task(id: available ? refreshToken : nil) {
+            guard available else { return }
+            let result = await workspace.localStorageUsage(in: store)
+            if available && !Task.isCancelled { usage = result }
+        }
+    }
+
+    private func footprint(_ title: LocalizedStringKey, _ usage: LocalStorageFootprint?) -> some View {
+        LabeledContent(title) {
+            if let usage {
+                VStack(alignment: .trailing, spacing: 3) {
+                    Text("磁盘占用：\(size(usage.allocatedBytes))")
+                    Text("文件大小：\(size(usage.logicalBytes))")
+                    Text("文件数：\(usage.fileCount)")
+                    if usage.partial { Text("统计未完成").foregroundStyle(.orange) }
+                }
+                .font(.footnote)
+                .multilineTextAlignment(.trailing)
+            } else {
+                Text("暂不可读取")
             }
         }
     }
@@ -2911,8 +3208,8 @@ private struct LocalStorageSettings: View {
     }
 
     private func refresh() {
-        inboxBytes = workspace.localInboxBytes(in: store)
         packUsage = workspace.localStickerPackUsage(in: store)
+        refreshToken = UUID()
     }
 
     private func clearPacks() {
@@ -2935,7 +3232,15 @@ private struct MediaDownloadSettings: View {
         Form {
             if workspace.phase == .connected {
                 Section {
-                    Picker("自动下载", selection: Binding(
+                    Toggle("自动加载聊天预览", isOn: Binding(
+                        get: { workspace.mediaPolicy.visiblePreviewsEnabled },
+                        set: { enabled in
+                            var next = workspace.mediaPolicy
+                            next.loadVisiblePreviews = enabled
+                            failed = !workspace.changeMediaPolicy(next)
+                        }
+                    ))
+                    Picker("完整媒体自动下载", selection: Binding(
                         get: { workspace.mediaPolicy.mode },
                         set: { set(mode: $0) }
                     )) {
@@ -2953,13 +3258,13 @@ private struct MediaDownloadSettings: View {
                     }
                     if failed { Text("设置未能保存，仍使用原设置。").font(.footnote).foregroundStyle(.secondary) }
                 } footer: {
-                    Text("适用于此账号新收到且符合上限的图片、语音、表情、视频和文件。只在前台连接时下载；低数据模式下不自动下载。「任何可用网络」可能使用蜂窝数据。")
+                    Text("打开的会话会先加载可视范围内的图片、表情和视频封面。完整媒体设为手动时，小预览仍可在 Wi-Fi 自动加载；可单独关闭。低数据模式不自动联网，「任何可用网络」可能使用蜂窝数据。")
                 }
-                if workspace.mediaPolicy.mode != .off {
+                if workspace.mediaPolicy.visiblePolicy.mode != .off {
                     Section("本次连接") {
                         if let active = workspace.automaticMediaActivity.active {
                             AutomaticMediaStatusRow(status: active)
-                        } else if !workspace.mediaPolicy.allows(workspace.mediaNetwork, foreground: true) {
+                        } else if !workspace.mediaPolicy.visiblePolicy.allows(workspace.mediaNetwork, foreground: true) {
                             Label("等待符合设置的网络", systemImage: "wifi.slash")
                                 .foregroundStyle(.secondary)
                         }
@@ -2988,7 +3293,7 @@ private struct MediaDownloadSettings: View {
                         }
                     }
                     Section {
-                        Text("每次连接最多自动下载 64 MiB，暂存上限为 32 MiB。离开前台会清理暂存；需长期保留时，请在会话中保存到「文件」。")
+                        Text("每次连接最多自动下载 64 MiB，内存暂存上限为 32 MiB。本机磁盘缓存可重复使用，但不是长期备份。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 }
@@ -3047,6 +3352,23 @@ private struct ContactsDirectory: View {
     let store: DemoStore
     var workspace: NativeWorkspace? = nil
     @State private var query = ""
+    @State private var category: ConversationCategory = .direct
+    private let categories: [ConversationCategory] = [.group, .direct, .service, .official]
+
+    private func title(for category: ConversationCategory) -> String {
+        switch category {
+        case .group: String(localized: "群聊")
+        case .direct: String(localized: "联系人")
+        case .service: String(localized: "服务号")
+        case .official: String(localized: "公众号")
+        }
+    }
+
+    private func prioritizeCategory() {
+        if category == .service || category == .official {
+            workspace?.prioritizeDirectoryBusinessTypes(in: store)
+        }
+    }
 
     private var visible: Bool { workspace.map { $0.phase == .connected && $0.inbox === store } ?? true }
 
@@ -3055,8 +3377,20 @@ private struct ContactsDirectory: View {
             if !visible {
                 ContentUnavailableView(String(localized: "账户已断开"), systemImage: "lock", description: Text(String(localized: "重新连接后可查看通讯录。")))
             } else {
-                let rows = store.directoryMatches(query).filter { !$0.isFileTransfer }
+                let rows = store.categorizedDirectory(query)[category] ?? []
                 List {
+                    Section {
+                        Picker("通讯录分类", selection: $category) {
+                            ForEach(categories) { item in
+                                Text(title(for: item)).tag(item)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    } footer: {
+                        if category == .official {
+                            Text("这里显示已识别的公众号和订阅类账号。")
+                        }
+                    }
                     if let workspace {
                         Section {
                             NavigationLink {
@@ -3097,14 +3431,17 @@ private struct ContactsDirectory: View {
                         }
                     }
                     if rows.isEmpty {
-                        ContentUnavailableView(query.isEmpty ? String(localized: "暂无联系人") : String(localized: "没有匹配结果"),
-                                               systemImage: query.isEmpty ? "person.2" : "magnifyingglass")
+                        ContentUnavailableView(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? String(localized: "此分类暂无记录") : String(localized: "没有匹配结果"),
+                            systemImage: query.isEmpty ? "person.2" : "magnifyingglass")
+                    } else {
+                        section(title(for: category), rows)
                     }
-                    section(String(localized: "联系人"), rows.filter { !$0.group })
-                    section(String(localized: "群聊"), rows.filter(\.group))
                 }
                 .listStyle(.insetGrouped)
-                .searchable(text: $query, prompt: String(localized: "搜索名称或账号"))
+                .searchable(text: $query, prompt: String(localized: "搜索此分类的名称或账号"))
+                .onAppear(perform: prioritizeCategory)
+                .onChange(of: category) { _, _ in prioritizeCategory() }
             }
         }
         .navigationTitle(String(localized: "通讯录"))
@@ -3466,6 +3803,7 @@ private struct NewConversationPanel: View {
 private struct ConversationInbox: View {
     let store: DemoStore
     let workspace: NativeWorkspace?
+    @Environment(\.scenePhase) private var scenePhase
     @State private var query = ""
     @State private var categories: Set<ConversationCategory> = []
     @State private var metadataBusy = false
@@ -3474,6 +3812,23 @@ private struct ConversationInbox: View {
     @State private var searchScope: InboxSearchScope = .all
     @State private var resultLimits: [SearchSection: Int] = [:]
     @State private var messageLimit = 20
+    @State private var searchResult: (job: SearchJob, value: InboxSearchResults)?
+
+    private struct SearchJob: Hashable {
+        let request: InboxSearchRequest
+        let store: ObjectIdentifier
+        let revision: UUID
+        let lease: UUID?
+    }
+
+    private var searchJob: SearchJob? {
+        guard scenePhase == .active,
+              let request = InboxSearchRequest(query, scope: searchScope, categories: categories, messageLimit: messageLimit)
+        else { return nil }
+        let lease = workspace?.connectedInboxLease(store: store)
+        guard workspace == nil || lease != nil else { return nil }
+        return .init(request: request, store: ObjectIdentifier(store), revision: store.inboxSearchRevision, lease: lease)
+    }
 
     private enum SearchSection: Hashable {
         case contacts, groups, others, requests
@@ -3481,11 +3836,18 @@ private struct ConversationInbox: View {
 
     var body: some View {
         let input = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let job = searchJob
         List {
             if input.isEmpty {
                 inboxRows
             } else if let term = InboxSearchScope.term(input) {
-                searchRows(term)
+                searchScopeBar.listRowSeparator(.hidden)
+                if let job, let searchResult, searchResult.job == job {
+                    searchRows(term, results: searchResult.value)
+                } else if job != nil {
+                    ProgressView("正在搜索本机记录…")
+                        .listRowSeparator(.hidden)
+                }
             } else {
                 ContentUnavailableView(String(localized: "搜索词太长"), systemImage: "text.magnifyingglass",
                                        description: Text(String(localized: "请试试姓名、微信号或一小段消息。")))
@@ -3520,6 +3882,15 @@ private struct ConversationInbox: View {
             }
         }
         .task { await loadMetadata() }
+        .task(id: job) {
+            guard !Task.isCancelled else { return }
+            searchResult = nil
+            guard let job else { return }
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            let value = await store.searchInboxInBackground(job.request, revision: job.revision) { searchJob == job }
+            guard !Task.isCancelled, searchJob == job, let value else { return }
+            searchResult = (job, value)
+        }
     }
 
     @ViewBuilder
@@ -3609,9 +3980,7 @@ private struct ConversationInbox: View {
     }
 
     @ViewBuilder
-    private func searchRows(_ term: String) -> some View {
-        let results = store.inboxSearch(term, scope: searchScope, messageCategories: categories, messageLimit: messageLimit)
-        searchScopeBar.listRowSeparator(.hidden)
+    private func searchRows(_ term: String, results: InboxSearchResults) -> some View {
         directoryResults(results.contacts, as: .contacts, title: String(localized: "通讯录"), subtitle: String(localized: "联系人资料"))
         directoryResults(results.groups, as: .groups, title: String(localized: "群聊"), subtitle: String(localized: "打开群聊"))
         if searchScope.includes(.messages) {
@@ -4090,6 +4459,53 @@ private struct ChatRow: View {
 }
 
 @MainActor
+/// Lazy construction is not visibility: measure the scroll viewport and
+/// require a brief stay on-screen so a fast fling cannot queue old media.
+private struct VisibleHistoryMedia: ViewModifier {
+    let row: ChatMessage
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    let enabled: Bool
+
+    @State private var reader = UUID()
+    @State private var visible = false
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let workspace, AutomaticMediaItem.supportsVisibleHistory(row) || row.attachedImage?.protectedPacket != nil {
+            let policy = workspace.mediaPolicy
+            let requested = visible && enabled && workspace.phase == .connected ? row : nil
+            content
+                .mediaRowVisibility { showing in
+                    visible = showing
+                    if !showing { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
+                }
+                .task(id: Demand(row: requested, policy: policy)) {
+                    guard !Task.isCancelled else { return }
+                    workspace.withdrawVisibleHistoryMedia(reader: reader, in: store)
+                    guard let requested else { return }
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    await workspace.restoreVisibleCachedMedia(requested.key, in: store)
+                    guard !Task.isCancelled else { return }
+                    workspace.prefetchVisibleHistoryMedia(requested.key, reader: reader, in: store)
+                }
+                .onChange(of: workspace.automaticMediaWaiting < MediaDownloadPolicy.maxQueued) { _, hasRoom in
+                    // A row that remained visible while the queue was full
+                    // doesn't receive another geometry event.
+                    if hasRoom, let requested { workspace.prefetchVisibleHistoryMedia(requested.key, reader: reader, in: store) }
+                }
+                .onDisappear { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
+        } else {
+            content
+        }
+    }
+
+    private struct Demand: Equatable {
+        let row: ChatMessage?
+        let policy: MediaDownloadPolicy
+    }
+}
+
 private struct Conversation: View {
     let chat: Chat
     let store: DemoStore
@@ -4113,9 +4529,7 @@ private struct Conversation: View {
     @State private var showReadFeedback = false
     @State private var syncingRead = false
     @State private var invalid = false
-    @State private var confirmSend = false
-    @State private var queuedCancellation: QueuedTextCancellation?
-    @State private var confirmQueuedCancellation = false
+    @State private var confirmEveryoneSend = false
     @State private var queuedCancellationError: String?
     @State private var confirmRecall = false
     @State private var pendingRecall: RecallPrompt?
@@ -4208,11 +4622,10 @@ private struct Conversation: View {
         case queued(MessageKey)
     }
 
-    private var pendingMentionsEveryone: Bool {
-        switch pending {
+    private func mentionsEveryone(_ intent: PendingSend) -> Bool {
+        switch intent {
         case .compose(_, _, _, let everyone, _): return everyone
         case .queued(let key): return store.queuedMentionsEveryone(key)
-        case nil: return false
         }
     }
     private func submitReadSync(_ boundary: ConversationReadBoundary) {
@@ -4245,7 +4658,7 @@ private struct Conversation: View {
 
     private func fillLocalReply(_ suggestion: LocalReplyDraft) -> Bool {
         let hasContext = quoting != nil || !mentioning.isEmpty || mentioningEveryone ||
-            pending != nil || confirmSend || store.attachmentDraft(in: chat.id) != nil
+            confirmEveryoneSend || store.attachmentDraft(in: chat.id) != nil
         guard let route = localReaderRoute, canSend, scenePhase == .active,
               route.focus.map({ $0 == suggestion.source }) ?? true,
               suggestion.canFill(draft, hasContext: hasContext, in: store, thread: chat.id) else { return false }
@@ -4257,7 +4670,7 @@ private struct Conversation: View {
     }
 
     private func openLocalReply(_ key: MessageKey) {
-        guard localReaderRoute == nil, canSend, scenePhase == .active, !confirmSend,
+        guard localReaderRoute == nil, canSend, scenePhase == .active, !confirmEveryoneSend,
               localReplyModelAvailable(), let row = store.localReadMessage(key, thread: chat.id),
               LocalConversationReader.replyable(row) else { return }
         composerFocused = false
@@ -4432,6 +4845,8 @@ private struct Conversation: View {
                                 conversationBubble(message, history: history, searchAnchor: searchAnchor)
                             }
                         }
+                        .modifier(VisibleHistoryMedia(row: message, store: store, workspace: native,
+                                                       enabled: canView && isReadingForNotification && scenePhase == .active))
                         .id(message.key)
                         .onAppear {
                             if searchAnchor == message.key, alignedSearchTarget != message.key {
@@ -4584,8 +4999,8 @@ private struct Conversation: View {
             if scenePhase != .active {
                 if isReadingForNotification { saveComposerDraft() }
                 saveReadingPosition()
-                queuedCancellation = nil
-                confirmQueuedCancellation = false
+                pending = nil
+                confirmEveryoneSend = false
                 queuedCancellationError = nil
             }
         }
@@ -4742,8 +5157,7 @@ private struct Conversation: View {
                 }
             }
         }
-        .confirmationDialog("同步已读到微信？", isPresented: $confirmReadSync,
-                            titleVisibility: .visible, presenting: readBoundary) { boundary in
+        .alert("同步已读到微信？", isPresented: $confirmReadSync, presenting: readBoundary) { boundary in
             Button("同步此会话") { submitReadSync(boundary) }
             Button(String(localized: "取消"), role: .cancel) {}
         } message: { boundary in
@@ -4781,7 +5195,7 @@ private struct Conversation: View {
                         HStack(spacing: 9) {
                             Label(String(localized: "media.attachment.draft", defaultValue: "附件草稿 · \(draft.items.count) 项"), systemImage: "paperclip")
                             Spacer(minLength: 5)
-                            Text("核对").fontWeight(.semibold)
+                            Text("编辑").fontWeight(.semibold)
                             Image(systemName: "chevron.right").font(.caption)
                         }
                         .font(.footnote)
@@ -4977,8 +5391,6 @@ private struct Conversation: View {
                 playingVoice = nil
                 galleryEntry = nil
                 galleryOrigin = nil
-                pending = nil
-                confirmSend = false
                 confirmReloadComposer = false
             }
         }
@@ -5125,7 +5537,7 @@ private struct Conversation: View {
                 }
                 attachmentReview = nil
             } submit: { order, includeText in
-                if includeText, text == nil { return }
+                guard attachmentReview?.id == media.id, !includeText || text != nil else { return }
                 beginAttachmentSend(media, order: order, text: includeText ? text : nil)
             }
         }
@@ -5181,7 +5593,9 @@ private struct Conversation: View {
     }
 
     @ViewBuilder private var composerAction: some View {
-        if draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let attachments = store.attachmentDraft(in: chat.id)
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : composerDraftInput
+        if attachments == nil, text == nil {
             Button {
                 composerFocused = false
                 recordingVoice = true
@@ -5194,56 +5608,36 @@ private struct Conversation: View {
             .disabled(!canSend || native?.voiceDisplay != nil || voiceSendTask != nil || store.voiceSendProgress != nil)
         } else {
             Button {
-                if let attachments = store.attachmentDraft(in: chat.id) {
-                    openAttachmentReview(attachments)
-                } else {
-                    prepare(.compose(draft, quoting, mentioning, everyone: mentioningEveryone, reply: assistantDraft))
+                guard store.attachmentDraft(in: chat.id)?.id == attachments?.id else { return }
+                if let attachments {
+                    sendAttachmentsFromComposer(attachments, text: text)
+                } else if let text {
+                    prepare(.compose(text.text, text.quote, text.mentions, everyone: text.mentionEveryone, reply: assistantDraft))
                 }
             } label: {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.system(size: 32))
                     .frame(minWidth: 44, minHeight: 44)
             }
-            .accessibilityLabel(store.attachmentDraft(in: chat.id) != nil ? String(localized: "核对文字与附件") :
+            .accessibilityLabel(attachments?.containsOriginalMedia == true ? String(localized: "核对附件") :
                                 (native == nil ? String(localized: "提交本机演示消息") : String(localized: "发送消息")))
-            .disabled(!canSend || !restoredComposerDraft || composerDraftConflict ||
-                      !canSendAssistantDraft || (quoting.map { store.quoteOriginal($0) == nil } ?? false) ||
-                      !store.permitsMentions(mentioning, in: chat.id, everyone: mentioningEveryone))
+            .disabled(!canSend || (text.map { !permitsCombinedText($0) } ?? false) ||
+                      (attachments != nil && (attachmentSendTask != nil || store.attachmentBatchProgress != nil ||
+                                              openingPhoto || importingVideo || importingFile)))
         }
     }
 
     private func conversationDialogs<Content: View>(for content: Content) -> some View {
-        content.confirmationDialog(pendingMentionsEveryone ? String(localized: "提醒群内所有人？") : String(localized: "发送给此会话？"),
-                            isPresented: $confirmSend, titleVisibility: .visible) {
-            Button(pendingMentionsEveryone ? String(localized: "发送并提醒所有人") : String(localized: "发送")) {
-                if let pending { dispatch(pending) }
+        content.alert(String(localized: "提醒群内所有人？"),
+                            isPresented: $confirmEveryoneSend) {
+            Button(String(localized: "发送并提醒所有人")) {
+                let intent = pending
                 pending = nil
+                if let intent, mentionsEveryone(intent) { dispatch(intent) }
             }
             Button(String(localized: "取消"), role: .cancel) { pending = nil }
         } message: {
-            if pendingMentionsEveryone {
-                Text(String(localized: "chat.send.everyone", defaultValue: "会在「\(store.currentTitle(chat))」提醒全体成员。发送前将重新核验你的群权限。"))
-            } else if case .compose(_, _, _, _, let reply) = pending, reply?.quote != nil {
-                Text(String(localized: "chat.send.quote", defaultValue: "发送给「\(store.currentTitle(chat))」，并引用选中的原消息。"))
-            } else {
-                Text(chat.title)
-            }
-        }
-        .confirmationDialog(String(localized: "取消这条待提交的发送？"), isPresented: $confirmQueuedCancellation,
-                            titleVisibility: .visible, presenting: queuedCancellation) { target in
-            Button(String(localized: "取消发送"), role: .destructive) {
-                queuedCancellation = nil
-                guard scenePhase == .active, canView else { return }
-                let outcome = store.cancelQueuedText(target, confirmedThread: chat.id)
-                queuedCancellationError = outcome.failureMessage
-                if outcome == .cancelled, case .queued(let key) = pending, key == target.key {
-                    pending = nil
-                    confirmSend = false
-                }
-            }
-            Button(String(localized: "保留任务"), role: .cancel) { queuedCancellation = nil }
-        } message: { _ in
-            Text(String(localized: "这条消息只在本机排队。取消会保留一条未发送的记录，不会联系微信。"))
+            Text(String(localized: "chat.send.everyone", defaultValue: "会在「\(store.currentTitle(chat))」提醒全体成员。发送前将重新核验你的群权限。"))
         }
         .alert(String(localized: "未取消发送"), isPresented: Binding(get: { queuedCancellationError != nil },
                                                  set: { if !$0 { queuedCancellationError = nil } })) {
@@ -5251,7 +5645,7 @@ private struct Conversation: View {
         } message: {
             if let queuedCancellationError { Text(queuedCancellationError) }
         }
-        .confirmationDialog(String(localized: "撤回这条消息？"), isPresented: $confirmRecall, titleVisibility: .visible) {
+        .alert(String(localized: "撤回这条消息？"), isPresented: $confirmRecall) {
             Button(String(localized: "撤回消息"), role: .destructive) {
                 if let prompt = pendingRecall, let native, canSend, !native.syncing, scenePhase == .active {
                     Task {
@@ -5424,7 +5818,12 @@ private struct Conversation: View {
                             .font(.caption.bold())
                             .foregroundStyle(.teal)
                     }
-                    if let record = message.callHistory {
+                    if message.isUnsupportedApplicationMessage {
+                        Label(String(localized: "暂不支持的消息"), systemImage: "questionmark.bubble")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            .padding(12)
+                            .background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+                    } else if let record = message.callHistory {
                         callHistoryBubble(record)
                     } else if let contact = message.attachedContact {
                         MessageCardTile(contact: contact)
@@ -5461,18 +5860,29 @@ private struct Conversation: View {
                             LinkCardView(card: card)
                         }
                     } else if let sticker = message.attachedSticker {
-                        if !message.isLocal && sticker.protectedPacket != nil {
-                            Button { stickerPreview = .init(key: message.key) } label: {
-                                StickerCard(note: String(localized: "轻点查看"))
+                        if !message.isLocal, sticker.hasRenderableSource {
+                            Button {
+                                guard scenePhase == .active, canView, store.sticker(for: message.key) == sticker else { return }
+                                stickerPreview = .init(key: message.key)
+                            } label: {
+                                InlineStickerBubble(key: message.key, sticker: sticker, store: store, workspace: native)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityHint(String(localized: "轻点查看"))
                         } else {
-                            StickerCard(note: message.isLocal ? nil : String(localized: "暂不可查看"))
+                            let issue: StickerDownloadIssue = sticker.hasBlockedAddress == true ? .addressNotApproved : .noSource
+                            VStack(alignment: .leading, spacing: 2) {
+                                StickerCard(note: message.isLocal ? nil : issue.title)
+                                if !message.isLocal, canView {
+                                    DownloadLogButton(diagnostic: .init(.sticker, .prepare, .init(sticker: issue)))
+                                }
+                            }
                         }
                     } else if let voice = message.attachedVoice {
                         if !message.isLocal && voice.protectedPacket != nil {
                             Button { playingVoice = .init(key: message.key) } label: {
-                                VoiceCard(voice: voice, note: String(localized: "轻点播放"))
+                                VoiceCard(voice: voice, note: native?.hasCachedVoice(message.key) == true
+                                          ? String(localized: "已下载 · 轻点播放") : String(localized: "轻点播放"))
                             }
                             .buttonStyle(.plain)
                             .disabled(native?.voiceDisplay != nil)
@@ -5482,7 +5892,8 @@ private struct Conversation: View {
                     } else if let video = message.attachedVideo {
                         if !message.isLocal && !video.copies.isEmpty {
                             Button { openGallery(message.key) } label: {
-                                VideoCard(video: video, note: String(localized: "轻点查看"), enabled: true)
+                                VideoCard(video: video, note: String(localized: "轻点播放"), enabled: true,
+                                          poster: native?.cachedVideoPoster(message.key, in: store))
                             }
                             .buttonStyle(.plain)
                         } else {
@@ -5491,7 +5902,9 @@ private struct Conversation: View {
                     } else if let file = message.attachedFile {
                         if !message.isLocal && file.protectedPacket != nil {
                             Button { filePreview = .init(key: message.key) } label: {
-                                AttachmentCard(file: file, status: String(localized: "查看文件"), action: "arrow.down.circle")
+                                let ready = native?.cachedFile(message.key) != nil
+                                AttachmentCard(file: file, status: ready ? String(localized: "已下载") : String(localized: "查看文件"),
+                                               action: ready ? "checkmark.circle" : "arrow.down.circle")
                             }
                             .buttonStyle(.plain)
                             .accessibilityHint("打开文件详情")
@@ -5506,19 +5919,11 @@ private struct Conversation: View {
                             Button {
                                 openGallery(message.key)
                             } label: {
-                                HStack(spacing: 9) {
-                                    Image(systemName: "photo")
-                                        .font(.title3)
-                                        .accessibilityHidden(true)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("图片").font(.subheadline.weight(.semibold))
-                                        Text("轻点预览").font(.caption).foregroundStyle(.secondary)
-                                    }
-                                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                        .font(.caption2)
-                                        .accessibilityHidden(true)
+                                if let picture = native?.cachedConversationPicture(message.key, in: store) {
+                                    InlineConversationPicture(picture: picture)
+                                } else {
+                                    InlineMediaPlaceholder(title: "图片", symbol: "photo")
                                 }
-                                .frame(minHeight: 44)
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel("查看图片")
@@ -5587,14 +5992,14 @@ private struct Conversation: View {
                     if phase == .queued {
                         VStack(alignment: .trailing, spacing: 2) {
                             Button { prepare(.queued(message.key)) } label: {
-                                Label(native == nil ? "提交本机演示" : String(localized: "确认发送"), systemImage: "arrow.up.circle")
+                                Label(native == nil ? "提交本机演示" : String(localized: "发送"), systemImage: "arrow.up.circle")
                                     .font(.footnote)
                                     .padding(.vertical, 5)
                             }
                             .buttonStyle(.borderless)
                             .disabled(!canSend)
                             Button(role: .destructive) {
-                                prepareQueuedCancellation(message.key)
+                                cancelQueuedSend(message.key)
                             } label: {
                                 Label(String(localized: "取消发送"), systemImage: "xmark.circle")
                                     .font(.footnote)
@@ -5749,8 +6154,18 @@ private struct Conversation: View {
             store.permitsMentions(text.mentions, in: chat.id, everyone: text.mentionEveryone)
     }
 
+    private func sendAttachmentsFromComposer(_ media: ConversationAttachmentDraft, text: ConversationComposerDraft?) {
+        guard attachmentReview == nil else { return }
+        if media.containsOriginalMedia || text?.mentionEveryone == true {
+            openAttachmentReview(media)
+        } else {
+            beginAttachmentSend(media, order: media.items.map(\.id), text: text)
+        }
+    }
+
     private func beginAttachmentSend(_ media: ConversationAttachmentDraft, order: [UUID], text: ConversationComposerDraft?) {
-        guard attachmentReview?.id == media.id, attachmentSendTask == nil, canSend, scenePhase == .active,
+        guard store.attachmentDraft(in: chat.id)?.id == media.id, attachmentSendTask == nil, canSend, scenePhase == .active,
+              !openingPhoto, !importingVideo, !importingFile,
               !order.isEmpty, store.attachmentBatchProgress == nil else { return }
         let scope = native?.attachmentBatchScope(in: store, recipient: chat.id)
         guard native == nil || scope != nil else { return }
@@ -5899,19 +6314,21 @@ private struct Conversation: View {
         if current() { appendStagedAttachments(photos.map(StagedConversationAttachment.picture)) }
     }
 
-    private func prepareQueuedCancellation(_ key: MessageKey) {
-        guard scenePhase == .active, canView, !confirmSend, !confirmQueuedCancellation,
-              let target = store.queuedTextCancellation(key, in: chat.id) else { return }
-        composerFocused = false
-        queuedCancellation = target
-        confirmQueuedCancellation = true
+    private func cancelQueuedSend(_ key: MessageKey) {
+        guard scenePhase == .active, canView, !confirmEveryoneSend else { return }
+        guard let target = store.queuedTextCancellation(key, in: chat.id) else {
+            queuedCancellationError = QueuedTextCancellationResult.noLongerQueued.failureMessage
+            return
+        }
+        queuedCancellationError = store.cancelQueuedText(target, confirmedThread: chat.id).failureMessage
     }
 
     private func prepare(_ intent: PendingSend) {
-        guard canSend else { return }
-        if native != nil {
+        guard canSend, scenePhase == .active, !confirmEveryoneSend else { return }
+        if mentionsEveryone(intent) {
+            composerFocused = false
             pending = intent
-            confirmSend = true
+            confirmEveryoneSend = true
         } else {
             dispatch(intent)
         }
@@ -6089,12 +6506,84 @@ private struct ConversationGalleryControls: View {
     }
 }
 
+private struct InlineMediaPlaceholder: View {
+    let title: String
+    let symbol: String
+
+    var body: some View {
+        Label(title, systemImage: symbol)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .frame(width: ConversationMediaTileSize.landscape.width, height: ConversationMediaTileSize.landscape.height)
+            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+private struct InlineConversationPicture: View {
+    let picture: PicturePresentation
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scene
+    @State private var started = Date()
+    @State private var visible = false
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30,
+                                paused: !picture.isAnimated || reduceMotion || scene != .active || !visible)) { context in
+            let elapsed = picture.endTime.map { min($0, context.date.timeIntervalSince(started)) }
+                ?? context.date.timeIntervalSince(started)
+            let index = reduceMotion ? 0 : picture.frameIndex(at: elapsed)
+            let frame = picture.images[index]
+            let tile = ConversationMediaTileSize.fitting(width: picture.images[0].width, height: picture.images[0].height)
+            Image(decorative: frame, scale: 1)
+                .resizable().scaledToFit()
+                .frame(width: tile.width, height: tile.height)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .onGeometryChange(for: Bool.self) { proxy in
+            guard let viewport = proxy.bounds(of: .scrollView(axis: .vertical)) else { return false }
+            return AutomaticMediaItem.visibleEnough(proxy.frame(in: .scrollView(axis: .vertical)), in: viewport.size)
+        } action: { showing in
+            visible = showing
+            if showing { started = .now }
+        }
+        .onDisappear { visible = false }
+        .accessibilityLabel("图片预览")
+    }
+}
+
 private struct VideoCard: View {
     let video: AttachedVideo
     let note: String?
     let enabled: Bool
+    var poster: CGImage? = nil
 
     var body: some View {
+        if let poster {
+            let tile = ConversationMediaTileSize.fitting(width: poster.width, height: poster.height)
+            Image(decorative: poster, scale: 1)
+                .resizable().scaledToFit()
+                .frame(width: tile.width, height: tile.height)
+                .background(.black.opacity(0.92))
+                .overlay { Image(systemName: "play.circle.fill").font(.largeTitle).foregroundStyle(.white)
+                    .shadow(radius: 3) }
+                .overlay(alignment: .bottomTrailing) {
+                    if let duration = video.durationLabel {
+                        Text(duration).font(.caption.monospacedDigit()).foregroundStyle(.white)
+                            .padding(4).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                            .padding(6)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .accessibilityLabel(["视频", video.durationLabel, note].compactMap { $0 }.joined(separator: "，"))
+        } else if enabled {
+            InlineMediaPlaceholder(title: video.durationLabel.map { "视频 · " + $0 } ?? "视频", symbol: "play.rectangle")
+        } else {
+            label
+        }
+    }
+
+    private var label: some View {
         HStack(spacing: 12) {
             Image(systemName: "play.rectangle.fill")
                 .font(.title2)
@@ -6181,6 +6670,7 @@ private struct VideoPlaybackPanel: View {
     @State private var token = UUID()
     @State private var loading = false
     @State private var failed = false
+    @State private var failureLog: DownloadDiagnostic?
     @State private var staging: AttachmentStaging?
     @State private var verified: StagedVideo?
     @State private var exportSelection: StagedVideo?
@@ -6219,10 +6709,11 @@ private struct VideoPlaybackPanel: View {
                             VStack(spacing: 12) {
                                 Image(systemName: "play.rectangle").font(.largeTitle).foregroundStyle(.teal).accessibilityHidden(true)
                                 Text(failed ? String(localized: "暂时无法下载") : (verified != nil ? String(localized: "已校验，可以保存") : String(localized: "下载后播放"))).font(.headline)
+                                if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
                                 Text(ByteCountFormatter.string(fromByteCount: Int64(copy.byteCount), countStyle: .file))
                                     .font(.subheadline).foregroundStyle(.secondary)
                                 if loading {
-                                    ProgressView(value: Double(receivedBytes), total: Double(copy.byteCount)) {
+                                    ProgressView(value: Double(min(receivedBytes, copy.byteCount)), total: Double(copy.byteCount)) {
                                         Text(receivedBytes < copy.byteCount ? String(localized: "正在下载…") : String(localized: "正在校验…"))
                                     }
                                     .padding(.horizontal, 20)
@@ -6267,10 +6758,18 @@ private struct VideoPlaybackPanel: View {
         .task(id: key) {
             if permits(), enrichMetadata, workspace == nil || workspace?.inbox === store { store.enrichVideo(for: key) }
         }
+        .task(id: CachedVideoDemand(video: available, kind: selected, active: scene == .active)) {
+            guard !Task.isCancelled, scene == .active, !loading, playback == nil,
+                  let workspace, let video = available,
+                  let copy = video.copies.first(where: { $0.kind == selected }) ?? video.copies.first,
+                  let ready = await workspace.restoreCachedVideo(key, kind: copy.kind, in: store, permits: permits),
+                  !Task.isCancelled, scene == .active, available == video else { return }
+            load(copy, from: video, ready: ready)
+        }
         .task(id: staging?.id) {
             guard let target = staging else { return }
             while staging === target, !Task.isCancelled {
-                receivedBytes = min(target.currentBytes, target.expectedBytes)
+                receivedBytes = target.currentBytes
                 do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             }
         }
@@ -6299,17 +6798,29 @@ private struct VideoPlaybackPanel: View {
         exported = false
         loading = false
         failed = false
+        failureLog = nil
     }
 
-    private func load(_ copy: VideoCopy, from video: AttachedVideo) {
+    private struct CachedVideoDemand: Equatable {
+        let video: AttachedVideo?
+        let kind: VideoKind?
+        let active: Bool
+    }
+
+    private func load(_ copy: VideoCopy, from video: AttachedVideo, ready: StagedVideo? = nil) {
         guard !loading, available == video else { return }
-        let cached = workspace?.cachedVideo(key, kind: copy.kind)
-        let target = cached == nil ? (try? copy.makeStaging()) : nil
-        guard cached != nil || target != nil else { failed = true; return }
+        let cached = ready ?? workspace?.cachedVideo(key, kind: copy.kind)
+        let target = cached == nil ? (try? copy.makeStaging(allowStandardRepresentation: workspace != nil)) : nil
+        guard cached != nil || target != nil else {
+            failed = true
+            failureLog = .init(.video(copy.kind), .storage, .storage)
+            return
+        }
         let request = UUID()
         token = request
         loading = true
         failed = false
+        failureLog = nil
         staging = target
         receivedBytes = 0
         pending = Task {
@@ -6321,16 +6832,16 @@ private struct VideoPlaybackPanel: View {
                 if let cached, cached.ready {
                     movie = cached
                 } else if let target {
-                    let format: VideoFileReceipt.Format
                     if let workspace {
-                        format = try await workspace.downloadVideo(key, copy: copy.kind, into: target, permits: permits)
+                        let receipt = try await workspace.downloadVideo(key, copy: copy.kind, into: target, permits: permits)
+                        movie = try StagedVideo(staging: target, kind: copy.kind, receipt: receipt)
                     } else {
                         try target.writeDemo(store.demoVideo(for: key, copy: copy.kind))
-                        format = .mp4
+                        movie = try StagedVideo(staging: target, kind: copy.kind, format: .mp4)
                     }
-                    movie = try StagedVideo(staging: target, kind: copy.kind, format: format)
                 } else {
                     failed = true
+                    failureLog = .init(.video(copy.kind), .prepare, .unavailable)
                     return
                 }
                 guard !Task.isCancelled, token == request, available == video else { return }
@@ -6338,10 +6849,22 @@ private struct VideoPlaybackPanel: View {
                 let asset = movie.asset
                 guard (try? await asset.load(.isPlayable)) == true,
                       let tracks = try? await asset.loadTracks(withMediaType: .video), !tracks.isEmpty,
-                      !Task.isCancelled, token == request, available == video else { return }
+                      !Task.isCancelled, token == request, available == video else {
+                    if !Task.isCancelled, token == request, available == video {
+                        failed = true
+                        failureLog = .init(.video(copy.kind), .decode, .unsupported)
+                    }
+                    return
+                }
                 playback = VideoPlayback(clip: movie, asset: asset)
+                await workspace?.publishCachedVideo(movie, key: key, kind: copy.kind) {
+                    permits() && token == request && available == video && scene == .active
+                }
             } catch {
-                if !Task.isCancelled, token == request, available == video { failed = true }
+                if !Task.isCancelled, token == request, available == video {
+                    failed = true
+                    failureLog = .init(.video(copy.kind), error: error)
+                }
             }
         }
     }
@@ -6363,6 +6886,7 @@ private struct ChannelsPlaybackPanel: View {
     @State private var pending: Task<Void, Never>?
     @State private var token = UUID()
     @State private var failed = false
+    @State private var failureLog: DownloadDiagnostic?
     @State private var receivedBytes: UInt64 = 0
 
     private var available: LinkCard? {
@@ -6412,6 +6936,7 @@ private struct ChannelsPlaybackPanel: View {
                                             "通过当前微信账户加载，支持 32 MiB 以内的单个视频。")
                                         .font(.footnote).foregroundStyle(.secondary)
                                         .multilineTextAlignment(.center)
+                                    if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
                                     if pending != nil {
                                         ProgressView(receivedBytes > 0
                                             ? String(localized: "media.received.pending", defaultValue: "已接收 \(ByteCountFormatter.string(fromByteCount: Int64(receivedBytes), countStyle: .file)) · 尚未校验")
@@ -6468,6 +6993,7 @@ private struct ChannelsPlaybackPanel: View {
         verified = nil
         savedCopy = false
         failed = false
+        failureLog = nil
     }
 
     private func load(_ card: LinkCard) {
@@ -6476,6 +7002,7 @@ private struct ChannelsPlaybackPanel: View {
         let request = UUID()
         token = request
         failed = false
+        failureLog = nil
         receivedBytes = 0
         pending = Task {
             defer { if token == request { pending = nil } }
@@ -6491,7 +7018,10 @@ private struct ChannelsPlaybackPanel: View {
                 playback = VideoPlayback(clip: movie, asset: movie.asset)
             } catch {
                 if !Task.isCancelled, token == request,
-                   source.matches(account: workspace.account, key: key, card: available) { failed = true }
+                   source.matches(account: workspace.account, key: key, card: available) {
+                    failed = true
+                    failureLog = .init(.channels, error: error)
+                }
             }
         }
     }
@@ -6625,7 +7155,7 @@ private struct ConversationAttachmentReview: View {
                 VStack(spacing: 5) {
                     Button { submit(order, includeText) } label: {
                         Label(simulated ? String(localized: "本机演示") :
-                              (includeText ? String(localized: "确认发送文字与附件") : String(localized: "media.attachment.confirm", defaultValue: "确认发送附件 \(items.count) 项")),
+                              (includeText && text?.mentionEveryone == true ? String(localized: "发送并提醒所有人") : String(localized: "发送")),
                               systemImage: "arrow.up.circle.fill")
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
@@ -6721,6 +7251,7 @@ private struct FileDownloadPanel: View {
     @State private var transfer: Task<Void, Never>?
     @State private var receivedBytes: UInt64 = 0
     @State private var failed = false
+    @State private var failureLog: DownloadDiagnostic?
     @State private var exported = false
     private var checkedCopy: AttachmentStaging? { verified ?? workspace?.cachedFile(key) }
 
@@ -6764,6 +7295,7 @@ private struct FileDownloadPanel: View {
                             if failed {
                                 Text("暂时无法获取已校验的文件。请检查连接和剩余存储空间。")
                                     .font(.footnote).foregroundStyle(.secondary)
+                                if let failureLog { DownloadLogButton(diagnostic: failureLog) }
                             }
                         } footer: {
                             Text("校验通过后才可保存。文件不会自动打开。")
@@ -6776,6 +7308,12 @@ private struct FileDownloadPanel: View {
             .navigationTitle("文件")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
+        }
+        .task(id: scene == .active ? available : nil) {
+            guard scene == .active, pending == nil, checkedCopy == nil, let file = available, let workspace,
+                  let cached = await workspace.restoreCachedFile(key, in: store, permits: permits),
+                  !Task.isCancelled, scene == .active, pending == nil, available == file else { return }
+            verified = cached
         }
         .task(id: pending?.id) {
             guard let staging = pending else { return }
@@ -6803,17 +7341,20 @@ private struct FileDownloadPanel: View {
         verified = nil
         receivedBytes = 0
         failed = false
+        failureLog = nil
         exported = false
     }
 
     private func download(_ file: AttachedFile) {
         guard pending == nil, available == file else { return }
         failed = false
+        failureLog = nil
         let staging: AttachmentStaging
         do {
             staging = try AttachmentStaging(file: file)
         } catch {
             failed = true
+            failureLog = .init(.file, error: error, stage: .storage)
             return
         }
         pending = staging
@@ -6828,7 +7369,10 @@ private struct FileDownloadPanel: View {
                 guard !Task.isCancelled, pending === staging, available == file, staging.ready else { return }
                 verified = staging
             } catch {
-                if !Task.isCancelled, pending === staging, available == file { failed = true }
+                if !Task.isCancelled, pending === staging, available == file {
+                    failed = true
+                    failureLog = .init(.file, error: error)
+                }
             }
         }
     }
@@ -6851,6 +7395,7 @@ private struct PicturePreviewPanel: View {
     @State private var pausedAt: TimeInterval = 0
     @State private var loading = false
     @State private var failed = false
+    @State private var failureLog: DownloadDiagnostic?
     @State private var retryCount = 0
     @State private var zoom: CGFloat = 1
     @GestureState private var pinch: CGFloat = 1
@@ -6862,6 +7407,7 @@ private struct PicturePreviewPanel: View {
     @State private var exportingOriginal: StagedOriginalPicture?
     @State private var downloadedBytes: UInt64 = 0
     @State private var originalFailed = false
+    @State private var originalFailureLog: DownloadDiagnostic?
     @State private var originalExported = false
     private var checkedOriginal: StagedOriginalPicture? { verifiedOriginal ?? (quoted ? nil : workspace?.cachedOriginal(key)) }
 
@@ -6899,7 +7445,8 @@ private struct PicturePreviewPanel: View {
                     }
                     if loading {
                         ProgressView("正在加载图片").frame(maxHeight: .infinity)
-                    } else if let picture {
+                    } else if let picture = picture ?? (previewVariant == nil && scene == .active && !quoted
+                                ? workspace?.cachedConversationPicture(key, in: store) : nil) {
                         GeometryReader { proxy in
                             ScrollView([.vertical, .horizontal]) {
                                 let factor = min(max(zoom * pinch, 1), 4)
@@ -6948,7 +7495,10 @@ private struct PicturePreviewPanel: View {
                             Text(previewVariant == nil && originalOffer != nil ? String(localized: "这张图没有可用的小图预览。")
                                  : (failed ? String(localized: "请检查连接，或尝试其他版本。") : String(localized: "按需获取，不会自动保存。")))
                         } actions: {
-                            if failed { Button("重试") { retryCount += 1 } }
+                            if failed {
+                                Button("重试") { retryCount += 1 }
+                                if let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                            }
                         }
                     }
                 } else {
@@ -7101,6 +7651,7 @@ private struct PicturePreviewPanel: View {
                 if originalFailed {
                     Text("未取得可校验的原图。文件可能已过期，请也检查连接和存储空间。")
                         .font(.caption).foregroundStyle(.secondary)
+                    if let originalFailureLog { DownloadLogButton(diagnostic: originalFailureLog) }
                 }
             }
         }
@@ -7118,6 +7669,7 @@ private struct PicturePreviewPanel: View {
         verifiedOriginal = nil
         downloadedBytes = 0
         originalFailed = false
+        originalFailureLog = nil
         originalExported = false
     }
 
@@ -7125,8 +7677,12 @@ private struct PicturePreviewPanel: View {
         guard originalPending == nil, scene == .active, let workspace, let offer,
               workspace.originalPictureOffer(key, quoted: quoted) == originalOffer else { return }
         originalFailed = false
-        guard let staging = try? StagedOriginalPicture.prepare(originalOffer) else {
+        originalFailureLog = nil
+        let staging: AttachmentStaging
+        do { staging = try StagedOriginalPicture.prepare(originalOffer) }
+        catch {
             originalFailed = true
+            originalFailureLog = .init(.originalPicture, error: error, stage: .storage)
             return
         }
         originalPending = staging
@@ -7141,7 +7697,10 @@ private struct PicturePreviewPanel: View {
                       scene == .active, result.ready else { return }
                 verifiedOriginal = result
             } catch {
-                if !Task.isCancelled, originalPending === staging, self.offer == offer { originalFailed = true }
+                if !Task.isCancelled, originalPending === staging, self.offer == offer {
+                    originalFailed = true
+                    originalFailureLog = .init(.originalPicture, error: error)
+                }
             }
         }
     }
@@ -7157,6 +7716,7 @@ private struct PicturePreviewPanel: View {
         clearPreview()
         zoom = 1
         failed = false
+        failureLog = nil
         loading = true
         defer { if previewOperation == operation { loading = false } }
         do {
@@ -7171,7 +7731,10 @@ private struct PicturePreviewPanel: View {
             picture = shown
             if shown.isAnimated && !reduceMotion { playingSince = .now }
         } catch {
-            if !Task.isCancelled, previewOperation == operation, self.offer == offer { failed = true }
+            if !Task.isCancelled, previewOperation == operation, self.offer == offer {
+                failed = true
+                failureLog = .init(.picturePreview, error: error)
+            }
         }
     }
 }

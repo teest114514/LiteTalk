@@ -73,19 +73,16 @@ impl Pipe {
     }
 
     fn close(&self) {
-        let result = self.submission.submit(
-            || Ok(true),
-            || {
-                self.closed.store(true, Ordering::Release);
-                Ok(())
-            },
-        );
-        if result.is_err() {
-            self.closed.store(true, Ordering::Release);
-        }
+        // Silence the device and stop admitting frames before waiting for an
+        // uplink handoff. A render callback can still hold part of its last
+        // frame, so it must see the closed bit even if the queue is busy.
+        self.closed.store(true, Ordering::Release);
         if let Ok(mut state) = self.buffer.lock() {
             state.playback.clear();
         }
+        // Don't hold the PCM buffer across the barrier: mute takes the locks
+        // in the opposite order. Return only after entered handoffs finish.
+        let _ = self.submission.submit(|| Ok(true), || Ok(()));
     }
 }
 
@@ -135,6 +132,10 @@ impl CallAudioMedia {
     pub(crate) fn capture_binding(&self) -> (u32, bool) {
         let binding = self.0.capture_binding.load(Ordering::Acquire);
         ((binding >> 1) as u32, binding & 1 == 1)
+    }
+
+    pub(crate) fn active_capture_binding(&self) -> Option<(u32, bool)> {
+        (self.0.owns_capture && self.0.active()).then(|| self.capture_binding())
     }
 
     pub fn generation(&self) -> u32 {
@@ -355,6 +356,83 @@ pub unsafe extern "C" fn xm_call_audio_free(port: *mut XMCallAudioPort) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn call_audio_stop_silences_playback_before_waiting_for_uplink() {
+        let (device, media, captured) = duplex(Arc::new(AtomicBool::new(true)));
+        let pcm = [11; FRAME_SAMPLES];
+        assert!(device.set_muted(false));
+        let generation = device.0.capture_generation();
+        assert!(device.capture(generation, &pcm));
+        let stale = captured.try_recv().unwrap();
+        assert!(device.capture(generation, &pcm));
+        let frame = captured.try_recv().unwrap();
+        assert!(media.receive(0, &pcm));
+
+        let deadline = Duration::from_secs(2);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let sender = media.clone();
+        let uplink = thread::spawn(move || {
+            sender.submit(
+                &[&frame],
+                || true,
+                || {
+                    entered_tx.send(()).unwrap();
+                    finish_rx.recv_timeout(deadline)?;
+                    Ok(())
+                },
+            )
+        });
+        entered_rx.recv_timeout(deadline).unwrap();
+
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let shutdown = media.clone();
+        let stop = thread::spawn(move || {
+            shutdown.close();
+            stopped_tx.send(()).unwrap();
+        });
+        let wait_until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < wait_until {
+            if !device.0.active()
+                && device
+                    .0
+                    .buffer
+                    .try_lock()
+                    .is_ok_and(|state| state.playback.is_empty())
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        let inactive = !device.0.active();
+        let mut rendered = [0; FRAME_SAMPLES];
+        let silenced = !device.render_frame(&mut rendered);
+        let ignored_receive = !media.receive(FRAME_SAMPLES as u64, &pcm);
+        let ignored_capture = !device.capture(generation, &pcm);
+        let queue_empty = device.0.buffer.lock().unwrap().playback.is_empty();
+        let waits_for_handoff = matches!(stopped_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        finish_tx.send(()).unwrap();
+        assert_eq!(uplink.join().unwrap().unwrap(), Some(()));
+        stop.join().unwrap();
+
+        assert!(inactive && silenced && ignored_receive && ignored_capture && queue_empty);
+        assert!(waits_for_handoff, "stop acknowledged an unfinished handoff");
+        assert_eq!(
+            media
+                .submit(
+                    &[&stale],
+                    || true,
+                    || -> Result<()> { panic!("retired frame submitted after stop") }
+                )
+                .unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn call_audio_bounds_routes_audio_and_fences_old_capture() {

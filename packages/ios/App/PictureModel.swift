@@ -36,8 +36,8 @@ struct AttachedPicture: Codable, Equatable {
     }
 }
 
-struct PictureMotionPayload: Decodable, Sendable {
-    struct Frame: Decodable, Sendable {
+struct PictureMotionPayload: Codable, Sendable {
+    struct Frame: Codable, Sendable {
         let image: Data
         let milliseconds: UInt32
     }
@@ -45,7 +45,7 @@ struct PictureMotionPayload: Decodable, Sendable {
     let cycles: UInt32?
 }
 
-enum PicturePreviewPayload: Sendable {
+enum PicturePreviewPayload: Codable, Sendable {
     case still(Data, limited: Bool)
     case motion(PictureMotionPayload)
 
@@ -130,7 +130,7 @@ struct PicturePresentation: @unchecked Sendable {
 }
 
 struct OriginalPictureReceipt: Decodable {
-    enum Format: String, Decodable { case jpg, png, gif, webp, wxgf }
+    enum Format: String, Decodable, Sendable { case jpg, png, gif, webp, wxgf }
     let file: AttachmentReceipt
     let format: Format
 }
@@ -160,7 +160,7 @@ enum OriginalPictureOffer: Equatable, Sendable {
 
 /// The private owner follows the inspected file through rename and export.
 /// Neither the decoded display image nor a second file is used for export.
-struct StagedOriginalPicture: Identifiable {
+struct StagedOriginalPicture: Identifiable, Sendable {
     static let maxBytes: UInt64 = 25 * 1024 * 1024
     static let maxOriginalPreviewBytes: UInt64 = 12 * 1024 * 1024
     static let stagingName = "picture.part"
@@ -171,6 +171,27 @@ struct StagedOriginalPicture: Identifiable {
     let byteCount: UInt64
     var id: UUID { staging.id }
     var ready: Bool { staging.ready(at: url, confirmedBytes: byteCount) }
+
+    /// Derive a bounded display copy without altering the verified original.
+    func displayStill() async -> Data? {
+        let worker = Task.detached(priority: .utility) {
+            guard !Task.isCancelled, self.ready, self.format != .wxgf,
+                  let source = CGImageSourceCreateWithURL(self.url as CFURL,
+                        [kCGImageSourceShouldCache: false] as CFDictionary),
+                  let frame = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: 640
+                  ] as CFDictionary), !Task.isCancelled, self.ready else { return nil as Data? }
+            let out = NSMutableData()
+            guard let writer = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)
+            else { return nil }
+            CGImageDestinationAddImage(writer, frame, nil)
+            return CGImageDestinationFinalize(writer) && (1...1024 * 1024).contains(out.length)
+                ? out as Data : nil
+        }
+        return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+    }
 
     static func prepare(_ offer: OriginalPictureOffer) throws -> AttachmentStaging {
         let boundary = offer.boundary

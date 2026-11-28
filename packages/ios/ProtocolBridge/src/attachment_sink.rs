@@ -58,9 +58,12 @@ impl AttachmentSink {
         let _ = self.file.set_len(0).await;
     }
 
-    pub(crate) async fn inspect_movie(&mut self) -> anyhow::Result<&'static str> {
+    pub(crate) async fn inspect_movie(&mut self, expected: u64) -> anyhow::Result<&'static str> {
+        anyhow::ensure!(
+            (1..=self.limit).contains(&expected) && self.written == expected,
+            "Movie staging length changed"
+        );
         let mut source = self.file.try_clone().await?.into_std().await;
-        let expected = self.limit;
         tokio::task::spawn_blocking(move || {
             wechat_media::inspect_video_reader(&mut source, expected)
         })

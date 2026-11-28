@@ -428,13 +428,13 @@ struct LocalMCPLoginControls: View {
             do { certificate = try LocalMCPPanel.readCertificate(url); notice = nil }
             catch { notice = "请选择不超过 128 KB 的有效 .p12 证书。" }
         }
-        .confirmationDialog("开启临时登录接入？", isPresented: $confirmStart, titleVisibility: .visible) {
+        .alert("开启临时登录接入？", isPresented: $confirmStart) {
             Button("开启 10 分钟") { startGrant() }
             Button("取消", role: .cancel) {}
         } message: {
             Text("仅向可信客户端提供地址和令牌。离开本页、锁屏或 App 进入后台即关闭。二维码不会自动共享。")
         }
-        .confirmationDialog("共享本次扫码图？", isPresented: $confirmShare, titleVisibility: .visible) {
+        .alert("共享本次扫码图？", isPresented: $confirmShare) {
             Button("共享 30 秒") {
                 defer { shareChallenge = nil }
                 guard let shareChallenge,

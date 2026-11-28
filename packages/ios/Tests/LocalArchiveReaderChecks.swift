@@ -35,12 +35,16 @@ private enum LocalArchiveReaderChecks {
         let threadPage = try archive.threads(query: "fixture_alias")
         let firstToken = try required(threadPage.items.first?.id)
         precondition(threadPage.items.map(\.title) == ["North Room"] && archive.threadCount == 2)
-        let firstHistory = try archive.history(threadId: firstToken)
+        let firstHistory = try await archive.readMessages(query: nil, threadId: firstToken)
         precondition(firstHistory.items.map(\.record.body) == ["Café first", "Café earlier"])
+        do {
+            _ = try await archive.readMessages(query: nil)
+            preconditionFailure("history without a thread should not be admitted")
+        } catch LocalArchiveReader.Issue.invalidQuery {}
         try fail(.unknownThread) { _ = try narrow.history(threadId: firstToken) }
         try fail(.unknownThread) { _ = try archive.history(threadId: excluded) }
 
-        let firstPage = try archive.search("  cafe  ", limit: 1)
+        let firstPage = try await archive.readMessages(query: "  cafe  ", limit: 1)
         let cursor = try required(firstPage.nextCursor)
         let id = try required(firstPage.items.first?.id)
         precondition(firstPage.coverage == "local_only" && firstPage.items.map(\.record.body) == ["Café first"])
@@ -53,6 +57,23 @@ private enum LocalArchiveReaderChecks {
         try fail(.invalidCursor) { _ = try archive.search("cafe", threadId: firstToken, cursor: cursor) }
         try fail(.invalidCursor) { _ = try archive.threads(cursor: cursor) }
         try fail(.invalidCursor) { _ = try narrow.search("cafe", cursor: cursor) }
+        do {
+            _ = try await narrow.readMessages(query: "cafe", cursor: cursor)
+            preconditionFailure("cross-grant cursor entered background lookup")
+        } catch LocalArchiveReader.Issue.invalidCursor {}
+        var checks = 0
+        var expireDuringRead = false
+        let expiring = try required(LocalArchiveReader(store: store, threads: [first, second]) {
+            guard expireDuringRead else { return true }
+            checks += 1
+            return checks < 3
+        })
+        expireDuringRead = true
+        do {
+            _ = try await expiring.readMessages(query: "cafe")
+            preconditionFailure("expired scope returned a page")
+        } catch LocalArchiveReader.Issue.scope {}
+        precondition(checks >= 3)
         let file = try required(try archive.search("文件").items.first)
         let fileStatus = try archive.media(file.id)
         precondition(fileStatus.state == .offered)
@@ -75,10 +96,10 @@ private enum LocalArchiveReaderChecks {
         await store.refreshLive(authorized: { true }) { _ in
             .init(cursor: [2], hasMore: false, messages: [arrival, newThread], deferred: [], recalls: [b.serviceKey])
         }
-        let continued = try archive.search("cafe", cursor: cursor)
+        let continued = try await archive.readMessages(query: "cafe", cursor: cursor)
         precondition(continued.items.map(\.record.body) == ["Café earlier"])
         precondition(continued.sourceGeneration == firstPage.sourceGeneration && continued.nextCursor == nil)
-        let fresh = try archive.search("cafe")
+        let fresh = try await archive.readMessages(query: "cafe")
         precondition(fresh.items.map(\.record.body) == ["Café first", "Café earlier", "Café new older insert"])
         await store.refreshLive(authorized: { true }) { _ in
             .init(cursor: [3], hasMore: false, messages: [], deferred: [], recalls: [attachment.serviceKey])

@@ -321,6 +321,7 @@ struct LocalMCPAttachmentSelection: Equatable {
         case .voice: "语音（解码 WAV）"
         case .voiceEncoded: "语音原件（SILK）"
         case .sticker: "表情原件"
+        case .stickerThumbnail: "表情缩略图"
         case .channels: "视频号视频"
         case .channelsCover: "视频号封面"
         }

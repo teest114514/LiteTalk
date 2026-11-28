@@ -158,7 +158,7 @@ struct LocalAutomationSettings: View {
         .onAppear { allowed = workspace.localAutomationGranted }
         .onChange(of: workspace.phase) { allowed = workspace.localAutomationGranted }
         .onChange(of: scene) { if scene == .active { allowed = workspace.localAutomationGranted } }
-        .confirmationDialog("允许快捷指令读取此账号的本机计数？", isPresented: $confirm, titleVisibility: .visible) {
+        .alert("允许快捷指令读取此账号的本机计数？", isPresented: $confirm) {
             Button("允许读取") {
                 guard scene == .active else { return }
                 allowed = workspace.setLocalAutomationGrant(true)

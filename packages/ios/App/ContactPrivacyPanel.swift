@@ -110,7 +110,7 @@ struct ContactPrivacyPanel: View {
             if phase == .background { clear() }
             if phase == .active && live == nil { reload() }
         }
-        .confirmationDialog("保存朋友权限？", isPresented: $confirm, titleVisibility: .visible, presenting: proposed) { frozen in
+        .alert("保存朋友权限？", isPresented: $confirm, presenting: proposed) { frozen in
             Button("确认保存") { submit(frozen) }
             Button(String(localized: "取消"), role: .cancel) { proposed = nil }
         } message: { frozen in

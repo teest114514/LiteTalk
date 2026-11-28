@@ -212,7 +212,7 @@ struct ShortcutDraftPanel<Connection: View>: View {
             }
         }
         .interactiveDismissDisabled(true)
-        .confirmationDialog("发送这条文字？", isPresented: $confirm, titleVisibility: .visible) {
+        .alert("发送这条文字？", isPresented: $confirm) {
             Button("确认发送") { submit() }
             Button(String(localized: "取消"), role: .cancel) { prepared = nil }
         } message: {

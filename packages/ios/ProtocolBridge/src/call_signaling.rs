@@ -1,4 +1,4 @@
-//! An explicit iOS direct-call rejection through the upstream callee engine.
+//! Explicit iOS voice/video rejection through the shared direct callee engine.
 //! No caller-provided wire bytes, endpoint, task IDs, or account secrets.
 
 use crate::call_notifications::DeclineOffer;
@@ -14,14 +14,14 @@ use std::{
     time::Instant,
 };
 use wechat_calls::session::{
-    independent_voice_parameters, CallRpcNotSubmitted, IncomingPhase, NativeIncomingSession,
+    independent_video_parameters, independent_voice_parameters, CallRpcNotSubmitted, IncomingPhase, NativeIncomingSession,
     PersonalTransport, TaskIds,
 };
 use wechat_protocol::{
     calls::{
         app_session::AppAuthority,
         host_policy::{is_reject_request, CallHostRoute},
-        voice_offer::VoiceOffer,
+        voice_offer::{VideoOfferOptions, VoiceOffer},
     },
     crypto, AccountLease, AccountState, NativeClient,
 };
@@ -55,7 +55,7 @@ impl Authority {
 
 trait DeclineHost: PersonalTransport {
     fn current(&self) -> bool;
-    fn remote_mutation_may_exist(&self) -> bool;
+    fn reject_may_have_been_submitted(&self) -> bool;
 }
 
 struct Host<'a> {
@@ -63,15 +63,15 @@ struct Host<'a> {
     runtime: &'a tokio::runtime::Runtime,
     permit: Arc<Authority>,
     next: Cell<usize>,
-    mutation_possible: Arc<AtomicBool>,
+    reject_possible: Arc<AtomicBool>,
 }
 
 impl DeclineHost for Host<'_> {
     fn current(&self) -> bool {
         self.permit.current()
     }
-    fn remote_mutation_may_exist(&self) -> bool {
-        self.mutation_possible.load(Ordering::Acquire)
+    fn reject_may_have_been_submitted(&self) -> bool {
+        self.reject_possible.load(Ordering::Acquire)
     }
 }
 
@@ -100,7 +100,7 @@ impl PersonalTransport for Host<'_> {
         );
         self.next.set(step + 1);
         let permit = self.permit.clone();
-        let mutation = self.mutation_possible.clone();
+        let mutation = self.reject_possible.clone();
         let reply = self.runtime.block_on(self.client.call_rpc_guarded(
             route,
             request.to_vec(),
@@ -108,7 +108,7 @@ impl PersonalTransport for Host<'_> {
                 if !permit.current() {
                     return Err(CallRpcNotSubmitted.into());
                 }
-                if route != CallHostRoute::AppAuth {
+                if route == CallHostRoute::Transfer {
                     mutation.store(true, Ordering::Release);
                 }
                 Ok(())
@@ -139,10 +139,22 @@ fn run(
         if !host.current() {
             return Ok(DeclineOutcome::NotSubmitted);
         }
-        let mut parameters = independent_voice_parameters()?;
-        let voice =
-            VoiceOffer::from_owned_random(state.device.client_version, crypto::random::<32>()?)?;
-        parameters.apply_offer(&voice);
+        let video = match offer.invite.room_type {
+            Some(1) => true,
+            Some(2) => false,
+            _ => return Ok(DeclineOutcome::NotSubmitted),
+        };
+        let seed = crypto::random::<32>()?;
+        let (mut parameters, media) = if video {
+            (independent_video_parameters(false)?, VoiceOffer::from_owned_random_video(
+                state.device.client_version, seed, VideoOfferOptions::default(),
+            )?)
+        } else {
+            (independent_voice_parameters()?, VoiceOffer::from_owned_random(
+                state.device.client_version, seed,
+            )?)
+        };
+        parameters.apply_offer(&media);
         let base = u32::from_be_bytes(crypto::random::<4>()?) & 0x3fff_ffff;
         let mut incoming = NativeIncomingSession::authenticate(
             host,
@@ -154,10 +166,11 @@ fn run(
             &offer.invite,
             caller,
         )?;
-        incoming.ringing_ack(
+        incoming.ringing_ack_with_camera(
             host,
             state,
             authority,
+            video,
             TaskIds {
                 host: base + 2,
                 sdk: base + 3,
@@ -179,7 +192,7 @@ fn run(
     };
     match action() {
         Ok(outcome) => outcome,
-        Err(_) if host.remote_mutation_may_exist() => DeclineOutcome::Unconfirmed,
+        Err(_) if host.reject_may_have_been_submitted() => DeclineOutcome::Unconfirmed,
         Err(_) => DeclineOutcome::NotSubmitted,
     }
 }
@@ -193,11 +206,12 @@ pub(crate) fn decline(
     owner: Arc<AtomicBool>,
     foreground: Arc<AtomicBool>,
     offer: DeclineOffer,
+    restored_phone: bool,
 ) -> DeclineOutcome {
     let Ok(lease) = client.account_lease() else {
         return DeclineOutcome::NotSubmitted;
     };
-    let permit = Arc::new(Authority {
+    let mut permit = Arc::new(Authority {
         lease,
         account_open: owner,
         foreground,
@@ -213,13 +227,35 @@ pub(crate) fn decline(
     if state.own_username != expected || generation == 0 {
         return DeclineOutcome::NotSubmitted;
     }
+    if restored_phone {
+        let before = permit.clone();
+        match crate::call_voice::refresh_phone_call_policy(
+            CallHostRoute::AppAuth, runtime, client, &state, move || before.current(),
+        ) {
+            Ok(Some((fresh, lease))) => {
+                permit = Arc::new(Authority {
+                    lease,
+                    account_open: permit.account_open.clone(),
+                    foreground: permit.foreground.clone(),
+                    deadline: permit.deadline,
+                    offer_current: permit.offer_current.clone(),
+                });
+                state = fresh;
+            }
+            Ok(None) => {}
+            Err(_) => return DeclineOutcome::NotSubmitted,
+        }
+    }
+    if !permit.current() {
+        return DeclineOutcome::NotSubmitted;
+    }
     let authority = app_authority(&state, generation);
     let host = Host {
         client,
         runtime,
         permit,
         next: Cell::new(0),
-        mutation_possible: Arc::new(AtomicBool::new(false)),
+        reject_possible: Arc::new(AtomicBool::new(false)),
     };
     run(&host, &mut state, authority, offer, caller)
 }
@@ -256,12 +292,12 @@ mod tests {
         message(&[p::bytes(1, &[8, 0]), p::bytes(2, body)])
     }
 
-    fn offer() -> DeclineOffer {
+    fn offer(video: bool) -> DeclineOffer {
         let invite = InviteNotification::decode(&message(&[
             p::uint(1, 7),
             p::uint(2, 9),
             p::uint(3, 0),
-            p::uint(4, 2),
+            p::uint(4, if video { 1 } else { 2 }),
             p::bytes(5, b"peer"),
             p::bytes(6, b"own"),
             p::bytes(7, b"peer"),
@@ -272,6 +308,7 @@ mod tests {
         ]))
         .unwrap();
         DeclineOffer {
+            prepared: false,
             invite,
             deadline: Instant::now() + Duration::from_secs(10),
             current: Arc::new(AtomicBool::new(true)),
@@ -312,8 +349,8 @@ mod tests {
         fn current(&self) -> bool {
             self.step.get() < self.stop_before
         }
-        fn remote_mutation_may_exist(&self) -> bool {
-            self.step.get() >= 2
+        fn reject_may_have_been_submitted(&self) -> bool {
+            self.step.get() >= 3
         }
     }
 
@@ -380,30 +417,32 @@ mod tests {
 
     #[test]
     fn ios_decline_uses_single_upstream_auth_ack_reject_and_reports_uncertainty() {
-        for (stop_before, wrong_ack, wrong_reject, expected_steps, outcome) in [
-            (3, false, false, 3, DeclineOutcome::Declined),
-            (0, false, false, 0, DeclineOutcome::NotSubmitted),
-            (1, false, false, 1, DeclineOutcome::NotSubmitted),
-            (2, false, false, 2, DeclineOutcome::Unconfirmed),
-            (3, true, false, 2, DeclineOutcome::Unconfirmed),
-            (3, false, true, 3, DeclineOutcome::Unconfirmed),
-        ] {
-            let host = Fixture {
-                step: Cell::new(0),
-                stop_before,
-                wrong_ack,
-                wrong_reject,
-            };
-            let authority = AppAuthority {
-                account_generation: 1,
-                logout_epoch: 0,
-                credential_digest: [4; 32],
-            };
-            assert_eq!(
-                run(&host, &mut state(), authority, offer(), "peer"),
-                outcome
-            );
-            assert_eq!(host.step.get(), expected_steps);
+        for video in [false, true] {
+            for (stop_before, wrong_ack, wrong_reject, expected_steps, outcome) in [
+                (3, false, false, 3, DeclineOutcome::Declined),
+                (0, false, false, 0, DeclineOutcome::NotSubmitted),
+                (1, false, false, 1, DeclineOutcome::NotSubmitted),
+                (2, false, false, 2, DeclineOutcome::NotSubmitted),
+                (3, true, false, 2, DeclineOutcome::NotSubmitted),
+                (3, false, true, 3, DeclineOutcome::Unconfirmed),
+            ] {
+                let host = Fixture {
+                    step: Cell::new(0),
+                    stop_before,
+                    wrong_ack,
+                    wrong_reject,
+                };
+                let authority = AppAuthority {
+                    account_generation: 1,
+                    logout_epoch: 0,
+                    credential_digest: [4; 32],
+                };
+                assert_eq!(
+                    run(&host, &mut state(), authority, offer(video), "peer"),
+                    outcome
+                );
+                assert_eq!(host.step.get(), expected_steps);
+            }
         }
         assert!(!route_for_step(1, CallHostRoute::Transfer, &[]).unwrap());
         assert!(!route_for_step(3, CallHostRoute::AppAuth, &[]).unwrap());

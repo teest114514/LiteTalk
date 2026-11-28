@@ -209,7 +209,7 @@ struct IncomingFriendDetail: View {
         }
         .navigationTitle("好友申请")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog("接受好友申请？", isPresented: $confirm, titleVisibility: .visible, presenting: selection) { frozen in
+        .alert("接受好友申请？", isPresented: $confirm, presenting: selection) { frozen in
             Button("确认接受") { accept(frozen) }
             Button(String(localized: "取消"), role: .cancel) { selection = nil }
         } message: { frozen in

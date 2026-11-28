@@ -278,6 +278,71 @@ final class LocalArchiveReader {
                             limit: limit, cursor: cursor)
     }
 
+    func readMessages(query: String?, threadId: String? = nil, limit: Int = 20, cursor: String? = nil) async throws -> Page<Message> {
+        try check(limit)
+        let term = try query.map { try queryTerm($0, required: true) }
+        let thread = try threadId.map(resolveThread)
+        guard term != nil || thread != nil else { throw Issue.invalidQuery }
+        let request = Request.messages(term: term, thread: thread)
+        // Reject a foreign, expired or mismatched cursor before walking any rows.
+        if let cursor { _ = try savedPosition(cursor, for: request, at: .now) }
+
+        let scope = allowedThreads
+        let needsSlice = cursor == nil
+        for _ in 0..<2 {
+            let revision = store.inboxSearchRevision
+            let selected = await store.readInboxInBackground(revision: revision, permitted: { self.isAuthorized }) { reader in
+                Self.selectMessages(in: reader, scope: scope, thread: thread, term: term, needsSlice: needsSlice)
+            }
+            try Task.checkCancellation()
+            guard isAuthorized else { throw Issue.scope }
+            guard let selected, store.inboxSearchRevision == revision else { continue }
+            if let threadId { _ = try resolveThread(threadId) }
+            // The offsets belong only to this committed revision. Store
+            // cursor keys, never the rows or their copies in the worker.
+            let rows = store.snapshot.messages
+            return try page(request, limit: limit, cursor: cursor) {
+                selected.order.map(Key.message)
+            } project: { key in
+                guard case .message(let id) = key, let chat = selected.chats[id.threadID],
+                      let offset = selected.offsets[id], rows.indices.contains(offset),
+                      rows[offset].key == id, self.store.isLocalReadRecord(rows[offset]) else { return nil }
+                return self.messageView(rows[offset], chat: chat)
+            }
+        }
+        throw Issue.scope
+    }
+
+    private struct MessageSelection: Sendable {
+        let chats: [String: Chat]
+        let offsets: [MessageKey: Int]
+        let order: [MessageKey]
+    }
+
+    nonisolated private static func selectMessages(in reader: DemoStore, scope: Set<String>, thread: String?,
+                                                   term: String?, needsSlice: Bool) -> MessageSelection {
+        let chats = Dictionary(uniqueKeysWithValues: reader.localArchiveThreads().lazy.filter {
+            scope.contains($0.id) && (thread == nil || $0.id == thread)
+        }.map { ($0.id, $0) })
+        let rows = reader.snapshot.messages
+        var offsets: [MessageKey: Int] = [:]
+        var matched: [Int] = []
+        for (offset, row) in rows.enumerated() {
+            if Task.isCancelled { break }
+            guard chats[row.threadID] != nil, reader.isLocalReadRecord(row) else { continue }
+            offsets[row.key] = offset
+            if needsSlice && (term.map { LocalConversationReader.searchableBody(row, in: reader).localizedStandardContains($0) } ?? true) {
+                matched.append(offset)
+            }
+        }
+        if Task.isCancelled { return .init(chats: [:], offsets: [:], order: []) }
+        matched.sort {
+            let left = rows[$0], right = rows[$1]
+            return (left.timestamp, left.threadID, left.id) > (right.timestamp, right.threadID, right.id)
+        }
+        return .init(chats: chats, offsets: offsets, order: matched.map { rows[$0].key })
+    }
+
     func contacts(query: String = "", limit: Int = 20, cursor: String? = nil) throws -> Page<ContactView> {
         try check(limit)
         guard store.hasOpenLiveInbox else { throw Issue.scope }
@@ -685,18 +750,21 @@ final class LocalArchiveReader {
 
     /// A cursor advances over a frozen membership/order of IDs, never frozen
     /// message contents. Deleted or inaccessible rows are skipped at read time.
+    private func savedPosition(_ cursor: String, for request: Request,
+                               at now: ContinuousClock.Instant) throws -> (UUID, Slice, Int) {
+        guard cursor.utf8.count == 36, let token = UUID(uuidString: cursor), let mark = cursors[token],
+              let saved = slices[mark.slice], saved.expiry > now, saved.request == request
+        else { throw Issue.invalidCursor }
+        return (mark.slice, saved, mark.offset)
+    }
+
     private func page<T: Codable>(_ request: Request, limit: Int, cursor: String?,
                                  create: () -> [Key], project: (Key) -> T?) throws -> Page<T> {
         let now = ContinuousClock.now
         let slice: Slice, id: UUID
         var offset = 0
         if let cursor {
-            guard cursor.utf8.count == 36, let token = UUID(uuidString: cursor), let mark = cursors[token],
-                  let saved = slices[mark.slice], saved.expiry > now, saved.request == request
-            else { throw Issue.invalidCursor }
-            id = mark.slice
-            slice = saved
-            offset = mark.offset
+            (id, slice, offset) = try savedPosition(cursor, for: request, at: now)
         } else {
             slice = .init(request: request, keys: create(), expiry: now + .seconds(300))
             id = UUID()
@@ -813,6 +881,8 @@ struct LocalArchivePanel<Destination: View>: View {
     @State private var requestedQuestion: String?
     @State private var result: String?
     @State private var work: Task<Void, Never>?
+    @State private var readWork: Task<Void, Never>?
+    @State private var readRevision = UUID()
     @State private var generation = UUID()
     @State private var preview: LocalArchiveReader.Preview?
 
@@ -857,7 +927,7 @@ struct LocalArchivePanel<Destination: View>: View {
                     reader?.permitsPreview(claim) == true
             }
         }
-        .confirmationDialog("允许本机模型检索这批会话？", isPresented: $askConsent, titleVisibility: .visible) {
+        .alert("允许本机模型检索这批会话？", isPresented: $askConsent) {
             #if canImport(FoundationModels)
             if #available(iOS 26, *), let reader, let request = requestedQuestion {
                 Button("仅本次提问允许") { submit(request, reader: reader) }
@@ -986,8 +1056,9 @@ struct LocalArchivePanel<Destination: View>: View {
                         }
                     }
                 }
-                if next != nil { Button("显示更多") { reload(reader, more: true) } }
-                if index.isEmpty, results.isEmpty, error == nil {
+                if readWork != nil { ProgressView("正在搜索本机记录…") }
+                if next != nil { Button("显示更多") { reload(reader, more: true) }.disabled(readWork != nil) }
+                if readWork == nil, index.isEmpty, results.isEmpty, error == nil {
                     ContentUnavailableView("没有匹配的本机记录", systemImage: "magnifyingglass")
                 }
             }
@@ -1021,29 +1092,44 @@ struct LocalArchivePanel<Destination: View>: View {
     private var searchTerm: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private func reload(_ reader: LocalArchiveReader, more: Bool = false) {
+        cancelRead()
         if !more { next = nil; results = []; index = [] }
         error = nil
-        do {
-            if thread == nil && searchTerm.isEmpty {
-                let page = try reader.threads(limit: 20, cursor: next)
-                index += page.items
-                next = page.nextCursor
-            } else {
-                let page: LocalArchiveReader.Page<LocalArchiveReader.Message>
-                if let thread, searchTerm.isEmpty {
-                    page = try reader.history(threadId: thread.id, limit: 15, cursor: next)
-                } else {
-                    page = try reader.search(searchTerm, threadId: thread?.id, limit: 15, cursor: next)
-                }
-                results += page.items
-                next = page.nextCursor
+        let run = readRevision, term = searchTerm, threadId = thread?.id, cursor = next
+        readWork = Task {
+            defer { if readRevision == run { readWork = nil } }
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && readRevision == run && self.reader === reader && reader.isAuthorized &&
+                    scene == .active && permitsSelection() && searchTerm == term && thread?.id == threadId
             }
-        } catch LocalArchiveReader.Issue.invalidQuery {
-            error = "请缩短搜索词。"
-        } catch {
-            next = nil
-            self.error = "读取范围或分页状态已变化，请重新检索。"
+            guard current() else { return }
+            do {
+                if threadId == nil && term.isEmpty {
+                    let page = try reader.threads(limit: 20, cursor: cursor)
+                    guard current() else { return }
+                    index += page.items
+                    next = page.nextCursor
+                } else {
+                    let page = try await reader.readMessages(query: term.isEmpty ? nil : term, threadId: threadId,
+                                                             limit: 15, cursor: cursor)
+                    guard current() else { return }
+                    results += page.items
+                    next = page.nextCursor
+                }
+            } catch LocalArchiveReader.Issue.invalidQuery {
+                if current() { error = "请缩短搜索词。" }
+            } catch {
+                guard current() else { return }
+                next = nil
+                self.error = "读取范围或分页状态已变化，请重新检索。"
+            }
         }
+    }
+
+    private func cancelRead() {
+        readRevision = UUID()
+        readWork?.cancel()
+        readWork = nil
     }
 
     private func cancelAnswer() {
@@ -1056,6 +1142,7 @@ struct LocalArchivePanel<Destination: View>: View {
     }
 
     private func clearScope() {
+        cancelRead()
         cancelAnswer()
         preview = nil
         reader?.revoke()
@@ -1136,7 +1223,7 @@ private final class ArchiveToolAllowance {
     private(set) var found = false
     init(_ reader: LocalArchiveReader) { self.reader = reader }
 
-    func read(_ input: ReadLocalArchive.Arguments) throws -> String {
+    func read(_ input: ReadLocalArchive.Arguments) async throws -> String {
         guard !Task.isCancelled, reader.isAuthorized, remaining > 0 else { return "Scope closed or read limit reached." }
         remaining -= 1
         let encoder = JSONEncoder()
@@ -1149,8 +1236,8 @@ private final class ArchiveToolAllowance {
         do {
             switch input.operation {
             case .threads: data = try encode(reader.threads(query: input.query ?? "", limit: 4, cursor: input.cursor))
-            case .history: data = try encode(reader.history(threadId: input.threadId ?? "", limit: 4, cursor: input.cursor))
-            case .search: data = try encode(reader.search(input.query ?? "", threadId: input.threadId, limit: 4, cursor: input.cursor))
+            case .history: data = try await encode(reader.readMessages(query: nil, threadId: input.threadId ?? "", limit: 4, cursor: input.cursor))
+            case .search: data = try await encode(reader.readMessages(query: input.query ?? "", threadId: input.threadId, limit: 4, cursor: input.cursor))
             case .message:
                 data = try encoder.encode(reader.message(input.messageId ?? ""))
                 found = true
@@ -1159,6 +1246,7 @@ private final class ArchiveToolAllowance {
                 found = true
             }
         } catch { return "No accessible local result for this request." }
+        guard !Task.isCancelled, reader.isAuthorized else { return "Scope closed or read limit reached." }
         return String(decoding: data, as: UTF8.self)
     }
 }

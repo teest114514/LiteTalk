@@ -13,6 +13,15 @@ impl NativeClient {
     }
 
     pub async fn heartbeat(&self, cursor: &[u8]) -> Result<crate::Heartbeat> {
+        self.heartbeat_guarded(cursor, || Ok(())).await
+    }
+
+    /// Request heartbeat hints only while the caller's receive scope remains
+    /// valid at transport handoff. This does not fetch or commit messages.
+    pub async fn heartbeat_guarded<F>(&self, cursor: &[u8], before_submit: F) -> Result<crate::Heartbeat>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
         let cursor = cursor.to_vec();
         let now_secs = if let Some(transport) = &self.transport {
             transport.clock.unix_time_secs()?
@@ -26,7 +35,7 @@ impl NativeClient {
                 anyhow::bail!("Native client has no async transport configured")
             }
         };
-        self.account_single_rpc(
+        self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     518,
@@ -35,6 +44,7 @@ impl NativeClient {
                 ))
             },
             move |_, reply| crate::wire::decode_heartbeat(&reply),
+            before_submit,
         )
         .await
     }

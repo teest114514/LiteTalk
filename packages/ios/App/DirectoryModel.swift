@@ -24,37 +24,65 @@ struct ContactAvatarReply: Decodable {
 
 typealias ContactAvatarCache<Value> = ForegroundImageCache<ContactAvatarKey, Value>
 
+enum ContactAvatarMemoryPolicy {
+    static let entries = 192
+    static let bytes = 24 * 1024 * 1024
+
+    static func cost(width: Int, height: Int, bytesPerRow: Int) -> Int? {
+        guard (1...256).contains(width), (1...256).contains(height), bytesPerRow > 0 else { return nil }
+        let (cost, overflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+        return !overflow && cost <= bytes ? cost : nil
+    }
+}
+
 struct ForegroundImageCache<Key: Hashable, Value> {
     struct Entry {
         let value: Value?
         let expires: ContinuousClock.Instant
+        fileprivate let cost: Int
     }
 
     private let limit: Int
+    private let byteLimit: Int
+    private var bytes = 0
     private var entries: [Key: Entry] = [:]
     private var order: [Key] = []
 
-    init(limit: Int = 48) { self.limit = max(1, limit) }
+    init(limit: Int = 48, byteLimit: Int = .max) {
+        self.limit = max(1, limit)
+        self.byteLimit = max(0, byteLimit)
+    }
+
+    private mutating func discard(_ key: Key) {
+        if let entry = entries.removeValue(forKey: key) { bytes -= entry.cost }
+    }
 
     mutating func get(_ key: Key, at now: ContinuousClock.Instant) -> Entry? {
         order.removeAll { $0 == key }
         guard let entry = entries[key], entry.expires > now else {
-            entries.removeValue(forKey: key)
+            discard(key)
             return nil
         }
         order.append(key)
         return entry
     }
 
-    mutating func put(_ value: Value?, for key: Key, at now: ContinuousClock.Instant, lifetime: Duration? = nil) {
+    mutating func put(_ value: Value?, for key: Key, at now: ContinuousClock.Instant,
+                      lifetime: Duration? = nil, cost: Int = 0) {
         order.removeAll { $0 == key }
+        discard(key)
+        let cost = value == nil ? 0 : cost
+        guard (0...byteLimit).contains(cost) else { return }
+        while !order.isEmpty && (order.count >= limit || bytes > byteLimit - cost) {
+            discard(order.removeFirst())
+        }
         order.append(key)
-        entries[key] = .init(value: value, expires: now + (lifetime ?? .seconds(value == nil ? 90 : 900)))
-        if order.count > limit { entries.removeValue(forKey: order.removeFirst()) }
+        entries[key] = .init(value: value, expires: now + (lifetime ?? .seconds(value == nil ? 90 : 900)), cost: cost)
+        bytes += cost
     }
 
     mutating func invalidate(_ matches: (Key) -> Bool) {
-        for key in order.filter(matches) { entries.removeValue(forKey: key) }
+        for key in order.filter(matches) { discard(key) }
         order.removeAll(where: matches)
     }
 }
@@ -63,8 +91,9 @@ struct ForegroundImageCache<Key: Hashable, Value> {
 /// images keep their separate, foreground-only membership scope.
 struct ContactAvatarDiskCache {
     static let maximumBytes = 128 * 1024
-    static let refreshInterval: TimeInterval = 24 * 60 * 60
-    static let maximumAge: TimeInterval = 7 * refreshInterval
+    static let refreshInterval: TimeInterval = 60 * 60
+    static let maximumAge: TimeInterval = 7 * 24 * 60 * 60
+    static let temporaryRetryInterval: Duration = .seconds(10)
     static let retryInterval: Duration = .seconds(15 * 60)
     let directory: URL
     var limit = 256
@@ -83,6 +112,48 @@ struct ContactAvatarDiskCache {
         return directory.appendingPathComponent(Self.digest(["contact", key.peer]) + ".thumb")
     }
 
+    private static func date(_ time: timespec) -> Date {
+        Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1_000_000_000)
+    }
+
+    private static func marker(for file: URL) -> URL {
+        file.deletingPathExtension().appendingPathExtension("used")
+    }
+
+    private static func matchesCacheName(_ url: URL, ext: String) -> Bool {
+        let stem = url.deletingPathExtension().lastPathComponent.utf8
+        return url.pathExtension == ext && stem.count == 64 &&
+            stem.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    /// Call after a thumbnail has been decoded successfully. A zero-byte
+    /// marker is replaceable metadata, never an image or its freshness stamp.
+    func recordUse(_ key: ContactAvatarKey) {
+        guard let file = file(for: key) else { return }
+        let parent = directory.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } ?? -1
+        }
+        guard parent >= 0 else { return }
+        defer { Darwin.close(parent) }
+        let source = Darwin.openat(parent, file.lastPathComponent, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard source >= 0 else { return }
+        defer { Darwin.close(source) }
+        var thumb = stat()
+        guard fstat(source, &thumb) == 0, (thumb.st_mode & S_IFMT) == S_IFREG, thumb.st_nlink == 1,
+              (1...Self.maximumBytes).contains(Int(thumb.st_size)) else { return }
+        let age = Date.now.timeIntervalSince(Self.date(thumb.st_mtimespec))
+        guard age >= -60, age < Self.maximumAge else { return }
+
+        let marker = Darwin.openat(parent, Self.marker(for: file).lastPathComponent,
+            O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+        guard marker >= 0 else { return }
+        defer { Darwin.close(marker) }
+        var info = stat()
+        guard fstat(marker, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_nlink == 1, info.st_size == 0 else { return }
+        _ = Darwin.futimens(marker, nil)
+    }
+
     func read(_ key: ContactAvatarKey, now: Date = .now) -> (pixels: Data, refreshAfter: TimeInterval)? {
         guard let file = file(for: key) else { return nil }
         let fd = file.withUnsafeFileSystemRepresentation { path in
@@ -92,10 +163,9 @@ struct ContactAvatarDiskCache {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? handle.close() }
         var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
               (1...Self.maximumBytes).contains(Int(info.st_size)) else { return nil }
-        let written = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) +
-                           Double(info.st_mtimespec.tv_nsec) / 1_000_000_000)
+        let written = Self.date(info.st_mtimespec)
         let age = now.timeIntervalSince(written)
         guard age >= -60, age < Self.maximumAge, let bytes = try? handle.read(upToCount: Int(info.st_size) + 1),
               bytes.count == Int(info.st_size) else { return nil }
@@ -111,21 +181,50 @@ struct ContactAvatarDiskCache {
         #else
         try pixels.write(to: file, options: .atomic)
         #endif
-        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey]
-        let rows = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
-            .compactMap { url -> (URL, Date)? in
-                guard url.pathExtension == "thumb", let attrs = try? url.resourceValues(forKeys: keys),
-                      attrs.isRegularFile == true, let date = attrs.contentModificationDate else { return nil }
-                return (url, date)
-            }.sorted { $0.1 == $1.1 ? $0.0.lastPathComponent < $1.0.lastPathComponent : $0.1 > $1.1 }
-        let cutoff = Date.now.addingTimeInterval(-Self.maximumAge)
-        for (index, row) in rows.enumerated() where index >= max(1, limit) || row.1 < cutoff {
-            try? fm.removeItem(at: row.0)
+        try? fm.removeItem(at: Self.marker(for: file))
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
+        let now = Date.now
+        var usage: [String: Date] = [:]
+        func stem(_ url: URL) -> String { url.deletingPathExtension().lastPathComponent }
+        for url in files where Self.matchesCacheName(url, ext: "used") {
+            guard let attrs = try? url.resourceValues(forKeys: keys),
+                  attrs.isRegularFile == true, attrs.isSymbolicLink == false, attrs.fileSize == 0,
+                  let date = attrs.contentModificationDate, date <= now else { continue }
+            usage[stem(url)] = date
+        }
+        let cutoff = now.addingTimeInterval(-Self.maximumAge)
+        var readable: [(URL, Date)] = []
+        for url in files where Self.matchesCacheName(url, ext: "thumb") {
+            guard let attrs = try? url.resourceValues(forKeys: keys), attrs.isRegularFile == true,
+                  attrs.isSymbolicLink == false, let size = attrs.fileSize, (1...Self.maximumBytes).contains(size),
+                  let written = attrs.contentModificationDate, written > cutoff,
+                  written <= now.addingTimeInterval(60) else {
+                try? fm.removeItem(at: url)
+                try? fm.removeItem(at: Self.marker(for: url))
+                continue
+            }
+            let recent = usage[stem(url)].map { max($0, written) } ?? written
+            readable.append((url, recent))
+        }
+        readable.sort {
+            $0.1 == $1.1 ? $0.0.lastPathComponent < $1.0.lastPathComponent : $0.1 > $1.1
+        }
+        let keep = readable.prefix(max(1, limit))
+        let retained = Set(keep.map { stem($0.0) })
+        for (url, _) in readable.dropFirst(keep.count) {
+            try? fm.removeItem(at: url)
+        }
+        for url in files where Self.matchesCacheName(url, ext: "used") && !retained.contains(stem(url)) {
+            try? fm.removeItem(at: url)
         }
     }
 
     func invalidate(_ key: ContactAvatarKey) {
-        if let file = file(for: key) { try? FileManager.default.removeItem(at: file) }
+        if let file = file(for: key) {
+            try? FileManager.default.removeItem(at: file)
+            try? FileManager.default.removeItem(at: Self.marker(for: file))
+        }
     }
 }
 
@@ -144,12 +243,18 @@ struct DirectoryPage: Decodable {
 }
 
 struct ForegroundDirectorySchedule {
+    static let reconciliationInterval: TimeInterval = 24 * 60 * 60
     private var next: ContinuousClock.Instant?
 
-    func due(at now: ContinuousClock.Instant) -> Bool { next.map { now >= $0 } ?? true }
+    func due(at now: ContinuousClock.Instant, cache: DirectoryCache? = nil, date: Date = .now) -> Bool {
+        guard next.map({ now >= $0 }) ?? true else { return false }
+        guard let cache, !cache.more, let last = cache.lastFullSync else { return true }
+        let age = date.timeIntervalSince(last)
+        return age < 0 || age >= Self.reconciliationInterval
+    }
 
     mutating func completed(_ status: DirectoryStatus, at now: ContinuousClock.Instant) {
-        next = now + .seconds(status == .partial ? 3 : status == .updated ? 30 * 60 : 30)
+        next = now + .seconds(status == .partial ? 3 : status == .updated ? Self.reconciliationInterval : 30)
     }
 }
 
@@ -169,6 +274,8 @@ struct ContactChangePage: Decodable {
     let more: Bool
     let events: [ContactChangeEvent]
     let deferred: [DeferredContactChange]
+    var rosterVersions: [String: UInt32]? = nil
+    var announcementVersions: [String: UInt32]? = nil
 }
 
 struct ContactChangeObservation: Decodable {
@@ -180,7 +287,9 @@ struct ContactChangeObservation: Decodable {
         profile.id == peer && ContactChangeCheckpoint.validTarget(peer, own: own) &&
             DirectoryCache.validLabel(profile.displayName) &&
             (member == nil || ContactRemarkSnapshot.validPeer(peer)) &&
-            (preferences.map { member == true && $0.valid(for: peer, own: own) } ?? true)
+            (preferences.map {
+                (member == true || GroupCreationDraft.validRoom(peer)) && $0.valid(for: peer, own: own)
+            } ?? true)
     }
 }
 
@@ -373,6 +482,7 @@ struct ForegroundRosterSchedule {
 }
 
 struct DirectoryCache: Codable, Equatable {
+    var lastFullSync: Date?
     var cursor = DirectoryCursor()
     var more = false
     var identities: Set<String> = []
@@ -422,15 +532,16 @@ struct DirectoryCache: Codable, Equatable {
               removedContacts?.allSatisfy(ContactRemarkSnapshot.validPeer) ?? true,
               contacts.count <= 10_000, contacts.allSatisfy({ $0.key == $0.value.id && Self.validID($0.key) && $0.value.hasValidNames }),
               rosters.count <= 64,
+              (rosterRefreshVersions?.count ?? 0) <= 256,
+              (announcementRefreshVersions?.count ?? 0) <= 256,
               rosterRefreshVersions?.allSatisfy({ room, version in
-                  guard let roster = rosters[room] else { return false }
-                  return GroupCreationDraft.validRoom(room) && version > roster.version
+                  GroupCreationDraft.validRoom(room) && version > (rosters[room]?.version ?? 0)
               }) ?? true,
               groupAnnouncements?.allSatisfy({
                   $0.key == $0.value.room && $0.value.isValid && rosters[$0.key] != nil
               }) ?? true,
               announcementRefreshVersions?.allSatisfy({
-                  GroupCreationDraft.validRoom($0.key) && rosters[$0.key] != nil &&
+                  GroupCreationDraft.validRoom($0.key) &&
                       $0.value > (groupAnnouncements?[$0.key]?.version ?? 0)
               }) ?? true,
               rosters.values.reduce(0, { $0 + $1.members.count }) <= 20_000,

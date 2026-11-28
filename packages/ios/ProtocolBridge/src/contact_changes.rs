@@ -33,6 +33,8 @@ pub(crate) fn page(batch: ContactSyncBatch, prior: &[u8], own: &str) -> Option<V
         return None;
     }
     let mut events = Vec::new();
+    let mut rosters = std::collections::BTreeMap::new();
+    let mut announcements = std::collections::BTreeMap::new();
     let mut deferred = Vec::new();
     let mut bytes = 0usize;
     for command in batch.commands {
@@ -40,6 +42,16 @@ pub(crate) fn page(batch: ContactSyncBatch, prior: &[u8], own: &str) -> Option<V
         if command.id == 2 && !payload.is_empty() && payload.len() <= 256 * 1024 {
             if let Ok(row) = wire::decode_contact_record(payload) {
                 if valid_target(&row.username, own) {
+                    if let Some((room, members, detail)) = crate::group_versions(payload) {
+                        if let Some(version) = members {
+                            let wanted = rosters.entry(room.clone()).or_insert(0u32);
+                            *wanted = (*wanted).max(version);
+                        }
+                        if let Some(version) = detail {
+                            let wanted = announcements.entry(room).or_insert(0u32);
+                            *wanted = (*wanted).max(version);
+                        }
+                    }
                     events.push(json!({"kind":"lookup", "peer":row.username}));
                     continue;
                 }
@@ -63,20 +75,21 @@ pub(crate) fn page(batch: ContactSyncBatch, prior: &[u8], own: &str) -> Option<V
     Some(json!({
         "cursor":STANDARD.encode(batch.cursor), "more":more,
         "events":events, "deferred":deferred,
+        "rosterVersions":rosters, "announcementVersions":announcements,
     }))
 }
 
-pub(crate) fn observation(result: wire::ContactLookup, peer: &str, own: &str) -> Option<Value> {
+pub(crate) fn observation(result: wire::ContactLookup, peer: &str, own: &str, group_joined: bool) -> Option<Value> {
     if !valid_target(peer, own) {
         return None;
     }
     let record = crate::directory::one_contact(result, peer)?;
     let membership = crate::contact_removal::observe(&record, own).map(|row| row.member);
     let profile = crate::directory::contact_view(&record);
-    // Only an authoritative member record provides usable ordinary-contact
-    // preferences. A room caption alone doesn't establish room membership.
-    let preferences = if membership == Some(true) {
-        crate::thread_preferences::observe(record, peer, own, false).map(|row| row.view())
+    // Keep room authorization separate from ordinary-contact membership:
+    // a label cannot grant room membership or make a departed room writable.
+    let preferences = if membership == Some(true) || group_joined {
+        crate::thread_preferences::observe(record, peer, own, group_joined).map(|row| row.view())
     } else {
         None
     };
@@ -146,21 +159,35 @@ mod tests {
     }
 
     #[test]
+    fn contact_changes_retain_group_versions_from_the_independent_stream() {
+        let raw = p::message(&[
+            p::bytes(1, &p::bytes(1, b"room@chatroom")), p::uint(53, 11), p::uint(64, 12),
+        ]).unwrap();
+        let page = page(ContactSyncBatch {
+            cursor: fixture_cursor(3), continuation: vec![], raw: vec![],
+            commands: vec![wire::SyncCommand { id: 2, payload: raw }],
+        }, &[], "self").unwrap();
+        assert_eq!(page["events"], json!([{"kind":"lookup","peer":"room@chatroom"}]));
+        assert_eq!(page["rosterVersions"], json!({"room@chatroom":11}));
+        assert_eq!(page["announcementVersions"], json!({"room@chatroom":12}));
+    }
+
+    #[test]
     fn contact_changes_use_only_exact_authenticated_membership() {
         let wire = |record| wire::ContactLookup {
             contacts: vec![record],
             results: vec![0],
         };
         let mut record = crate::contact_remark::fixture_record("peer", "Observed", 3, b"");
-        assert!(observation(wire(record.clone()), "other", "self").is_none());
-        assert!(observation(wire(record.clone()), "peer", "peer").is_none());
+        assert!(observation(wire(record.clone()), "other", "self", false).is_none());
+        assert!(observation(wire(record.clone()), "peer", "peer", false).is_none());
         let mut incomplete = record.clone();
         incomplete.raw = p::bytes(1, &p::bytes(1, b"peer"));
-        let partial = observation(wire(incomplete), "peer", "self").unwrap();
+        let partial = observation(wire(incomplete), "peer", "self", false).unwrap();
         assert!(partial["member"].is_null());
         assert!(partial["preferences"].is_null());
         record.large_avatar_url = Some("https://ignored.invalid".to_string());
-        let verified = observation(wire(record), "peer", "self").unwrap();
+        let verified = observation(wire(record), "peer", "self", false).unwrap();
         assert_eq!(verified["member"], true);
         assert_eq!(verified["profile"]["displayName"], "Observed");
         assert!(!verified.to_string().contains("ignored.invalid"));

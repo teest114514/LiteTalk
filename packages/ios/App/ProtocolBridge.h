@@ -28,7 +28,11 @@ typedef struct XMNativeSession XMNativeSession;
 typedef struct { const uint8_t *bytes; size_t len; } XMNativeReply;
 /// Worker-only DNS preparation for the built-in route; does not log in.
 XMNativeReply xm_session_prepare_direct_profile(const uint8_t *account, size_t len);
+XMNativeReply xm_session_prepare_direct_discovery(void);
 XMNativeReply xm_session_refresh_direct_profile(const uint8_t *input, size_t len);
+/// Fresh phone QR owner. No account or vault is installed before acceptance.
+XMNativeSession *xm_session_new_for_direct_discovery(const uint8_t *input, size_t len,
+    const uint8_t *installation, size_t installation_len);
 XMNativeReply xm_session_set_direct_deepseek(const uint8_t *input, size_t len, uint8_t enabled);
 uint8_t xm_session_is_direct_webhook_url(const uint8_t *input, size_t len);
 XMNativeReply xm_session_set_direct_webhook(const uint8_t *input, size_t len, const uint8_t *target, size_t target_len);
@@ -87,8 +91,8 @@ XMNativeReply xm_session_send_original_video(const XMNativeSession *session, con
                                              const uint8_t *movie, size_t movie_len, const uint8_t *poster,
                                              size_t poster_len, int32_t source_fd, int32_t journal_fd,
                                              const XMFileTransfer *transfer);
-XMNativeReply xm_session_fetch_channels(const XMNativeSession *session, const uint8_t *input, size_t len,
-                                        const XMFileTransfer *transfer);
+XMNativeReply xm_session_fetch_channels_into(const XMNativeSession *session, const uint8_t *input, size_t len,
+                                             int32_t fd, const XMFileTransfer *transfer);
 XMNativeReply xm_session_fetch_video(const XMNativeSession *session, const uint8_t *input, size_t len);
 XMNativeReply xm_session_send_voice(const XMNativeSession *session, const uint8_t *input, size_t len,
                                     const uint8_t *pcm, size_t pcm_len);
@@ -98,8 +102,12 @@ XMNativeReply xm_session_fetch_voice(const XMNativeSession *session, const uint8
 XMNativeReply xm_decode_imported_silk(const uint8_t *input, size_t len);
 XMNativeReply xm_session_send_sticker(const XMNativeSession *session, const uint8_t *input, size_t len,
                                       const uint8_t *gif, size_t gif_len);
+/// status: 0 ok, 1 no source, 2 download, 3 integrity, 4 format, 5 canceled, 6 address not approved, 7 expired, 8 busy, 9 timeout.
+/// Optional diagnostic: 256 bytes; 32 records [source, stage, result, request, HTTP LE16, elapsed ms LE16].
 XMNativeReply xm_session_fetch_sticker(const XMNativeSession *session, const uint8_t *input, size_t len,
-                                      const XMFileTransfer *transfer);
+                                      const XMFileTransfer *transfer, uint8_t *status,
+                                      uint8_t *trace, size_t trace_len);
+XMNativeReply xm_sticker_still_preview(const uint8_t *input, size_t len);
 XMNativeReply xm_session_library_sticker(const XMNativeSession *session, const uint8_t *input, size_t len);
 XMNativeReply xm_session_download_sticker_pack(const XMNativeSession *session, const uint8_t *input, size_t len);
 XMNativeReply xm_make_sticker(const uint8_t *options, size_t options_len,
@@ -113,6 +121,18 @@ XMNativeReply xm_session_save_prepared_sticker(const XMNativeSession *session, c
 void xm_session_reply_free(XMNativeReply reply);
 void xm_session_cancel(const XMNativeSession *session);
 uint64_t xm_session_push_foreground(const XMNativeSession *session, uint8_t active);
+/// Keep an already-live phone socket, without scheduling new background connections.
+uint8_t xm_session_enter_passive_push(const XMNativeSession *session, uint64_t generation);
+/// Local foreground signal only. The callback must not reenter the bridge.
+/// Keep context live until matching removal (null callback) or revocation returns.
+typedef void (*XMForegroundWake)(void *context);
+uint8_t xm_session_set_push_wake(const XMNativeSession *session, uint64_t generation,
+    XMForegroundWake callback, void *context);
+/// Zero if unavailable; otherwise 0x80 | state (0-3) | message 0x04 | contact 0x08.
+uint8_t xm_session_take_push_events(const XMNativeSession *session, uint64_t generation);
+/// Publish a committed cursor without consuming queued hints.
+uint8_t xm_session_update_push_cursor(const XMNativeSession *session, uint64_t generation,
+    const uint8_t *cursor, size_t len);
 uint8_t xm_session_set_scene_parked(const XMNativeSession *session, uint8_t parked);
 uint8_t xm_session_suspend_for_call_pip(const XMNativeSession *session,
     uint64_t generation, const uint8_t *id, size_t len);
@@ -147,6 +167,7 @@ XMCallVideoPort *xm_session_take_call_video(const XMNativeSession *session, uint
                                             const uint8_t *id, size_t len);
 XMCallVideoFrame xm_call_video_pop(const XMCallVideoPort *port);
 uint8_t xm_call_video_active(const XMCallVideoPort *port);
+void xm_call_video_request_keyframe(const XMCallVideoPort *port);
 void xm_call_video_resync(const XMCallVideoPort *port);
 void xm_call_video_frame_free(XMCallVideoFrame frame);
 void xm_call_video_free(XMCallVideoPort *port);
@@ -156,7 +177,8 @@ uint8_t xm_call_video_camera_request(const XMCallVideoPort *port, uint8_t enable
 uint8_t xm_call_video_camera_status(const XMCallVideoPort *port);
 uint32_t xm_call_video_camera_generation(const XMCallVideoPort *port);
 uint8_t xm_call_video_camera_keyframe(const XMCallVideoPort *port, uint32_t generation);
-uint8_t xm_call_video_camera_frame(const XMCallVideoPort *port, uint32_t generation, const uint8_t *bytes, size_t len);
+uint64_t xm_call_video_camera_sent_packets(const XMCallVideoPort *port);
+uint8_t xm_call_video_camera_frame(const XMCallVideoPort *port, uint32_t generation, uint32_t capture_ms, const uint8_t *bytes, size_t len);
 /// Live receive roster. Display tickets expire when a track retires.
 typedef struct XMConferenceVideo XMConferenceVideo;
 XMConferenceVideo *xm_session_take_conference_video(const XMNativeSession *session, uint64_t generation,

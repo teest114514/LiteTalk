@@ -97,7 +97,7 @@ struct ContactRemarkPanel: View {
             if phase == .background { clear() }
             if phase == .active && live == nil { reload() }
         }
-        .confirmationDialog("修改微信备注？", isPresented: $confirm, titleVisibility: .visible, presenting: confirmation) { proposed in
+        .alert("修改微信备注？", isPresented: $confirm, presenting: confirmation) { proposed in
             Button(proposed.desired.isEmpty ? String(localized: "确认清除") : String(localized: "确认保存"), role: proposed.desired.isEmpty ? .destructive : nil) {
                 submit(proposed)
             }

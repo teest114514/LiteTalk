@@ -94,8 +94,8 @@ enum PhoneWorkspaceEntry: Equatable {
     var canOpenAfterPairing: Bool { self == .liveInbox }
 }
 
-/// At most one saved-credential attempt per foreground activation. A
-/// closing owner or locked Keychain can defer it; there is no retry timer.
+/// At most one bounded restore cycle per activation or network recovery.
+/// A closing owner or locked Keychain can defer the cycle.
 struct ForegroundReturnRestore {
     private var pending = false
 
@@ -106,6 +106,39 @@ struct ForegroundReturnRestore {
         guard pending, !blockedByLocalWork else { return false }
         pending = false
         return permitted
+    }
+}
+
+enum DirectRestorePolicy {
+    static func retryDelay(after attempt: Int, error: String?) -> Duration? {
+        guard error == "transport_unavailable" else { return nil }
+        switch attempt {
+        case 0: return .seconds(2)
+        case 1: return .seconds(6)
+        default: return nil
+        }
+    }
+
+    /// Only an explicitly initiated login may advance to a confirmation
+    /// push. A foreground reconnect reports the same rejection without a push.
+    static func shouldContinueLogin(error: String?, phoneDirect: Bool, userInitiated: Bool) -> Bool {
+        userInitiated && recovery(for: error, phoneDirect: phoneDirect) == .confirmOnAnotherDevice
+    }
+
+    static func offersManualDeviceApproval(phoneDirect: Bool, discovering: Bool, hasSavedDevice: Bool,
+                                          blockedByLogout: Bool) -> Bool {
+        phoneDirect && !discovering && hasSavedDevice && !blockedByLogout
+    }
+
+    enum Recovery: Equatable { case keep, confirmOnAnotherDevice, scan }
+
+    static func recovery(for error: String?, phoneDirect: Bool) -> Recovery {
+        switch error {
+        case "vault_missing", "vault_invalid", "saved_device_trust_rejected": return .scan
+        case "saved_device_approval_required" where phoneDirect: return .confirmOnAnotherDevice
+        case "approval_required" where !phoneDirect: return .scan
+        default: return .keep
+        }
     }
 }
 

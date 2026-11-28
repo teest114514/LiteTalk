@@ -70,6 +70,7 @@ pub(crate) enum Variant {
     Standard,
     Thumbnail,
     Original,
+    VideoPoster,
 }
 
 impl Variant {
@@ -78,13 +79,14 @@ impl Variant {
             Self::Standard => "standard",
             Self::Thumbnail => "thumbnail",
             Self::Original => "original",
+            Self::VideoPoster => "video_poster",
         }
     }
 
     fn fields(self) -> (&'static str, &'static str, &'static str, MediaQuality) {
         match self {
             Self::Standard => ("cdnmidimgurl", "aeskey", "length", MediaQuality::Standard),
-            Self::Thumbnail => (
+            Self::Thumbnail | Self::VideoPoster => (
                 "cdnthumburl",
                 "cdnthumbaeskey",
                 "cdnthumblength",
@@ -97,7 +99,7 @@ impl Variant {
     fn enterprise_fields(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Standard => ("tpurl", "aeskey", "tplength"),
-            Self::Thumbnail => ("tpthumburl", "tpthumbaeskey", "tpthumblength"),
+            Self::Thumbnail | Self::VideoPoster => ("tpthumburl", "tpthumbaeskey", "tpthumblength"),
             Self::Original => ("tphdurl", "aeskey", "tphdlength"),
         }
     }
@@ -271,6 +273,9 @@ pub(crate) fn plan_for(
     id: &str,
     variant: Variant,
 ) -> Option<DownloadPlan> {
+    if variant == Variant::VideoPoster {
+        return crate::videos::poster_for(payload, account, thread, id);
+    }
     if payload.len() > MAX_PACKET {
         return None;
     }
@@ -279,6 +284,11 @@ pub(crate) fn plan_for(
         return None;
     }
     if msg.message_type == 49 {
+        if variant == Variant::Thumbnail {
+            if let Some(thumb) = crate::stickers::thumbnail_for(payload, account, thread, id) {
+                return Some(DownloadPlan::Cdn(thumb));
+            }
+        }
         let content = crate::message_projection::quoted_media_content(&msg, account, 3)?;
         plan(image_node(&from_xml(&content)?)?, variant)
     } else {
@@ -297,12 +307,9 @@ pub(crate) fn original_plan(
 }
 
 pub(crate) fn preview_reservation(plan: &DownloadPlan, variant: Variant) -> Option<u64> {
-    if variant == Variant::Original {
-        return None;
-    }
     match plan.expected_bytes() {
         Some(size) if (1..=MAX_SOURCE as u64).contains(&size) => Some(size),
-        None if variant == Variant::Thumbnail => Some(512 * 1024),
+        None if matches!(variant, Variant::Thumbnail | Variant::VideoPoster) => Some(512 * 1024),
         _ => None,
     }
 }
@@ -361,6 +368,9 @@ pub(crate) fn verify_download(
     {
         return None;
     }
+    if variant == Variant::VideoPoster {
+        return Some(Preview::Still { bytes: first_preview(&bytes)?, limited: false });
+    }
     if matches!(
         image::guess_format(&bytes),
         Ok(ImageFormat::Gif | ImageFormat::WebP)
@@ -374,6 +384,10 @@ pub(crate) fn verify_download(
 }
 
 fn motion_preview(bytes: &[u8]) -> Option<Preview> {
+    motion_preview_with_limit(bytes, MAX_MOTION_FRAMES)
+}
+
+fn motion_preview_with_limit(bytes: &[u8], max_frames: u32) -> Option<Preview> {
     if bytes.len() > MAX_SOURCE {
         return None;
     }
@@ -389,7 +403,7 @@ fn motion_preview(bytes: &[u8]) -> Option<Preview> {
             let mut decoder = GifDecoder::new(Cursor::new(bytes)).ok()?;
             decoder.set_limits(limits).ok()?;
             let cycles = decoder.loop_count();
-            present_frames(decoder.into_frames(), info.frames, cycles)
+            present_frames(decoder.into_frames(), info.frames, cycles, max_frames)
         }
         "image/webp" => {
             // The protocol can retain trailing storage bytes, but never feed
@@ -401,7 +415,7 @@ fn motion_preview(bytes: &[u8]) -> Option<Preview> {
             decoder.set_limits(limits).ok()?;
             if decoder.has_animation() {
                 let cycles = decoder.loop_count();
-                present_frames(decoder.into_frames(), info.frames, cycles)
+                present_frames(decoder.into_frames(), info.frames, cycles, max_frames)
             } else {
                 let orientation = decoder.orientation().ok()?;
                 let mut image = DynamicImage::from_decoder(decoder).ok()?;
@@ -413,13 +427,13 @@ fn motion_preview(bytes: &[u8]) -> Option<Preview> {
     }
 }
 
-fn present_frames(mut source: Frames<'_>, count: u32, cycles: LoopCount) -> Option<Preview> {
+fn present_frames(mut source: Frames<'_>, count: u32, cycles: LoopCount, max_frames: u32) -> Option<Preview> {
     let first = source.next()?.ok()?;
     let (width, height) = first.buffer().dimensions();
     if width == 0 || height == 0 || count == 0 {
         return None;
     }
-    if count == 1 || count > MAX_MOTION_FRAMES {
+    if count == 1 || count > max_frames {
         return first_frame(first.buffer(), count > 1);
     }
     // Uniform dimensions so playback and pinch zoom never jump between
@@ -509,6 +523,18 @@ fn encode_frame(image: &RgbaImage) -> Option<Vec<u8>> {
             .ok()?;
     }
     Some(bytes)
+}
+
+/// Normalize animated previews to a still without handing original
+/// animation bytes to the thumbnail consumer.
+pub(crate) fn first_preview(input: &[u8]) -> Option<Vec<u8>> {
+    match image::guess_format(input) {
+        Ok(ImageFormat::Gif | ImageFormat::WebP) => match motion_preview_with_limit(input, 1)? {
+            Preview::Still { bytes, .. } => Some(bytes),
+            Preview::Motion { frames, .. } => frames.into_iter().next().map(|frame| frame.bytes),
+        },
+        _ => preview(input),
+    }
 }
 
 fn preview(input: &[u8]) -> Option<Vec<u8>> {

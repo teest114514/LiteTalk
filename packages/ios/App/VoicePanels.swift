@@ -272,6 +272,8 @@ struct VoicePlaybackPanel: View {
     @State private var wav: Data?
     @State private var loading = false
     @State private var failed = false
+    @State private var exportFailureLog: DownloadDiagnostic?
+    @State private var failureLog: DownloadDiagnostic?
     @State private var transcription = VoiceTranscription()
     @State private var language = VoiceTranscriptionLanguage.mandarin
     @State private var preparingExport: Task<Void, Never>?
@@ -332,7 +334,10 @@ struct VoicePlaybackPanel: View {
                                 .buttonStyle(.borderedProminent)
                                 .disabled(transcription.phase.busy || preparingExport != nil || exporting != nil)
                             }
-                            if failed { Text(String(localized: "暂时无法播放，或此语音格式不受支持。")).font(.footnote).foregroundStyle(.secondary) }
+                            if failed {
+                                Text(String(localized: "暂时无法播放，或此语音格式不受支持。")).font(.footnote).foregroundStyle(.secondary)
+                                if let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                            }
                             if workspace != nil {
                                 transcriptionCard(voice)
                                 exportCard
@@ -469,6 +474,7 @@ struct VoicePlaybackPanel: View {
                 .disabled(scene != .active || loading || transcription.phase.busy || exporting != nil)
             }
             if let exportNote { Text(exportNote).font(.footnote).foregroundStyle(.secondary) }
+            if let exportFailureLog { DownloadLogButton(diagnostic: exportFailureLog) }
             Text(String(localized: "只有你选择保存位置才会导出；保存到 iCloud Drive 的文件可能会同步。"))
                 .font(.footnote).foregroundStyle(.secondary)
         }
@@ -489,6 +495,7 @@ struct VoicePlaybackPanel: View {
               currentExport(source, lease: lease, workspace: workspace) else { return }
         player.pause()
         exportNote = nil
+        exportFailureLog = nil
         exportDraft = nil
         let id = UUID()
         exportGeneration = id
@@ -497,17 +504,20 @@ struct VoicePlaybackPanel: View {
         }
         preparingExport = Task {
             defer { if exportGeneration == id { preparingExport = nil } }
+            var stage = DownloadDiagnostic.Stage.request
             do {
                 let data: Data
                 if !format.encoded, let wav { data = wav }
                 else { data = try await workspace.downloadVoice(source.key, encoded: format.encoded, permits: allowed) }
                 guard allowed(), !Task.isCancelled else { return }
+                stage = .storage
                 let copy = try await format.stageNativeBytes(data)
                 guard allowed(), !Task.isCancelled, copy.ready else { return }
                 exportDraft = .init(source: source, lease: lease, format: format, copy: copy)
             } catch {
                 if !Task.isCancelled, allowed() {
                     exportNote = String(localized: "没有取得所选格式的已校验副本，未保存任何文件。")
+                    exportFailureLog = .init(format.encoded ? .originalVoice : .voice, error: error, stage: stage)
                 }
             }
         }
@@ -520,6 +530,7 @@ struct VoicePlaybackPanel: View {
         exportDraft = nil
         exporting = nil
         exportNote = nil
+        exportFailureLog = nil
     }
 
     private func transcribe(_ voice: AttachedVoice) {
@@ -541,17 +552,23 @@ struct VoicePlaybackPanel: View {
         token = request
         loading = true
         failed = false
+        failureLog = nil
         pending = Task {
             defer { if token == request { loading = false; pending = nil } }
+            var stage = DownloadDiagnostic.Stage.request
             do {
                 let data: Data
                 if let workspace { data = try await workspace.downloadVoice(key, permits: permits) }
                 else { data = try store.demoVoice(for: key) }
                 guard !Task.isCancelled, token == request, available == voice, scene == .active else { return }
+                stage = .decode
                 try player.start(data)
                 wav = data
             } catch {
-                if !Task.isCancelled, token == request, available == voice { failed = true }
+                if !Task.isCancelled, token == request, available == voice {
+                    failed = true
+                    failureLog = .init(.voice, error: error, stage: stage)
+                }
             }
         }
     }
@@ -566,5 +583,6 @@ struct VoicePlaybackPanel: View {
         wav = nil
         loading = false
         failed = false
+        failureLog = nil
     }
 }

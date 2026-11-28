@@ -28,11 +28,11 @@ struct PhotosMediaSource: Identifiable, Sendable {
 
     init?(video: StagedVideo) {
         guard video.ready, ["mp4", "mov"].contains(video.url.pathExtension) else { return nil }
-        self.init(kind: .video, url: video.url, byteCount: video.staging.expectedBytes, staging: video.staging)
+        self.init(kind: .video, url: video.url, byteCount: video.byteCount, staging: video.staging)
     }
 
     init?(channels: StagedChannelsVideo) {
-        guard channels.staging.ready, channels.url.pathExtension == "mp4" else { return nil }
+        guard channels.ready, channels.url.pathExtension == "mp4" else { return nil }
         self.init(kind: .video, url: channels.url, byteCount: channels.byteCount, staging: channels.staging)
     }
 }
@@ -158,7 +158,7 @@ struct PhotosMediaSaveButton: View {
             }
         }
         .font(.footnote)
-        .confirmationDialog("保存这份媒体到「照片」？", isPresented: $confirming, titleVisibility: .visible) {
+        .alert("保存这份媒体到「照片」？", isPresented: $confirming) {
             Button("保存到「照片」") {
                 guard work == nil, scene == .active, permits(), source.ready else { return }
                 work = Task {

@@ -17,6 +17,12 @@ private enum DirectPhoneRouteChecks {
         let first = try profile(account: "wxid_fixture", short: "8.8.8.8:80", device: 4)
         let refreshed = try profile(account: "wxid_fixture", short: "1.1.1.1:80", device: 4)
         let other = try profile(account: "wxid_other", short: "1.1.1.1:80", device: 4)
+        let vpn = try profile(account: "wxid_fixture", short: "198.18.0.7:80", device: 4)
+        let privateRoute = try profile(account: "wxid_fixture", short: "10.0.0.8:80", device: 4)
+        let originalRoute = try DirectPhoneRoute(stored: first.data)
+        let vpnUpdate = try originalRoute.updating(vpn)
+        let privateUpdate = try originalRoute.updating(privateRoute)
+        precondition(vpnUpdate.vaultBinding.data == first.data && privateUpdate.vaultBinding.data == first.data)
         let wrongDevice = try profile(account: "wxid_fixture", short: "1.1.1.1:80", device: 5)
         let original = try DirectPhoneRoute(stored: first.data)
         precondition(original.active == first && original.vaultBinding.data == first.data)
@@ -45,7 +51,12 @@ private enum DirectPhoneRouteChecks {
         precondition(disk.bytes == original.active.data) // Legacy inspection is read-only.
         precondition((try? legacy.adding(original, expected: original)) == nil)
         let sameID = try profile(account: a.uppercased(), short: "1.1.1.1:80", device: 6)
-        precondition((try? legacy.adding(.init(new: sameID), expected: original)) == nil)
+        do {
+            _ = try legacy.adding(.init(new: sameID), expected: original)
+            preconditionFailure("scan-to-add cannot replace an existing account")
+        } catch DirectPhoneProfile.Issue.existingAccount {
+            precondition(disk.bytes == original.active.data)
+        }
         precondition((try? legacy.adding(other, expected: nil)) == nil)
 
         let two = try legacy.adding(other, expected: original)

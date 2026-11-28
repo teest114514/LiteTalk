@@ -4,6 +4,7 @@
 use serde_json::{json, Value};
 use wechat_protocol::{protobuf as p, wire};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 mod attachment_sink;
 mod attachments;
 pub mod call_audio;
@@ -296,13 +297,14 @@ fn project_batch_with_calls(
         read_cutoffs,
         roster_versions,
         announcement_versions,
+        sticker_library_changed,
     ) = project_commands(batch.commands, account)?;
     serde_json::to_vec(&json!({
         "cursor": batch.cursor, "hasMore": batch.continuation,
         "messages": messages, "recalls": recalls, "deferred": deferred, "quoteBlockedThreads": quote_blocked,
         "friendRequests":friend_requests, "contactRemovals":contact_removals, "readCutoffs":read_cutoffs,
         "callEvents":call_events, "rosterVersions":roster_versions,
-        "announcementVersions":announcement_versions
+        "announcementVersions":announcement_versions, "stickerLibraryChanged":sticker_library_changed
     }))
     .ok()
 }
@@ -317,6 +319,7 @@ type ProjectedCommands = (
     std::collections::BTreeMap<String, u32>,
     std::collections::BTreeMap<String, u32>,
     std::collections::BTreeMap<String, u32>,
+    bool,
 );
 
 /// Field 53 and 64 are the member and detail versions already consumed
@@ -344,6 +347,7 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
     let mut read_cutoffs = std::collections::BTreeMap::<String, u32>::new();
     let mut roster_versions = std::collections::BTreeMap::<String, u32>::new();
     let mut announcement_versions = std::collections::BTreeMap::<String, u32>::new();
+    let mut sticker_library_changed = false;
     for command in commands {
         if command.id == 2 {
             if let Some((room, members, detail)) = group_versions(&command.payload) {
@@ -369,6 +373,11 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
             let msg = wire::decode_add_message(&command.payload, account).ok()?;
             if msg.from != account && msg.to != account {
                 return None;
+            }
+            if sticker_library::supported_sticker_control(&msg, account) {
+                sticker_library_changed = true;
+                deferred.push(json!({"kind":command.id, "payload":command.payload}));
+                continue;
             }
             if let Some((thread, time, partial)) = read_sync::remote(&msg, account) {
                 let cutoff = read_cutoffs.entry(thread).or_default();
@@ -469,15 +478,27 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                     emit(row);
                     continue;
                 }
+                if let Some((sticker, supported)) = stickers::project_shared(&msg, account) {
+                    emit(json!({
+                        "id":id, "threadID":msg.peer, "body":"表情",
+                        "outgoing":msg.outgoing, "timestamp":msg.created_at,
+                        "groupSenderID":group_sender, "attachedSticker":sticker
+                    }));
+                    if !supported {
+                        deferred.push(json!({"kind":command.id, "payload":command.payload}));
+                    }
+                    continue;
+                }
                 if let Some((file, supported)) = attachments::project(&msg, account) {
                     emit(json!({
                         "id":id, "threadID":msg.peer, "body":"文件",
                         "outgoing":msg.outgoing, "timestamp":msg.created_at,
                         "groupSenderID":group_sender, "attachedFile":file
                     }));
-                    if supported {
-                        continue;
+                    if !supported {
+                        deferred.push(json!({"kind":command.id, "payload":command.payload}));
                     }
+                    continue;
                 }
                 if msg.message_type == 47 {
                     let (sticker, supported) = stickers::project(&msg, account);
@@ -500,7 +521,7 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                         }
                     }
                 }
-                if msg.message_type == 43 {
+                if matches!(msg.message_type, 43 | 62) {
                     let (clip, supported) = videos::project(&msg, account);
                     emit(json!({
                         "id":id, "threadID":msg.peer, "body":"视频",
@@ -522,6 +543,20 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                     if offered.is_some() {
                         continue;
                     }
+                }
+                if let Some((subtype, summary)) = message_projection::application_preview(&msg, account) {
+                    let placeholder = summary.is_none();
+                    let expansion = (subtype == 40 && forwarded_card::expansion_request(&msg, account).is_some())
+                        .then(|| STANDARD.encode(&msg.raw));
+                    emit(json!({
+                        "id":id, "threadID":msg.peer, "body":summary.as_deref().unwrap_or("暂不支持的消息"),
+                        "outgoing":msg.outgoing, "timestamp":msg.created_at, "groupSenderID":group_sender,
+                        "applicationMessage":{"subtype":subtype,"placeholder":placeholder,"expansionPacket":expansion}
+                    }));
+                    if placeholder && expansion.is_none() {
+                        deferred.push(json!({"kind":command.id, "payload":command.payload}));
+                    }
+                    continue;
                 }
                 if msg.message_type == 1 {
                     if let Some(body) = msg.content_text {
@@ -546,6 +581,7 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
         read_cutoffs,
         roster_versions,
         announcement_versions,
+        sticker_library_changed,
     ))
 }
 
@@ -860,6 +896,71 @@ mod tests {
     }
 
     #[test]
+    fn app_message_adaptation_displays_safe_summaries_and_keeps_unsupported_evidence() {
+        let app = |subtype, fields: &str| format!("<msg><appmsg><type>{subtype}</type>{fields}</appmsg></msg>");
+        let shared = app(1, "<title>https://example.invalid/shared?a=1&amp;b=2</title><des>not the body</des>");
+        let location = app(17, "<title>Meet here</title><url>https://private.invalid/join</url>");
+        let file = app(74, "<title>report.pdf</title><appattach><fileuploadtoken>private-token</fileuploadtoken></appattach>");
+        let group = format!("member:\n{}", app(87, "<title>Wrong field</title><announcement><![CDATA[<b>private editor</b>]]></announcement><textannouncement>Ready &amp; posted</textannouncement>"));
+        let unknown = app(777, "<title>private-unknown-body</title>");
+        let duplicate = app(1, "<title>unverified</title><type>8</type>");
+        let forbidden = app(1, "<title>forged&#x202E;text</title>");
+        let sticker = app(8, "<title>unverified GIF preview</title>");
+        let commands = [
+            ("peer", shared.as_str(), 49), ("peer", location.as_str(), 49), ("peer", file.as_str(), 49),
+            ("room@chatroom", group.as_str(), 49), ("peer", unknown.as_str(), 49), ("peer", duplicate.as_str(), 49),
+            ("peer", "<sysmsg type='unrecognized'/>", 10002), ("peer", forbidden.as_str(), 49),
+            ("peer", "control bytes", 123), ("peer", sticker.as_str(), 49),
+        ].into_iter().enumerate().map(|(i,(from, body, kind))| (
+            5, fixture_message_kind(from, "self", body, 600 + i as u64, 1, kind)
+        )).collect::<Vec<_>>();
+        let decode = |commands: &[(u64, Vec<u8>)]| -> Value {
+            serde_json::from_slice(&decode_page(&pack_sync(commands, 1, 0).unwrap(), &[], "self").unwrap()).unwrap()
+        };
+        let page = decode(&commands);
+        let rows = page["messages"].as_array().unwrap();
+        let summary = |subtype| json!({"subtype":subtype,"placeholder":false});
+        assert_eq!(rows.len(), 7);
+        for (index, subtype, body) in [
+            (0, 1, "https://example.invalid/shared?a=1&b=2"),
+            (1, 17, "实时位置共享\nMeet here"),
+            (2, 74, "文件上传通知\nreport.pdf"),
+            (3, 87, "群公告\nReady & posted"),
+        ] {
+            assert_eq!(rows[index]["applicationMessage"], summary(subtype));
+            assert_eq!(rows[index]["body"], body);
+        }
+        assert_eq!(rows[3]["groupSenderID"], "member");
+        assert_eq!(rows[4]["applicationMessage"], json!({"subtype":777,"placeholder":true}));
+        assert_eq!(rows[4]["body"], "暂不支持的消息");
+        assert_eq!(rows[5]["applicationMessage"], json!({"subtype":1,"placeholder":true}));
+        assert_eq!(rows[6]["body"], "表情");
+        assert!(rows[6]["attachedSticker"]["protectedPacket"].is_null());
+        assert_eq!(page["deferred"].as_array().unwrap().len(), 6);
+        for row in rows {
+            let shown = row.to_string();
+            for secret in ["private-unknown-body", "private-token", "private.invalid", "private editor", "forged"] {
+                assert!(!shown.contains(secret));
+            }
+        }
+
+        // The same path also repairs previously deferred messages, without
+        // returning an unknown control or consuming unsupported evidence.
+        let args = serde_json::to_vec(&json!([
+            {"kind":5,"payload":commands[3].1}, {"kind":5,"payload":commands[4].1},
+        ])).unwrap();
+        let run = |buffer, size| unsafe {
+            xm_reproject_deferred(args.as_ptr(), args.len(), b"self".as_ptr(), 4, buffer, size)
+        };
+        let mut out = vec![0; run(std::ptr::null_mut(), 0)];
+        assert_ne!(out.len(), 0);
+        assert_eq!(run(out.as_mut_ptr(), out.len()), out.len());
+        let repaired: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(repaired["messages"], json!([rows[3], rows[4]]));
+        assert_eq!(repaired["deferred"], json!([{"kind":5,"payload":commands[4].1}]));
+    }
+
+    #[test]
     fn static_cards_preserve_safe_direct_and_group_metadata_and_defer_unsupported_forms() {
         let contact = "<msg username='sample_user' nickname='Sample &amp; Friend' bigheadimgurl='https://do-not-open.invalid'/>";
         let pin = "<msg><location x='-12.5' y='45.25' scale='-2' label='Trail &amp; bridge' poiname='A park' maptype='supplied' poiid='sample-poi'/></msg>";
@@ -908,6 +1009,48 @@ mod tests {
         assert!(rows[2]["attachedLocation"].is_null() && rows[2]["attachedContact"].is_null());
         assert_eq!(projected["deferred"].as_array().unwrap().len(), 4);
         assert!(!projected.to_string().contains("do-not-open.invalid"));
+    }
+
+    #[test]
+    fn deferred_contact_card_and_short_video_use_existing_validated_projection() {
+        let card = fixture_message_kind(
+            "room@chatroom", "self",
+            "wxid_member:\n<msg username='sample_user' nickname='Sample &amp; Friend' bigheadimgurl='https://do-not-open.invalid'/>",
+            81, 100, 66,
+        );
+        let video = fixture_message_kind(
+            "peer", "self",
+            "<msg><videomsg cdnvideourl='short-video-fixture' length='200' playlength='5' aeskey='01010101010101010101010101010101'/></msg>",
+            82, 101, 62,
+        );
+        let unsupported = fixture_message_kind(
+            "peer", "self",
+            "<msg><videomsg length='200' tpvideourl='https://do-not-open.invalid/video' tpauthkey='synthetic' aeskey='01010101010101010101010101010101'/></msg>",
+            83, 102, 62,
+        );
+        let input = serde_json::to_vec(&json!([
+            {"kind":5, "payload":card}, {"kind":5, "payload":video}, {"kind":5, "payload":unsupported},
+        ])).unwrap();
+        let run = |output, size| unsafe {
+            xm_reproject_deferred(input.as_ptr(), input.len(), b"self".as_ptr(), 4, output, size)
+        };
+        let len = run(std::ptr::null_mut(), 0);
+        assert_ne!(len, 0);
+        let mut data = vec![0; len];
+        assert_eq!(run(data.as_mut_ptr(), len), len);
+        let page: Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(page["cursor"], json!([]));
+        assert_eq!(page["messages"][0]["attachedContact"], json!({"username":"sample_user","nickname":"Sample & Friend"}));
+        assert_eq!(page["messages"][0]["groupSenderID"], "wxid_member");
+        assert_eq!(page["messages"][1]["attachedVideo"]["seconds"], 5);
+        assert_eq!(page["messages"][1]["attachedVideo"]["copies"], json!([{"kind":"standard","byteCount":200}]));
+        assert!(videos::plan_for(&video, "self", "peer", "82", videos::CopyKind::Standard).is_some());
+        assert!(videos::plan_for(&video, "self", "different", "82", videos::CopyKind::Standard).is_none());
+        assert!(videos::plan_for(&video, "self", "peer", "999", videos::CopyKind::Standard).is_none());
+        assert!(page["messages"][2]["attachedVideo"]["protectedPacket"].is_null());
+        assert_eq!(page["messages"][2]["attachedVideo"]["copies"], json!([]));
+        assert_eq!(page["deferred"], json!([{"kind":5,"payload":unsupported}]));
+        assert!(!page.to_string().contains("do-not-open.invalid"));
     }
 
     #[test]

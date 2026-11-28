@@ -60,6 +60,39 @@ pub(crate) fn verified(bytes: Vec<u8>) -> Option<Vec<u8>> {
     .then_some(bytes)
 }
 
+/// The upstream Channels resolver still buffers for verification. Keep that
+/// buffer in Rust and hand Swift only the receipt for its private file.
+pub(crate) async fn stage_verified(
+    bytes: &[u8],
+    sink: &mut crate::attachment_sink::AttachmentSink,
+    current: impl Fn() -> bool,
+) -> anyhow::Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    use wechat_protocol::media::AsyncDownloadSink;
+
+    let output = async {
+        anyhow::ensure!(
+            (1..=MAX_BYTES).contains(&bytes.len()),
+            "Invalid verified length"
+        );
+        let mut digest = Sha256::new();
+        for chunk in bytes.chunks(256 * 1024) {
+            anyhow::ensure!(current(), "Channels scope ended");
+            sink.write_all(chunk).await?;
+            digest.update(chunk);
+        }
+        let length = bytes.len() as u64;
+        sink.finish_received(length).await?;
+        anyhow::ensure!(current(), "Channels scope ended");
+        Ok((length, format!("{:x}", digest.finalize())))
+    }
+    .await;
+    if output.is_err() {
+        sink.discard().await;
+    }
+    output
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -67,6 +100,42 @@ pub(crate) mod tests {
     use serde_json::{json, Value};
 
     pub(crate) const CARD: &str = r#"<msg><appmsg><type>51</type><title>Upgrade notice</title><url>https://invalid.test/upgrade</url><finderFeed><objectId>18446744073709551000</objectId><feedType>4</feedType><nickname>Publisher</nickname><desc>Synthetic Channels post</desc><mediaCount>1</mediaCount><objectNonceId>12345678901234567890_0_private</objectNonceId><mediaList><media><videoPlayDuration>19</videoPlayDuration><url>https://invalid.test/private</url><mediaType>4</mediaType></media></mediaList></finderFeed></appmsg></msg>"#;
+
+    #[test]
+    fn channels_stage_returns_digest_and_discards_cancelled_write() {
+        use crate::attachment_sink::{tests::Temporary, AttachmentSink};
+        use sha2::{Digest, Sha256};
+        use std::{cell::Cell, io::Read};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let bytes = vec![0x51; 300_000];
+        let (tmp, file) = Temporary::new();
+        let (cancelled, other) = Temporary::new();
+        runtime.block_on(async {
+            let mut sink = AttachmentSink::new(file, MAX_BYTES as u64).unwrap();
+            let receipt = stage_verified(&bytes, &mut sink, || true).await.unwrap();
+            assert_eq!(
+                receipt,
+                (bytes.len() as u64, format!("{:x}", Sha256::digest(&bytes)))
+            );
+            let mut written = Vec::new();
+            tmp.open().read_to_end(&mut written).unwrap();
+            assert_eq!(written, bytes);
+
+            let mut sink = AttachmentSink::new(other, MAX_BYTES as u64).unwrap();
+            let checks = Cell::new(0);
+            assert!(stage_verified(&bytes, &mut sink, || {
+                checks.set(checks.get() + 1);
+                checks.get() == 1
+            })
+            .await
+            .is_err());
+        });
+        assert_eq!(cancelled.size(), 0);
+    }
 
     #[test]
     fn ios_channels_cover_only_resolves_the_current_advertised_post() {

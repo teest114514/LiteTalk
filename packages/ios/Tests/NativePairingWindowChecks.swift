@@ -57,12 +57,23 @@ private enum NativePairingWindowChecks {
         interrupted.transportFailed(at: at(4))
         precondition(interrupted.step(at: at(5), checking: false) == .expire)
         precondition(interrupted.renewed(scan: 20, approval: 80, remaining: 2, now: at(5)) == nil)
+        precondition(NativePairingWindow(deviceApproval: 0, now: start) == nil)
+        precondition(NativePairingWindow(deviceApproval: 901, now: start) == nil)
+        var approval = NativePairingWindow(deviceApproval: 300, now: start)!
+        precondition(approval.stage == .scanned && approval.renewalsRemaining == 0)
+        precondition(approval.secondsLeft(at: start) == 300)
+        precondition(approval.startPoll(at: at(2)))
+        approval.transportFailed(at: at(2))
+        precondition(approval.observe(.scanned, remaining: 290, at: at(4)))
+        precondition(approval.observe(.approved, remaining: 280, at: at(6)))
+        precondition(approval.step(at: at(286), checking: false) == .expire)
+
         let lan: UInt32 = 0xffff_ff00
         precondition(NativePairingLAN(local: "192.168.1.10", scanner: "192.168.1.11", mask: lan) != nil)
         for invalid in ["192.168.1.10", "192.168.2.11", "192.168.1.0", "192.168.1.255", "192.168.01.11", "8.8.8.8"] {
             precondition(NativePairingLAN(local: "192.168.1.10", scanner: invalid, mask: lan) == nil)
         }
         precondition(NativePairingLAN(local: "192.168.1.10", scanner: "192.168.1.11", mask: 0) == nil)
-        print("Native QR checks passed: suspension retains the same deadline, with Wi-Fi peer scope and manual completion preserved.")
+        print("Native pairing checks passed: QR and no-QR confirmation deadlines, suspension and Wi-Fi scope.")
     }
 }

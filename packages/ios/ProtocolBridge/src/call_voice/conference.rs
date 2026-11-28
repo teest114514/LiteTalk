@@ -305,6 +305,13 @@ impl PersonalTransport for Host<'_> {
             {
                 return Err(CallRpcNotSubmitted.into());
             }
+            if action == Action::Exit {
+                owner.shared.terminal_handoff(if route == CallHostRoute::Cancel {
+                    TerminalAction::Cancel
+                } else {
+                    TerminalAction::Exit
+                });
+            }
             if matches!(
                 action,
                 Action::Join
@@ -337,7 +344,6 @@ impl PersonalTransport for Host<'_> {
                     while Instant::now() < cutoff
                         && owner.progressing()
                         && owner.shared.audio_open.load(Ordering::Acquire)
-                        && !owner.shared.relay_review_wakes_waiter()
                         && previous == audio.as_ref().map(CallAudioMedia::capture_binding)
                         && camera.as_ref().is_none_or(|camera| camera.next().is_none())
                         && owner
@@ -382,11 +388,17 @@ pub(super) fn run(
     generation: u64,
     rules: RelayRules,
 ) -> Result<Phase> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let owner = if rules.uses_restored_phone_session() {
+        prepare_phone_call(CallHostRoute::AppAuth, &runtime, client, &mut state, owner)?
+    } else {
+        owner
+    };
     let mut host = Host {
         client,
-        runtime: tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?,
+        runtime,
         owner: owner.clone(),
         stage: Cell::new(Stage::Fresh),
         creating: matches!(&entry, Entry::Create { .. }),
@@ -517,13 +529,11 @@ pub(super) fn run(
     owner.shared.silence();
     owner.shared.publish(Phase::Ending);
     host.stage.set(Stage::Teardown);
-    if !owner.current()
-        || session
-            .exit(&host, &mut state, authority, tasks.next()?)
-            .is_err()
-    {
-        return Ok(Phase::Unconfirmed);
-    }
+    if !owner.current() { return Ok(Phase::Unconfirmed); }
+    let result = session.exit(&host, &mut state, authority, tasks.next()?);
+    // It may instead have verified the member already departed, without an RPC.
+    owner.shared.finish_terminal(None, result.is_ok());
+    if result.is_err() { return Ok(Phase::Unconfirmed); }
     Ok(phase)
 }
 
@@ -578,20 +588,10 @@ fn run_joined(
     if !owner.progressing() {
         return Ok(Phase::Ended);
     }
-    let review_cutoff = Instant::now() + Duration::from_secs(15);
-    if rules.phone_review {
-        host.poll_cutoff.set(review_cutoff);
+    if !owner.progressing() || !session.has_room() || !session.own_membership_ready() {
+        return Ok(Phase::Ended);
     }
-    let (connection, udp, endpoint) = loop {
-        if !owner.progressing() || !session.has_room() || !session.own_membership_ready() {
-            return Ok(Phase::Ended);
-        }
-        if let Some(candidate) = owner.shared.authorize_relay(&rules, &session.relay_candidates()?)? {
-            break candidate;
-        }
-        ensure!(Instant::now() < review_cutoff, "Conference relay review expired");
-        poll(session, host, state, authority, tasks)?;
-    };
+    let (connection, udp, endpoint) = owner.shared.authorize_relay(&rules, &session.relay_candidates()?)?;
     let selected = session.take_media(connection, udp)?;
     ensure!(selected.endpoint == endpoint);
     owner.shared.publish_roster(RosterView::conference(

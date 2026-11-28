@@ -2162,6 +2162,7 @@ dependencies = [
  "image",
  "md-5",
  "reqwest",
+ "rustls",
  "roxmltree",
  "serde",
  "serde_json",

@@ -156,6 +156,10 @@ impl Remembered {
 
     pub(crate) fn load(&self) -> Result<AccountState, VaultError> {
         let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
+        self.load_locked()
+    }
+
+    fn load_locked(&self) -> Result<AccountState, VaultError> {
         self.ensure_allowed()?;
         let bytes = self.backend.read(&self.slot)?;
         if bytes.is_empty() || bytes.len() > MAX_BYTES {
@@ -196,9 +200,69 @@ impl Remembered {
         self.enable_updates()
     }
 
+    /// Initial enrollment must never replace any existing physical slot.
+    pub(crate) fn remember_new(&self, state: &AccountState) -> Result<(), VaultError> {
+        let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
+        self.ensure_allowed()?;
+        match self.backend.status(&self.slot) {
+            Err(VaultError::Missing) => (),
+            Err(error) => return Err(error),
+            Ok(()) => return Err(VaultError::Invalid),
+        }
+        self.save(state)?;
+        self.enable_updates()
+    }
+
+    /// A late confirmation or service rejection must not overwrite or erase
+    /// a record that was forgotten or changed while the request was pending.
+    fn require_current(&self, previous: &AccountState) -> Result<(), VaultError> {
+        let current = self.load_locked()?;
+        if !same_device(&current, previous)
+            || current.auto_auth_key != previous.auto_auth_key
+            || current.cookie != previous.cookie
+            || current.key_info != previous.key_info
+            || current.session_key != previous.session_key
+            || current.request_key != previous.request_key
+            || current.response_key != previous.response_key
+            || current.long_host != previous.long_host
+            || current.short_host != previous.short_host
+        {
+            return Err(VaultError::Cancelled);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_device_approval(&self, previous: &AccountState) -> Result<(), VaultError> {
+        let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
+        self.require_current(previous)
+    }
+
+    pub(crate) fn replace_after_device_approval(
+        &self, previous: &AccountState, accepted: &AccountState,
+    ) -> Result<(), VaultError> {
+        let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
+        self.require_current(previous)?;
+        if !same_device(previous, accepted) {
+            return Err(VaultError::Cancelled);
+        }
+        self.save(accepted)?;
+        self.enable_updates()
+    }
+
+    pub(crate) fn forget_rejected_device(&self, previous: &AccountState) -> Result<(), VaultError> {
+        let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
+        self.require_current(previous)?;
+        self.ensure_allowed()?;
+        self.delete_locked()
+    }
+
     pub(crate) fn forget(&self) -> Result<(), VaultError> {
         let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
         self.ensure_allowed()?;
+        self.delete_locked()
+    }
+
+    fn delete_locked(&self) -> Result<(), VaultError> {
         self.write_enabled.store(false, Ordering::Release);
         match self.backend.delete(&self.slot) {
             Ok(()) | Err(VaultError::Missing) => Ok(()),
@@ -223,6 +287,14 @@ impl Remembered {
     }
 }
 
+pub(crate) fn same_device(previous: &AccountState, accepted: &AccountState) -> bool {
+    previous.own_username == accepted.own_username
+        && previous.uin == accepted.uin
+        && previous.device.device_id == accepted.device.device_id
+        && previous.device.device_type == accepted.device.device_type
+        && previous.device.client_version == accepted.device.client_version
+}
+
 impl AccountPersistence for Remembered {
     fn persist(&self, previous: &AccountState, accepted: &AccountState) -> anyhow::Result<()> {
         let _access = ACCESS
@@ -232,11 +304,7 @@ impl AccountPersistence for Remembered {
             return Ok(());
         }
         anyhow::ensure!(
-            previous.own_username == accepted.own_username
-                && previous.uin == accepted.uin
-                && previous.device.device_id == accepted.device.device_id
-                && previous.device.device_type == accepted.device.device_type
-                && previous.device.client_version == accepted.device.client_version,
+            same_device(previous, accepted),
             "Device vault account changed"
         );
         self.save(accepted)
@@ -385,6 +453,49 @@ pub(crate) mod tests {
         allowed.store(false, Ordering::Release);
         assert_eq!(owner.remember(&before), Err(VaultError::Cancelled));
         assert_eq!(owner.forget(), Err(VaultError::Cancelled));
+    }
+
+    #[test]
+    fn direct_discovery_vault_cannot_overwrite_an_existing_slot() {
+        let backend = Arc::new(Memory::default());
+        let owner = Remembered::with_backend(
+            b"verified-phone-route",
+            [4; 16],
+            Arc::new(AtomicBool::new(true)),
+            backend.clone(),
+        );
+        let original = accepted();
+        owner.remember_new(&original).unwrap();
+        let slot_before = backend.read(&owner.slot).unwrap();
+        let mut replacement = original.clone();
+        replacement.cookie = vec![4; 15];
+        assert_eq!(owner.remember_new(&replacement), Err(VaultError::Invalid));
+        assert_eq!(&*backend.read(&owner.slot).unwrap(), &*slot_before);
+        assert_eq!(owner.load().unwrap().cookie, original.cookie);
+    }
+
+    #[test]
+    fn saved_device_approval_only_replaces_the_current_matching_record() {
+        let backend = Arc::new(Memory::default());
+        let vault = Remembered::with_backend(b"approval-fixture", [3; 16], Arc::new(AtomicBool::new(true)), backend);
+        let first = accepted();
+        vault.remember(&first).unwrap();
+        let before = vault.load().unwrap();
+        let mut approved = before.clone();
+        approved.session_key[0] ^= 1;
+        let mut wrong = approved.clone();
+        wrong.uin += 1;
+        assert_eq!(vault.replace_after_device_approval(&before, &wrong), Err(VaultError::Cancelled));
+        wrong = approved.clone();
+        wrong.device.device_id[0] ^= 1;
+        assert_eq!(vault.replace_after_device_approval(&before, &wrong), Err(VaultError::Cancelled));
+        assert_eq!(vault.load().unwrap().session_key, before.session_key);
+        vault.replace_after_device_approval(&before, &approved).unwrap();
+        assert_eq!(vault.load().unwrap().session_key, approved.session_key);
+        assert_eq!(vault.forget_rejected_device(&before), Err(VaultError::Cancelled));
+        vault.forget().unwrap();
+        assert_eq!(vault.replace_after_device_approval(&approved, &first), Err(VaultError::Missing));
+        assert_eq!(vault.status(), Err(VaultError::Missing));
     }
 
     #[test]

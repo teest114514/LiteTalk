@@ -57,7 +57,7 @@ private enum LocalConversationReaderChecks {
         precondition(reader.replySeed(for: fileRow.key) == nil)
         let absent = MessageKey(threadID: firstThread, serverOrLocalID: "5555")
         precondition(reader.replySeed(for: absent) == nil)
-        let page = try reader.history(limit: 1)
+        let page = try await reader.readPage(query: nil, limit: 1)
         let next = try unwrap(page.nextCursor)
         let id = try unwrap(page.messages.first?.id)
         let exact = try reader.message(id)
@@ -96,8 +96,18 @@ private enum LocalConversationReaderChecks {
         try ensure(.invalidQuery) { _ = try reader.history(limit: 51) }
         try ensure(.invalidQuery) { _ = try reader.search(String(repeating: "字", count: 90)) }
 
-        let results = try reader.search("  Cafe  ")
+        let results = try await reader.readPage(query: "  Cafe  ")
         precondition(results.messages.map(\.id) == [id] && results.sourceGeneration == page.sourceGeneration)
+        var checks = 0
+        let expiring = LocalConversationReader(store: store, thread: firstThread) {
+            checks += 1
+            return checks < 3
+        }
+        do {
+            _ = try await expiring.readPage(query: "Cafe")
+            preconditionFailure("Revoked reader returned a pending page")
+        } catch LocalConversationReader.Issue.expiredScope {}
+        precondition(checks >= 3)
         let omitted = try reader.search("Private")
         precondition(omitted.messages.isEmpty)
         let more = try reader.history(limit: 2, cursor: next)
@@ -161,7 +171,7 @@ private enum LocalConversationReaderChecks {
         let submitted = await store.submitText(held, confirmedRecipient: firstThread, using: driver)
         precondition(!submitted && driver.submissions.count == 1)
         precondition(store.snapshot.messages.first(where: { $0.key == held })?.delivery?.phase == .notSubmitted)
-        let afterRecall = try reader.history(limit: 2, cursor: next)
+        let afterRecall = try await reader.readPage(query: nil, limit: 2, cursor: next)
         precondition(afterRecall.messages.map(\.id) == more.messages.map(\.id))
         let latest = try reader.history(limit: 1)
         precondition(latest.messages.first?.body == "New arrival")
@@ -211,15 +221,19 @@ private enum LocalConversationReaderChecks {
         let before = store.snapshot
         let reader = LocalConversationReader(store: store, thread: thread) { true }
         let otherReader = LocalConversationReader(store: store, thread: other) { true }
-        let first = try reader.browseDay(day, matching: "  cafe  ", limit: 1)
+        let first = try await reader.readPage(query: "  cafe  ", day: day, limit: 1)
         let cursor = try unwrap(first.nextCursor)
         precondition(first.messages.map(\.body) == ["Café 同一天"])
-        let rest = try reader.browseDay(day, matching: "cafe", limit: 1, cursor: cursor)
+        let rest = try await reader.readPage(query: "cafe", day: day, limit: 1, cursor: cursor)
         precondition(rest.messages.map(\.body) == ["Café 开始"] && rest.nextCursor == nil)
         try ensure(.invalidCursor) { _ = try reader.browseDay(tomorrow, matching: "cafe", cursor: cursor) }
         try ensure(.invalidCursor) { _ = try reader.browseDay(day, matching: "另一条", cursor: cursor) }
         try ensure(.invalidCursor) { _ = try reader.search("cafe", cursor: cursor) }
         try ensure(.invalidCursor) { _ = try otherReader.browseDay(day, matching: "cafe", cursor: cursor) }
+        do {
+            _ = try await reader.readPage(query: "cafe", day: tomorrow, cursor: cursor)
+            preconditionFailure("Cursor accepted under a different date filter")
+        } catch LocalConversationReader.Issue.invalidCursor {}
         let unfiltered = try reader.history(limit: 1)
         try ensure(.invalidCursor) { _ = try reader.browseDay(day, cursor: unfiltered.nextCursor) }
         let onlyDate = try reader.browseDay(day)
@@ -231,7 +245,7 @@ private enum LocalConversationReaderChecks {
         await store.refreshLive(authorized: { true }) { _ in
             .init(cursor: [2], hasMore: false, messages: [], deferred: [], recalls: [late.key])
         }
-        let afterRecall = try reader.browseDay(day, matching: "cafe")
+        let afterRecall = try await reader.readPage(query: "cafe", day: day)
         precondition(afterRecall.messages.map(\.body) == ["Café 开始"])
         let recalledID = try unwrap(first.messages.first?.id)
         try ensure(.unavailableMessage) { _ = try reader.message(recalledID) }

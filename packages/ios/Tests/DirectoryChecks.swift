@@ -10,6 +10,10 @@ private final class DirectoryDisk: InboxPersistence {
 @main
 private enum DirectoryChecks {
     static func main() async throws {
+        if CommandLine.arguments.contains("--categories-only") {
+            await checkDirectoryCategories()
+            return
+        }
         if CommandLine.arguments.contains("--announcements-only") {
             await checkGroupAnnouncementRefresh()
             return
@@ -71,6 +75,42 @@ private enum DirectoryChecks {
         let other = DemoStore(liveAccount: "foreign", disk: disk)
         precondition(other.directoryMatches().isEmpty && other.status == .failed)
         print("Directory checks passed: paging resume, scoped labels, separate inbox, partial roster, stale or malformed results, and revocation.")
+    }
+
+    private static func checkDirectoryCategories() async {
+        let account = "owned_test", person = "alice", group = "book@chatroom", enterpriseGroup = "tools@qy_g"
+        let service = "gh_service_fixture", official = "gh_official_fixture", unknown = "gh_unknown_fixture"
+        let disk = DirectoryDisk()
+        let store = DemoStore(liveAccount: account, disk: disk)
+        await store.refreshDirectory(authorized: { true }) { _ in
+            .init(contacts: 1, rooms: 1, more: false, identities: [
+                account, person, group, enterpriseGroup, service, official, unknown,
+                "filehelper", "brandservicesessionholder", "weixin"
+            ])
+        }
+        precondition(store.rememberContact(.init(id: person, displayName: "同事小林", nickname: "阿林",
+                                                 alias: "alice_alias", remark: "同事小林"), requested: person))
+        precondition(store.rememberContact(.init(id: service, displayName: "已保存名称"), requested: service))
+        precondition(store.rememberContact(.init(id: official, displayName: "订阅示例", businessKind: .official,
+                                                 alias: "official_alias"), requested: official))
+        precondition(store.categorizedDirectory()[.service] == nil)
+        precondition(Set(store.pendingDirectoryBusinessTypes()) == [service, unknown])
+        precondition(store.pendingDirectoryNames(excluding: [], prioritizing: [service]) == [service])
+        precondition(store.rememberDirectoryNames([.init(id: service, displayName: service, businessKind: .service)],
+                                                  requested: [service]))
+        let buckets = store.categorizedDirectory()
+        precondition(buckets[.direct]?.map(\.id) == [person])
+        precondition(Set((buckets[.group] ?? []).map(\.id)) == [group, enterpriseGroup])
+        precondition(buckets[.group]?.allSatisfy(\.group) == true)
+        precondition(buckets[.service]?.map(\.title) == ["已保存名称"])
+        precondition(buckets[.official]?.map(\.id) == [official])
+        precondition(store.categorizedDirectory("同事小林 alice_alias")[.direct]?.map(\.id) == [person])
+        precondition(store.categorizedDirectory("official_alias")[.official]?.map(\.id) == [official])
+        precondition(store.categorizedDirectory(unknown).isEmpty)
+        let reopened = DemoStore(liveAccount: account, disk: disk)
+        precondition(reopened.categorizedDirectory()[.service]?.map(\.title) == ["已保存名称"])
+        precondition(reopened.chats.isEmpty, "address-book buckets do not create chat rows")
+        print("Directory category checks passed: verified types, no system peers, scoped search, and preserved names.")
     }
 
     private static func checkGroupAnnouncementRefresh() async {

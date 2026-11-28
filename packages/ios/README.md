@@ -30,25 +30,38 @@ requires explicit host, port and address rules. The upstream HTTP layer does
 not follow redirects, and the driver cannot silently connect outside the
 rules. The adapter keeps accepted credentials in Rust and exposes no
 credential-import path. The default iOS app starts in demo mode. On an iPhone,
-choose Configure iPhone Direct Connection and enter the exact expected account
-identifier. Preparation resolves only compiled service names, rejects
+choose Add WeChat Account to display a QR without typing an account ID.
+Preparation resolves only compiled service names, rejects
 non-public addresses, and freezes one address per supported host. For the
 two bootstrap hosts it follows the system resolver’s IPv4/IPv6 order. It
-does not try alternate addresses or request a QR code. Expand **直连地址覆盖**
-during setup or on the selected account’s page to see the saved address
+does not try alternate addresses. Expand **直连地址覆盖**
+on the selected account’s page to see the saved address
 family for login/sync and foreground reception, plus optional avatar,
 sticker, WeCom, and Channels cover pins. This reads the validated configuration
 only: it does not contact WeChat or check whether a pinned address is reachable.
+For received stickers, iPhone Direct can resolve an exact supported WeChat CDN
+name when it has no saved pin. There is no per-source confirmation. Legacy
+HTTP sticker links use HTTPS on the same host and path; private DNS answers
+and redirects are refused, and the original digest and length are still checked.
+If an admitted login/sync socket or supported HTTPS media connection cannot
+connect, iPhone Direct re-resolves the same service name, checks every result,
+and tries at most one different address within the operation deadline. DNS
+rechecks are rate limited and successful replacements stay in the current
+owner, not in the saved profile. This never repeats a submitted account
+request or a media response that has started. The same TLS verification,
+response budgets and media integrity checks still apply.
 To distinguish a route problem from an authorization problem, disconnect and
 choose **直连账号 → 检查直连地址**. After confirmation, the phone tries one
 bounded TCP handshake per saved bootstrap address on the current network.
 No application data is sent, no addresses are refreshed, and no login is
 attempted. A reachable address does not prove WeChat will authorize the device.
-After saving, open Authorized Connection to separately
-request a QR with one tap. Another device already signed into the exact
-WeChat account must scan and approve it. There is
-no running desktop service. The Rust protocol verifies the WeChat service
-signature and checks the accepted account before opening its inbox.
+Another device signed into WeChat scans and approves the QR. The Rust
+protocol verifies the WeChat response and binds the accepted identity and
+the same QR device to the new local account. Only then does the app save
+the credentials and open its inbox. A duplicate scan does not replace a
+local account. Reauthorizing an existing account still requires the exact
+previous identity; a different account cannot overwrite its Keychain or
+chat records. There is no running desktop service.
 When the verified login response assigns a region, Phone Direct can pin the
 exact long/short pair under the expected WeChat service domains. It validates
 each DNS answer as public, uses only port 80 and the existing MMTLS identity
@@ -91,8 +104,9 @@ the public IPv4 addresses in its current authenticated WeChat CDN configuration.
 Access is limited to the native CDN upload and download requests on port 443;
 it does not add routes to account requests or other media, and no redirect is
 followed. Integrator profiles still require their explicit CDN pins. Other
-unlisted endpoints are refused; some media and calls may need configuration. If pins become stale, disconnect
-and use Update WeChat Addresses under Settings → Connection. This resolves the
+unlisted endpoints are refused; some media and calls may need configuration.
+The manual Update WeChat Addresses action remains under Settings → Connection
+→ Advanced Diagnostics for cases where automatic recovery cannot help. It resolves the
 compiled names again, preserves the same account/device and original local
 Keychain binding, and never automatically logs in. If either required name
 cannot be resolved to an approved public address, the old configuration is
@@ -146,7 +160,8 @@ placeholder. Integrator builds may opt in through the optional
 16 exact HTTPS hostnames, each with a matching public `:443` pin in
 `endpoints`). Do not include account or attachment-service hosts. No DNS or
 redirect fallback is used. Only small, verified still previews enter the
-foreground memory cache. Unavailable covers keep the placeholder. Preparing or
+foreground memory cache for that exact source. A temporary failure is retried
+once if the card remains visible; other failures keep the placeholder. Preparing or
 updating the phone's addresses also resolves the supported `vweixinf.tc.qq.com`
 sticker host; its existing numeric download-path restriction still applies.
 
@@ -168,7 +183,9 @@ status or duration when supplied. It can be searched but cannot place a
 call, quote the record or trigger keyword forwarding.
 
 Search from the Messages tab to find synced contacts, rooms, message excerpts,
-and incoming friend requests together. Switch scope without changing the inbox
+and incoming friend requests together. Search runs against a local committed
+snapshot in the background; results are discarded if the account or latest
+snapshot changes. Switch scope without changing the inbox
 filters; when a message category is active, it applies only to message hits.
 For people and rooms, separate terms with spaces to match across the saved
 remark, nickname, alias, room name and account ID. Message excerpts still
@@ -267,7 +284,8 @@ Open Local Conversation Search from a conversation menu or its directory card
 to page through already synced history, search text, or inspect an exact result
 without changing unread state or downloading attachments. **按日期查找**
 filters the visible local results by one day in the phone’s time zone, and can
-be combined with a keyword. It does not change the on-device assistant’s read
+be combined with a keyword. The reader and on-device assistant filter history
+in the background. The date filter does not change the assistant’s read
 scope. The native read capability cannot select another account or conversation. Its opaque cursors
 and message IDs are scoped to the open view, and recalled rows are excluded.
 On iOS 26 and later, if Apple Intelligence's on-device model is available, you
@@ -284,13 +302,15 @@ Only the selected
 message preview and the person's optional direction are supplied for drafting.
 Edit the suggestion and choose to fill the empty composer; it cannot replace
 an existing draft or send a message. To include a quote, explicitly enable it
-in the editor. The existing quote validation and send confirmation still
-apply; an invalid quote is never silently downgraded to plain text. A recalled
-original invalidates its suggestion.
+in the editor. The chat's Send button submits to that conversation without a
+second tap. An invalid quote is never silently downgraded to plain text, and
+a recalled original invalidates its suggestion. Mentions of everyone still
+require confirmation.
 
 Settings → Local Chat Archive grants one foreground session read access to
 explicitly selected conversations. You can list threads, read history, search
-across the selection, locate an exact message and check media status. Paging
+across the selection, locate an exact message and check media status. The
+archive view and on-device model filter message history in the background. Paging
 keeps the result order while rechecking the current scope and recalls; newer
 messages appear on a fresh search. Asking the optional on-device model about
 the archive requires a separate confirmation for each question.
@@ -906,8 +926,8 @@ composer. Only the app's final confirmation writes the ordinary outbox
 entry and requests the existing Rust text-send path.
 
 The app automatically syncs the directory inventory when connected in the
-foreground, saves each page, and refreshes a completed inventory every
-30 minutes while the account stays active. Contact changes also use incoming
+foreground, saves each page, and reconciles the full inventory after 24 hours.
+The completion timestamp is stored with the account, including across restarts. Contact changes also use incoming
 hints and a periodic fallback. Names are filled in small batches using the
 same protocol. Contacts display their saved remark, then nickname, then
 their exact account ID. Aliases are searchable but are not display fallbacks.
@@ -950,22 +970,42 @@ QR approval is required to save new credentials and clear the logout fence.
 An authorized, foreground account starts one upstream long-link receiver.
 Verified message notifications request a sync on the associated socket
 from the last committed inbox cursor, not a separate copy of the history.
-Manual and periodic reads use that socket when ready and fall back to the
+Rust wakes Swift when the connection state or pending hints change. The
+bridge coalesces repeated hints and revokes the wake subscription when the
+foreground session ends. Swift no longer reads status on a one-second loop;
+committing a sync updates the heartbeat cursor separately from hint delivery.
+Manual and scheduled message reads use that socket when ready and fall back to the
 authenticated short link otherwise. Authorization settings show the last
 sync outcome code and transport, without including account or chat data.
 User operations have priority,
-and repeated hints merge into one pending read. If the notification link
-drops, the app tries to reopen only that link. It also checks from the
-committed cursor about every 20 seconds while listening or every 10 seconds
-when the link is unavailable, subject to in-flight work and read backoff.
-A rejected notification link falls back to the existing short-link sync;
-if that independently rejects authorization, the app stops without
-retrying login. An inactive screen cancels listening
-and rejects late auto-sync pages, including during system Picture in Picture.
-For a connected phone-direct account, ordinary app switching parks the same
-session in memory. Returning starts a fresh foreground receiver and silently
-catches up from the last committed cursor. No account traffic is scheduled
-while parked. Locking the device, terminating the app, or an explicit sign-out
+and repeated hints merge into one pending read. When the notification link
+drops, the app retries it with 5–60-second backoff. While it is unavailable,
+a guarded short-link heartbeat checks the committed cursor and requests
+message sync only when the reply signals pending messages. Successful backup
+heartbeats follow the server's 5–30-second bounded interval; failures back off.
+A healthy long link uses its own notifications and heartbeat, not a periodic
+empty message fetch or a duplicate short-link heartbeat. Initial sync,
+foreground catch-up, explicit refresh and committed continuation still run
+without waiting for a new hint. A rejected notification link can keep using
+the guarded short-link path.
+On restore, the iPhone checks the saved session with one heartbeat. If WeChat
+explicitly rejects the session, the phone tries its saved renewal credential.
+If renewal is also rejected, the phone keeps its device authorization and
+offers confirmation on another signed-in device. It asks for a new QR only
+when device authorization is missing, unreadable, or explicitly rejected.
+Network errors, cancellation and expired confirmation requests do not clear
+authorization. Authenticated reads that report a session rejection use the same recovery path as message sync.
+The app never retries a possibly submitted write. After WeChat approves a QR
+or a device confirmation, the app checks the account and opens it without a
+second iPhone confirmation.
+For an unlocked phone-direct account with an already-live socket, a normal
+background transition does not close that socket. While iOS still executes
+the app, it may receive hinted pages on that socket and post a generic local
+notification and unread badge if enabled. There is no background heartbeat,
+short-link fallback, reconnect or execution extension. Picture in Picture
+still keeps its separate call-only permission. Returning starts foreground
+reception and catches up from the last committed cursor. Locking the device,
+terminating the app, or an explicit sign-out
 does not preserve this in-memory session; valid saved authorization can
 restore it later, except after sign-out. If an account change or send is already
 in progress, the app disconnects rather than risk replaying the action.
@@ -997,9 +1037,9 @@ must have been confirmed recently by normal conversation settings or contact
 sync; alerts do not request extra metadata. The banner omits message text,
 opens the exact original without changing unread state, and is cleared when
 the app leaves the foreground. Tap **快速回复** in this banner to open a
-composer for the exact conversation. Review the text and displayed recipient
-before confirming. This sends only plain text, never a quote, and does not
-mark the original read. The two-minute review expires on leaving the
+composer for the exact conversation. Type and tap Send in the same view,
+where the recipient stays visible. This sends only plain text, never a quote,
+and does not mark the original read. The two-minute review expires on leaving the
 foreground or if the original or connection is no longer eligible. A
 submission with an uncertain outcome is not repeated automatically.
 A separate **消息提示音** switch is off by
@@ -1029,10 +1069,12 @@ A matching cancellation, expiry, or leaving the
 foreground removes it. Hiding the banner does not send a rejection. An
 independent **前台来电铃声** switch is off by default. While unlocked and
 foregrounded, a newly presented direct call or a known group invitation
-can play the existing three-second desktop ringtone once as a system UI
-sound. Muted conversations, repeats, expired invitations, cancellations in
-the same batch and invitations hidden by another call do not ring. No
-repeats are scheduled; a cue that has already started can finish. A supported
+repeats the bundled ringtone about every 3.5 seconds as an iOS alert, with
+vibration when allowed by the system. Answering, declining, hiding the card,
+remote cancellation, expiry, or leaving the foreground stops further alerts.
+A cue that already started can finish. Muted conversations, replayed or
+expired invitations, cancellations in the same batch and invitations hidden
+by another call do not start an alert. A supported
 voice invitation can be declined only after explicit confirmation. The app
 records a protected, installation-scoped no-retry marker before the Rust
 callee state machine authenticates, acknowledges, and submits the rejection.
@@ -1041,10 +1083,9 @@ An unconfirmed result does not retry. Declining opens neither microphone nor cam
 
 An integrator's authorized build can supply `callRelayEndpoints`: an optional
 list of up to 32 exact IP-and-port strings in the bundled profile. In iPhone
-Direct Connection mode, the call instead presents one public relay address
-from the authenticated, admitted room for explicit confirmation on the phone.
-This approval is only for that call and exact address. If it expires or the
-strategy changes before use, media does not start.
+Direct Connection mode, the call automatically selects the first eligible
+public relay offered by the authenticated, admitted room. No extra tap is
+required. The exact address and port must match during media setup.
 There is no DNS lookup, relay-address discovery outside the authenticated room
 strategy, or fallback to another address after the single relay is selected.
 Before a call, grant microphone permission in Authorized Connection. An
@@ -1065,14 +1106,14 @@ invitation can be answered. The camera starts off. To send a local picture,
 grant camera permission before the call, then use **Turn On Camera** on the
 video panel after connecting. The local capture starts only after a verified
 AV update, with a local preview. VideoToolbox encodes to the supported
-H.264 or HEVC codec announced by the peer; Rust owns packetization and the
+H.264 or HEVC codec (legacy tier masks default to HEVC as on desktop); Rust owns packetization and the
 approved relay. Turning off the camera revokes queued and delayed frames
 before stopping the device. Audio still follows the explicit microphone control.
 The Rust worker authenticates and reassembles the peer stream; the iPhone
 displays it through Core Media and can wait for a fresh keyframe after a
 packet loss. For a group call, the banner can open the exact group if it is
 already in the account's inbox or directory. Choose **Join Voice** and confirm
-to join an active invitation using the same relay approval and microphone
+to join an active invitation using the same relay selection and microphone
 permission as direct calls. The phone mixes the active group's audio and
 starts with the microphone muted and camera off. In a supported group chat,
 use the phone button to select members by name and confirm a new voice call.
@@ -1110,6 +1151,10 @@ stops calls. System behavior must be checked on a signed iPhone build.
 Open **Call Participants** from the call controls to see joined and invited
 members and their reported microphone and camera state. **Mute Playback**
 silences what you hear without changing the microphone or system volume.
+During a connected video call, expand **Video Diagnostics** in this panel
+for local capture, encode, UDP send, and renderer submission counters.
+Copying is optional and does not include account identifiers or call media.
+A local send or renderer submission does not prove peer delivery or playback.
 
 After authorizing an account, the Messages tab shows that account's inbox.
 Categories can be combined with search, and each chip shows its unread
@@ -1134,10 +1179,14 @@ separate from the chat inbox. Sparse notifications cannot grant membership:
 names and ordinary-contact preferences use a fresh lookup, and a removed
 contact returns only after confirmed membership. Confirmed removal leaves
 the chat history intact. Group labels can update for known groups; a change
-notice cannot confirm room membership or reactivate a departed group.
+notice cannot confirm room membership or reactivate a departed group. For known
+rooms, the phone verifies membership before applying settings changed on another
+device and can refresh a roster or announcement even on first use.
 
-An authorized account has its own searchable directory. Refresh loads a
-bounded number of pages at a time and can resume a saved contact and room
+An authorized account has its own searchable directory. Switch between
+groups, contacts, service accounts, and public accounts (**公众号**). Search looks only in the selected category. The app waits for
+account type confirmation before listing a business account and keeps remark,
+nickname, and account ID separate. Refresh loads a bounded number of pages at a time and can resume a saved contact and room
 cursor. Contact details and room members are fetched only for selected,
 known identities. A partial roster is labeled as such, and unrelated or
 stale responses do not overwrite local records.
@@ -1223,11 +1272,14 @@ metadata and may sync through iCloud Photos if enabled.
 
 In a connected account, **媒体下载** controls foreground automatic downloads.
 Off is the default. Choose Wi-Fi or any available network and a 1–10 MiB
-per-item limit. The first historical sync is not prefetched. For new incoming
-messages, the app can download eligible files, original pictures and video
-copies with a known size, a standard picture preview or thumbnail, voice
-notes, and supported stickers. An unannounced thumbnail or CDN voice
-reserves at most 512 KiB; original photos without a size remain manual.
+per-item limit. The app never scans the whole inbox for downloads. In a chat,
+leave an older message on screen briefly to fetch its eligible image preview,
+standard video, voice note or verified sticker. Pending work is withdrawn if
+the row scrolls away before it starts. This does not fetch original photos,
+original videos or files from history. New incoming messages may also fetch
+eligible files and original media with a known size. An unannounced thumbnail
+or CDN voice reserves at most 512 KiB; original photos without a size remain
+manual.
 The system path monitor gates automatic work and cancels it
 when detecting a disallowed path. Low Data Mode prevents new automatic
 transfers. The app downloads one item at a time through the same Rust
@@ -1241,6 +1293,19 @@ on-device sticker pack copies. Each cleanup asks for confirmation and is
 scoped to the current account. Inbox data, drafts, pending sends, saved
 Files exports, and pack downloads awaiting reconciliation are kept.
 Clearing temporary downloads does not reset the connection's media budget.
+Storage rows report file size, allocated disk blocks, and file count separately.
+An interrupted scan is marked partial. Allocated blocks are not the space that
+would necessarily be freed by deleting the files.
+
+Settings → 本机性能 shows this app's CPU usage, resident memory, physical
+footprint, and elapsed time from app initialization to the first interface.
+It samples live CPU and memory only while the screen is visible in the
+foreground. A separate row shows the latest app-wide logical write report
+and its time window when iOS delivers one. This is neither real-time disk
+I/O nor physical SSD writes; no report appears as unavailable, not zero.
+The app does not save or upload the measurements. It links to the connected
+account's storage details and does not monitor WeChat, other apps, or
+desktop services.
 
 Settings and the affected message show scoped automatic download activity.
 Files, original photos and video show bytes staged when the length is known;
@@ -1335,8 +1400,10 @@ copied to a protected file without editing the selected bytes and may retain
 capture metadata. The existing Rust video CDN uploads it in chunks. All
 three copies are read back and checked before a single message submission;
 no original bytes or credentials are saved in the chat outbox. Both
-compressed and original mode accept up to ten selected videos per review.
-Check their sizes, reorder them or remove individual items before confirming.
+compressed and original mode accept up to ten selected videos per batch.
+Send regular attachments with the chat's Send button, or tap the attachment
+draft to check sizes, reorder or remove items. The app still shows this
+review for original photos and videos, which can carry capture metadata.
 A batch can hold up to 512 MiB of originals (when selected) and 64 MiB of
 compressed copies and posters. Each video uses its own existing send and
 receipt. An interruption, rejection or uncertain result stops later sends;
@@ -1464,22 +1531,62 @@ Tap a forwarded-conversation card to read its messages in order. Nested
 records remain readable as text, and their media stay as placeholders.
 If the card needs a separate download, tap Load Record to use the connected
 account. No link or attachment inside the transcript is opened. Loaded
-records are stored with the chat when local storage is available.
+records are stored with the chat when local storage is available. In the
+foreground, large application cards can also expand automatically. The download
+must match the same chat, message and advertised subtype; unsupported cards
+remain placeholders. Unfinished voice notes wait for their final update, then
+show an unavailable placeholder if that update does not arrive in time.
 
 Choose Share Link from a conversation's paperclip menu to send a titled
 web link with an optional description and thumbnail address. Check the
 recipient and card in the preview before sending. Received link cards can
 show titles, descriptions, and publishers without loading external content.
 Tap a card to check the exact address before opening it outside the app.
-Received contact and static location cards expand inline. The upstream
-parser supplies the shared contact ID and the original coordinates.
+Received contact cards (types 42 and 66) and static location cards expand
+inline. Short videos (type 62) use the same verified media path as ordinary
+videos; variants with unverified routes keep a placeholder and original
+sync evidence. The shared parsers supply the contact ID or original coordinates.
 Copy Coordinates keeps the numeric pair unchanged. Search Place passes
 only the name and address; View Map Pin passes only the coordinates.
 Confirm the handoff to Apple Maps (iOS 18.4 or later) or Google Maps on
 older versions. The app never requests your current location or starts
 navigation; the source coordinate system is unknown and a pin may be off.
 Names and addresses remain searchable locally, and recall removes access.
-Live location sharing is not supported.
+Live location sharing is not supported, but the invitation text can appear
+in the chat. Text shares, file upload notices, and plain-text group
+announcements also appear without exposing underlying transport fields.
+The Saved and Added lists refresh after a foreground connection or a verified
+sticker-library change from another device. Sending animated stickers prefers
+the existing long connection; the app uses the short connection only if no part
+was handed off, and never repeats a send with an unknown result.
+
+Ordinary and shared stickers display inline when their verified media is
+available. GIF and animated WebP play only for visible rows, and Reduce
+Motion shows the first frame. Shared stickers can show a verified CDN
+thumbnail before (or instead of) the original. A thumbnail cannot be
+saved as an original sticker. Enterprise WeChat originals use the same
+approved HTTPS route and checks as other enterprise media. Failed original
+downloads can try other approved URLs carried by the same authenticated
+message, including encrypted candidates whose decoded length and digest
+must still match the original. An approved thumbnail URL or a CDN thumbnail
+can provide a separate still. A verified WXGF original can display a still
+using the phone's supported decoder. None of these fallbacks read the Mac
+WeChat database, relax host approval, or let a thumbnail be saved as an
+original. The preview reports missing sources, download failures, failed
+verification, and unsupported formats separately. It distinguishes an
+unapproved source address from an expired one. Share cards can use one
+unambiguous embedded emoji source when its identity agrees with the card.
+If only a digest is announced, the phone can show a digest-verified bounded
+still over an approved HTTPS address, but cannot save it as an original.
+Already verified originals are cached by account and exact message in
+protected iPhone storage for up to 14 days. Recall blocks access and removes
+the cached copy; Settings can clear the cache. Mac-only sources cannot be
+reconstructed without evidence on the phone. Automatic downloads
+budget for all attempted candidates; manual previews can try the available
+routes within their own per-transfer and time limits.
+Unrecognized chat app messages show a placeholder while their retained sync
+record remains eligible for a later local repair. This does not display sync
+controls or read the Mac WeChat database.
 
 Chats, inbox previews, quoted text and link cards display common WeChat
 emoji aliases using the desktop client's shared catalog. URLs are left
@@ -1496,7 +1603,10 @@ it only to the destination chosen in Files, without downloading again.
 The app does not hand credentials to the player. Save to Photos can copy
 that same MP4 with a separate confirmation.
 Channels responses are decoded piece by piece through the approved
-Rust HTTPS transport. The preview shows received bytes separately from
+Rust HTTPS transport. Rust verifies and stages the MP4 in a protected local
+file; Swift receives only a receipt. Cache hits restore to a protected file
+and recheck its length and digest without loading the whole movie into Swift.
+The preview shows received bytes separately from
 verification. Cancel Download, leaving the preview, a recalled source,
 disconnecting or backgrounding stop the scoped transfer or discard the
 temporary copy; files already exported are kept. The app still requires a
@@ -1553,7 +1663,7 @@ transcription, attachment review, group and friend management, and chat
 settings also include English labels. Sticker creation, sticker-pack
 management and export, link previews, and merged forwards are localized as
 well. Incoming and outgoing calls, in-app video controls, group invitations,
-relay review, and call results are localized. The iPhone Shortcuts actions
+and call results are localized. The iPhone Shortcuts actions
 and settings, keyword forwarding setup and delivery history, and external
 recipient consent include English text. Scheduled summary rules, external
 model consent, history, and the send preview also include English labels.
