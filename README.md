@@ -2,6 +2,16 @@
 
 English | [简体中文](README.zh-CN.md)
 
+## Latest updates and impact
+
+| iOS build | Changes | What it means for you |
+| --- | --- | --- |
+| **111** | New icon, English and Simplified Chinese language options, and system-controlled message and incoming-call sounds. | Choose a language in **Settings → Language**. The Home Screen name follows the language assigned by iOS. Silent Mode controls sound, not banners or badges. |
+| **110** | Restored the server-scheduled heartbeat on an existing connection while iOS still allows background execution. | The connection can keep receiving message hints without short-link polling. The app does not reconnect in the background, and delivery is not guaranteed after iOS suspends it. |
+| **109** | Added a chat settings shortcut for switching modes and Face ID–authorized removal of local private chat data. | Removal deletes this device's private chat data and pairing credentials, then returns the chat to Standard mode. It does not remove the other person's copy. |
+
+**Build 111 verification:** The signed app and bilingual resources were checked. Some error prompts still appear in Chinese; Silent Mode behavior for incoming messages and calls is still pending an on-device check.
+
 <img src="packages/ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="112" alt="LiteTalk icon: an L in two overlapping chat bubbles">
 
 **An independent SwiftUI chat client for iPhone that connects directly to WeChat.** It does not require a Mac, Hub, or desktop service to stay online. LiteTalk is not affiliated with or endorsed by WeChat or Tencent.
