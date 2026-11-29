@@ -1,5 +1,56 @@
 import Foundation
 
+enum AppLanguage: String, CaseIterable, Identifiable {
+    case system, simplifiedChinese, english
+
+    static let storageKey = "xiaomei.language.v1"
+    var id: Self { self }
+
+    init(saved: String) { self = Self(rawValue: saved) ?? .system }
+
+    private var languageCode: String? {
+        switch self {
+        case .system: nil
+        case .simplifiedChinese: "zh-Hans"
+        case .english: "en"
+        }
+    }
+
+    var locale: Locale { languageCode.map(Locale.init(identifier:)) ?? .autoupdatingCurrent }
+
+    private static let chineseBundle = loadBundle("zh-Hans")
+    private static let englishBundle = loadBundle("en")
+
+    private static func loadBundle(_ language: String) -> Bundle {
+        Bundle.main.url(forResource: language, withExtension: "lproj")
+            .flatMap(Bundle.init(url:)) ?? .main
+    }
+
+    private var bundle: Bundle {
+        switch self {
+        case .system: .main
+        case .simplifiedChinese: Self.chineseBundle
+        case .english: Self.englishBundle
+        }
+    }
+
+    private static var current: Self {
+        .init(saved: UserDefaults.standard.string(forKey: storageKey) ?? "")
+    }
+
+    // Non-view strings (notifications, model labels, diagnostics) also need
+    // the in-app preference; SwiftUI's Locale environment isn't available here.
+    static func text(_ value: String.LocalizationValue) -> String {
+        let language = current
+        return String(localized: value, bundle: language.bundle, locale: language.locale)
+    }
+
+    static func text(_ key: StaticString, defaultValue: String.LocalizationValue) -> String {
+        let language = current
+        return String(localized: key, defaultValue: defaultValue, bundle: language.bundle, locale: language.locale)
+    }
+}
+
 enum AppAppearance: String, CaseIterable, Identifiable {
     case system, light, dark
 
@@ -10,15 +61,25 @@ enum AppAppearance: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .system: String(localized: "跟随系统")
-        case .light: String(localized: "浅色")
-        case .dark: String(localized: "深色")
+        case .system: AppLanguage.text("跟随系统")
+        case .light: AppLanguage.text("浅色")
+        case .dark: AppLanguage.text("深色")
         }
     }
 }
 
 #if os(iOS)
 import SwiftUI
+
+extension AppLanguage {
+    var label: LocalizedStringKey {
+        switch self {
+        case .system: "跟随系统"
+        case .simplifiedChinese: "简体中文"
+        case .english: "English"
+        }
+    }
+}
 
 extension AppAppearance {
     var preferredScheme: ColorScheme? {

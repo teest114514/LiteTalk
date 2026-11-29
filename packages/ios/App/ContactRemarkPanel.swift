@@ -40,7 +40,7 @@ struct ContactRemarkPanel: View {
                     if let live {
                         Section {
                             LabeledContent("当前备注") {
-                                Text(verbatim: live.remark.isEmpty ? String(localized: "无") : live.remark)
+                                Text(verbatim: live.remark.isEmpty ? AppLanguage.text("无") : live.remark)
                             }
                             if store.contactRemarkAttempt(for: peer) == nil && store.contactPrivacyAttempt(for: peer) == nil {
                                 TextField("输入新备注", text: $draft).disabled(saving)
@@ -98,12 +98,12 @@ struct ContactRemarkPanel: View {
             if phase == .active && live == nil { reload() }
         }
         .alert("修改微信备注？", isPresented: $confirm, presenting: confirmation) { proposed in
-            Button(proposed.desired.isEmpty ? String(localized: "确认清除") : String(localized: "确认保存"), role: proposed.desired.isEmpty ? .destructive : nil) {
+            Button(proposed.desired.isEmpty ? AppLanguage.text("确认清除") : AppLanguage.text("确认保存"), role: proposed.desired.isEmpty ? .destructive : nil) {
                 submit(proposed)
             }
-            Button(String(localized: "取消"), role: .cancel) { confirmation = nil }
+            Button(AppLanguage.text("取消"), role: .cancel) { confirmation = nil }
         } message: { proposed in
-            Text(proposed.desired.isEmpty ? String(localized: "contacts.remark.clear", defaultValue: "清除「\(peer)」的备注。") : String(localized: "contacts.remark.change", defaultValue: "将「\(peer)」的备注改为「\(proposed.desired)」。"))
+            Text(proposed.desired.isEmpty ? AppLanguage.text("contacts.remark.clear", defaultValue: "清除「\(peer)」的备注。") : AppLanguage.text("contacts.remark.change", defaultValue: "将「\(peer)」的备注改为「\(proposed.desired)」。"))
         }
     }
 
@@ -126,7 +126,7 @@ struct ContactRemarkPanel: View {
             } catch {
                 if id == selection, !Task.isCancelled {
                     live = nil
-                    note = String(localized: "暂时无法编辑。需要微信返回这位联系人的完整资料。")
+                    note = AppLanguage.text("暂时无法编辑。需要微信返回这位联系人的完整资料。")
                 }
             }
         }

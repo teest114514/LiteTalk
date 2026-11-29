@@ -11,6 +11,10 @@ import UIKit
 import UserNotifications
 #endif
 
+enum AutomaticMediaDownlink {
+    @TaskLocal static var signal: FileTransferSignal?
+}
+
 extension NativeWorkspace {
     func canManageLocalStorage(in store: DemoStore) -> Bool {
         phase == .connected && appInForeground && link != nil && inbox === store && store.hasOpenLiveInbox
@@ -19,19 +23,115 @@ extension NativeWorkspace {
     var automaticMediaCachedCount: Int { automaticMediaCache.entries.count }
 
     @discardableResult
-    func clearAutomaticMedia(in store: DemoStore) async -> Bool {
-        guard canManageLocalStorage(in: store) else { return false }
+    func clearAutomaticMedia(in store: DemoStore, category: DownloadCacheCategory? = nil) async -> Bool {
+        guard canManageLocalStorage(in: store), !syncing else { return false }
+        let owner = account, request = lease
         await yieldAutomaticMedia()
-        guard canManageLocalStorage(in: store) else { return false }
+        guard canManageLocalStorage(in: store), request == lease else { return false }
+        do {
+            if category == nil {
+                try await store.clearMediaArrivals()
+            } else if let mask = category?.arrivalMask, mask != 0 {
+                try await store.clearMediaArrivals(mask: mask)
+            }
+        } catch {
+            if canManageLocalStorage(in: store), lease == request { pauseMediaQueueAfterStorageFailure() }
+            return false
+        }
+        guard canManageLocalStorage(in: store), lease == request else { return false }
         resetAutomaticMedia()
+        downloadQueueRevision = UUID()
         verifiedStickerCacheRevision = UUID()
-        let owner = account
-        let cleared = await AccountMediaCache.shared.clear(account: owner, preserving: store.retainedSentMediaSlots())
-        guard canManageLocalStorage(in: store), owner == account else { return false }
+        let cleared = await AccountMediaCache.shared.clear(account: owner, preserving: store.retainedSentMediaSlots(),
+                                                            category: category)
+        guard canManageLocalStorage(in: store), lease == request else { return false }
         store.invalidateSentMediaPreviews()
+        guard category == nil || category == .stickers else { return cleared }
         do {
             try VerifiedStickerCache.appCache(account: owner).clear()
             return cleared
+        } catch { return false }
+    }
+
+    func clearLocalCache(_ category: DownloadCacheCategory, in store: DemoStore) async -> Bool {
+        guard canManageLocalStorage(in: store), !cleaningLocalStorage, !syncing else { return false }
+        cleaningLocalStorage = true
+        defer { cleaningLocalStorage = false; receptionWake?.signal() }
+        switch category {
+        case .avatars:
+            #if os(iOS)
+            avatarCache.invalidate { _ in true }
+            channelsCoverCache.invalidate { _ in true }
+            avatarEpoch = UUID()
+            return avatarDiskCache.map { LocalMediaStorage.removeRoot($0.directory) } ?? false
+            #else
+            return false
+            #endif
+        case .temporary:
+            #if os(iOS)
+            return LocalMediaStorage.clearAbandoned()
+            #else
+            return false
+            #endif
+        default:
+            return await clearAutomaticMedia(in: store, category: category)
+        }
+    }
+
+    func changeMediaCacheLimit(_ bytes: UInt64, in store: DemoStore) async -> Bool {
+        guard canManageLocalStorage(in: store), !cleaningLocalStorage else { return false }
+        let owner = account, request = lease
+        do {
+            try await AccountMediaCache.shared.setCacheLimit(bytes, account: owner, preserving: store.retainedSentMediaSlots())
+            return canManageLocalStorage(in: store) && lease == request
+        } catch { return false }
+    }
+
+    func clearKeptMedia(in store: DemoStore) async -> Bool {
+        guard canManageLocalStorage(in: store), !cleaningLocalStorage else { return false }
+        let owner = account, request = lease
+        cleaningLocalStorage = true
+        defer { cleaningLocalStorage = false; receptionWake?.signal() }
+        do {
+            try await AccountMediaCache.shared.clearKept(account: owner)
+            return canManageLocalStorage(in: store) && lease == request
+        } catch { return false }
+    }
+
+    private func keepableOriginal(_ staging: AttachmentStaging, key: MessageKey, kind: LocalMediaStatus.Variant,
+                                  quoted: Bool, in store: DemoStore) -> AccountMediaCache.VerifiedOriginal? {
+        guard canManageLocalStorage(in: store), !cleaningLocalStorage,
+              store.canReadLocalThread(key.threadID), !store.isRecalled(key),
+              let original = staging.keepableOriginal else { return nil }
+        let slot: AccountMediaCache.Slot?
+        switch kind {
+        case .file where !quoted:
+            slot = store.file(for: key)?.protectedPacket.map { accountMediaSlot(key, "file", $0) }
+        case .originalImage:
+            let image = quoted ? store.quotedMedia(for: key)?.image : store.picture(for: key)
+            slot = image?.protectedPacket.map { accountMediaSlot(key, "picture-source-original", $0, quoted: quoted) }
+        case .originalVideo where !quoted:
+            slot = store.video(for: key)?.protectedPacket.map { accountMediaSlot(key, "video-original", $0) }
+        default: return nil
+        }
+        return original.slot == slot ? original : nil
+    }
+
+    func isOriginalKept(_ staging: AttachmentStaging, key: MessageKey, kind: LocalMediaStatus.Variant,
+                        quoted: Bool, in store: DemoStore) async -> Bool? {
+        guard let original = keepableOriginal(staging, key: key, kind: kind, quoted: quoted, in: store) else { return nil }
+        let request = lease
+        let kept = await AccountMediaCache.shared.isKept(original)
+        return lease == request && canManageLocalStorage(in: store) ? kept : nil
+    }
+
+    func setOriginalKept(_ keep: Bool, staging: AttachmentStaging, url: URL, key: MessageKey,
+                         kind: LocalMediaStatus.Variant, quoted: Bool, in store: DemoStore) async -> Bool {
+        guard let original = keepableOriginal(staging, key: key, kind: kind, quoted: quoted, in: store) else { return false }
+        let request = lease
+        do {
+            try await AccountMediaCache.shared.setKept(keep, original: original, staging: staging, url: url)
+            return lease == request && canManageLocalStorage(in: store)
         } catch { return false }
     }
 
@@ -43,6 +143,9 @@ extension NativeWorkspace {
         let avatars: LocalStorageFootprint?
         let abandoned: LocalStorageFootprint?
         let packs: LocalStorageFootprint?
+        let mediaByCategory: [DownloadCacheCategory: UInt64]
+        let kept: LocalStorageFootprint?
+        let cacheLimit: UInt64
     }
 
     func localStorageUsage(in store: DemoStore) async -> LocalStorageUsage? {
@@ -57,6 +160,9 @@ extension NativeWorkspace {
         let stickerRoot = try? VerifiedStickerCache.appCache(account: owner).root
         let packRoot = try? StickerPackCache.appCache(account: owner).root
         let mediaRoot = await AccountMediaCache.shared.storageDirectory(account: owner)
+        let categories = await AccountMediaCache.shared.categoryBytes(account: owner)
+        let keptRoot = await AccountMediaCache.shared.keptStorageDirectory(account: owner)
+        let cacheLimit = await AccountMediaCache.shared.cacheLimit(account: owner)
         guard !Task.isCancelled, lease == request, canManageLocalStorage(in: store) else { return nil }
         let scan = Task.detached(priority: .utility) {
             #if os(iOS)
@@ -69,7 +175,9 @@ extension NativeWorkspace {
                                      media: mediaRoot.flatMap { LocalStorageFootprint.read(at: $0) },
                                      stickers: stickerRoot.flatMap { LocalStorageFootprint.read(at: $0) },
                                      avatars: avatarRoot.flatMap { LocalStorageFootprint.read(at: $0) },
-                                     abandoned: scratch, packs: packRoot.flatMap { LocalStorageFootprint.read(at: $0) })
+                                     abandoned: scratch, packs: packRoot.flatMap { LocalStorageFootprint.read(at: $0) },
+                                     mediaByCategory: categories,
+                                     kept: keptRoot.flatMap { LocalStorageFootprint.read(at: $0) }, cacheLimit: cacheLimit)
         }
         let usage = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
         return !Task.isCancelled && lease == request && canManageLocalStorage(in: store) ? usage : nil
@@ -78,9 +186,9 @@ extension NativeWorkspace {
     var completedLocalDownloadCount: Int { manualDownloadJournal.recentRows.count }
 
     func clearAllLocalCaches(in store: DemoStore) async -> [String] {
-        guard canManageLocalStorage(in: store), !cleaningLocalStorage else { return ["当前账户不可用或正在清理"] }
+        guard canManageLocalStorage(in: store), !cleaningLocalStorage, !syncing else { return ["当前账户不可用、正在同步或清理"] }
         cleaningLocalStorage = true
-        defer { cleaningLocalStorage = false }
+        defer { cleaningLocalStorage = false; receptionWake?.signal() }
         var issues: [String] = []
         if !(await clearAutomaticMedia(in: store)) { issues.append("媒体或表情") }
         guard canManageLocalStorage(in: store) else { return issues + ["账户已切换，未继续清理"] }
@@ -138,6 +246,7 @@ extension NativeWorkspace {
     }
 
     func cancelAutomaticMedia(discardDurable: Bool = true) {
+        downloadQueueRevision = UUID()
         automaticMediaQueue.clearPending()
         automaticMediaWaiting = 0
         mediaResumeWake?.task.cancel()
@@ -148,8 +257,14 @@ extension NativeWorkspace {
             mediaClearingPending = true
             Task { [weak self] in
                 await active?.value
-                try? await inbox.clearMediaArrivals()
-                if let self, self.inbox === inbox { self.mediaClearingPending = false }
+                guard let self, self.inbox === inbox else { return }
+                do {
+                    try await inbox.clearMediaArrivals()
+                    if self.inbox === inbox { self.downloadQueueRevision = UUID() }
+                } catch {
+                    if self.inbox === inbox { self.pauseMediaQueueAfterStorageFailure() }
+                }
+                if self.inbox === inbox { self.mediaClearingPending = false }
             }
         }
     }
@@ -189,6 +304,7 @@ extension NativeWorkspace {
     }
 
     func resetAutomaticMedia() {
+        mediaQueueReadRetries = 0
         cancelAutomaticMedia(discardDurable: false)
         mediaClearingPending = false
         automaticMediaToken = UUID()
@@ -201,12 +317,42 @@ extension NativeWorkspace {
         automaticMediaActivity = .init()
     }
 
-    func yieldAutomaticMedia() async {
+    func yieldAutomaticMedia(prefer slot: AutomaticMediaItem.Slot? = nil) async {
         nextAutomaticMediaAfter = ContinuousClock.now.advanced(by: .seconds(2))
         guard let work = automaticMediaTask else { return }
-        work.cancel()
+        if slot == nil || automaticMediaActivity.active?.id != slot { work.cancel() }
         await work.value
         nextAutomaticMediaAfter = ContinuousClock.now.advanced(by: .seconds(2))
+    }
+
+    var pausesAutomaticMediaForCall: Bool {
+        voiceDisplay != nil || decliningCall != nil || incomingCallNotice != nil || incomingConference != nil
+    }
+
+    func mediaCallStateChanged() {
+        if pausesAutomaticMediaForCall {
+            automaticMediaTask?.cancel()
+            mediaResumeWake?.task.cancel()
+            mediaResumeWake = nil
+        } else {
+            receptionWake?.signal()
+            startAutomaticMediaIfAllowed()
+        }
+    }
+
+    func pauseMediaQueueAfterStorageFailure() {
+        mediaQueueBlockedAccount = account
+        automaticMediaQueueIssue = AppLanguage.text("无法保存下载进度，自动下载已暂停。")
+        mediaResumeWake?.task.cancel()
+        mediaResumeWake = nil
+    }
+
+    func retryAutomaticMediaQueue() {
+        guard mediaQueueBlockedAccount == account else { return }
+        mediaQueueBlockedAccount = nil
+        automaticMediaQueueIssue = nil
+        mediaQueueReadRetries = 0
+        startAutomaticMediaIfAllowed()
     }
 
     private func stillOffers(_ item: AutomaticMediaItem, inbox: DemoStore, cachedOnly: Bool = false) -> Bool {
@@ -271,7 +417,7 @@ extension NativeWorkspace {
         return error
     }
 
-    func localDownloadTasks(for store: DemoStore) -> [LocalDownloadTask] {
+    func localDownloadTasks(for store: DemoStore, pending: [LocalDownloadTask] = []) -> [LocalDownloadTask] {
         guard phase == .connected, appInForeground, inbox === store else { return [] }
         let threads = Set(store.localArchiveThreads().map(\.id))
         var projected = manualDownloadJournal.activeRows
@@ -282,15 +428,14 @@ extension NativeWorkspace {
             entry.copy.matches(entry.item.offer) {
             projected.append(.init(id: .media(entry.item.slot), phase: .cached, date: nil))
         }
-        if automaticMediaWaiting > 0 {
-            projected += automaticMediaQueue.items.filter { stillOffers($0, inbox: store) }.map {
-                .init(id: .media($0.slot), phase: .queued, date: nil)
-            }
-        }
-        projected += manualDownloadJournal.recentRows
         projected += automaticMediaActivity.issues.map {
             .init(id: .media($0.id), phase: .automatic($0.phase), date: nil, diagnostic: $0.diagnostic)
         }
+        projected += pending
+        projected += automaticMediaQueue.items.filter { stillOffers($0, inbox: store) }.map {
+            .init(id: .media($0.slot), phase: $0.offer.bytes <= mediaSessionBudget ? .queued : .limited, date: nil)
+        }
+        projected += manualDownloadJournal.recentRows
         var seen = Set<LocalDownloadTask.Subject>()
         return projected.filter { row in
             if let key = row.id.key {
@@ -335,9 +480,9 @@ extension NativeWorkspace {
     }
 
     #if os(iOS)
-    func reviewDownloadRetry(_ row: LocalDownloadTask, store: DemoStore) -> LocalDownloadRetry? {
-        guard row.phase.retryable, let scope = foregroundInboxScope(store: store),
-              localDownloadTasks(for: store).contains(row) else { return nil }
+    func reviewDownloadRetry(_ row: LocalDownloadTask, store: DemoStore, pending: [LocalDownloadTask] = []) -> LocalDownloadRetry? {
+        guard row.phase.retryable || row.phase == .queued, let scope = foregroundInboxScope(store: store),
+              localDownloadTasks(for: store, pending: pending).contains(row) else { return nil }
         let originalOffered = row.id.mcpVariant == .originalImage &&
             row.id.key.flatMap { originalPictureOffer($0, quoted: row.id.quoted) } != nil
         return .init(task: row, lease: scope, store: store, originalOffered: originalOffered)
@@ -425,7 +570,7 @@ extension NativeWorkspace {
 
     func trimAutomaticMedia(_ inbox: DemoStore) {
         automaticMediaQueue.retain { item in
-            stillOffers(item, inbox: inbox) && item.policy(inbox.mediaDownloadPolicy).admits(item.offer.bytes) &&
+            stillOffers(item, inbox: inbox) && item.policy(inbox.mediaDownloadPolicy).admits(item.offer.bytes, for: item.slot.kind.downloadCategory) &&
                 !hasInlineMedia(item, in: inbox)
         }
         var activity = automaticMediaActivity
@@ -476,7 +621,7 @@ extension NativeWorkspace {
                 originalPictureOffer(row.key)?.expectedBytes
             }, reservation: { kind, packet in
                 prefetchReservation(kind, key: row.key, packet: packet,
-                                    limit: ["sticker", "sticker_thumbnail"].contains(kind) ? policy.limitBytes : nil)
+                                    limit: ["sticker", "sticker_thumbnail"].contains(kind) ? policy.limit(for: .sticker) : nil)
             })
             for item in candidates where automaticMediaQueue.hasRoom(for: visibleReader) {
                 guard automaticMediaActivity.active?.id != item.slot, stillOffers(item, inbox: inbox),
@@ -518,47 +663,91 @@ extension NativeWorkspace {
         })
     }
 
+    private func pendingMediaVariants(_ arrival: SQLiteInbox.MediaArrival, row: ChatMessage?, in inbox: DemoStore)
+        -> [AutomaticMediaItem] {
+        guard let row, inbox.canReadLocalThread(row.threadID), !inbox.isRecalled(row.serviceKey),
+              AutomaticMediaItem.supportsDurableArrival(row) else { return [] }
+        let policy = inbox.mediaDownloadPolicy
+        let candidates = AutomaticMediaItem.plans(row, policy: policy, originalBytes: {
+            self.originalPictureOffer(row.key, packet: row.attachedImage?.protectedPacket)?.expectedBytes
+        }, reservation: { kind, packet in
+            self.prefetchReservation(kind, key: row.key, packet: packet,
+                limit: ["sticker", "sticker_thumbnail"].contains(kind) ? policy.limit(for: .sticker) : nil)
+        })
+        // The page's throwing read already resolved the authoritative messages.
+        // A secondary convenience lookup must not decide that a job is obsolete.
+        return candidates.filter {
+            (arrival.completed & $0.slot.kind.arrivalBit) == 0 &&
+                cachedMedia($0.key, kind: $0.slot.kind) == nil && !hasInlineMedia($0, in: inbox)
+        }
+    }
+
+    func downloadCenterPending(in store: DemoStore) async throws -> [LocalDownloadTask] {
+        guard canManageLocalStorage(in: store), store.usesIndexedHistory, mediaPolicy.mode != .off else { return [] }
+        let request = lease
+        // Show the first batch without scanning the entire backlog. Opening
+        // the center never downloads or acknowledges a job.
+        let arrivals = try await store.mediaArrivals(after: nil, limit: 32)
+        guard !arrivals.isEmpty else { return [] }
+        let rows = try await store.mediaArrivalRows(Set(arrivals.map(\.key)))
+        guard !Task.isCancelled, lease == request, canManageLocalStorage(in: store) else { return [] }
+        return arrivals.flatMap { arrival in
+            pendingMediaVariants(arrival, row: rows[arrival.key], in: store).map { item in
+                LocalDownloadTask(id: .media(item.slot), phase: item.offer.bytes <= mediaSessionBudget ? .queued : .limited, date: nil)
+            }
+        }
+    }
+
     private func nextDurableMedia(inbox: DemoStore, valid: @MainActor () -> Bool) async throws
         -> (item: AutomaticMediaItem, arrival: SQLiteInbox.MediaArrival)? {
         guard inbox.usesIndexedHistory, mediaPolicy.mode != .off else { return nil }
-        for _ in 0..<8 {
+        var after: SQLiteInbox.MediaArrival?
+        var sawPending = false
+        var removedObsolete = false
+        defer { if removedObsolete && valid() { downloadQueueRevision = UUID() } }
+        // The table is capped at 1024; scan indexed pages, not the history.
+        // An item above the budget stays pending without blocking the next row.
+        while valid() {
+            let arrivals = try await inbox.mediaArrivals(after: after)
             guard valid() else { return nil }
-            let arrival = try await inbox.nextMediaArrival()
-            guard valid() else { return nil }
-            automaticMediaWaiting = automaticMediaQueue.count + (arrival == nil ? 0 : 1)
-            guard let arrival else { return nil }
-            let delay = arrival.readyAt.timeIntervalSinceNow
-            if delay > 0 {
-                scheduleMediaResume(at: .now.advanced(by: .seconds(min(15, delay))))
+            guard !arrivals.isEmpty else {
+                automaticMediaWaiting = automaticMediaQueue.count + (sawPending ? 1 : 0)
                 return nil
             }
-            let row = inbox.localReadMessage(arrival.key, thread: arrival.key.threadID)
-            let candidates = row.flatMap { row -> [AutomaticMediaItem]? in
-                guard !inbox.isRecalled(row.serviceKey), AutomaticMediaItem.supportsDurableArrival(row) else { return nil }
-                return AutomaticMediaItem.plans(row, policy: inbox.mediaDownloadPolicy, originalBytes: {
-                    originalPictureOffer(row.key)?.expectedBytes
-                }, reservation: { kind, packet in
-                    prefetchReservation(kind, key: row.key, packet: packet,
-                        limit: ["sticker", "sticker_thumbnail"].contains(kind) ? inbox.mediaDownloadPolicy.limitBytes : nil)
-                })
-            } ?? []
-            if let item = candidates.first(where: {
-                (arrival.completed & $0.slot.kind.arrivalBit) == 0 && stillOffers($0, inbox: inbox) &&
-                    cachedMedia($0.key, kind: $0.slot.kind) == nil && !hasInlineMedia($0, in: inbox)
-            }) {
-                // A connection budget is per session, not a reason to delete a durable arrival.
-                guard item.offer.bytes <= mediaSessionBudget else { return nil }
-                return (item, arrival)
+            let rows = try await inbox.mediaArrivalRows(Set(arrivals.map(\.key)))
+            guard valid() else { return nil }
+            var best: (item: AutomaticMediaItem, arrival: SQLiteInbox.MediaArrival)?
+            for arrival in arrivals {
+                guard valid() else { return nil }
+                let delay = arrival.readyAt.timeIntervalSinceNow
+                if delay > 0 {
+                    automaticMediaWaiting = automaticMediaQueue.count + 1
+                    scheduleMediaResume(at: .now.advanced(by: .seconds(min(15, delay))))
+                    return best
+                }
+                let missing = pendingMediaVariants(arrival, row: rows[arrival.key], in: inbox)
+                if missing.isEmpty {
+                    try await inbox.updateMediaArrival(arrival, bit: nil)
+                    removedObsolete = true
+                } else {
+                    sawPending = true
+                    if let item = missing.filter({ $0.offer.bytes <= mediaSessionBudget })
+                        .min(by: { $0.offer.bytes < $1.offer.bytes }),
+                       best.map({ item.offer.bytes < $0.item.offer.bytes }) ?? true {
+                        best = (item, arrival)
+                    }
+                }
             }
-            try await inbox.updateMediaArrival(arrival, bit: nil)
+            automaticMediaWaiting = automaticMediaQueue.count + (sawPending ? 1 : 0)
+            if let best { return best }
+            after = arrivals.last
         }
-        scheduleMediaResume(at: .now.advanced(by: .milliseconds(150)))
         return nil
     }
 
     func startAutomaticMediaIfAllowed() {
-        guard phase == .connected, let inbox, !syncing, !updatingContactChanges,
-              activeScopedSends == 0, automaticMediaTask == nil, !mediaClearingPending,
+        guard phase == .connected, let inbox, !syncing, !updatingContactChanges, !pausesAutomaticMediaForCall,
+              activeScopedSends == 0, automaticMediaTask == nil, !mediaClearingPending, mediaQueueBlockedAccount != account,
               mediaPolicy.visiblePolicy.allows(mediaNetwork, foreground: appInForeground),
               !cleaningLocalStorage, inbox.usesIndexedHistory || automaticMediaQueue.count > 0 else { return }
         if let until = nextAutomaticMediaAfter, until > .now {
@@ -572,60 +761,88 @@ extension NativeWorkspace {
             var attempted = false
             defer {
                 self.automaticMediaTask = nil
-                if self.automaticMediaToken == token, attempted {
+                if self.automaticMediaToken == token, attempted, self.mediaQueueBlockedAccount != self.account {
                     self.scheduleMediaResume(at: .now.advanced(by: .milliseconds(100)))
                 }
             }
             @MainActor func inScope() -> Bool {
                 !Task.isCancelled && self.automaticMediaToken == token && self.lease == owner && self.inbox === inbox &&
                     self.phase == .connected && !self.cleaningLocalStorage && !self.mediaClearingPending &&
+                    !self.pausesAutomaticMediaForCall && self.mediaQueueBlockedAccount != self.account &&
                     self.mediaPolicy.visiblePolicy.allows(self.mediaNetwork, foreground: self.appInForeground)
             }
             @MainActor func canStart() -> Bool {
                 inScope() && !self.syncing && !self.updatingContactChanges && self.activeScopedSends == 0
             }
-            let durable: (item: AutomaticMediaItem, arrival: SQLiteInbox.MediaArrival)?
-            do { durable = try await self.nextDurableMedia(inbox: inbox, valid: canStart) }
-            catch { return }
-            guard canStart() else { return }
-
-            let item: AutomaticMediaItem
-            if let durable {
-                item = durable.item
-            } else {
-                while let next = self.automaticMediaQueue.first, next.offer.bytes > self.mediaSessionBudget {
-                    self.automaticMediaActivity.skipForConnectionLimit(next)
-                    _ = self.automaticMediaQueue.takeFirst()
+            @MainActor func persist(_ arrival: SQLiteInbox.MediaArrival, bit: Int64, retry: Bool) async {
+                do {
+                    try await inbox.updateMediaArrival(arrival, bit: bit, retry: retry)
+                    if self.lease == owner, self.inbox === inbox { self.downloadQueueRevision = UUID() }
                 }
-                guard let first = self.automaticMediaQueue.first,
-                      first.policy(self.mediaPolicy).allows(self.mediaNetwork, foreground: self.appInForeground),
-                      let queued = self.automaticMediaQueue.takeFirst() else { return }
-                item = queued
-                self.automaticMediaWaiting = self.automaticMediaQueue.count
+                catch {
+                    if self.lease == owner, self.inbox === inbox { self.pauseMediaQueueAfterStorageFailure() }
+                }
             }
+            guard canStart() else { return }
+            let item: AutomaticMediaItem
+            var durable: SQLiteInbox.MediaArrival?
+            if let visible = self.automaticMediaQueue.takePreferred(visibleOnly: true, maximum: self.mediaSessionBudget) {
+                item = visible
+            } else {
+                do {
+                    let selection = try await self.nextDurableMedia(inbox: inbox, valid: canStart)
+                    guard canStart() else { return }
+                    self.mediaQueueReadRetries = 0
+                    // A row may have become visible while the durable query was running.
+                    if let visible = self.automaticMediaQueue.takePreferred(visibleOnly: true, maximum: self.mediaSessionBudget) {
+                        item = visible
+                    } else if let selection {
+                        item = selection.item
+                        durable = selection.arrival
+                    } else if let queued = self.automaticMediaQueue.takePreferred(maximum: self.mediaSessionBudget) {
+                        item = queued
+                    } else { return }
+                } catch {
+                    guard inScope() else { return }
+                    self.mediaQueueReadRetries += 1
+                    switch self.mediaQueueReadRetries {
+                    case 1: self.scheduleMediaResume(at: .now.advanced(by: .seconds(1)))
+                    case 2: self.scheduleMediaResume(at: .now.advanced(by: .seconds(3)))
+                    default: self.pauseMediaQueueAfterStorageFailure()
+                    }
+                    return
+                }
+            }
+            self.automaticMediaWaiting = max(self.automaticMediaWaiting, self.automaticMediaQueue.count)
             guard canStart(), item.policy(self.mediaPolicy).allows(self.mediaNetwork, foreground: self.appInForeground),
-                  self.stillOffers(item, inbox: inbox) else { return }
+                  self.stillOffers(item, inbox: inbox), let signal = try? FileTransferSignal() else { return }
             attempted = true
-            self.mediaSessionBudget -= item.offer.bytes
             self.automaticMediaActivity.begin(item)
             defer {
+                // Only actual received bytes count. Verified local cache hits
+                // have no downlink; failed/cancelled network work still counts.
+                if self.lease == owner, self.inbox === inbox {
+                    self.mediaSessionBudget -= min(self.mediaSessionBudget, signal.progress)
+                }
                 if self.automaticMediaToken == token { self.automaticMediaActivity.finish(item, failed: false) }
             }
             do {
-                let copy = try await self.prefetch(item, token: token)
+                let copy = try await AutomaticMediaDownlink.$signal.withValue(signal) {
+                    try await self.prefetch(item, token: token)
+                }
                 guard inScope(), item.policy(self.mediaPolicy).allows(self.mediaNetwork, foreground: self.appInForeground),
                       self.stillOffers(item, inbox: inbox) else { return }
                 if self.cachedMedia(item.key, kind: item.slot.kind) == nil {
                     self.cacheAutomaticMedia(item, copy: copy)
                 }
-                if let durable { try? await inbox.updateMediaArrival(durable.arrival, bit: item.slot.kind.arrivalBit) }
+                if let durable { await persist(durable, bit: item.slot.kind.arrivalBit, retry: false) }
             } catch {
                 guard inScope(), self.stillOffers(item, inbox: inbox) else { return }
                 let diagnostic = DownloadDiagnostic(.init(.media(item.slot)), error: error)
                 self.automaticMediaActivity.finish(item, failed: true, diagnostic: diagnostic)
                 if let durable {
-                    let retry = [DownloadDiagnostic.Code.busy, .timeout, .transport, .unavailable].contains(diagnostic.failure.code)
-                    try? await inbox.updateMediaArrival(durable.arrival, bit: item.slot.kind.arrivalBit, retry: retry)
+                    let retry = [DownloadDiagnostic.Code.busy, .timeout, .transport].contains(diagnostic.failure.code)
+                    await persist(durable, bit: item.slot.kind.arrivalBit, retry: retry)
                 }
             }
         }
@@ -1026,7 +1243,7 @@ extension NativeWorkspace {
         }
         if reservation == nil {
             if !quoted, let cached = cachedMedia(key, kind: slot), case .preview(let image) = cached.copy { return image }
-            await yieldAutomaticMedia()
+            await yieldAutomaticMedia(prefer: quoted ? nil : .init(key: key, kind: .preview(variant)))
         }
         guard permits(), !Task.isCancelled, phase == .connected, reservation == nil || (!syncing && activeScopedSends == 0),
               let owner = link, let inbox,
@@ -1090,9 +1307,12 @@ extension NativeWorkspace {
     /// Derive availability and the optional length from the bound packet,
     /// including older inboxes that projected only compressed copies.
     func originalPictureOffer(_ key: MessageKey, quoted: Bool = false) -> OriginalPictureOffer? {
-        guard phase == .connected, let inbox,
-              let packet = (quoted ? inbox.quotedMedia(for: key)?.image : inbox.picture(for: key))?.protectedPacket,
-              let data = try? JSONSerialization.data(withJSONObject: [
+        guard phase == .connected, let inbox else { return nil }
+        return originalPictureOffer(key, packet: (quoted ? inbox.quotedMedia(for: key)?.image : inbox.picture(for: key))?.protectedPacket)
+    }
+
+    private func originalPictureOffer(_ key: MessageKey, packet: Data?) -> OriginalPictureOffer? {
+        guard let packet, let data = try? JSONSerialization.data(withJSONObject: [
                 "account": account, "image": pictureLookup(key, packet: packet)
               ]) else { return nil }
         let info = RustSession.originalPictureOffer(data)
@@ -1106,7 +1326,7 @@ extension NativeWorkspace {
             quoted ? store.quotedMedia(for: key)?.image : store.picture(for: key)
         }
         guard permits() else { throw NativeIssue.unavailable }
-        if !automatic { await yieldAutomaticMedia() }
+        if !automatic { await yieldAutomaticMedia(prefer: quoted ? nil : .init(key: key, kind: .original)) }
         guard permits(), !Task.isCancelled, phase == .connected, let owner = link, let inbox,
               !syncing, activeScopedSends == 0, staging.name == StagedOriginalPicture.stagingName,
               let offer = source(inbox), let packet = offer.protectedPacket,
@@ -1122,6 +1342,7 @@ extension NativeWorkspace {
             guard valid() else { throw NativeIssue.unavailable }
             let copy = try StagedOriginalPicture(staging: staging, receipt: .init(
                 file: .init(byteCount: cached.bytes, sha256: cached.sha256), format: format))
+            staging.keepableOriginal = .init(slot: disk, receipt: .init(byteCount: cached.bytes, sha256: cached.sha256), format: cached.format)
             if !quoted { cacheAutomaticMedia(.init(key: key, offer: .original(offer, bytes: copy.byteCount)), copy: .original(copy)) }
             return copy
         }
@@ -1142,6 +1363,7 @@ extension NativeWorkspace {
             clearAutomaticIssue(key, kind: .original)
             cacheAutomaticMedia(.init(key: key, offer: .original(offer, bytes: copy.byteCount)), copy: .original(copy))
         }
+        staging.keepableOriginal = .init(slot: disk, receipt: receipt.file, format: receipt.format.rawValue)
         await AccountMediaCache.shared.save(disk, staging: staging, url: copy.url, receipt: receipt.file, format: receipt.format.rawValue)
         guard valid() else { throw NativeIssue.unavailable }
         #if os(iOS)
@@ -1264,6 +1486,10 @@ extension NativeWorkspace {
         } catch { return .needsReview }
     }
 
+    private func permitsOrdinaryMessage(to peer: String) -> Bool {
+        !PrivateThread(account: account, peer: peer).enabled
+    }
+
     func submit(_ intent: TextSubmission) async -> TextSubmissionOutcome {
         guard intent.delivery.keywordTestRevision == nil else { return .notSubmitted }
         return await submitText(intent, authorized: { true })
@@ -1271,7 +1497,7 @@ extension NativeWorkspace {
 
     func submitText(_ intent: TextSubmission, authorized: () -> Bool) async -> TextSubmissionOutcome {
         await yieldAutomaticMedia()
-        guard authorized(), !Task.isCancelled, phase == .connected, let owner = link,
+        guard permitsOrdinaryMessage(to: intent.confirmedRecipient), authorized(), !Task.isCancelled, phase == .connected, let owner = link,
               intent.delivery.account == account, inbox?.canMessageIdentity(intent.confirmedRecipient) == true,
               intent.delivery.recipient == intent.confirmedRecipient else { return .notSubmitted }
         let isScoped = intent.quote != nil || !intent.mentions.isEmpty || intent.mentionEveryone || intent.delivery.keywordTestRevision != nil
@@ -1335,7 +1561,7 @@ extension NativeWorkspace {
     }
 
     private func submitPicture(_ intent: PictureSubmission, permitted: () -> Bool) async -> TextSubmissionOutcome {
-        guard !Task.isCancelled, phase == .connected, let owner = link,
+        guard permitsOrdinaryMessage(to: intent.confirmedRecipient), !Task.isCancelled, phase == .connected, let owner = link,
               inbox?.ownsPendingPicture(intent) == true, permitted() else { return .notSubmitted }
         let control: [String: Any] = [
             "operation": intent.delivery.operation,
@@ -1371,24 +1597,53 @@ extension NativeWorkspace {
         } catch { return .needsReview }
     }
 
+    func destroyPrivateConversation(_ thread: PrivateThread, store: DemoStore,
+                                    cutoff: TimeInterval) async throws {
+        guard account == thread.account, foregroundInboxScope(store: store) != nil,
+              thread.destroyCutoff == cutoff, !syncing, !cleaningLocalStorage else { throw PrivateThread.Issue.unavailable }
+        let scope = lease
+        cleaningLocalStorage = true
+        defer { cleaningLocalStorage = false; receptionWake?.signal() }
+        await yieldAutomaticMedia()
+        guard lease == scope, inbox === store, !syncing, activeScopedSends == 0,
+              thread.destroyCutoff == cutoff else { throw PrivateThread.Issue.unavailable }
+        let selected = try store.selectPrivateDestruction(thread: thread.peer)
+        let ids = try Set(thread.records().map(\.id))
+        let keys = selected.keys.union(selected.serviceKeys)
+        automaticMediaQueue.retain { !keys.contains($0.key) }
+        _ = automaticMediaActivity.retain { !keys.contains($0.key) }
+        automaticMediaCache.retain { !keys.contains($0.key) }
+        automaticMediaCachedBytes = automaticMediaCache.bytes
+        manualDownloadJournal.removeMessages(keys)
+        try await AccountMediaCache.shared.removePrivateCopies(account: thread.account, keys: keys)
+        guard lease == scope, inbox === store, !syncing, thread.destroyCutoff == cutoff else { throw PrivateThread.Issue.unavailable }
+        try store.commitPrivateDestruction(selected, thread: thread.peer, through: cutoff, archivedIDs: ids)
+        try thread.finishDestruction()
+        downloadQueueRevision = UUID()
+    }
+
     func downloadFile(_ key: MessageKey, into staging: AttachmentStaging, automatic: Bool = false, permits: () -> Bool = { true }) async throws {
         guard permits() else { throw NativeIssue.unavailable }
-        if !automatic { await yieldAutomaticMedia() }
+        if !automatic { await yieldAutomaticMedia(prefer: .init(key: key, kind: .file)) }
         guard permits(), !Task.isCancelled, phase == .connected, let owner = link, let inbox,
               !syncing, activeScopedSends == 0,
               let file = inbox.file(for: key), let packet = file.protectedPacket,
               file.byteCount == staging.expectedBytes, file.name == staging.name, file.isValid else {
             throw NativeIssue.unavailable
         }
+        let privateThread = PrivateMessageCodec.id(for: file.name).map { _ in PrivateThread(account: account, peer: key.threadID) }
+        guard privateThread?.destroyCutoff == nil else { throw NativeIssue.unavailable }
         let disk = accountMediaSlot(key, "file", packet)
         let request = lease, generation = automaticMediaToken
         func valid() -> Bool {
-            permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox &&
+            privateThread?.destroyCutoff == nil && permits() && !Task.isCancelled && current(owner, request) && self.inbox === inbox &&
                 phase == .connected && automaticMediaToken == generation && inbox.file(for: key) == file
         }
-        if await AccountMediaCache.shared.restore(disk, to: staging, formats: ["file"]) != nil {
+        if let cached = await AccountMediaCache.shared.restore(disk, to: staging, formats: ["file"]) {
             guard valid() else { throw NativeIssue.unavailable }
+            staging.keepableOriginal = .init(slot: disk, receipt: .init(byteCount: cached.bytes, sha256: cached.sha256), format: cached.format)
             cacheAutomaticMedia(.init(key: key, offer: .file(file)), copy: .file(staging))
+            retainPrivateAttachment(file, staging: staging, key: key, in: inbox)
             return
         }
         guard valid(), !syncing, activeScopedSends == 0 else { throw NativeIssue.unavailable }
@@ -1407,13 +1662,41 @@ extension NativeWorkspace {
         guard valid() else { throw NativeIssue.unavailable }
         clearAutomaticIssue(key, kind: .file)
         cacheAutomaticMedia(.init(key: key, offer: .file(file)), copy: .file(staging))
+        staging.keepableOriginal = .init(slot: disk, receipt: verified, format: "file")
         await AccountMediaCache.shared.save(disk, staging: staging, url: staging.url, receipt: verified, format: "file")
         guard valid() else { throw NativeIssue.unavailable }
+        retainPrivateAttachment(file, staging: staging, key: key, in: inbox)
         verifiedForTasks = true
     }
 
+    private func retainPrivateAttachment(_ file: AttachedFile, staging: AttachmentStaging, key: MessageKey, in store: DemoStore) {
+        guard let id = PrivateMessageCodec.id(for: file.name),
+              let bytes = file.byteCount, (1...UInt64(PrivateMessageCodec.maxEnvelope)).contains(bytes),
+              store.isCachedOrdinaryContact(key.threadID),
+              let row = store.localReadMessage(key, thread: key.threadID), row.attachedFile == file else { return }
+        let thread = PrivateThread(account: account, peer: key.threadID)
+        guard !thread.deleted(id), (try? thread.load()?.pair) != nil else { return }
+        let outgoing = row.outgoing, date = Date(timeIntervalSince1970: row.timestamp)
+        Task.detached(priority: .utility) {
+            if let data = try? staging.readBoundedCopy(at: staging.url, confirmedBytes: bytes, maximum: PrivateMessageCodec.maxEnvelope) {
+                _ = try? thread.retain(data, id: id, outgoing: outgoing, date: date)
+            }
+        }
+    }
+
+    func submitPrivateFile(_ intent: FileSubmission, permitted: () -> Bool) async -> TextSubmissionOutcome {
+        await submitFile(intent, permitted: {
+            permitted() && PrivateThread(account: self.account, peer: intent.confirmedRecipient).destroyCutoff == nil &&
+                !self.permitsOrdinaryMessage(to: intent.confirmedRecipient) &&
+                self.inbox?.isCachedOrdinaryContact(intent.confirmedRecipient) == true &&
+                PrivateMessageCodec.id(for: intent.file.name) != nil && intent.delivery.mcpFileFingerprint == nil
+        })
+    }
+
     func submitFile(_ intent: FileSubmission) async -> TextSubmissionOutcome {
-        await submitFile(intent, permitted: { intent.delivery.mcpFileFingerprint == nil })
+        await submitFile(intent, permitted: {
+            self.permitsOrdinaryMessage(to: intent.confirmedRecipient) && intent.delivery.mcpFileFingerprint == nil
+        })
     }
 
     private func submitFile(_ intent: FileSubmission, permitted: () -> Bool) async -> TextSubmissionOutcome {
@@ -1504,7 +1787,7 @@ extension NativeWorkspace {
     func downloadVideo(_ key: MessageKey, copy: VideoKind, into staging: AttachmentStaging, automatic: Bool = false, permits: () -> Bool = { true }) async throws
         -> VideoFileReceipt {
         guard permits() else { throw NativeIssue.unavailable }
-        if !automatic { await yieldAutomaticMedia() }
+        if !automatic { await yieldAutomaticMedia(prefer: .init(key: key, kind: .movie(copy))) }
         guard permits(), !Task.isCancelled, phase == .connected, let owner = link, let inbox,
               !syncing, activeScopedSends == 0,
               let video = inbox.video(for: key), let packet = video.protectedPacket,
@@ -1526,7 +1809,9 @@ extension NativeWorkspace {
         if let cached = await AccountMediaCache.shared.restore(disk, to: staging, formats: ["mp4", "mov"]),
            let format = VideoFileReceipt.Format(rawValue: cached.format) {
             guard valid() else { throw NativeIssue.unavailable }
-            return .init(file: .init(byteCount: cached.bytes, sha256: cached.sha256), format: format)
+            let receipt = AttachmentReceipt(byteCount: cached.bytes, sha256: cached.sha256)
+            if copy == .original { staging.keepableOriginal = .init(slot: disk, receipt: receipt, format: cached.format) }
+            return .init(file: receipt, format: format)
         }
         guard valid(), !syncing, activeScopedSends == 0 else { throw NativeIssue.unavailable }
         let tracked = !automatic ? trackDownload(.media(.init(key: key, kind: .movie(copy))), staging: staging) : nil
@@ -1546,6 +1831,9 @@ extension NativeWorkspace {
               verified.file.isValid, staging.ready(at: staging.url, confirmedBytes: verified.file.byteCount)
         else { throw mediaRejection(reply, work: tracked) }
         guard valid() else { throw NativeIssue.unavailable }
+        if copy == .original {
+            staging.keepableOriginal = .init(slot: disk, receipt: verified.file, format: verified.format.rawValue)
+        }
         await AccountMediaCache.shared.save(disk, staging: staging, url: staging.url, receipt: verified.file, format: verified.format.rawValue)
         guard valid() else { throw NativeIssue.unavailable }
         if !automatic { clearAutomaticIssue(key, kind: .movie(copy)) }
@@ -1559,7 +1847,7 @@ extension NativeWorkspace {
     }
 
     func submitDiskFile(_ intent: DiskFileSubmission) async -> TextSubmissionOutcome {
-        guard !Task.isCancelled, phase == .connected, let owner = link,
+        guard permitsOrdinaryMessage(to: intent.confirmedRecipient), !Task.isCancelled, phase == .connected, let owner = link,
               !syncing, activeScopedSends == 0, diskFileSignal == nil,
               inbox?.ownsPendingDiskFile(intent) == true,
               let signal = try? FileTransferSignal() else { return .notSubmitted }
@@ -1589,7 +1877,7 @@ extension NativeWorkspace {
 
     func submitCompletedUpload(_ intent: TextDelivery, review: FailedFileRetry, scope: UUID, store: DemoStore,
                                permitted: () -> Bool) async -> TextSubmissionOutcome {
-        guard !Task.isCancelled, permitted(), foregroundInboxScope(store: store) == scope,
+        guard permitsOrdinaryMessage(to: review.key.threadID), !Task.isCancelled, permitted(), foregroundInboxScope(store: store) == scope,
               !syncing, activeScopedSends == 0, let owner = link,
               store.ownsCompletedUploadSubmission(intent, reviewed: review), let size = review.file.byteCount,
               let offer = completedUploadOffers.first(where: { $0.operation == intent.operation && $0.deadline > .now })
@@ -1663,7 +1951,7 @@ extension NativeWorkspace {
     }
 
     private func submitVideo(_ intent: VideoSubmission, permitted: () -> Bool) async -> TextSubmissionOutcome {
-        guard !Task.isCancelled, phase == .connected, let owner = link,
+        guard permitsOrdinaryMessage(to: intent.confirmedRecipient), !Task.isCancelled, phase == .connected, let owner = link,
               inbox?.ownsPendingVideo(intent) == true, permitted() else { return .notSubmitted }
         let control: [String: Any] = [
             "operation": intent.delivery.operation, "client_id": intent.delivery.clientID,
@@ -1700,7 +1988,7 @@ extension NativeWorkspace {
         guard permits() else { throw NativeIssue.unavailable }
         if reservation == nil {
             if !encoded, let cached = cachedMedia(key, kind: .voice), case .voice(let wave) = cached.copy { return wave }
-            await yieldAutomaticMedia()
+            await yieldAutomaticMedia(prefer: encoded ? nil : .init(key: key, kind: .voice))
         }
         guard permits(), !Task.isCancelled, phase == .connected, reservation == nil || (!syncing && activeScopedSends == 0),
               let owner = link, let inbox,
@@ -1750,7 +2038,7 @@ extension NativeWorkspace {
     }
 
     private func submitVoice(_ intent: VoiceSubmission, permitted: () -> Bool) async -> TextSubmissionOutcome {
-        guard !Task.isCancelled, phase == .connected, let owner = link,
+        guard permitsOrdinaryMessage(to: intent.confirmedRecipient), !Task.isCancelled, phase == .connected, let owner = link,
               inbox?.ownsPendingVoice(intent) == true, permitted() else { return .notSubmitted }
         activeScopedSends += 1
         defer { activeScopedSends -= 1 }
@@ -1948,7 +2236,7 @@ extension NativeWorkspace {
 
 
     private func submitSticker(_ intent: StickerSubmission, permitted: () -> Bool) async -> TextSubmissionOutcome {
-        guard !Task.isCancelled, phase == .connected, let owner = link,
+        guard permitsOrdinaryMessage(to: intent.confirmedRecipient), !Task.isCancelled, phase == .connected, let owner = link,
               intent.delivery.phase == .submitting, intent.delivery.account == account,
               intent.delivery.recipient == intent.confirmedRecipient,
               inbox?.canMessageIdentity(intent.confirmedRecipient) == true, permitted() else { return .notSubmitted }
@@ -1977,7 +2265,7 @@ extension NativeWorkspace {
     #endif
 
     private func submitLink(_ intent: LinkSubmission, permitted: () -> Bool) async -> TextSubmissionOutcome {
-        guard !Task.isCancelled, phase == .connected, let owner = link, !syncing,
+        guard permitsOrdinaryMessage(to: intent.confirmedRecipient), !Task.isCancelled, phase == .connected, let owner = link, !syncing,
               intent.card.canSend, let title = intent.card.title, let url = intent.card.url,
               inbox?.ownsPendingLink(intent) == true,
               inbox?.canMessageIdentity(intent.confirmedRecipient) == true,

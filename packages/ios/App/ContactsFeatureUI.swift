@@ -19,10 +19,10 @@ struct ContactsDirectory: View {
 
     private func title(for category: ConversationCategory) -> String {
         switch category {
-        case .group: String(localized: "群聊")
-        case .direct: String(localized: "联系人")
-        case .service: String(localized: "服务号")
-        case .official: String(localized: "公众号")
+        case .group: AppLanguage.text("群聊")
+        case .direct: AppLanguage.text("联系人")
+        case .service: AppLanguage.text("服务号")
+        case .official: AppLanguage.text("公众号")
         }
     }
 
@@ -37,7 +37,7 @@ struct ContactsDirectory: View {
     var body: some View {
         Group {
             if !visible {
-                ContentUnavailableView(String(localized: "账户已断开"), systemImage: "lock", description: Text(String(localized: "重新连接后可查看通讯录。")))
+                ContentUnavailableView(AppLanguage.text("账户已断开"), systemImage: "lock", description: Text(AppLanguage.text("重新连接后可查看通讯录。")))
             } else {
                 let rows = store.categorizedDirectory(query)[category] ?? []
                 List {
@@ -58,19 +58,19 @@ struct ContactsDirectory: View {
                             NavigationLink {
                                 IncomingFriendsPanel(workspace: workspace, store: store)
                             } label: {
-                                Label(String(localized: "新的朋友"), systemImage: "person.crop.circle.badge.plus")
+                                Label(AppLanguage.text("新的朋友"), systemImage: "person.crop.circle.badge.plus")
                             }
                             NavigationLink {
                                 FriendRequestPanel(workspace: workspace, store: store)
                             } label: {
-                                Label(String(localized: "添加好友"), systemImage: "person.badge.plus")
+                                Label(AppLanguage.text("添加好友"), systemImage: "person.badge.plus")
                             }
                             NavigationLink {
                                 GroupCreationPanel(store: store, workspace: workspace) { room in
                                     Conversation(chat: room, store: store, native: workspace)
                                 }
                             } label: {
-                                Label(String(localized: "新建群聊"), systemImage: "person.2.badge.plus")
+                                Label(AppLanguage.text("新建群聊"), systemImage: "person.2.badge.plus")
                             }
                             Button {
                                 Task { await workspace.refreshDirectory() }
@@ -84,29 +84,29 @@ struct ContactsDirectory: View {
                             .disabled(store.directoryStatus == .loading)
                         } footer: {
                             if workspace.updatingContactChanges {
-                                Text(String(localized: "正在同步联系人变更。"))
+                                Text(AppLanguage.text("正在同步联系人变更。"))
                             } else if workspace.updatingDirectoryNames {
-                                Text(String(localized: "正在补齐联系人与群聊名称。"))
+                                Text(AppLanguage.text("正在补齐联系人与群聊名称。"))
                             } else if store.directoryStatus == .partial {
-                                Text(String(localized: "已保存当前页，可以继续同步。"))
+                                Text(AppLanguage.text("已保存当前页，可以继续同步。"))
                             }
                         }
                     }
                     if rows.isEmpty {
                         ContentUnavailableView(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? String(localized: "此分类暂无记录") : String(localized: "没有匹配结果"),
+                            ? AppLanguage.text("此分类暂无记录") : AppLanguage.text("没有匹配结果"),
                             systemImage: query.isEmpty ? "person.2" : "magnifyingglass")
                     } else {
                         section(title(for: category), rows)
                     }
                 }
                 .listStyle(.insetGrouped)
-                .searchable(text: $query, prompt: String(localized: "搜索此分类的名称或账号"))
+                .searchable(text: $query, prompt: AppLanguage.text("搜索此分类的名称或账号"))
                 .onAppear(perform: prioritizeCategory)
                 .onChange(of: category) { _, _ in prioritizeCategory() }
             }
         }
-        .navigationTitle(String(localized: "通讯录"))
+        .navigationTitle(AppLanguage.text("通讯录"))
     }
 
     @ViewBuilder
@@ -134,6 +134,7 @@ struct DirectoryDetail: View {
     let chat: Chat
     let store: DemoStore
     var workspace: NativeWorkspace? = nil
+    @State private var privacyEnabled = false
     @State private var memberQuery = ""
     @State private var fetching = false
     @State private var failed = false
@@ -143,7 +144,7 @@ struct DirectoryDetail: View {
     var body: some View {
         Group {
             if !visible {
-                ContentUnavailableView(String(localized: "账户已断开"), systemImage: "lock", description: Text(String(localized: "重新连接后可查看资料。")))
+                ContentUnavailableView(AppLanguage.text("账户已断开"), systemImage: "lock", description: Text(AppLanguage.text("重新连接后可查看资料。")))
             } else {
                 List {
                     Section {
@@ -158,10 +159,24 @@ struct DirectoryDetail: View {
                             }
                         }
                         .padding(.vertical, 5)
+                        if let workspace, !chat.group, store.isCachedOrdinaryContact(chat.id) {
+                            let thread = PrivateThread(account: workspace.account, peer: chat.id)
+                            Picker("会话模式", selection: Binding(get: { privacyEnabled }, set: {
+                                thread.setEnabled($0)
+                                privacyEnabled = $0
+                            })) {
+                                Text("普通").tag(false)
+                                Text("隐私").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .onAppear { privacyEnabled = thread.enabled }
+                        }
                         NavigationLink {
                             Conversation(chat: chat, store: store, native: workspace)
                         } label: {
-                            Label(chat.group && !store.canMessageIdentity(chat.id) ? String(localized: "查看聊天记录") : String(localized: "发消息"), systemImage: "bubble.left")
+                            Label(privacyEnabled ? AppLanguage.text("进入私密会话") :
+                                  chat.group && !store.canMessageIdentity(chat.id) ? AppLanguage.text("查看聊天记录") :
+                                  AppLanguage.text("发消息"), systemImage: privacyEnabled ? "lock.bubble" : "bubble.left")
                         }
                         if store.canReadLocalThread(chat.id) {
                             NavigationLink {
@@ -169,7 +184,7 @@ struct DirectoryDetail: View {
                                     Conversation(chat: thread, store: store, native: workspace, initialSearchTarget: key)
                                 }
                             } label: {
-                                Label(String(localized: "聊天文件与媒体"), systemImage: "photo.on.rectangle")
+                                Label(AppLanguage.text("聊天文件与媒体"), systemImage: "photo.on.rectangle")
                             }
                         }
                         if let workspace {
@@ -179,29 +194,29 @@ struct DirectoryDetail: View {
                             NavigationLink {
                                 ContactRemarkPanel(peer: chat.id, store: store, workspace: workspace)
                             } label: {
-                                Label(String(localized: "设置备注"), systemImage: "pencil.line")
+                                Label(AppLanguage.text("设置备注"), systemImage: "pencil.line")
                             }
                             NavigationLink {
                                 ContactPrivacyPanel(chat: chat, store: store, workspace: workspace)
                             } label: {
-                                Label(String(localized: "朋友权限"), systemImage: "hand.raised")
+                                Label(AppLanguage.text("朋友权限"), systemImage: "hand.raised")
                             }
                             NavigationLink {
                                 ContactRemovalPanel(chat: chat, store: store, workspace: workspace)
                             } label: {
-                                Label(String(localized: "删除联系人"), systemImage: "person.crop.circle.badge.minus")
+                                Label(AppLanguage.text("删除联系人"), systemImage: "person.crop.circle.badge.minus")
                                     .foregroundStyle(.red)
                             }
                         }
                         if let workspace, ThreadPreferences.validThread(chat.id), store.canMessageIdentity(chat.id) {
                             NavigationLink {
                                 ThreadPreferencesPanel(chat: chat, store: store, workspace: workspace)
-                            } label: { Label(String(localized: "聊天设置"), systemImage: "bell.badge") }
+                            } label: { Label(AppLanguage.text("聊天设置"), systemImage: "bell.badge") }
                         }
                         if let workspace, chat.group, GroupCreationDraft.validRoom(chat.id) {
                             NavigationLink {
                                 GroupManagementPanel(chat: chat, store: store, workspace: workspace)
-                            } label: { Label(String(localized: "群管理"), systemImage: "person.2.badge.gearshape") }
+                            } label: { Label(AppLanguage.text("群管理"), systemImage: "person.2.badge.gearshape") }
                         }
                         if let workspace, !chat.group || chat.id.hasSuffix("@chatroom") {
                             Button {
@@ -214,20 +229,20 @@ struct DirectoryDetail: View {
                                     failed = !ok
                                 }
                             } label: {
-                                if fetching { ProgressView(String(localized: "正在更新")) }
-                                else { Label(chat.group ? String(localized: "更新群成员") : String(localized: "更新联系人资料"), systemImage: "arrow.clockwise") }
+                                if fetching { ProgressView(AppLanguage.text("正在更新")) }
+                                else { Label(chat.group ? AppLanguage.text("更新群成员") : AppLanguage.text("更新联系人资料"), systemImage: "arrow.clockwise") }
                             }
                             .disabled(fetching)
-                            if failed { Text(String(localized: "暂时无法更新，已保留原资料")).font(.footnote).foregroundStyle(.secondary) }
+                            if failed { Text(AppLanguage.text("暂时无法更新，已保留原资料")).font(.footnote).foregroundStyle(.secondary) }
                         }
                     }
                     if chat.group {
                         if let roster = store.roster(for: chat.id) {
                             let rows = store.matchingGroupMembers(roster.members, query: memberQuery)
-                            Section(roster.complete ? String(localized: "chat.roster.count", defaultValue: "群成员 · \(roster.members.count) 人") : String(localized: "群成员缓存（名单不完整）")) {
-                                TextField(String(localized: "搜索群成员"), text: $memberQuery)
-                                    .accessibilityLabel(String(localized: "搜索群成员"))
-                                if rows.isEmpty { Text(String(localized: "未找到成员")).foregroundStyle(.secondary) }
+                            Section(roster.complete ? AppLanguage.text("chat.roster.count", defaultValue: "群成员 · \(roster.members.count) 人") : AppLanguage.text("群成员缓存（名单不完整）")) {
+                                TextField(AppLanguage.text("搜索群成员"), text: $memberQuery)
+                                    .accessibilityLabel(AppLanguage.text("搜索群成员"))
+                                if rows.isEmpty { Text(AppLanguage.text("未找到成员")).foregroundStyle(.secondary) }
                                 ForEach(rows) { member in
                                     HStack {
                                         Avatar(chat: .init(id: member.id, title: member.displayName,
@@ -252,14 +267,14 @@ struct DirectoryDetail: View {
                                 }
                             }
                         } else {
-                            Section(String(localized: "群成员")) { Text(String(localized: "暂无可用成员资料")).foregroundStyle(.secondary) }
+                            Section(AppLanguage.text("群成员")) { Text(AppLanguage.text("暂无可用成员资料")).foregroundStyle(.secondary) }
                         }
                     }
                 }
                 .listStyle(.insetGrouped)
             }
         }
-        .navigationTitle(chat.group ? String(localized: "群聊详情") : String(localized: "联系人"))
+        .navigationTitle(chat.group ? AppLanguage.text("群聊详情") : AppLanguage.text("联系人"))
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -287,31 +302,31 @@ struct NewConversationPanel: View {
                                 Conversation(chat: chat, store: store, native: workspace)
                             }
                         } label: {
-                            Label(String(localized: "新建群聊"), systemImage: "person.2.badge.plus")
+                            Label(AppLanguage.text("新建群聊"), systemImage: "person.2.badge.plus")
                         }
                         NavigationLink {
                             FriendRequestPanel(workspace: workspace, store: store)
                         } label: {
-                            Label(String(localized: "添加好友"), systemImage: "person.badge.plus")
+                            Label(AppLanguage.text("添加好友"), systemImage: "person.badge.plus")
                         }
                     }
-                    Section(String(localized: "发起私聊")) {
+                    Section(AppLanguage.text("发起私聊")) {
                         let matches = store.newDirectChatCandidates(query)
                         if matches.isEmpty {
                             if PeerSearchQuery(query).isEmpty {
-                                ContentUnavailableView(String(localized: "暂无可选联系人"), systemImage: "person.crop.circle",
-                                                       description: Text(String(localized: "同步通讯录后即可选择联系人。")))
+                                ContentUnavailableView(AppLanguage.text("暂无可选联系人"), systemImage: "person.crop.circle",
+                                                       description: Text(AppLanguage.text("同步通讯录后即可选择联系人。")))
                                 Button {
                                     guard available else { return }
                                     Task { await workspace.refreshDirectory() }
                                 } label: {
-                                    if store.directoryStatus == .loading { ProgressView(String(localized: "正在同步通讯录")) }
-                                    else { Label(String(localized: "同步通讯录"), systemImage: "arrow.clockwise") }
+                                    if store.directoryStatus == .loading { ProgressView(AppLanguage.text("正在同步通讯录")) }
+                                    else { Label(AppLanguage.text("同步通讯录"), systemImage: "arrow.clockwise") }
                                 }
                                 .disabled(store.directoryStatus == .loading)
                             } else {
-                                ContentUnavailableView(String(localized: "没有匹配联系人"), systemImage: "magnifyingglass",
-                                                       description: Text(String(localized: "试试备注、昵称或账号标识。")))
+                                ContentUnavailableView(AppLanguage.text("没有匹配联系人"), systemImage: "magnifyingglass",
+                                                       description: Text(AppLanguage.text("试试备注、昵称或账号标识。")))
                             }
                         }
                         ForEach(matches.prefix(limit)) { row in
@@ -319,7 +334,7 @@ struct NewConversationPanel: View {
                                 if available, let chat = store.newDirectChat(row.id) {
                                     Conversation(chat: chat, store: store, native: workspace)
                                 } else {
-                                    ContentUnavailableView(String(localized: "联系人已不可打开"), systemImage: "lock")
+                                    ContentUnavailableView(AppLanguage.text("联系人已不可打开"), systemImage: "lock")
                                 }
                             } label: {
                                 HStack(spacing: 12) {
@@ -336,17 +351,17 @@ struct NewConversationPanel: View {
                                 .frame(minHeight: 44)
                             }
                         }
-                        if matches.count > limit { Button(String(localized: "显示更多联系人")) { limit += 48 } }
+                        if matches.count > limit { Button(AppLanguage.text("显示更多联系人")) { limit += 48 } }
                     }
                 }
                 .listStyle(.insetGrouped)
-                .searchable(text: $query, prompt: String(localized: "备注、昵称或账号"))
+                .searchable(text: $query, prompt: AppLanguage.text("备注、昵称或账号"))
             } else {
-                ContentUnavailableView(String(localized: "账户已断开"), systemImage: "lock",
-                                       description: Text(String(localized: "重新连接当前账号后可新建聊天。")))
+                ContentUnavailableView(AppLanguage.text("账户已断开"), systemImage: "lock",
+                                       description: Text(AppLanguage.text("重新连接当前账号后可新建聊天。")))
             }
         }
-        .navigationTitle(String(localized: "新建聊天"))
+        .navigationTitle(AppLanguage.text("新建聊天"))
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: query) { limit = 48 }
         .onChange(of: scene) { if scene == .background { query = ""; limit = 48 } }

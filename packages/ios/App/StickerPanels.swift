@@ -117,7 +117,7 @@ struct InlineStickerBubble: View {
         .frame(width: 100, height: 100)
         .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .accessibilityLabel(String(localized: "表情"))
+        .accessibilityLabel(AppLanguage.text("表情"))
         .mediaRowVisibility { showing in
             visible = showing
             if !showing { decoded = nil }
@@ -219,7 +219,7 @@ struct StickerComposePanel: View {
                     }
                     .disabled(reading)
                     Button { showImport = true } label: {
-                        Label(reading ? String(localized: "正在读取…") : String(localized: "从「文件」选取 GIF"), systemImage: "doc.badge.plus")
+                        Label(reading ? AppLanguage.text("正在读取…") : AppLanguage.text("从「文件」选取 GIF"), systemImage: "doc.badge.plus")
                             .frame(minHeight: 44)
                     }
                     .disabled(reading)
@@ -239,7 +239,7 @@ struct StickerComposePanel: View {
                     self.selected = nil
                     submit(selected)
                 } label: {
-                    Label(simulated ? String(localized: "本机演示") : String(localized: "发送表情"), systemImage: "arrow.up.circle.fill")
+                    Label(simulated ? AppLanguage.text("本机演示") : AppLanguage.text("发送表情"), systemImage: "arrow.up.circle.fill")
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
@@ -250,7 +250,7 @@ struct StickerComposePanel: View {
         }
         .task {
             let shelf = Task.detached(priority: .userInitiated) {
-                [String(localized: "心意"), String(localized: "好呀"), String(localized: "闪亮")].enumerated().compactMap { index, title in
+                [AppLanguage.text("心意"), AppLanguage.text("好呀"), AppLanguage.text("闪亮")].enumerated().compactMap { index, title in
                     (try? OutgoingSticker.builtin(UInt8(index))).map { Entry(title: title, sticker: $0) }
                 }
             }
@@ -267,7 +267,7 @@ struct StickerComposePanel: View {
         .fileImporter(isPresented: $showImport, allowedContentTypes: [.gif]) { result in
             switch result {
             case .success(let url): importGIF(url)
-            case .failure: message = String(localized: "无法读取选中的 GIF。")
+            case .failure: message = AppLanguage.text("无法读取选中的 GIF。")
             }
         }
         .onDisappear { pending?.cancel() }
@@ -285,7 +285,7 @@ struct StickerComposePanel: View {
                 guard !Task.isCancelled else { return }
                 selected = draft
             } catch {
-                if !Task.isCancelled { message = String(localized: "请选择 512 KiB 以内、每边不超过 512 像素且不超过 60 帧的 GIF。") }
+                if !Task.isCancelled { message = AppLanguage.text("请选择 512 KiB 以内、每边不超过 512 像素且不超过 60 帧的 GIF。") }
             }
         }
     }
@@ -338,7 +338,7 @@ struct StickerPreviewPanel: View {
                                     saving = false
                                 }
                             } label: {
-                                Label(saveOutcome == .accepted ? String(localized: "已收藏") : String(localized: "收藏到微信"), systemImage: "heart")
+                                Label(saveOutcome == .accepted ? AppLanguage.text("已收藏") : AppLanguage.text("收藏到微信"), systemImage: "heart")
                                     .frame(minHeight: 44)
                             }
                             .buttonStyle(.bordered)
@@ -368,7 +368,7 @@ struct StickerPreviewPanel: View {
                 } else { ProgressView("正在校验表情…") }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .navigationTitle(quoted ? String(localized: "引用表情") : String(localized: "表情"))
+            .navigationTitle(quoted ? AppLanguage.text("引用表情") : AppLanguage.text("表情"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
         }

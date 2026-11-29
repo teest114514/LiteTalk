@@ -43,7 +43,7 @@ struct GroupManagementPanel: View {
                                 .accessibilityHidden(true)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(snapshot?.title ?? store.currentTitle(chat)).font(.headline)
-                                Text(left ? String(localized: "已退出群聊") : (snapshot.map { String(localized: "group.members.count", defaultValue: "\($0.roster.members.count) 位群成员") } ?? String(localized: "尚未核对群资料")))
+                                Text(left ? AppLanguage.text("已退出群聊") : (snapshot.map { AppLanguage.text("group.members.count", defaultValue: "\($0.roster.members.count) 位群成员") } ?? AppLanguage.text("尚未核对群资料")))
                                     .font(.subheadline).foregroundStyle(.secondary)
                             }
                         }
@@ -52,13 +52,13 @@ struct GroupManagementPanel: View {
                             Task { await load() }
                         } label: {
                             if busy { ProgressView("正在核对群资料…") }
-                            else { Label(left ? String(localized: "核对入群状态") : (pending == nil ? String(localized: "更新群资料") : String(localized: "核对更改结果")), systemImage: "arrow.clockwise") }
+                            else { Label(left ? AppLanguage.text("核对入群状态") : (pending == nil ? AppLanguage.text("更新群资料") : AppLanguage.text("核对更改结果")), systemImage: "arrow.clockwise") }
                         }
                         .disabled(busy || scene != .active)
                     }
                     if let pending {
-                        Section(String(localized: "group.change.pending", defaultValue: "待核对 · \(pending.change.kind.title)")) {
-                            if let name = pending.change.name { LabeledContent(String(localized: "新名称"), value: name.isEmpty ? String(localized: "未设置") : name) }
+                        Section(AppLanguage.text("group.change.pending", defaultValue: "待核对 · \(pending.change.kind.title)")) {
+                            if let name = pending.change.name { LabeledContent(AppLanguage.text("新名称"), value: name.isEmpty ? AppLanguage.text("未设置") : name) }
                             ForEach(pending.change.members, id: \.self) { Text($0).font(.subheadline) }
                             Text("更新群资料只会读取实际状态，不会再次提交。").font(.footnote).foregroundStyle(.secondary)
                         }
@@ -142,7 +142,7 @@ struct GroupManagementPanel: View {
                 Label {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(kind.title)
-                        Text(snapshot?.myName.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "可为本群单独设置"))
+                        Text(snapshot?.myName.flatMap { $0.isEmpty ? nil : $0 } ?? AppLanguage.text("可为本群单独设置"))
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 } icon: { Image(systemName: kind.symbol) }
@@ -163,9 +163,9 @@ struct GroupManagementPanel: View {
             let latest = try await workspace.loadGroupManagement(chat.id)
             guard available, scene == .active, !Task.isCancelled else { return }
             snapshot = latest
-            if wasPending && pending == nil { notice = left ? String(localized: "微信已确认退出群聊。") : GroupEditStatus.confirmed.title }
+            if wasPending && pending == nil { notice = left ? AppLanguage.text("微信已确认退出群聊。") : GroupEditStatus.confirmed.title }
         } catch {
-            if available && scene == .active && !Task.isCancelled { notice = String(localized: "暂时无法核对完整群资料。") }
+            if available && scene == .active && !Task.isCancelled { notice = AppLanguage.text("暂时无法核对完整群资料。") }
         }
     }
 
@@ -181,7 +181,7 @@ struct GroupManagementPanel: View {
             let result = await store.editGroup(change, from: baseline, using: workspace)
             guard available, scene == .active else { return }
             snapshot = result.observed
-            notice = left ? String(localized: "微信已确认退出群聊。") : result.status.title
+            notice = left ? AppLanguage.text("微信已确认退出群聊。") : result.status.title
         }
     }
 }
@@ -212,10 +212,10 @@ private struct GroupEditSheet: View {
     private var showingReview: Bool { reviewing || (!kind.editsText && !kind.picksMembers) }
     private var confirmTitle: String {
         switch kind {
-        case .leave: String(localized: "确认退出")
-        case .clearAnnouncement: String(localized: "确认清空")
-        case .remove: String(localized: "确认移除")
-        default: String(localized: "确认提交")
+        case .leave: AppLanguage.text("确认退出")
+        case .clearAnnouncement: AppLanguage.text("确认清空")
+        case .remove: AppLanguage.text("确认移除")
+        default: AppLanguage.text("确认提交")
         }
     }
 
@@ -225,9 +225,9 @@ private struct GroupEditSheet: View {
                 if showingReview {
                     List {
                         Section {
-                            LabeledContent(String(localized: "群聊"), value: snapshot.title ?? snapshot.room)
+                            LabeledContent(AppLanguage.text("群聊"), value: snapshot.title ?? snapshot.room)
                             if let title = change.name {
-                                LabeledContent(kind == .myName ? String(localized: "新群昵称") : String(localized: "新群名称"), value: title.isEmpty ? String(localized: "清除群昵称") : title)
+                                LabeledContent(kind == .myName ? AppLanguage.text("新群昵称") : AppLanguage.text("新群名称"), value: title.isEmpty ? AppLanguage.text("清除群昵称") : title)
                             }
                         }
                         if kind.picksMembers {
@@ -235,10 +235,10 @@ private struct GroupEditSheet: View {
                                 ForEach(reviewRows) { LabelledMember(row: $0, selected: nil) }
                             } header: {
                                 Text(kind == .add
-                                     ? String(localized: "group.members.add", defaultValue: "即将添加 · \(checked.count) 位")
-                                     : String(localized: "group.members.remove", defaultValue: "即将移除 · \(checked.count) 位"))
+                                     ? AppLanguage.text("group.members.add", defaultValue: "即将添加 · \(checked.count) 位")
+                                     : AppLanguage.text("group.members.remove", defaultValue: "即将移除 · \(checked.count) 位"))
                             } footer: {
-                                Text(kind == .add ? String(localized: "是否成功加入，以微信返回的群名单为准。") : String(localized: "移除后，对方不能再参与这个群聊。"))
+                                Text(kind == .add ? AppLanguage.text("是否成功加入，以微信返回的群名单为准。") : AppLanguage.text("移除后，对方不能再参与这个群聊。"))
                             }
                         } else if kind == .clearAnnouncement, let current = snapshot.announcement {
                             Section {
@@ -258,16 +258,16 @@ private struct GroupEditSheet: View {
                 } else if kind.editsText {
                     Form {
                         Section {
-                            TextField(kind == .rename ? String(localized: "输入新群名称") : String(localized: "输入我在本群的昵称"), text: $name)
+                            TextField(kind == .rename ? AppLanguage.text("输入新群名称") : AppLanguage.text("输入我在本群的昵称"), text: $name)
                                 .textInputAutocapitalization(.never)
                             if kind == .myName, !name.isEmpty {
-                                Button(String(localized: "清除群昵称")) { name = "" }
+                                Button(AppLanguage.text("清除群昵称")) { name = "" }
                             }
                         } header: {
-                            Text(kind == .rename ? String(localized: "群名称") : String(localized: "群内昵称"))
+                            Text(kind == .rename ? AppLanguage.text("群名称") : AppLanguage.text("群内昵称"))
                         } footer: {
                             if name.utf8.count > 512 { Text("名称过长。") }
-                            else { Text(kind == .rename ? String(localized: "群成员会看到更新后的群名称。") : String(localized: "仅对此群生效，留空可清除自定义昵称。")) }
+                            else { Text(kind == .rename ? AppLanguage.text("群成员会看到更新后的群名称。") : AppLanguage.text("仅对此群生效，留空可清除自定义昵称。")) }
                         }
                     }
                 } else {
@@ -277,7 +277,7 @@ private struct GroupEditSheet: View {
                             let visible = rows.filter { query.matches([$0.name, $0.id] + $0.details) }
                             if visible.isEmpty {
                                 ContentUnavailableView("没有可选成员", systemImage: "person.2",
-                                                       description: Text(kind == .add ? String(localized: "可在通讯录同步更多联系人。") : String(localized: "没有符合条件的成员。")))
+                                                       description: Text(kind == .add ? AppLanguage.text("可在通讯录同步更多联系人。") : AppLanguage.text("没有符合条件的成员。")))
                             }
                             ForEach(visible) { row in
                                 Button {
@@ -289,7 +289,7 @@ private struct GroupEditSheet: View {
                             }
                         } header: {
                             HStack {
-                                Text(String(localized: "group.members.picked", defaultValue: "已选 \(checked.count)/40"))
+                                Text(AppLanguage.text("group.members.picked", defaultValue: "已选 \(checked.count)/40"))
                                 Spacer()
                                 if !checked.isEmpty { Button("清空") { checked.removeAll() } }
                             }
@@ -299,11 +299,11 @@ private struct GroupEditSheet: View {
                     .searchable(text: $search, prompt: "搜索名称或账号")
                 }
             }
-            .navigationTitle(showingReview && (kind.editsText || kind.picksMembers) ? String(localized: "核对更改") : kind.title)
+            .navigationTitle(showingReview && (kind.editsText || kind.picksMembers) ? AppLanguage.text("核对更改") : kind.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(reviewing ? String(localized: "返回") : String(localized: "取消")) {
+                    Button(reviewing ? AppLanguage.text("返回") : AppLanguage.text("取消")) {
                         if reviewing { reviewing = false } else { dismiss() }
                     }
                 }
@@ -315,7 +315,7 @@ private struct GroupEditSheet: View {
                         }
                         .disabled(!valid)
                     } else {
-                        Button(String(localized: "下一步")) { reviewing = true }.disabled(!valid)
+                        Button(AppLanguage.text("下一步")) { reviewing = true }.disabled(!valid)
                     }
                 }
             }

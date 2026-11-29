@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 enum VideoKind: String, CaseIterable, Codable, Hashable, Identifiable, Sendable {
     case standard, original
     var id: Self { self }
-    var title: String { self == .standard ? String(localized: "标准") : String(localized: "原始版本") }
+    var title: String { self == .standard ? AppLanguage.text("标准") : AppLanguage.text("原始版本") }
 }
 
 struct VideoCopy: Codable, Equatable {

@@ -39,6 +39,14 @@ pub enum SessionError {
     LanConfirmationFailed,
     InvalidPage,
     MediaUnavailable,
+    MediaExpired,
+    MediaIntegrity,
+    MediaFormat,
+    MediaTimeout,
+    MediaBusy,
+    MediaNoSource,
+    MediaLimit,
+    MediaStorage,
     Rejected,
 }
 
@@ -101,6 +109,55 @@ fn classify(error: anyhow::Error) -> SessionError {
         return SessionError::TransportUnavailable;
     }
     SessionError::Rejected
+}
+
+// Translate only known, fixed local classifications; never send server error
+// bodies, hosts or media locators across the UI boundary.
+fn classify_media_error(error: anyhow::Error) -> SessionError {
+    if is_session_rejected(&error) { return SessionError::ServiceRequiresApproval; }
+    if error.is::<EndpointError>() { return SessionError::NotApproved; }
+    if error.is::<wechat_protocol::media::VideoRepresentationMismatch>() {
+        return SessionError::MediaIntegrity;
+    }
+    if let Some(error) = error.downcast_ref::<TransportError>() {
+        return match error {
+            TransportError::Timeout => SessionError::MediaTimeout,
+            TransportError::Disconnected | TransportError::Interrupted => SessionError::TransportUnavailable,
+            TransportError::ResponseTooLarge => SessionError::MediaLimit,
+            TransportError::DestinationNotAllowed => SessionError::NotApproved,
+            _ => SessionError::MediaUnavailable,
+        };
+    }
+    for cause in error.chain() {
+        if cause.downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::StorageFull)
+        {
+            return SessionError::MediaStorage;
+        }
+        let label = cause.to_string();
+        match label.as_str() {
+            "media_expired" => return SessionError::MediaExpired,
+            "media_integrity_failed" | "Attachment integrity check failed"
+            | "Advertised media size mismatch" | "Advertised media checksum mismatch"
+            | "CDN source checksum mismatch" | "CDN video response checksum mismatch"
+            | "CDN video response size mismatch" | "Unverified JPEG derivative"
+            | "CDN representation changed during transfer" | "Invalid JPEG derivative digest"
+            | "CDN JPEG digest changed during transfer" | "Invalid JPEG derivative size"
+            | "TP media checksum mismatch" | "TP media size mismatch" => return SessionError::MediaIntegrity,
+            _ => {},
+        }
+        if let Some(code) = label.strip_prefix("CDN HTTP status ").and_then(|v| v.parse::<u16>().ok()) {
+            return match code {
+                408 => SessionError::MediaTimeout,
+                429 | 503 => SessionError::MediaBusy,
+                404 => SessionError::MediaNoSource,
+                410 => SessionError::MediaExpired,
+                500..=599 => SessionError::TransportUnavailable,
+                _ => SessionError::MediaUnavailable,
+            };
+        }
+    }
+    SessionError::MediaUnavailable
 }
 
 fn classify_saved_device_start(error: anyhow::Error) -> SessionError {
@@ -1484,22 +1541,22 @@ impl NativeSession {
                         .await
                 }
             }
-            .map_err(|_| SessionError::MediaUnavailable)
+            .map_err(classify_media_error)
         };
         let fetched = tokio::time::timeout(std::time::Duration::from_secs(30), preview)
             .await
-            .map_err(|_| SessionError::TransportUnavailable)??;
+            .map_err(|_| SessionError::MediaTimeout)??;
         if !current() {
             return Err(SessionError::Terminal);
         }
         if fetched.bytes.len() as u64 > source_limit {
             return Err(SessionError::MediaUnavailable);
         }
-        let decoded = pictures::verify_download(fetched, &plan, variant);
+        let decoded = pictures::verified_preview(fetched, &plan, variant);
         if !current() {
             return Err(SessionError::Terminal);
         }
-        decoded.ok_or(SessionError::MediaUnavailable)
+        decoded
     }
 
     pub(crate) async fn discover_friend(
@@ -1871,7 +1928,7 @@ impl NativeSession {
             return Err(SessionError::Terminal);
         }
         let mut sink = crate::attachment_sink::AttachmentSink::new(file, limit)
-            .map_err(|_| SessionError::MediaUnavailable)?;
+            .map_err(|_| SessionError::MediaStorage)?;
         enum Route<'a> {
             Cdn(BoundCdn, &'a MediaDescriptor),
             Tp(&'a TpMediaDescriptor),
@@ -1896,8 +1953,8 @@ impl NativeSession {
                     }
                 })
                 .await
-                .map_err(|_| SessionError::TransportUnavailable)?
-                .map_err(classify)?;
+                .map_err(|_| SessionError::MediaTimeout)?
+                .map_err(classify_media_error)?;
                 let cdn = self.bind_cdn(config, Duration::from_secs(25))
                     .map_err(|_| SessionError::MediaUnavailable)?;
                 Route::Cdn(cdn, descriptor)
@@ -1922,54 +1979,49 @@ impl NativeSession {
             let receipt = match route {
                 Route::Cdn(cdn, desc) if matches!(media, ReceivedMedia::TranscodedPicture) => {
                     cdn.download_verified_jpeg_to_async(desc, cdn.http.as_ref(), clock, progress, &mut sink)
-                        .await?
+                        .await.map_err(classify_media_error)?
                 }
                 Route::Cdn(cdn, desc) => {
                     cdn.download_to_with_progress_async(desc, cdn.http.as_ref(), clock, progress, &mut sink)
-                        .await?
+                        .await.map_err(classify_media_error)?
                 }
                 Route::Tp(desc) => {
-                    fetch_tp_media_to_async(desc, http, clock, progress, &mut sink).await?
+                    fetch_tp_media_to_async(desc, http, clock, progress, &mut sink).await.map_err(classify_media_error)?
                 }
             };
-            anyhow::ensure!(
-                current()
-                    && match media {
-                        ReceivedMedia::File => plan.verifies(&receipt),
-                        ReceivedMedia::Video { .. } => videos::verifies(&receipt, plan),
-                        ReceivedMedia::OriginalPicture =>
-                            pictures::verifies_original(&receipt, plan),
-                        ReceivedMedia::TranscodedPicture =>
-                            pictures::verifies_transcoded(&receipt),
-                    },
-                "Attachment integrity or scope check failed"
-            );
+            if !current() { return Err(SessionError::Terminal); }
+            let verified = match media {
+                ReceivedMedia::File => plan.verifies(&receipt),
+                ReceivedMedia::Video { .. } => videos::verifies(&receipt, plan),
+                ReceivedMedia::OriginalPicture => pictures::verifies_original(&receipt, plan),
+                ReceivedMedia::TranscodedPicture => pictures::verifies_transcoded(&receipt),
+            };
+            if !verified { return Err(SessionError::MediaIntegrity); }
             if expected.is_none() || matches!(media,
                 ReceivedMedia::Video { representation_cap: Some(_) } | ReceivedMedia::TranscodedPicture) {
-                sink.finish_received(receipt.byte_length).await?;
+                sink.finish_received(receipt.byte_length).await.map_err(|_| SessionError::MediaStorage)?;
             } else {
-                sink.finish().await?;
+                sink.finish().await.map_err(|_| SessionError::MediaStorage)?;
             }
             let media_type = match media {
-                ReceivedMedia::Video { .. } => match sink.inspect_movie(receipt.byte_length).await? {
+                ReceivedMedia::Video { .. } => match sink.inspect_movie(receipt.byte_length).await.map_err(|_| SessionError::MediaFormat)? {
                     "video/mp4" => Some("mp4"),
                     "video/quicktime" => Some("mov"),
-                    _ => anyhow::bail!("Unsupported movie container"),
+                    _ => return Err(SessionError::MediaFormat),
                 },
                 ReceivedMedia::OriginalPicture => {
-                    Some(sink.inspect_original_picture(receipt.byte_length).await?)
+                    Some(sink.inspect_original_picture(receipt.byte_length).await.map_err(|_| SessionError::MediaFormat)?)
                 }
                 ReceivedMedia::TranscodedPicture => {
-                    anyhow::ensure!(
-                        sink.inspect_original_picture(receipt.byte_length).await? == "jpg",
-                        "Transcoded picture is not a JPEG"
-                    );
+                    if sink.inspect_original_picture(receipt.byte_length).await
+                        .map_err(|_| SessionError::MediaFormat)? != "jpg"
+                    { return Err(SessionError::MediaFormat); }
                     Some("jpg")
                 }
                 ReceivedMedia::File => None,
             };
-            anyhow::ensure!(current(), "Attachment scope ended");
-            Ok::<_, anyhow::Error>((receipt, media_type))
+            if !current() { return Err(SessionError::Terminal); }
+            Ok((receipt, media_type))
         };
         match tokio::time::timeout(Duration::from_secs(120 + limit / (512 * 1024)), transfer).await
         {
@@ -1978,10 +2030,8 @@ impl NativeSession {
                 sink.discard().await;
                 if !current() {
                     Err(SessionError::Terminal)
-                } else if other.is_err() {
-                    Err(SessionError::TransportUnavailable)
                 } else {
-                    Err(SessionError::MediaUnavailable)
+                    other.unwrap_or(Err(SessionError::MediaTimeout))
                 }
             }
         }
@@ -2407,7 +2457,13 @@ impl NativeSession {
                 if matches!(&config, Ok(Err(error)) if is_session_rejected(error)) {
                     return Err(SessionError::ServiceRequiresApproval);
                 }
-                if let Ok(Ok(config)) = config {
+                let config = match config {
+                    Ok(Ok(config)) => Some(config),
+                    Err(_) if reservation.is_some() => return Err(SessionError::MediaTimeout),
+                    Ok(Err(error)) if reservation.is_some() => return Err(classify_media_error(error)),
+                    _ => None,
+                };
+                if let Some(config) = config {
                     if let Ok(cdn) = self.bind_cdn(config, Duration::from_secs(8)) {
                         let bounded = PrefetchHttp::new(cdn.http.as_ref(), source_limit as u64);
                         let http: &dyn wechat_protocol::transport::HttpTransport =
@@ -2434,14 +2490,18 @@ impl NativeSession {
                         if matches!(&cdn_result, Ok(Err(error)) if is_session_rejected(error)) {
                             return Err(SessionError::ServiceRequiresApproval);
                         }
-                        if let Ok(Ok(encoded)) = cdn_result {
-                            if let Some(output) = (encoded.len() <= source_limit)
-                                .then(|| verified(&encoded))
-                                .flatten()
-                            {
-                                return current().then_some(output).ok_or(SessionError::Terminal);
+                        let failure = match cdn_result {
+                            Ok(Ok(encoded)) => {
+                                if let Some(output) = (encoded.len() <= source_limit)
+                                    .then(|| verified(&encoded)).flatten() {
+                                    return current().then_some(output).ok_or(SessionError::Terminal);
+                                }
+                                SessionError::MediaFormat
                             }
-                        }
+                            Ok(Err(error)) => classify_media_error(error),
+                            Err(_) => SessionError::MediaTimeout,
+                        };
+                        if reservation.is_some() { return Err(failure); }
                     }
                 }
                 // Do not spend another reservation on a second route. Manual
@@ -2470,7 +2530,7 @@ impl NativeSession {
                     .client
                     .download_voice_chunk_guarded(server, total, offset, move || check(before))
                     .await
-                    .map_err(classify)?;
+                    .map_err(classify_media_error)?;
                 if !chunk.offset_matches
                     || chunk.offset != offset
                     || chunk.bytes.is_empty()
@@ -2486,7 +2546,7 @@ impl NativeSession {
                     if !current() {
                         return Err(SessionError::Terminal);
                     }
-                    return verified(&audio).ok_or(SessionError::MediaUnavailable);
+                    return verified(&audio).ok_or(SessionError::MediaFormat);
                 }
             }
             Err(SessionError::MediaUnavailable)
@@ -5533,6 +5593,22 @@ fn everyone_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_error_categories_do_not_promote_unknown_or_integrity_failures_to_transport() {
+        for (error, expected) in [
+            (anyhow::Error::from(TransportError::Timeout).context("bounded read"), SessionError::MediaTimeout),
+            (TransportError::Interrupted.into(), SessionError::TransportUnavailable),
+            (TransportError::DestinationNotAllowed.into(), SessionError::NotApproved),
+            (anyhow::anyhow!("CDN HTTP status 429"), SessionError::MediaBusy),
+            (anyhow::anyhow!("CDN HTTP status 410"), SessionError::MediaExpired),
+            (anyhow::anyhow!("CDN HTTP status 404"), SessionError::MediaNoSource),
+            (anyhow::anyhow!("Advertised media checksum mismatch"), SessionError::MediaIntegrity),
+            (anyhow::anyhow!("unexpected reply"), SessionError::MediaUnavailable),
+        ] {
+            assert_eq!(classify_media_error(error), expected);
+        }
+    }
 
     #[test]
     fn pairing_exchange_diagnostics_preserve_stage_and_do_not_emit_raw_errors() {

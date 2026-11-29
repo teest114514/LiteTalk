@@ -5,14 +5,14 @@ enum DeliveryPhase: String, Codable, Equatable {
 
     var title: String {
         switch self {
-        case .queued: String(localized: "待提交")
-        case .submitting: String(localized: "正在提交")
-        case .simulated: String(localized: "已在本机演示")
-        case .accepted: String(localized: "服务端已接受")
-        case .rejected: String(localized: "服务端拒绝")
-        case .notSubmitted: String(localized: "未提交")
-        case .needsReview: String(localized: "结果待确认")
-        case .cancelled: String(localized: "已取消 · 未发送")
+        case .queued: AppLanguage.text("待提交")
+        case .submitting: AppLanguage.text("正在提交")
+        case .simulated: AppLanguage.text("已在本机演示")
+        case .accepted: AppLanguage.text("服务端已接受")
+        case .rejected: AppLanguage.text("服务端拒绝")
+        case .notSubmitted: AppLanguage.text("未提交")
+        case .needsReview: AppLanguage.text("结果待确认")
+        case .cancelled: AppLanguage.text("已取消 · 未发送")
         }
     }
 
@@ -400,11 +400,11 @@ enum KeywordWebhookPhase: String, Codable {
 
     var title: String {
         switch self {
-        case .submitting: String(localized: "正在提交")
-        case .accepted: String(localized: "接收端已接受")
-        case .rejected: String(localized: "接收端拒绝")
-        case .notSubmitted: String(localized: "未提交")
-        case .needsReview: String(localized: "结果待确认")
+        case .submitting: AppLanguage.text("正在提交")
+        case .accepted: AppLanguage.text("接收端已接受")
+        case .rejected: AppLanguage.text("接收端拒绝")
+        case .notSubmitted: AppLanguage.text("未提交")
+        case .needsReview: AppLanguage.text("结果待确认")
         }
     }
 }
@@ -430,7 +430,7 @@ struct KeywordDeliveryRecord: Identifiable {
     enum Channel: String, CaseIterable, Identifiable {
         case wechat, webhook
         var id: Self { self }
-        var title: String { self == .wechat ? String(localized: "微信") : "Webhook" }
+        var title: String { self == .wechat ? AppLanguage.text("微信") : "Webhook" }
         var icon: String { self == .wechat ? "bubble.left" : "network" }
     }
 
@@ -439,11 +439,11 @@ struct KeywordDeliveryRecord: Identifiable {
         var id: Self { self }
         var title: String {
             switch self {
-            case .submitting: String(localized: "正在提交")
-            case .accepted: String(localized: "接收端已接受")
-            case .rejected: String(localized: "接收端拒绝")
-            case .notSubmitted: String(localized: "未提交")
-            case .needsReview: String(localized: "结果待确认")
+            case .submitting: AppLanguage.text("正在提交")
+            case .accepted: AppLanguage.text("接收端已接受")
+            case .rejected: AppLanguage.text("接收端拒绝")
+            case .notSubmitted: AppLanguage.text("未提交")
+            case .needsReview: AppLanguage.text("结果待确认")
             }
         }
     }
@@ -514,9 +514,9 @@ enum FailedSendRetryResult: Equatable {
     var message: String? {
         switch self {
         case .attempt: nil
-        case .noLongerEligible: String(localized: "原任务、收件人、引用或提及已变化，没有发起重试。")
-        case .noCapacity: String(localized: "本机发送队列或存储已达上限，没有发起重试。")
-        case .storageUnavailable: String(localized: "本机无法保存新任务，没有发起重试。")
+        case .noLongerEligible: AppLanguage.text("原任务、收件人、引用或提及已变化，没有发起重试。")
+        case .noCapacity: AppLanguage.text("本机发送队列或存储已达上限，没有发起重试。")
+        case .storageUnavailable: AppLanguage.text("本机无法保存新任务，没有发起重试。")
         }
     }
 }
@@ -527,8 +527,8 @@ enum QueuedTextCancellationResult: Equatable {
     var failureMessage: String? {
         switch self {
         case .cancelled: nil
-        case .noLongerQueued: String(localized: "这条任务已不在待提交状态；没有取消。请查看当前发送状态。")
-        case .storageUnavailable: String(localized: "本机未能保存取消记录；这条任务没有被取消。")
+        case .noLongerQueued: AppLanguage.text("这条任务已不在待提交状态；没有取消。请查看当前发送状态。")
+        case .storageUnavailable: AppLanguage.text("本机未能保存取消记录；这条任务没有被取消。")
         }
     }
 }

@@ -39,7 +39,7 @@ struct StickerMakerPanel: View {
         }
 
         var isMovie: Bool { if case .movie = self { true } else { false } }
-        var label: String { isMovie ? String(localized: "视频片段") : (duration > 0 ? String(localized: "动态 GIF") : String(localized: "静态图片")) }
+        var label: String { isMovie ? AppLanguage.text("视频片段") : (duration > 0 ? AppLanguage.text("动态 GIF") : AppLanguage.text("静态图片")) }
     }
 
     private var maximumSpan: Double {
@@ -55,12 +55,12 @@ struct StickerMakerPanel: View {
                         .font(.subheadline).foregroundStyle(.secondary)
                     HStack(spacing: 10) {
                         PhotosPicker(selection: $photo, matching: .images, preferredItemEncoding: .current) {
-                            choice(String(localized: "图片"), "photo")
+                            choice(AppLanguage.text("图片"), "photo")
                         }
                         PhotosPicker(selection: $movie, matching: .videos, preferredItemEncoding: .current) {
-                            choice(String(localized: "视频"), "film")
+                            choice(AppLanguage.text("视频"), "film")
                         }
-                        Button { files = true } label: { choice(String(localized: "文件"), "folder") }
+                        Button { files = true } label: { choice(AppLanguage.text("文件"), "folder") }
                     }
                     .buttonStyle(.bordered)
                     .disabled(saving)
@@ -68,7 +68,7 @@ struct StickerMakerPanel: View {
                     if let source {
                         settings(source)
                         Button(action: render) {
-                            Label(rendering ? String(localized: "正在生成…") : String(localized: "生成预览"), systemImage: "sparkles")
+                            Label(rendering ? AppLanguage.text("正在生成…") : AppLanguage.text("生成预览"), systemImage: "sparkles")
                                 .frame(maxWidth: .infinity, minHeight: 44)
                         }
                         .buttonStyle(.borderedProminent)
@@ -102,7 +102,7 @@ struct StickerMakerPanel: View {
                     }
                     return .image(try PickedStickerImage.read(url))
                 }
-            case .failure: note = String(localized: "无法读取选中的素材。")
+            case .failure: note = AppLanguage.text("无法读取选中的素材。")
             }
         }
         .alert("收藏这个表情？", isPresented: $confirmSaved) {
@@ -136,14 +136,14 @@ struct StickerMakerPanel: View {
             .accessibilityLabel("最大边长")
             if source.isMovie {
                 Picker("帧率", selection: $fps) {
-                    ForEach([4, 6, 10, 12], id: \.self) { Text(String(localized: "stickers.fps", defaultValue: "\($0) 帧/秒")).tag($0) }
+                    ForEach([4, 6, 10, 12], id: \.self) { Text(AppLanguage.text("stickers.fps", defaultValue: "\($0) 帧/秒")).tag($0) }
                 }
             }
             if source.duration > 0 {
                 let latest = max(0, Double(source.duration) - span)
                 let available = min(maximumSpan, Double(source.duration) - start)
                 let minimum = min(200, available)
-                Text(String(localized: "stickers.clip", defaultValue: "起点 \(seconds(start)) · 时长 \(seconds(span))"))
+                Text(AppLanguage.text("stickers.clip", defaultValue: "起点 \(seconds(start)) · 时长 \(seconds(span))"))
                     .font(.subheadline.monospacedDigit())
                 if latest > 0 {
                     Text("起点").font(.caption).foregroundStyle(.secondary).accessibilityHidden(true)
@@ -177,16 +177,16 @@ struct StickerMakerPanel: View {
                 .padding(12)
                 .background(.teal.opacity(0.1), in: RoundedRectangle(cornerRadius: 20))
                 .accessibilityLabel("生成的表情预览")
-            Text(String(localized: "stickers.pack.frames", defaultValue: "\(item.frames.images.count) 帧 · \((item.original.count + 1023) / 1024) KiB"))
+            Text(AppLanguage.text("stickers.pack.frames", defaultValue: "\(item.frames.images.count) 帧 · \((item.original.count + 1023) / 1024) KiB"))
                 .font(.caption).foregroundStyle(.secondary)
             Button { use(item) } label: {
                 Label("用于当前会话", systemImage: "bubble.left").frame(minHeight: 44)
             }
-            Text(String(localized: "stickers.chat.review", defaultValue: "接下来可在「\(recipient)」的表情面板确认发送。"))
+            Text(AppLanguage.text("stickers.chat.review", defaultValue: "接下来可在「\(recipient)」的表情面板确认发送。"))
                 .font(.footnote).foregroundStyle(.secondary)
             if workspace?.phase == .connected {
                 Button { confirmSaved = true } label: {
-                    Label(saved == .accepted ? String(localized: "已收藏") : String(localized: "收藏到微信"), systemImage: "heart")
+                    Label(saved == .accepted ? AppLanguage.text("已收藏") : AppLanguage.text("收藏到微信"), systemImage: "heart")
                         .frame(minHeight: 44)
                 }
                 .disabled(saved == .accepted || saved == .needsReview || saving)
@@ -201,7 +201,7 @@ struct StickerMakerPanel: View {
 
     private func seconds(_ milliseconds: Double) -> String {
         let amount = (milliseconds / 1000).formatted(.number.precision(.fractionLength(2)))
-        return String(localized: "stickers.seconds", defaultValue: "\(amount) 秒")
+        return AppLanguage.text("stickers.seconds", defaultValue: "\(amount) 秒")
     }
 
     private func resetPreview() {
@@ -238,7 +238,7 @@ struct StickerMakerPanel: View {
                 span = min(maximumSpan, selected.isMovie ? 5_000 : 10_000)
             } catch {
                 if request == generation, !Task.isCancelled {
-                    note = String(localized: "无法读取素材。试试 16 MiB 以内的图片，或 96 MiB、15 分钟以内的视频。")
+                    note = AppLanguage.text("无法读取素材。试试 16 MiB 以内的图片，或 96 MiB、15 分钟以内的视频。")
                 }
             }
             if request == generation { loading = false; task = nil }
@@ -271,7 +271,7 @@ struct StickerMakerPanel: View {
                 if request == generation, !Task.isCancelled { preview = rendered }
             } catch {
                 if request == generation, !Task.isCancelled {
-                    note = String(localized: "无法生成合规 GIF。试试缩短片段、降低帧率或选更小的边长（最多 60 帧、512 KiB）。")
+                    note = AppLanguage.text("无法生成合规 GIF。试试缩短片段、降低帧率或选更小的边长（最多 60 帧、512 KiB）。")
                 }
             }
             if request == generation { rendering = false; task = nil }

@@ -18,11 +18,11 @@ enum StickerPackDownloadStatus: String, Decodable, Equatable {
 
     var title: String {
         switch self {
-        case .ready: String(localized: "整包已校验并保存")
-        case .rejected: String(localized: "服务端拒绝了此次下载")
-        case .notSubmitted: String(localized: "未提交下载。请刷新表情包详情后再试。")
-        case .needsReview: String(localized: "结果待确认；不会重新领取同一操作。")
-        case .resumeAvailable: String(localized: "下载未完成。可检查网络或清理其他表情包缓存后继续，不会重新领取。")
+        case .ready: AppLanguage.text("整包已校验并保存")
+        case .rejected: AppLanguage.text("服务端拒绝了此次下载")
+        case .notSubmitted: AppLanguage.text("未提交下载。请刷新表情包详情后再试。")
+        case .needsReview: AppLanguage.text("结果待确认；不会重新领取同一操作。")
+        case .resumeAvailable: AppLanguage.text("下载未完成。可检查网络或清理其他表情包缓存后继续，不会重新领取。")
         }
     }
 }

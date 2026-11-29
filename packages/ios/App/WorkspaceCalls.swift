@@ -35,7 +35,7 @@ extension NativeWorkspace {
             let background = self.backgroundPictureInPictureCallID == id
             if !background {
                 if case .unavailable = reason, self.voiceDisplay?.id == id {
-                    self.callActionNotice = String(localized: "未能打开系统画中画，通话仍在应用内继续。")
+                    self.callActionNotice = AppLanguage.text("未能打开系统画中画，通话仍在应用内继续。")
                 }
                 return
             }
@@ -97,7 +97,7 @@ extension NativeWorkspace {
 
     func incomingCallName(_ notice: ForegroundCallNotices.Notice) -> String {
         guard notice == callNotices.active, let inbox, !inbox.isContactRemoved(notice.caller),
-              let name = inbox.snapshot.directory?.contacts[notice.caller]?.displayName else { return String(localized: "微信来电") }
+              let name = inbox.snapshot.directory?.contacts[notice.caller]?.displayName else { return AppLanguage.text("微信来电") }
         return name
     }
 
@@ -246,7 +246,7 @@ extension NativeWorkspace {
         do {
             guard try callActionJournal().reserve(id, now: now) else { return false }
         } catch {
-            callActionNotice = String(localized: "无法保存本机确认，未提交邀请。")
+            callActionNotice = AppLanguage.text("无法保存本机确认，未提交邀请。")
             return false
         }
         voiceDisplay?.pendingInvite = id
@@ -259,7 +259,7 @@ extension NativeWorkspace {
         if reply?.kind == "conference_invite_not_submitted", voiceDisplay?.pendingInvite == id {
             voiceDisplay?.pendingInvite = nil
             voiceDisplay?.pendingInviteDeadline = nil
-            callActionNotice = String(localized: "未提交群通话邀请。")
+            callActionNotice = AppLanguage.text("未提交群通话邀请。")
         } else {
             // If the immediate reply was lost, only a receipt from this call
             // can settle the operation. Never send it again.
@@ -297,6 +297,7 @@ extension NativeWorkspace {
                     self.stopCallVideo()
                     self.voiceDisplay = nil
                     self.voiceTask = nil
+                    self.mediaCallStateChanged()
                     if self.backgroundPictureInPictureCallID == id && !self.appInForeground {
                         self.retire(as: .idle)
                     }
@@ -313,12 +314,12 @@ extension NativeWorkspace {
                 let journal = try self.callActionJournal()
                 guard let now = UInt64(exactly: Date().timeIntervalSince1970.rounded(.down)),
                       try journal.reserve(id, now: now, trackOutcome: true) else {
-                    self.callActionNotice = String(localized: "本次通话暂不可处理，不会重复提交。")
+                    self.callActionNotice = AppLanguage.text("本次通话暂不可处理，不会重复提交。")
                     return
                 }
                 if outgoing { input["created_at"] = now }
             } catch {
-                self.callActionNotice = String(localized: "无法保存本机确认，未提交通话请求。")
+                self.callActionNotice = AppLanguage.text("无法保存本机确认，未提交通话请求。")
                 return
             }
             if conferenceGroup != nil {
@@ -367,24 +368,24 @@ extension NativeWorkspace {
                 voiceDisplay?.pendingInviteDeadline = nil
                 switch result.status {
                 case .reported:
-                    inviteNotice = result.summary.map { String(localized: "call.invite.result", defaultValue: "邀请结果：\($0.text)") }
-                case .notSubmitted: inviteNotice = String(localized: "邀请未提交，群成员或通话状态已变化。")
+                    inviteNotice = result.summary.map { AppLanguage.text("call.invite.result", defaultValue: "邀请结果：\($0.text)") }
+                case .notSubmitted: inviteNotice = AppLanguage.text("邀请未提交，群成员或通话状态已变化。")
                 case .unconfirmed:
                     voiceDisplay?.invitationsHeld = true
-                    inviteNotice = String(localized: "邀请结果未确认，本次通话不会再次发送邀请。")
+                    inviteNotice = AppLanguage.text("邀请结果未确认，本次通话不会再次发送邀请。")
                 }
                 callActionNotice = inviteNotice
             } else if let deadline = voiceDisplay?.pendingInviteDeadline, deadline <= .now {
                 voiceDisplay?.pendingInvite = nil
                 voiceDisplay?.pendingInviteDeadline = nil
                 voiceDisplay?.invitationsHeld = true
-                callActionNotice = String(localized: "邀请结果未确认，本次通话不会再次发送邀请。")
+                callActionNotice = AppLanguage.text("邀请结果未确认，本次通话不会再次发送邀请。")
             }
             if reply.phase.terminal {
                 recordCallPhase(reply.phase, id: id)
                 let group = voiceDisplay?.conference == true
-                let status = group && reply.phase == .noAnswer ? String(localized: "没有成员加入，群通话已结束。") : reply.phase.title
-                if voiceDisplay?.pendingInvite != nil { inviteNotice = String(localized: "最后一批邀请未确认。") }
+                let status = group && reply.phase == .noAnswer ? AppLanguage.text("没有成员加入，群通话已结束。") : reply.phase.title
+                if voiceDisplay?.pendingInvite != nil { inviteNotice = AppLanguage.text("最后一批邀请未确认。") }
                 let terminalText = reply.terminalReceipt?.title
                 let primary = reply.phase == .ended || reply.phase == .unconfirmed ? (terminalText ?? status) : status
                 let peerText = reply.peerOutcome?.title
@@ -417,7 +418,7 @@ extension NativeWorkspace {
                     }
                 } catch {
                     port?.stop()
-                    callActionNotice = String(localized: "无法开启本机通话音频，正在结束通话。")
+                    callActionNotice = AppLanguage.text("无法开启本机通话音频，正在结束通话。")
                     break
                 }
             } else if reply.phase == .ringing, phase == .connecting {
@@ -486,11 +487,11 @@ extension NativeWorkspace {
 
     func callMemberName(_ member: CallRosterSnapshot.Member, for call: VoiceCallDisplay) -> String {
         guard voiceDisplay?.id == call.id, let inbox, let group = call.conferenceGroup,
-              !inbox.isContactRemoved(member.contactId) else { return String(localized: "call.member.number", defaultValue: "成员 \(member.memberId)") }
+              !inbox.isContactRemoved(member.contactId) else { return AppLanguage.text("call.member.number", defaultValue: "成员 \(member.memberId)") }
         let name = inbox.roster(for: group)?.members.first {
             $0.id == member.contactId && $0.displayName != member.contactId
         }?.displayName ?? inbox.snapshot.directory?.contacts[member.contactId]?.displayName
-        return name.flatMap { $0 == member.contactId ? nil : $0 } ?? String(localized: "call.member.number", defaultValue: "成员 \(member.memberId)")
+        return name.flatMap { $0 == member.contactId ? nil : $0 } ?? AppLanguage.text("call.member.number", defaultValue: "成员 \(member.memberId)")
     }
 
     func toggleCallCamera() {
@@ -501,7 +502,7 @@ extension NativeWorkspace {
             return
         }
         guard callCameraAllowed, AVCaptureDevice.authorizationStatus(for: .video) == .authorized else {
-            callActionNotice = String(localized: "请先在授权连接页或系统设置允许使用镜头。")
+            callActionNotice = AppLanguage.text("请先在授权连接页或系统设置允许使用镜头。")
             return
         }
         guard port.requestCamera(true, mic: !call.muted) else {
@@ -515,7 +516,7 @@ extension NativeWorkspace {
 
     func callCameraInterrupted(_ session: AVCaptureSession?) {
         guard let session, session === callCamera?.session, cameraWanted else { return }
-        turnOffCamera(notice: String(localized: "摄像头已中断，已停止发送本机画面。"))
+        turnOffCamera(notice: AppLanguage.text("摄像头已中断，已停止发送本机画面。"))
     }
 
     private func turnOffCamera(notice: String?) {
@@ -540,7 +541,7 @@ extension NativeWorkspace {
         if status == 0 {
             if cameraWanted || callCamera != nil {
                 cameraWanted = false // the relay gate has already revoked it
-                turnOffCamera(notice: String(localized: "视频能力已变化，本机画面已停止。"))
+                turnOffCamera(notice: AppLanguage.text("视频能力已变化，本机画面已停止。"))
             }
             if callCameraStatus != .unavailable { callCameraStatus = .unavailable }
             return
@@ -548,7 +549,7 @@ extension NativeWorkspace {
         if status == 4 {
             if callCameraStatus != .failed {
                 cameraWanted = false
-                turnOffCamera(notice: String(localized: "镜头状态未获确认，本机画面已停止。"))
+                turnOffCamera(notice: AppLanguage.text("镜头状态未获确认，本机画面已停止。"))
                 callCameraStatus = .failed
             }
             return
@@ -568,7 +569,7 @@ extension NativeWorkspace {
             Task { @MainActor in
                 guard let self, self.ownsCallMedia(owner, request, foreground, id),
                       self.cameraGeneration == generation, self.voiceDisplay?.id == id else { return }
-                self.turnOffCamera(notice: String(localized: "本机镜头无法启动或编码，未继续发送。"))
+                self.turnOffCamera(notice: AppLanguage.text("本机镜头无法启动或编码，未继续发送。"))
                 self.callCameraStatus = .failed
             }
         }
@@ -661,7 +662,7 @@ extension NativeWorkspace {
                         guard let identity = grid?.identity(ticket) else { return nil }
                         let name = names?.first(where: { $0.id == identity && $0.displayName != identity })?.displayName
                             ?? self.inbox?.snapshot.directory?.contacts[identity]?.displayName
-                        let label = name.flatMap { $0 == identity ? nil : $0 } ?? String(localized: "call.member.number", defaultValue: "成员 \(offset + 1)")
+                        let label = name.flatMap { $0 == identity ? nil : $0 } ?? AppLanguage.text("call.member.number", defaultValue: "成员 \(offset + 1)")
                         return .init(id: ticket, name: label)
                     }
                     if self.conferenceVideoFocus.map({ !latest.contains($0) }) ?? true {
@@ -749,7 +750,7 @@ extension NativeWorkspace {
               (try? callActionJournal().hasUnconfirmed(now: now)) == true else { return }
         reportedCallRecovery = true
         let step = try? callActionJournal().interruptedTerminal(now: now)
-        callActionNotice = step?.title ?? String(localized: "有一通本机通话的结果未确认，不会自动重试。")
+        callActionNotice = step?.title ?? AppLanguage.text("有一通本机通话的结果未确认，不会自动重试。")
     }
 
     private func recordTerminalReceipt(_ receipt: CallTerminalReceipt, id: String) {
@@ -798,12 +799,17 @@ extension NativeWorkspace {
         guard receiving(owner, request, generation) else { return .notSubmitted }
         decliningCall = confirmed.id
         callActionNotice = nil
-        defer { if request == lease && receptionGeneration == generation { decliningCall = nil } }
+        defer {
+            if request == lease && receptionGeneration == generation {
+                decliningCall = nil
+                mediaCallStateChanged()
+            }
+        }
         await yieldAutomaticMedia()
         guard receiving(owner, request, generation), confirmed == callNotices.active,
               confirmed.deadline > .now, !Task.isCancelled else { return .notSubmitted }
         guard !syncing, activeScopedSends == 0, !updatingContactChanges else {
-            callActionNotice = String(localized: "会话正在同步，未提交拒接。")
+            callActionNotice = AppLanguage.text("会话正在同步，未提交拒接。")
             return .notSubmitted
         }
         guard admit() else { return .notSubmitted }
@@ -812,11 +818,11 @@ extension NativeWorkspace {
             guard let now = UInt64(exactly: Date().timeIntervalSince1970.rounded(.down)),
                   try journal.reserve(confirmed.id, now: now, trackOutcome: true) else {
                 hideIncomingCallNotice(confirmed.id)
-                callActionNotice = String(localized: "这通邀请已处理或暂不可处理，不会重复提交。")
+                callActionNotice = AppLanguage.text("这通邀请已处理或暂不可处理，不会重复提交。")
                 return .notSubmitted
             }
         } catch {
-            callActionNotice = String(localized: "无法保存本机确认，未提交拒接。")
+            callActionNotice = AppLanguage.text("无法保存本机确认，未提交拒接。")
             return .notSubmitted
         }
         recordTerminalReceipt(.init(action: .reject, evidence: .requested), id: confirmed.id)

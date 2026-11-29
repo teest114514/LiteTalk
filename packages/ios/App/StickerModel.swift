@@ -52,15 +52,15 @@ enum StickerDownloadIssue: UInt8, Error, Equatable {
 
     var title: String {
         switch self {
-        case .noSource: String(localized: "没有可用来源")
-        case .download: String(localized: "表情下载失败")
-        case .integrity: String(localized: "表情校验失败")
-        case .format: String(localized: "表情格式不支持")
-        case .cancelled: String(localized: "表情加载已停止")
-        case .addressNotApproved: String(localized: "无法安全访问表情来源")
-        case .expired: String(localized: "表情来源已过期")
-        case .busy: String(localized: "表情服务繁忙，请稍后重试")
-        case .timeout: String(localized: "表情下载超时")
+        case .noSource: AppLanguage.text("没有可用来源")
+        case .download: AppLanguage.text("表情下载失败")
+        case .integrity: AppLanguage.text("表情校验失败")
+        case .format: AppLanguage.text("表情格式不支持")
+        case .cancelled: AppLanguage.text("表情加载已停止")
+        case .addressNotApproved: AppLanguage.text("无法安全访问表情来源")
+        case .expired: AppLanguage.text("表情来源已过期")
+        case .busy: AppLanguage.text("表情服务繁忙，请稍后重试")
+        case .timeout: AppLanguage.text("表情下载超时")
         }
     }
 

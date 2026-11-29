@@ -12,6 +12,11 @@ import UserNotifications
 #endif
 
 extension NativeWorkspace {
+    func noteMediaCatchUpBoundary() {
+        guard inbox != nil, !account.isEmpty else { return }
+        if mediaCatchUpFrom?.account != account { mediaCatchUpFrom = (account, .now) }
+    }
+
     func startForegroundReception(catchUpOnReturn: Bool = false) {
         #if os(iOS)
         guard parkedSessionLease == nil else { return }
@@ -443,8 +448,13 @@ extension NativeWorkspace {
         guard allowed() else { return false }
         lastSyncTransport = nil
         let catchingUp = quietCatchUp || inbox.moreMessagesPending
-        let queueNewMedia = !quietCatchUp && !mediaClearingPending &&
-            inbox.mediaDownloadPolicy.mode != .off && !inbox.snapshot.cursor.isEmpty
+        let now = Date.now.timeIntervalSince1970
+        let mediaArrivalWindow: ClosedRange<TimeInterval>? = if quietCatchUp,
+            let boundary = mediaCatchUpFrom, boundary.account == account {
+            min(now, max(now - 24 * 3600, boundary.date.timeIntervalSince1970 - 5))...(now + 5)
+        } else { nil }
+        let queueNewMedia = (!quietCatchUp || mediaArrivalWindow != nil) && !mediaClearingPending &&
+            !cleaningLocalStorage && inbox.mediaDownloadPolicy.mode != .off && !inbox.snapshot.cursor.isEmpty
         let canCheckForegroundNotice = !passive && messageNoticeSince != nil
         let canAnnounceInBackground = passive && messageNoticeSince != nil && inbox.foregroundChatAlertsEnabled && !catchingUp
         let knownForLiveEvent: Set<MessageKey>? = if foreground != nil, !inbox.snapshot.cursor.isEmpty,
@@ -462,7 +472,8 @@ extension NativeWorkspace {
         }
         let admitCallEvents = !passive && !catchingUp && foreground != nil && !inbox.snapshot.cursor.isEmpty
         var callEvents: [ForegroundCallEvent] = []
-        await inbox.refreshLive(authorized: allowed, queueReceivedMedia: queueNewMedia, didCommit: {
+        await inbox.refreshLive(authorized: allowed, queueReceivedMedia: queueNewMedia, mediaArrivalWindow: mediaArrivalWindow, didCommit: {
+            if queueNewMedia && allowed() { downloadQueueRevision = UUID() }
             if let foreground, allowed() {
                 owner.updatePushCursor(inbox.snapshot.cursor, generation: foreground)
             }
@@ -531,9 +542,12 @@ extension NativeWorkspace {
             trimAutomaticMedia(inbox)
             return true
         case .caughtUp, .updated:
+            if quietCatchUp && mediaCatchUpFrom?.account == account { mediaCatchUpFrom = nil }
             trimAutomaticMedia(inbox)
             if queueNewMedia, !inbox.usesIndexedHistory {
-                enqueueAutomaticMedia(inbox.lastReceivedRows, inbox: inbox)
+                enqueueAutomaticMedia(inbox.lastReceivedRows.filter {
+                    mediaArrivalWindow?.contains($0.timestamp) ?? true
+                }, inbox: inbox)
             }
             return true
         default: return false

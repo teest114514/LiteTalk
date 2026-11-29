@@ -21,6 +21,7 @@ struct XiaoeMeiApp: App {
     @UIApplicationDelegateAdaptor(MessageNotificationDelegate.self) private var notificationDelegate
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage(AppAppearance.storageKey) private var appearance = AppAppearance.system.rawValue
+    @AppStorage(AppLanguage.storageKey) private var language = AppLanguage.system.rawValue
     @State private var store = makeInbox()
     @State private var connection = AccountConnection(driver: FixtureSessionDriver())
     @State private var native = offlineUITest ? nil : NativeWorkspace.provisioned()
@@ -39,6 +40,8 @@ struct XiaoeMeiApp: App {
     #else
     private static let offlineUITest = false
     #endif
+
+    init() { PrivateThread.clearTemporary() }
 
     private static func makeInbox() -> DemoStore {
         #if OFFLINE_UI_TEST_HOST
@@ -77,7 +80,8 @@ struct XiaoeMeiApp: App {
                  configureDirect: configureDirect, selectDirect: selectDirect,
                  refreshDirect: refreshDirect, removeDirect: removeDirect,
                  renameDirect: renameDirect,
-                 appearance: Binding(get: { AppAppearance(saved: appearance) }, set: { appearance = $0.rawValue }))
+                 appearance: Binding(get: { AppAppearance(saved: appearance) }, set: { appearance = $0.rawValue }),
+                 language: Binding(get: { AppLanguage(saved: language) }, set: { language = $0.rawValue }))
             .id(native.map(ObjectIdentifier.init))
             .tint(AppPalette.accent)
             .sheet(isPresented: $setupDirect, onDismiss: {
@@ -122,6 +126,7 @@ struct XiaoeMeiApp: App {
                 native?.protectedDataDidUnlock()
             }
             .preferredColorScheme(AppAppearance(saved: appearance).preferredScheme)
+            .environment(\.locale, AppLanguage(saved: language).locale)
     }
 
     private func configureDirect() {
@@ -139,7 +144,7 @@ struct XiaoeMeiApp: App {
             useWorkspace(try expected.selectPhoneSetup(account))
         } catch {
             directAccounts = NativeWorkspace.configuredPhoneAccounts()
-            directNotice = .init(title: String(localized: "未能切换账号"), text: String(localized: "请确认设备已解锁，且当前账号已断开。"))
+            directNotice = .init(title: AppLanguage.text("未能切换账号"), text: AppLanguage.text("请确认设备已解锁，且当前账号已断开。"))
         }
     }
 
@@ -167,7 +172,7 @@ struct XiaoeMeiApp: App {
             if removed {
                 useWorkspace(NativeWorkspace.provisioned())
             } else if scenePhase == .active {
-                directNotice = .init(title: "无法移除直连配置", text: "请确认设备已解锁且微信连接已断开。聊天记录未删除。")
+                directNotice = .init(title: AppLanguage.text("无法移除直连配置"), text: AppLanguage.text("请确认设备已解锁且微信连接已断开。聊天记录未删除。"))
             }
         }
     }
@@ -181,14 +186,14 @@ struct XiaoeMeiApp: App {
                 if let replacement {
                     useWorkspace(replacement)
                     if scenePhase == .active {
-                        directNotice = .init(title: String(localized: "微信地址已更新"), text: String(localized: "保留了本机授权。已有有效授权时会自动恢复连接。"))
+                        directNotice = .init(title: AppLanguage.text("微信地址已更新"), text: AppLanguage.text("保留了本机授权。已有有效授权时会自动恢复连接。"))
                     }
                 } else if scenePhase == .active {
-                    directNotice = .init(title: String(localized: "地址没有变化"), text: String(localized: "原配置和本机授权保持不变。"))
+                    directNotice = .init(title: AppLanguage.text("地址没有变化"), text: AppLanguage.text("原配置和本机授权保持不变。"))
                 }
             } catch {
                 if native === workspace, scenePhase == .active {
-                    directNotice = .init(title: String(localized: "未能更新微信地址"), text: String(localized: "原配置和授权保持不变。请检查网络后再试；不会自动重连。"))
+                    directNotice = .init(title: AppLanguage.text("未能更新微信地址"), text: AppLanguage.text("原配置和授权保持不变。请检查网络后再试；不会自动重连。"))
                 }
             }
         }
@@ -211,6 +216,7 @@ private struct RootView: View {
     let removeDirect: () -> Void
     let renameDirect: (DirectPhoneAccountEntry, String, NativeWorkspace) throws -> Void
     @Binding var appearance: AppAppearance
+    @Binding var language: AppLanguage
     @Environment(\.scenePhase) private var scenePhase
     @State private var requestingBadgePermission = false
     @State private var badgePermissionDenied = false
@@ -313,7 +319,7 @@ private struct RootView: View {
                             }
                     }
                 } else {
-                    ContentUnavailableView(String(localized: "原消息已不可查看"), systemImage: "bubble.left")
+                    ContentUnavailableView(AppLanguage.text("原消息已不可查看"), systemImage: "bubble.left")
                 }
             }
             .sheet(item: $quickReplyRoute) { route in
@@ -323,7 +329,7 @@ private struct RootView: View {
                         quickReplyRoute = nil
                     }
                 } else {
-                    ContentUnavailableView(String(localized: "回复已不可提交"), systemImage: "lock")
+                    ContentUnavailableView(AppLanguage.text("回复已不可提交"), systemImage: "lock")
                 }
             }
             .task(id: savedAuthorizationRefresh) {
@@ -365,7 +371,7 @@ private struct RootView: View {
             } else if showingMessages && native.messagesReconnecting {
                 NavigationStack {
                     List { EmptyView() }
-                        .navigationTitle(String(localized: "正在重连"))
+                        .navigationTitle(AppLanguage.text("正在重连"))
                 }
             } else {
                 NavigationStack {
@@ -495,6 +501,13 @@ private struct RootView: View {
             NavigationStack {
                 Form {
                     Section("偏好设置") {
+                        Picker(selection: $language) {
+                            ForEach(AppLanguage.allCases) { option in
+                                Text(option.label).tag(option)
+                            }
+                        } label: {
+                            Label("语言", systemImage: "globe")
+                        }
                         NavigationLink {
                             AppAppearancePanel(selection: $appearance)
                         } label: {
@@ -518,7 +531,7 @@ private struct RootView: View {
                                                              add: configureDirect, select: { selectDirect($0, native) },
                                                              rename: { try renameDirect($0, $1, native) })
                                 } label: {
-                                    LabeledContent("直连账号", value: String(localized: "auth.accounts.count", defaultValue: "\(directAccounts.count) 个"))
+                                    LabeledContent("直连账号", value: AppLanguage.text("auth.accounts.count", defaultValue: "\(directAccounts.count) 个"))
                                 }
                                 DisclosureGroup("高级诊断") {
                                     Button { confirmRefreshDirect = true } label: {
@@ -556,6 +569,14 @@ private struct RootView: View {
                                         .id(ObjectIdentifier(inbox))
                                 } label: {
                                     Label("本机存储", systemImage: "internaldrive")
+                                }
+                                NavigationLink {
+                                    LocalTaskCenter(store: inbox, workspace: native, downloadsOnly: true) { chat, key in
+                                        Conversation(chat: chat, store: inbox, native: native, initialSearchTarget: key)
+                                    }
+                                    .id(ObjectIdentifier(inbox))
+                                } label: {
+                                    Label("下载中心", systemImage: "arrow.down.circle")
                                 }
                             } else {
                                 LabeledContent("本机存储", value: "连接后可用")
@@ -599,7 +620,7 @@ private struct RootView: View {
                                     let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
                                     ChatClipboard.copy("XiaoeMei foreground notice v1\nbuild=\(build)\nresult=\(native.foregroundMessageDiagnostic ?? "NO-DECISION")")
                                     UIAccessibility.post(notification: .announcement,
-                                                         argument: String(localized: "已复制提醒诊断"))
+                                                         argument: AppLanguage.text("已复制提醒诊断"))
                                 }
                             }
                         }
@@ -642,7 +663,7 @@ private struct RootView: View {
                     } header: {
                         Text("消息通知")
                     } footer: {
-                        Text("前台显示应用内横幅。若 iOS 还在运行且原连接仍可用，后台用系统通知和角标提示；挂起后不会持续收信。")
+                        Text("提示音和来电铃声遵循 iPhone 的静音设置，横幅和角标独立显示。后台通知仅在 iOS 仍让应用运行且原连接可用时送达。")
                     }
                 }
                 .navigationTitle("设置")
@@ -723,10 +744,10 @@ private struct RootView: View {
             if let status = native?.callActionNotice { CallResultToast(text: status) }
         }
         .alert(callConfirmation?.answer == true
-                            ? (callConfirmation?.notice.video == true ? String(localized: "接听视频通话？") : String(localized: "接听这通语音邀请？"))
-                            : String(localized: "拒接这通来电？"),
+                            ? (callConfirmation?.notice.video == true ? AppLanguage.text("接听视频通话？") : AppLanguage.text("接听这通语音邀请？"))
+                            : AppLanguage.text("拒接这通来电？"),
                             isPresented: $confirmCallAction, presenting: callConfirmation) { choice in
-            Button(choice.answer ? String(localized: "确认接听") : String(localized: "确认拒接"), role: choice.answer ? nil : .destructive) {
+            Button(choice.answer ? AppLanguage.text("确认接听") : AppLanguage.text("确认拒接"), role: choice.answer ? nil : .destructive) {
                 callConfirmation = nil
                 if let native {
                     Task {
@@ -735,13 +756,13 @@ private struct RootView: View {
                     }
                 }
             }
-            Button(String(localized: "取消"), role: .cancel) { callConfirmation = nil }
+            Button(AppLanguage.text("取消"), role: .cancel) { callConfirmation = nil }
         } message: { choice in
-            let name = native?.incomingCallName(choice.notice) ?? String(localized: "微信来电")
+            let name = native?.incomingCallName(choice.notice) ?? AppLanguage.text("微信来电")
             Text(choice.answer
-                 ? (choice.notice.video ? String(localized: "call.incoming.answer.video", defaultValue: "\(name)。本机镜头和麦克风默认关闭，可在通话中手动开启。")
-                    : String(localized: "call.incoming.answer.audio", defaultValue: "\(name)。连接后麦克风默认静音，可手动开启。"))
-                 : String(localized: "call.incoming.decline", defaultValue: "\(name)。确认会向微信提交拒接；隐藏提示不会提交。"))
+                 ? (choice.notice.video ? AppLanguage.text("call.incoming.answer.video", defaultValue: "\(name)。本机镜头和麦克风默认关闭，可在通话中手动开启。")
+                    : AppLanguage.text("call.incoming.answer.audio", defaultValue: "\(name)。连接后麦克风默认静音，可手动开启。"))
+                 : AppLanguage.text("call.incoming.decline", defaultValue: "\(name)。确认会向微信提交拒接；隐藏提示不会提交。"))
         }
         .alert("加入群通话？", isPresented: $confirmConference, presenting: conferenceConfirmation) { invite in
             Button("仅语音") {
@@ -752,11 +773,11 @@ private struct RootView: View {
                 conferenceConfirmation = nil
                 native?.joinConference(invite, video: true)
             }
-            Button(String(localized: "取消"), role: .cancel) { conferenceConfirmation = nil }
+            Button(AppLanguage.text("取消"), role: .cancel) { conferenceConfirmation = nil }
         } message: { invite in
             if let native, let chat = native.conferenceChat(invite),
                let inbox = native.inbox {
-                Text(String(localized: "call.group.join", defaultValue: "加入「\(inbox.currentTitle(chat))」的群通话。麦克风默认静音，不会开启摄像头。"))
+                Text(AppLanguage.text("call.group.join", defaultValue: "加入「\(inbox.currentTitle(chat))」的群通话。麦克风默认静音，不会开启摄像头。"))
             } else {
                 Text("邀请已失效，不会加入通话。")
             }
@@ -814,7 +835,7 @@ private struct RootView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "bubble.left.fill").foregroundStyle(.tint)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(String(localized: "微信新消息")).font(.subheadline.weight(.semibold))
+                        Text(AppLanguage.text("微信新消息")).font(.subheadline.weight(.semibold))
                         if !hideName { Text(verbatim: name).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                     }
                     Spacer(minLength: 4)
@@ -825,7 +846,7 @@ private struct RootView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHint(String(localized: "定位到原消息"))
+            .accessibilityHint(AppLanguage.text("定位到原消息"))
             if canReply {
                 Button {
                     guard scenePhase == .active, UIApplication.shared.isProtectedDataAvailable,
@@ -839,14 +860,14 @@ private struct RootView: View {
                     Image(systemName: "arrowshape.turn.up.left").frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(String(localized: "快速回复"))
-                .accessibilityHint(String(localized: "打开回复框，不会立即发送"))
+                .accessibilityLabel(AppLanguage.text("快速回复"))
+                .accessibilityHint(AppLanguage.text("打开回复框，不会立即发送"))
             }
             Button { native.dismissForegroundChatNotice(notice.id) } label: {
                 Image(systemName: "xmark").font(.caption).frame(width: 44, height: 44)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(String(localized: "关闭消息提醒"))
+            .accessibilityLabel(AppLanguage.text("关闭消息提醒"))
         }
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
         .padding(.horizontal, 14)
@@ -854,10 +875,10 @@ private struct RootView: View {
 
     private func inlineVideoControls(_ id: String) -> some View {
         HStack(spacing: 2) {
-            VideoLayoutButton(title: String(localized: "全屏"), systemImage: "arrow.up.left.and.arrow.down.right") {
+            VideoLayoutButton(title: AppLanguage.text("全屏"), systemImage: "arrow.up.left.and.arrow.down.right") {
                 setVideoLayout(.fullscreen, for: id)
             }
-            VideoLayoutButton(title: String(localized: "缩到应用内小窗"), systemImage: "rectangle.on.rectangle") {
+            VideoLayoutButton(title: AppLanguage.text("缩到应用内小窗"), systemImage: "rectangle.on.rectangle") {
                 setVideoLayout(.floating, for: id)
             }
         }
@@ -898,20 +919,20 @@ private struct ForegroundQuickReplyPanel: View {
                         Label(result.title, systemImage: result == .accepted ? "checkmark.circle" : "info.circle")
                     } footer: {
                         if result == .needsReview {
-                            Text(String(localized: "请在本机任务中核对发送状态。不会自动重发。"))
+                            Text(AppLanguage.text("请在本机任务中核对发送状态。不会自动重发。"))
                         } else if result == .accepted {
-                            Text(String(localized: "已获服务端确认，不代表对方已收到或已读。"))
+                            Text(AppLanguage.text("已获服务端确认，不代表对方已收到或已读。"))
                         }
                     }
                 } else if sending != nil {
-                    ProgressView(String(localized: "正在提交…"))
+                    ProgressView(AppLanguage.text("正在提交…"))
                 } else if notSubmitted || target == nil {
-                    ContentUnavailableView(String(localized: "回复未提交"), systemImage: "bubble.left",
-                                           description: Text(String(localized: "原消息、会话或连接已变化，或回复已到期。")))
+                    ContentUnavailableView(AppLanguage.text("回复未提交"), systemImage: "bubble.left",
+                                           description: Text(AppLanguage.text("原消息、会话或连接已变化，或回复已到期。")))
                 } else if let target {
                     Section(target.group
-                            ? String(localized: "chat.quickReply.group", defaultValue: "收件人 · 群聊")
-                            : String(localized: "chat.quickReply.direct", defaultValue: "收件人 · 私聊")) {
+                            ? AppLanguage.text("chat.quickReply.group", defaultValue: "收件人 · 群聊")
+                            : AppLanguage.text("chat.quickReply.direct", defaultValue: "收件人 · 私聊")) {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(verbatim: target.title).font(.headline)
                             if target.title != target.id {
@@ -919,25 +940,25 @@ private struct ForegroundQuickReplyPanel: View {
                             }
                         }
                     }
-                    Section(String(localized: "回复内容")) {
-                        TextField(String(localized: "输入回复"), text: $draft, axis: .vertical)
+                    Section(AppLanguage.text("回复内容")) {
+                        TextField(AppLanguage.text("输入回复"), text: $draft, axis: .vertical)
                             .lineLimit(3...8).focused($editing)
                     }
                     Section {
-                        Button(String(localized: "发送"), action: send).fontWeight(.semibold)
+                        Button(AppLanguage.text("发送"), action: send).fontWeight(.semibold)
                             .disabled(ForegroundReplyReview.body(draft) == nil ||
                                       workspace.interactiveSendScope(store: store) != scope)
                     } footer: {
-                        Text(String(localized: "只发送文字，不引用原消息，也不改变未读状态。"))
+                        Text(AppLanguage.text("只发送文字，不引用原消息，也不改变未读状态。"))
                     }
                 }
             }
             .privacySensitive()
-            .navigationTitle(String(localized: "快速回复"))
+            .navigationTitle(AppLanguage.text("快速回复"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(sending == nil && (result != nil || notSubmitted || target == nil) ? String(localized: "关闭") : String(localized: "取消"), action: dismiss)
+                    Button(sending == nil && (result != nil || notSubmitted || target == nil) ? AppLanguage.text("关闭") : AppLanguage.text("取消"), action: dismiss)
                         .disabled(sending != nil)
                 }
             }
@@ -1015,8 +1036,8 @@ private struct ConversationInbox: View {
                         .listRowSeparator(.hidden)
                 }
             } else {
-                ContentUnavailableView(String(localized: "搜索词太长"), systemImage: "text.magnifyingglass",
-                                       description: Text(String(localized: "请试试姓名、微信号或一小段消息。")))
+                ContentUnavailableView(AppLanguage.text("搜索词太长"), systemImage: "text.magnifyingglass",
+                                       description: Text(AppLanguage.text("请试试姓名、微信号或一小段消息。")))
             }
         }
         .listStyle(.plain)
@@ -1028,13 +1049,13 @@ private struct ConversationInbox: View {
                     NavigationLink {
                         NewConversationPanel(store: store, workspace: workspace)
                     } label: {
-                        Label(String(localized: "新建聊天"), systemImage: "square.and.pencil")
+                        Label(AppLanguage.text("新建聊天"), systemImage: "square.and.pencil")
                     }
                     .disabled(workspace.connectedInboxLease(store: store) == nil)
                 }
             }
         }
-        .searchable(text: $query, prompt: String(localized: "搜索联系人、群聊、消息"))
+        .searchable(text: $query, prompt: AppLanguage.text("搜索联系人、群聊、消息"))
         .searchSuggestions {
             if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 NavigationLink {
@@ -1042,7 +1063,7 @@ private struct ConversationInbox: View {
                         Conversation(chat: chat, store: store, native: workspace, initialSearchTarget: key)
                     }
                 } label: {
-                    Label(String(localized: "群聊提及"), systemImage: "at.circle")
+                    Label(AppLanguage.text("群聊提及"), systemImage: "at.circle")
                         .font(.subheadline.weight(.semibold))
                 }
             }
@@ -1087,10 +1108,10 @@ private struct ConversationInbox: View {
         } else if store.storageSpaceShortage || store.status == .storageLimit {
             Label {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(store.storageSpaceShortage ? String(localized: "iPhone 存储空间不足")
-                         : String(localized: "本机收件箱暂时无法继续写入")).font(.subheadline.weight(.semibold))
-                    Text(store.storageSpaceShortage ? String(localized: "请释放空间后重试。现有消息和同步进度均已保留。")
-                         : String(localized: "现有消息和同步进度均已保留。"))
+                    Text(store.storageSpaceShortage ? AppLanguage.text("iPhone 存储空间不足")
+                         : AppLanguage.text("本机收件箱暂时无法继续写入")).font(.subheadline.weight(.semibold))
+                    Text(store.storageSpaceShortage ? AppLanguage.text("请释放空间后重试。现有消息和同步进度均已保留。")
+                         : AppLanguage.text("现有消息和同步进度均已保留。"))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             } icon: {
@@ -1107,13 +1128,13 @@ private struct ConversationInbox: View {
             }
         } else if let workspace, store.moreMessagesPending {
             if workspace.syncing {
-                ProgressView(String(localized: "正在接着同步…"))
+                ProgressView(AppLanguage.text("正在接着同步…"))
                     .frame(minHeight: 44)
             } else {
                 Button {
                     Task { await workspace.refresh() }
                 } label: {
-                    Label(store.status == .failed ? String(localized: "重试同步 · 已保存的进度不变") : String(localized: "继续同步剩余消息"),
+                    Label(store.status == .failed ? AppLanguage.text("重试同步 · 已保存的进度不变") : AppLanguage.text("继续同步剩余消息"),
                           systemImage: "arrow.clockwise")
                         .font(.subheadline)
                         .frame(minHeight: 44)
@@ -1135,8 +1156,8 @@ private struct ConversationInbox: View {
             } label: {
                 Label {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(String(localized: "文件传输助手")).font(.subheadline.weight(.semibold))
-                        Text(String(localized: "给自己的微信账号发送文件和消息"))
+                        Text(AppLanguage.text("文件传输助手")).font(.subheadline.weight(.semibold))
+                        Text(AppLanguage.text("给自己的微信账号发送文件和消息"))
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                 } icon: {
@@ -1144,16 +1165,16 @@ private struct ConversationInbox: View {
                 }
                 .frame(minHeight: 44)
             }
-            .accessibilityHint(String(localized: "打开会话，不会自动发送"))
+            .accessibilityHint(AppLanguage.text("打开会话，不会自动发送"))
         }
         if let workspace, listing.unclassifiedCount > 0, !categories.isDisjoint(with: [.official, .service]) {
             Button {
                 Task { await loadMetadata(retry: true) }
             } label: {
                 if metadataBusy {
-                    ProgressView(String(localized: "正在核对账号资料…"))
+                    ProgressView(AppLanguage.text("正在核对账号资料…"))
                 } else {
-                    Label(metadataNote ?? String(localized: "补充公众号和服务号资料"), systemImage: "arrow.clockwise")
+                    Label(metadataNote ?? AppLanguage.text("补充公众号和服务号资料"), systemImage: "arrow.clockwise")
                 }
             }
             .font(.footnote)
@@ -1167,8 +1188,8 @@ private struct ConversationInbox: View {
 
     @ViewBuilder
     private func searchRows(_ term: String, results: InboxSearchResults) -> some View {
-        directoryResults(results.contacts, as: .contacts, title: String(localized: "通讯录"), subtitle: String(localized: "联系人资料"))
-        directoryResults(results.groups, as: .groups, title: String(localized: "群聊"), subtitle: String(localized: "打开群聊"))
+        directoryResults(results.contacts, as: .contacts, title: AppLanguage.text("通讯录"), subtitle: AppLanguage.text("联系人资料"))
+        directoryResults(results.groups, as: .groups, title: AppLanguage.text("群聊"), subtitle: AppLanguage.text("打开群聊"))
         if searchScope.includes(.messages) {
             if !categories.isEmpty {
                 Button {
@@ -1176,16 +1197,16 @@ private struct ConversationInbox: View {
                 } label: {
                     let choices = ConversationCategory.allCases.filter { categories.contains($0) }.map(\.title)
                     let names = ListFormatter.localizedString(byJoining: choices)
-                    Label(String(localized: "chat.search.category", defaultValue: "聊天记录范围：\(names) · 清除"),
+                    Label(AppLanguage.text("chat.search.category", defaultValue: "聊天记录范围：\(names) · 清除"),
                           systemImage: "line.3.horizontal.decrease.circle")
                 }
                 .font(.footnote)
             }
             messageResults(results.messages, count: results.messageCount)
         }
-        directoryResults(results.others, as: .others, title: String(localized: "其他会话"), subtitle: String(localized: "来自本机聊天记录"))
+        directoryResults(results.others, as: .others, title: AppLanguage.text("其他会话"), subtitle: AppLanguage.text("来自本机聊天记录"))
         if let workspace, !results.requests.isEmpty {
-            Section(String(localized: "chat.search.requests", defaultValue: "好友申请 · \(results.requests.count)")) {
+            Section(AppLanguage.text("chat.search.requests", defaultValue: "好友申请 · \(results.requests.count)")) {
                 ForEach(results.requests.prefix(limit(for: .requests))) { result in
                     NavigationLink {
                         IncomingFriendDetail(peer: result.peer, workspace: workspace, store: store)
@@ -1193,7 +1214,7 @@ private struct ConversationInbox: View {
                         Label {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(verbatim: result.peer).font(.subheadline.weight(.semibold))
-                                Text(verbatim: result.greeting.isEmpty ? String(localized: "查看好友申请") : result.greeting)
+                                Text(verbatim: result.greeting.isEmpty ? AppLanguage.text("查看好友申请") : result.greeting)
                                     .font(.footnote).foregroundStyle(.secondary).lineLimit(2)
                             }
                         } icon: {
@@ -1201,12 +1222,12 @@ private struct ConversationInbox: View {
                         }
                     }
                 }
-                moreRows(.requests, count: results.requests.count, title: String(localized: "好友申请"))
+                moreRows(.requests, count: results.requests.count, title: AppLanguage.text("好友申请"))
             }
         }
         if results.isEmpty {
-            ContentUnavailableView(String(localized: "未找到本机结果"), systemImage: "magnifyingglass",
-                                   description: Text(String(localized: "可以切换分类，或试试其他关键词。")))
+            ContentUnavailableView(AppLanguage.text("未找到本机结果"), systemImage: "magnifyingglass",
+                                   description: Text(AppLanguage.text("可以切换分类，或试试其他关键词。")))
                 .listRowSeparator(.hidden)
         }
         if searchScope.includes(.others), let workspace, workspace.phase == .connected,
@@ -1215,10 +1236,10 @@ private struct ConversationInbox: View {
                 NavigationLink {
                     FriendRequestPanel(workspace: workspace, store: store, initialQuery: term)
                 } label: {
-                    Label(String(localized: "在微信中查找账号"), systemImage: "person.badge.plus")
+                    Label(AppLanguage.text("在微信中查找账号"), systemImage: "person.badge.plus")
                 }
             } footer: {
-                Text(String(localized: "搜索词不会自动发送给微信。联机查找需在下一页确认。"))
+                Text(AppLanguage.text("搜索词不会自动发送给微信。联机查找需在下一页确认。"))
             }
         }
     }
@@ -1244,7 +1265,7 @@ private struct ConversationInbox: View {
         }
         .scrollIndicators(.hidden)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(String(localized: "搜索范围"))
+        .accessibilityLabel(AppLanguage.text("搜索范围"))
     }
 
     @ViewBuilder
@@ -1263,7 +1284,7 @@ private struct ConversationInbox: View {
                             Avatar(chat: chat, size: 36, store: store, workspace: workspace)
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(verbatim: chat.title).font(.subheadline.weight(.semibold)).lineLimit(2)
-                                Text(chat.isFileTransfer ? String(localized: "给自己的微信账号发送文件和消息") : subtitle)
+                                Text(chat.isFileTransfer ? AppLanguage.text("给自己的微信账号发送文件和消息") : subtitle)
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
                         }
@@ -1277,17 +1298,17 @@ private struct ConversationInbox: View {
     @ViewBuilder
     private func messageResults(_ hits: [ConversationSearchHit], count: Int) -> some View {
         if !hits.isEmpty {
-            Section(String(localized: "chat.search.messages", defaultValue: "聊天记录 · \(count)")) {
+            Section(AppLanguage.text("chat.search.messages", defaultValue: "聊天记录 · \(count)")) {
                 ForEach(hits) { result in
                     NavigationLink {
                         Conversation(chat: result.chat, store: store, native: workspace, initialSearchTarget: result.id)
                     } label: {
                         ConversationSearchRow(result: result, store: store, workspace: workspace)
                     }
-                    .accessibilityHint(String(localized: "在聊天中定位这条消息"))
+                    .accessibilityHint(AppLanguage.text("在聊天中定位这条消息"))
                 }
                 if hits.count < count {
-                    Button(String(localized: "显示更多聊天记录")) { messageLimit = hits.count + min(20, count - hits.count) }
+                    Button(AppLanguage.text("显示更多聊天记录")) { messageLimit = hits.count + min(20, count - hits.count) }
                         .font(.subheadline.weight(.semibold))
                 }
             }
@@ -1297,7 +1318,7 @@ private struct ConversationInbox: View {
     @ViewBuilder
     private func moreRows(_ section: SearchSection, count: Int, title: String) -> some View {
         if limit(for: section) < count {
-            Button(String(localized: "chat.search.more", defaultValue: "显示更多\(title)")) { resultLimits[section] = min(count, limit(for: section) + 12) }
+            Button(AppLanguage.text("chat.search.more", defaultValue: "显示更多\(title)")) { resultLimits[section] = min(count, limit(for: section) + 12) }
                 .font(.subheadline.weight(.semibold))
         }
     }
@@ -1321,7 +1342,7 @@ private struct ConversationInbox: View {
             .swipeActions(edge: .leading, allowsFullSwipe: false) {
                 if workspace == nil, store.unread(in: chat.id) > 0 {
                     Button { store.markRead(chat.id) } label: {
-                        Label(String(localized: "标为已读"), systemImage: "checkmark.bubble")
+                        Label(AppLanguage.text("标为已读"), systemImage: "checkmark.bubble")
                     }
                     .tint(.teal)
                 }
@@ -1329,7 +1350,7 @@ private struct ConversationInbox: View {
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                 if workspace == nil {
                     Button { store.togglePin(chat.id) } label: {
-                        Label(store.isPinned(chat.id) ? String(localized: "取消置顶") : String(localized: "置顶"),
+                        Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶"),
                               systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
                     }
                     .tint(.indigo)
@@ -1341,7 +1362,7 @@ private struct ConversationInbox: View {
     private func filters(_ listing: ConversationListing) -> some View {
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
-                chip(String(localized: "全部"), count: listing.totalUnread, selected: categories.isEmpty) {
+                chip(AppLanguage.text("全部"), count: listing.totalUnread, selected: categories.isEmpty) {
                     categories = []
                 }
                 ForEach(ConversationCategory.allCases) { category in
@@ -1354,7 +1375,7 @@ private struct ConversationInbox: View {
         }
         .scrollIndicators(.hidden)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(String(localized: "会话分类，可多选"))
+        .accessibilityLabel(AppLanguage.text("会话分类，可多选"))
     }
 
     private func chip(_ title: String, count: Int, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -1379,7 +1400,7 @@ private struct ConversationInbox: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
-        .accessibilityValue(String(localized: "chat.unread", defaultValue: "\(count) 条未读"))
+        .accessibilityValue(AppLanguage.text("chat.unread", defaultValue: "\(count) 条未读"))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -1387,16 +1408,16 @@ private struct ConversationInbox: View {
     private var emptyState: some View {
         if !categories.isEmpty {
             ContentUnavailableView {
-                Label(String(localized: "没有符合筛选条件的会话"), systemImage: "line.3.horizontal.decrease.circle")
+                Label(AppLanguage.text("没有符合筛选条件的会话"), systemImage: "line.3.horizontal.decrease.circle")
             } actions: {
-                Button(String(localized: "清除分类")) { categories = [] }
+                Button(AppLanguage.text("清除分类")) { categories = [] }
             }
         } else if workspace?.syncing == true {
-            ProgressView(String(localized: "正在同步会话…"))
+            ProgressView(AppLanguage.text("正在同步会话…"))
         } else if store.status == .failed {
-            ContentUnavailableView(String(localized: "同步未完成"), systemImage: "tray", description: Text(String(localized: "下拉重试。")))
+            ContentUnavailableView(AppLanguage.text("同步未完成"), systemImage: "tray", description: Text(AppLanguage.text("下拉重试。")))
         } else {
-            ContentUnavailableView(String(localized: "暂无会话"), systemImage: "tray")
+            ContentUnavailableView(AppLanguage.text("暂无会话"), systemImage: "tray")
         }
     }
 
@@ -1416,7 +1437,7 @@ private struct ConversationInbox: View {
         if store.pendingConversationMetadata().isEmpty {
             metadataNote = nil
         } else if retry {
-            metadataNote = attempted.isEmpty ? String(localized: "资料暂未更新，轻点重试") : String(localized: "还有账号资料未核实，继续查询")
+            metadataNote = attempted.isEmpty ? AppLanguage.text("资料暂未更新，轻点重试") : AppLanguage.text("还有账号资料未核实，继续查询")
         }
     }
 }
@@ -1424,11 +1445,11 @@ private struct ConversationInbox: View {
 private extension InboxSearchScope {
     var title: String {
         switch self {
-        case .all: String(localized: "全部")
-        case .contacts: String(localized: "联系人")
-        case .groups: String(localized: "群聊")
-        case .messages: String(localized: "消息")
-        case .others: String(localized: "其他")
+        case .all: AppLanguage.text("全部")
+        case .contacts: AppLanguage.text("联系人")
+        case .groups: AppLanguage.text("群聊")
+        case .messages: AppLanguage.text("消息")
+        case .others: AppLanguage.text("其他")
         }
     }
 }
@@ -1470,10 +1491,10 @@ private struct ConversationSearchRow: View {
 private extension ConversationCategory {
     var title: String {
         switch self {
-        case .direct: String(localized: "私聊")
-        case .group: String(localized: "群聊")
-        case .official: String(localized: "公众号")
-        case .service: String(localized: "服务号")
+        case .direct: AppLanguage.text("私聊")
+        case .group: AppLanguage.text("群聊")
+        case .official: AppLanguage.text("公众号")
+        case .service: AppLanguage.text("服务号")
         }
     }
 }
@@ -1482,9 +1503,9 @@ private struct InboxOverview: View {
     let store: DemoStore
 
     private var subtitle: String {
-        if store.status == .failed { return String(localized: "请重试，已有记录未改动") }
-        if store.unreadCount > 0 { return String(localized: "chat.unread.demo", defaultValue: "\(store.unreadCount) 条未读 · 本机样本") }
-        return String(localized: "下拉刷新本机样本，不连接微信")
+        if store.status == .failed { return AppLanguage.text("请重试，已有记录未改动") }
+        if store.unreadCount > 0 { return AppLanguage.text("chat.unread.demo", defaultValue: "\(store.unreadCount) 条未读 · 本机样本") }
+        return AppLanguage.text("下拉刷新本机样本，不连接微信")
     }
 
     var body: some View {
@@ -1504,7 +1525,7 @@ private struct InboxOverview: View {
                     .background(.teal.opacity(0.13), in: Circle())
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel(String(localized: "同步演示消息"))
+            .accessibilityLabel(AppLanguage.text("同步演示消息"))
         }
         .padding(.vertical, 9)
         .padding(.horizontal, 13)
@@ -1585,9 +1606,9 @@ private struct ChatRow: View {
 
     private var semantics: String {
         let labels = [
-            pinned ? String(localized: "已置顶") : nil,
-            muted ? String(localized: "消息免打扰") : nil,
-            unread > 0 ? String(localized: "chat.unread", defaultValue: "\(unread) 条未读") : nil,
+            pinned ? AppLanguage.text("已置顶") : nil,
+            muted ? AppLanguage.text("消息免打扰") : nil,
+            unread > 0 ? AppLanguage.text("chat.unread", defaultValue: "\(unread) 条未读") : nil,
         ]
         return ListFormatter.localizedString(byJoining: labels.compactMap { $0 })
     }
@@ -1618,12 +1639,12 @@ private struct ChatRow: View {
                 if let latest, dynamicTypeSize.isAccessibilitySize { latestTimestamp(latest.date) }
                 HStack {
                     if store.savedComposerDraft(in: chat.id) != nil {
-                        Text(String(localized: "草稿"))
+                        Text(AppLanguage.text("草稿"))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.orange)
                     }
-                    let body = latest.map { store.isRecalled($0.serviceKey) ? String(localized: "消息已撤回") : $0.body }
-                    Text(verbatim: WeChatEmojiDisplay.bundled.render(body ?? String(localized: "暂无消息")))
+                    let body = latest.map { store.isRecalled($0.serviceKey) ? AppLanguage.text("消息已撤回") : $0.body }
+                    Text(verbatim: WeChatEmojiDisplay.bundled.render(body ?? AppLanguage.text("暂无消息")))
                         .foregroundStyle(.secondary)
                         .font(.subheadline)
                         .lineLimit(1)

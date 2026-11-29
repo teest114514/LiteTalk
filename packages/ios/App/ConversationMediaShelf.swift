@@ -50,22 +50,22 @@ struct ConversationMediaShelf<Destination: View>: View {
     var body: some View {
         Group {
             if !permitted {
-                ContentUnavailableView(String(localized: "会话媒体不可查看"), systemImage: "lock",
-                                       description: Text(String(localized: "请确认当前账户和会话仍可读取。")))
+                ContentUnavailableView(AppLanguage.text("会话媒体不可查看"), systemImage: "lock",
+                                       description: Text(AppLanguage.text("请确认当前账户和会话仍可读取。")))
             } else if let reader, reader.isAuthorized {
                 shelf(reader)
-                    .searchable(text: $query, prompt: String(localized: "搜索文件名或链接标题"))
+                    .searchable(text: $query, prompt: AppLanguage.text("搜索文件名或链接标题"))
             } else {
-                ContentUnavailableView(String(localized: "暂无会话媒体"), systemImage: "photo.on.rectangle.angled",
+                ContentUnavailableView(AppLanguage.text("暂无会话媒体"), systemImage: "photo.on.rectangle.angled",
                                        description: error.map { Text($0) })
             }
         }
-        .navigationTitle(String(localized: "聊天文件与媒体"))
+        .navigationTitle(AppLanguage.text("聊天文件与媒体"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if permitted, reader != nil, !items.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(choosingBatch ? String(localized: "取消多选") : String(localized: "多选")) {
+                    Button(choosingBatch ? AppLanguage.text("取消多选") : AppLanguage.text("多选")) {
                         if choosingBatch { clearBatch() }
                         else { choosingBatch = true }
                     }
@@ -76,7 +76,7 @@ struct ConversationMediaShelf<Destination: View>: View {
             if permitted, store.localReadMessage(origin.key, thread: chat.id) != nil {
                 destination(origin.chat, origin.key)
             } else {
-                ContentUnavailableView(String(localized: "原消息已不可查看"), systemImage: "scope")
+                ContentUnavailableView(AppLanguage.text("原消息已不可查看"), systemImage: "scope")
             }
         }
         .onAppear { visible = true; open() }
@@ -110,16 +110,16 @@ struct ConversationMediaShelf<Destination: View>: View {
             VStack(alignment: .leading, spacing: 14) {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(verbatim: store.currentTitle(chat)).font(.title3.weight(.semibold))
-                    Text(String(localized: "只查看已同步到这台 iPhone 的媒体。浏览列表不会下载。"))
+                    Text(AppLanguage.text("只查看已同步到这台 iPhone 的媒体。浏览列表不会下载。"))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 filterBar
                 if let error {
                     Label(error, systemImage: "info.circle").font(.footnote).foregroundStyle(.secondary)
-                    Button(String(localized: "重新查看")) { reload() }.buttonStyle(.bordered)
+                    Button(AppLanguage.text("重新查看")) { reload() }.buttonStyle(.bordered)
                 }
                 if current.isEmpty && error == nil {
-                    ContentUnavailableView(String(localized: "没有匹配的媒体"), systemImage: filter.symbol)
+                    ContentUnavailableView(AppLanguage.text("没有匹配的媒体"), systemImage: filter.symbol)
                 } else if grid {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 114), spacing: 10)], spacing: 10) {
                         ForEach(current) { item in
@@ -134,7 +134,7 @@ struct ConversationMediaShelf<Destination: View>: View {
                     }
                 }
                 if next != nil {
-                    Button(String(localized: "显示更早的媒体")) { reload(more: true) }
+                    Button(AppLanguage.text("显示更早的媒体")) { reload(more: true) }
                         .buttonStyle(.bordered)
                         .frame(maxWidth: .infinity, minHeight: 44)
                 }
@@ -145,13 +145,13 @@ struct ConversationMediaShelf<Destination: View>: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if choosingBatch {
                 HStack {
-                    Text(String(localized: "media.shelf.selected", defaultValue: "已选 \(checked.count)/\(LocalArchiveReader.MediaLookup.limit)"))
+                    Text(AppLanguage.text("media.shelf.selected", defaultValue: "已选 \(checked.count)/\(LocalArchiveReader.MediaLookup.limit)"))
                         .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
                     Spacer()
                     Button {
                         inspectBatch(reader)
                     } label: {
-                        Label(String(localized: "查看媒体状态"), systemImage: "list.bullet.clipboard")
+                        Label(AppLanguage.text("查看媒体状态"), systemImage: "list.bullet.clipboard")
                             .frame(minHeight: 44)
                     }
                     .buttonStyle(.borderedProminent)
@@ -184,7 +184,7 @@ struct ConversationMediaShelf<Destination: View>: View {
             }
         }
         .scrollIndicators(.hidden)
-        .accessibilityLabel(String(localized: "媒体类型"))
+        .accessibilityLabel(AppLanguage.text("媒体类型"))
     }
 
     @ViewBuilder private func entry(_ item: LocalArchiveReader.MediaItem, origin: (Chat, MessageKey),
@@ -209,24 +209,24 @@ struct ConversationMediaShelf<Destination: View>: View {
             .buttonStyle(.plain)
             .disabled(!selected && checked.count >= LocalArchiveReader.MediaLookup.limit)
             .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityHint(selected ? String(localized: "从批量检查中移除") : String(localized: "添加到批量检查"))
+            .accessibilityHint(selected ? AppLanguage.text("从批量检查中移除") : AppLanguage.text("添加到批量检查"))
         } else if item.previewKind != nil {
             Button { inspect(item, reader: reader) } label: { tile(item, key: origin.1) }
                 .buttonStyle(.plain)
-                .accessibilityHint(String(localized: "打开预览或下载选项"))
+                .accessibilityHint(AppLanguage.text("打开预览或下载选项"))
                 .contextMenu {
                     Button {
                         guard permitted, self.reader === reader,
                               let current = reader.original(item.id), current.1 == origin.1 else { return }
                         jump = .init(chat: current.0, key: current.1)
                     } label: {
-                        Label(String(localized: "定位原消息"), systemImage: "scope")
+                        Label(AppLanguage.text("定位原消息"), systemImage: "scope")
                     }
                 }
         } else {
             NavigationLink { destination(origin.0, origin.1) } label: { tile(item, key: origin.1) }
                 .buttonStyle(.plain)
-                .accessibilityHint(String(localized: "定位原消息，不标记已读"))
+                .accessibilityHint(AppLanguage.text("定位原消息，不标记已读"))
         }
     }
 
@@ -295,14 +295,14 @@ struct ConversationMediaShelf<Destination: View>: View {
                 HStack {
                     Button {
                         if index > 0 { inspect(previews[index - 1], reader: reader) }
-                    } label: { Label(String(localized: "上一项"), systemImage: "chevron.left") }
+                    } label: { Label(AppLanguage.text("上一项"), systemImage: "chevron.left") }
                     .disabled(index == 0)
                     Spacer()
                     Text("\(index + 1) / \(previews.count)").font(.caption).foregroundStyle(.secondary)
                     Spacer()
                     Button {
                         if index + 1 < previews.count { inspect(previews[index + 1], reader: reader) }
-                    } label: { Label(String(localized: "下一项"), systemImage: "chevron.right") }
+                    } label: { Label(AppLanguage.text("下一项"), systemImage: "chevron.right") }
                     .disabled(index + 1 == previews.count)
                 }
                 .padding(.horizontal)
@@ -314,7 +314,7 @@ struct ConversationMediaShelf<Destination: View>: View {
 
     private func inspect(_ item: LocalArchiveReader.MediaItem, reader: LocalArchiveReader) {
         guard permitted, reader === self.reader, let claim = reader.preparePreview(item.id) else {
-            error = String(localized: "原消息已不可预览。")
+            error = AppLanguage.text("原消息已不可预览。")
             selection = nil
             reload()
             return
@@ -331,7 +331,7 @@ struct ConversationMediaShelf<Destination: View>: View {
             batch = .init(results: try reader.mediaBatch(checked), titles: titles)
             error = nil
         } catch {
-            self.error = String(localized: "媒体范围已变化，请重新选择。")
+            self.error = AppLanguage.text("媒体范围已变化，请重新选择。")
             clearBatch()
         }
     }
@@ -342,16 +342,16 @@ struct ConversationMediaShelf<Destination: View>: View {
                 if permitted, reader?.isAuthorized == true {
                     List {
                         Section {
-                            LabeledContent(String(localized: "检查项目"), value: String(localized: "media.items.count", defaultValue: "\(review.results.count) 项"))
-                            LabeledContent(String(localized: "有已校验副本"), value: String(localized: "media.items.count", defaultValue: "\(review.results.filter { $0.media?.state == .ready }.count) 项"))
+                            LabeledContent(AppLanguage.text("检查项目"), value: AppLanguage.text("media.items.count", defaultValue: "\(review.results.count) 项"))
+                            LabeledContent(AppLanguage.text("有已校验副本"), value: AppLanguage.text("media.items.count", defaultValue: "\(review.results.filter { $0.media?.state == .ready }.count) 项"))
                         } footer: {
-                            Text(String(localized: "只查询状态，不下载、保存或标记已读。「可下载」表示消息中有可用版本，不保证服务器仍保留文件。"))
+                            Text(AppLanguage.text("只查询状态，不下载、保存或标记已读。「可下载」表示消息中有可用版本，不保证服务器仍保留文件。"))
                         }
-                        Section(String(localized: "逐项状态")) {
+                        Section(AppLanguage.text("逐项状态")) {
                             ForEach(review.results) { row in
                                 VStack(alignment: .leading, spacing: 8) {
                                     HStack(alignment: .firstTextBaseline) {
-                                        Text(verbatim: review.titles[row.messageId] ?? String(localized: "媒体"))
+                                        Text(verbatim: review.titles[row.messageId] ?? AppLanguage.text("媒体"))
                                             .font(.subheadline.weight(.semibold)).lineLimit(2)
                                         Spacer(minLength: 8)
                                         Text((row.media?.state ?? .unavailable).shelfTitle)
@@ -368,13 +368,13 @@ struct ConversationMediaShelf<Destination: View>: View {
                         }
                     }
                 } else {
-                    ContentUnavailableView(String(localized: "媒体状态已不可查看"), systemImage: "lock")
+                    ContentUnavailableView(AppLanguage.text("媒体状态已不可查看"), systemImage: "lock")
                 }
             }
-            .navigationTitle(String(localized: "批量媒体状态"))
+            .navigationTitle(AppLanguage.text("批量媒体状态"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button(String(localized: "完成")) { batch = nil } }
+                ToolbarItem(placement: .confirmationAction) { Button(AppLanguage.text("完成")) { batch = nil } }
             }
         }
         .privacySensitive()
@@ -407,10 +407,10 @@ struct ConversationMediaShelf<Destination: View>: View {
             next = page.nextCursor
         } catch LocalArchiveReader.Issue.invalidQuery {
             next = nil
-            error = String(localized: "搜索词过长，请缩短后重试。")
+            error = AppLanguage.text("搜索词过长，请缩短后重试。")
         } catch {
             next = nil
-            self.error = String(localized: "媒体页已变化，请重新查看。")
+            self.error = AppLanguage.text("媒体页已变化，请重新查看。")
         }
     }
 
@@ -428,16 +428,16 @@ struct ConversationMediaShelf<Destination: View>: View {
 private extension LocalMediaStatus.State {
     var shelfTitle: String {
         switch self {
-        case .ready: String(localized: "本机已校验")
-        case .verifying: String(localized: "正在校验")
-        case .downloading: String(localized: "正在下载")
-        case .queued: String(localized: "排队中")
-        case .offered: String(localized: "可下载")
-        case .unavailable: String(localized: "暂不可用")
-        case .connectionLimit: String(localized: "已达本次下载额度")
-        case .unsupported: String(localized: "无可用版本")
-        case .notAttachment: String(localized: "无附件")
-        case .recalled: String(localized: "已撤回")
+        case .ready: AppLanguage.text("本机已校验")
+        case .verifying: AppLanguage.text("正在校验")
+        case .downloading: AppLanguage.text("正在下载")
+        case .queued: AppLanguage.text("排队中")
+        case .offered: AppLanguage.text("可下载")
+        case .unavailable: AppLanguage.text("暂不可用")
+        case .connectionLimit: AppLanguage.text("已达本次下载额度")
+        case .unsupported: AppLanguage.text("无可用版本")
+        case .notAttachment: AppLanguage.text("无附件")
+        case .recalled: AppLanguage.text("已撤回")
         }
     }
 }
@@ -445,19 +445,19 @@ private extension LocalMediaStatus.State {
 private extension LocalMediaStatus.Variant {
     var shelfTitle: String {
         switch self {
-        case .file: String(localized: "原文件")
-        case .originalImage: String(localized: "原图")
-        case .standardImage: String(localized: "标准图片")
-        case .thumbnail: String(localized: "缩略图")
-        case .originalPreview: String(localized: "原图预览")
-        case .standardVideo: String(localized: "标准视频")
-        case .originalVideo: String(localized: "原始视频")
-        case .voice: String(localized: "解码音频")
-        case .voiceEncoded: String(localized: "原始语音")
-        case .sticker: String(localized: "表情")
-        case .stickerThumbnail: String(localized: "表情缩略图")
-        case .channels: String(localized: "视频号视频")
-        case .channelsCover: String(localized: "视频号封面")
+        case .file: AppLanguage.text("原文件")
+        case .originalImage: AppLanguage.text("原图")
+        case .standardImage: AppLanguage.text("标准图片")
+        case .thumbnail: AppLanguage.text("缩略图")
+        case .originalPreview: AppLanguage.text("原图预览")
+        case .standardVideo: AppLanguage.text("标准视频")
+        case .originalVideo: AppLanguage.text("原始视频")
+        case .voice: AppLanguage.text("解码音频")
+        case .voiceEncoded: AppLanguage.text("原始语音")
+        case .sticker: AppLanguage.text("表情")
+        case .stickerThumbnail: AppLanguage.text("表情缩略图")
+        case .channels: AppLanguage.text("视频号视频")
+        case .channelsCover: AppLanguage.text("视频号封面")
         }
     }
 }

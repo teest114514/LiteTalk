@@ -1,4 +1,4 @@
-# XiaoeMei · 小而美
+# LiteTalk · 小而美
 
 A SwiftUI chat app for iPhone with a direct WeChat connection. It does not need a Mac, Hub or desktop service. The Rust bridge reuses the adjacent upstream protocol crate.
 
@@ -1050,15 +1050,13 @@ the same colors as a chat and contains only sample text. The choice applies
 to this app on this device, across accounts, and follows iOS when set to
 System. The chat palette also provides variants for Increased Contrast.
 
-The main tabs, iPhone direct setup, QR authorization, message and contact
-lists, local chat search, and common text-chat actions use English on
-English-language iOS and Simplified Chinese by default. Message content,
-names and account IDs are not translated. The media shelf, photo and video
-previews, file downloads, voice recording and playback, attachment review, group and friend management, and chat
-settings also include English labels. Sticker creation, sticker-pack
-management, link previews, and merged forwards are localized as
-well. Incoming and outgoing calls, in-app video controls, group invitations,
-and call results are localized. The local task list, send receipts, and sync journal also have English labels.
+Choose **Settings → Language** to follow iOS, use Simplified Chinese, or use
+English. The preference applies across accounts and updates app text and new
+notifications. Change LiteTalk's language in iOS Settings to localize the Home
+Screen name and system-provided UI. Message content, names, and IDs are not
+translated. Message and incoming call sounds use iOS sound policy without
+changing the call or media audio session. Banners and badges remain independent.
+
 
 ## Build
 
@@ -1141,111 +1139,111 @@ without starting the iOS app or contacting the network:
 ```sh
 cargo +1.93.1 build --locked --manifest-path ProtocolBridge/Cargo.toml
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/InboxChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/InboxChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/InboxChecks
 ProtocolBridge/target/InboxChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/OutboxChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/OutboxChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/OutboxChecks
 ProtocolBridge/target/OutboxChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift App/NativeWorkspace.swift Tests/LiveBridgeChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift App/NativeWorkspace.swift Tests/LiveBridgeChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/LiveBridgeChecks
 ProtocolBridge/target/LiveBridgeChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/MessageProjectionChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/MessageProjectionChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/MessageProjectionChecks
 ProtocolBridge/target/MessageProjectionChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/QuotedReplyChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/QuotedReplyChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/QuotedReplyChecks
 ProtocolBridge/target/QuotedReplyChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/DirectoryChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/DirectoryChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/DirectoryChecks
 ProtocolBridge/target/DirectoryChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/GroupMentionChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/GroupMentionChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/GroupMentionChecks
 ProtocolBridge/target/GroupMentionChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/PictureChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/PictureChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/PictureChecks
 ProtocolBridge/target/PictureChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/AttachmentChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/AttachmentChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/AttachmentChecks
 ProtocolBridge/target/AttachmentChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/VideoChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/VideoChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/VideoChecks
 ProtocolBridge/target/VideoChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/VoiceChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/VoiceChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/VoiceChecks
 ProtocolBridge/target/VoiceChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/StickerChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/StickerChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/StickerChecks
 ProtocolBridge/target/StickerChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/StickerLibraryChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/StickerLibraryChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/StickerLibraryChecks
 ProtocolBridge/target/StickerLibraryChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/StickerPackCacheChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/StickerPackCacheChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/StickerPackCacheChecks
 ProtocolBridge/target/StickerPackCacheChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/StickerMaker.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/StickerMakerChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/StickerMaker.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/StickerMakerChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/StickerMakerChecks
 ProtocolBridge/target/StickerMakerChecks ../native-client-rust/crates/wechat-simulator/fixtures/sample.mp4
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/ForwardedChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/ForwardedChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/ForwardedChecks
 ProtocolBridge/target/ForwardedChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/FriendChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/FriendChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/FriendChecks
 ProtocolBridge/target/FriendChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/IncomingFriendChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/IncomingFriendChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/IncomingFriendChecks
 ProtocolBridge/target/IncomingFriendChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/ContactRemarkChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/ContactRemarkChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/ContactRemarkChecks
 ProtocolBridge/target/ContactRemarkChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/ContactPrivacyChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/ContactPrivacyChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/ContactPrivacyChecks
 ProtocolBridge/target/ContactPrivacyChecks
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
-  App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/ContactRemovalChecks.swift \
+  App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/ContactRemovalChecks.swift \
   ProtocolBridge/target/debug/libxiaomei_protocol_bridge.a \
   -o ProtocolBridge/target/ContactRemovalChecks
 ProtocolBridge/target/ContactRemovalChecks
-xcrun swiftc -swift-version 5 App/AccountConnection.swift Tests/AccountChecks.swift \
+xcrun swiftc -swift-version 5 App/AppAppearance.swift App/AccountConnection.swift Tests/AccountChecks.swift \
   -o ProtocolBridge/target/AccountChecks
 ProtocolBridge/target/AccountChecks
 ```

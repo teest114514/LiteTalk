@@ -10,9 +10,9 @@ enum PictureVariant: String, Codable, CaseIterable, Identifiable, Hashable {
 
     var title: String {
         switch self {
-        case .standard: String(localized: "清晰版")
-        case .thumbnail: String(localized: "缩略图")
-        case .original: String(localized: "原图预览")
+        case .standard: AppLanguage.text("清晰版")
+        case .thumbnail: AppLanguage.text("缩略图")
+        case .original: AppLanguage.text("原图预览")
         }
     }
 }

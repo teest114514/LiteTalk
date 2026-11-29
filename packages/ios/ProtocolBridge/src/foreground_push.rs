@@ -1,4 +1,5 @@
-//! One foreground-only notification worker per account handle. Push events
+//! One notification worker per account handle. Only the foreground opens a
+//! socket; passive mode can keep using the already verified one. Push events
 //! are hints, not inbox records. Cursor ownership stays with the app's
 //! transactional sync, and the worker cannot submit a chat mutation.
 use serde::Serialize;
@@ -739,8 +740,9 @@ async fn run(
                     submit_sticker(&mut link, request, || current() && !passive.load(Ordering::Acquire)).await?;
                     continue;
                 }
-                let remaining = if passive.load(Ordering::Acquire) { Duration::from_secs(1) }
-                    else { next.saturating_duration_since(Instant::now()) };
+                // Keep the same server-scheduled heartbeat on the existing
+                // socket in passive mode. Only the outer loop can reconnect.
+                let remaining = next.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     let beat = link.heartbeat_guarded(&feed.cursor()?, permit).await?;
                     permit()?;

@@ -1533,20 +1533,20 @@ impl XMNativeSession {
         )))
     }
 
-    fn fetch_voice(&self, scoped: VoiceRead, allowed: Arc<AtomicBool>) -> Option<Vec<u8>> {
+    fn fetch_voice(&self, scoped: VoiceRead, allowed: Arc<AtomicBool>) -> Result<Vec<u8>, SessionError> {
         let input = scoped.media;
         if tokio::runtime::Handle::try_current().is_ok()
             || !self.is_allowed()
             || !allowed.load(Ordering::Acquire)
             || input.packet.len() > crate::voices::MAX_PACKET.div_ceil(3) * 4
         {
-            return None;
+            return Err(SessionError::Terminal);
         }
-        let mut state = self.lock_operation()?;
+        let mut state = self.lock_operation().ok_or(SessionError::MediaBusy)?;
         let SessionState::Active(session) = &mut *state else {
-            return None;
+            return Err(SessionError::Terminal);
         };
-        let packet = STANDARD.decode(input.packet).ok()?;
+        let packet = STANDARD.decode(input.packet).map_err(|_| SessionError::InvalidPage)?;
         let output = self
             .runtime
             .block_on(session.download_voice(
@@ -1559,9 +1559,8 @@ impl XMNativeSession {
                     reservation: scoped.reservation,
                     preserve_encoded: scoped.encoded,
                 },
-            ))
-            .ok()?;
-        (self.is_allowed() && allowed.load(Ordering::Acquire)).then_some(output)
+            ))?;
+        (self.is_allowed() && allowed.load(Ordering::Acquire)).then_some(output).ok_or(SessionError::Terminal)
     }
 
     fn send_sticker(&self, input: PictureInput, gif: &[u8]) -> Value {
@@ -3078,6 +3077,14 @@ fn session_problem(error: SessionError) -> Value {
         SessionError::LanConfirmationFailed => "lan_confirmation_failed",
         SessionError::InvalidPage => "invalid_page",
         SessionError::MediaUnavailable => "media_unavailable",
+        SessionError::MediaExpired => "media_expired",
+        SessionError::MediaIntegrity => "media_integrity",
+        SessionError::MediaFormat => "media_format",
+        SessionError::MediaTimeout => "media_timeout",
+        SessionError::MediaBusy => "busy",
+        SessionError::MediaNoSource => "media_no_source",
+        SessionError::MediaLimit => "media_limit",
+        SessionError::MediaStorage => "media_storage",
         SessionError::Rejected => "rejected",
     })
 }
@@ -3783,7 +3790,8 @@ pub unsafe extern "C" fn xm_session_fetch_file_into(
     let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
         return envelope(problem("invalid_request"));
     };
-    envelope(handle.fetch_file_into(request, std::fs::File::from(owned), transfer.0.clone()))
+    envelope(crate::native_transport::with_media_downlink(&transfer.1, ||
+        handle.fetch_file_into(request, std::fs::File::from(owned), transfer.0.clone())))
 }
 
 /// Stream one selected video into an empty readable private descriptor.
@@ -3816,7 +3824,8 @@ pub unsafe extern "C" fn xm_session_fetch_video_into(
     let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
         return envelope(problem("invalid_request"));
     };
-    envelope(handle.fetch_video_into(request, std::fs::File::from(owned), transfer.0.clone()))
+    envelope(crate::native_transport::with_media_downlink(&transfer.1, ||
+        handle.fetch_video_into(request, std::fs::File::from(owned), transfer.0.clone())))
 }
 
 fn picture_packet(input: &FileLookupInput) -> Option<Vec<u8>> {
@@ -3914,10 +3923,9 @@ pub unsafe extern "C" fn xm_session_fetch_picture_preview(
         let handle = unsafe { handle.as_ref() }?;
         let transfer = unsafe { transfer.as_ref() }?;
         let input = unsafe { checked_bytes(control, len, MAX_REQUEST) }?;
-        Some(handle.fetch_picture(
-            serde_json::from_slice::<PictureRead>(input).ok()?,
-            transfer.0.clone(),
-        ))
+        let input = serde_json::from_slice::<PictureRead>(input).ok()?;
+        Some(crate::native_transport::with_media_downlink(&transfer.1, ||
+            handle.fetch_picture(input, transfer.0.clone())))
     })();
     envelope(result.unwrap_or_else(|| problem("invalid_request")))
 }
@@ -3952,7 +3960,8 @@ pub unsafe extern "C" fn xm_session_fetch_original_picture_into(
     let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
         return envelope(problem("invalid_request"));
     };
-    envelope(handle.fetch_original_picture_into(input, owned.into(), transfer.0.clone()))
+    envelope(crate::native_transport::with_media_downlink(&transfer.1, ||
+        handle.fetch_original_picture_into(input, owned.into(), transfer.0.clone())))
 }
 
 /// Write a verified Channels MP4 to an empty private descriptor. No URL or playback credential is returned.
@@ -4041,12 +4050,15 @@ pub unsafe extern "C" fn xm_session_fetch_voice(
         let handle = unsafe { handle.as_ref() }?;
         let transfer = unsafe { transfer.as_ref() }?;
         let control = unsafe { checked_bytes(control, len, MAX_REQUEST) }?;
-        handle.fetch_voice(
-            serde_json::from_slice::<VoiceRead>(control).ok()?,
-            transfer.0.clone(),
-        )
+        let input = serde_json::from_slice::<VoiceRead>(control).ok()?;
+        Some(crate::native_transport::with_media_downlink(&transfer.1, ||
+            handle.fetch_voice(input, transfer.0.clone())))
     })();
-    raw_reply(output, crate::voices::MAX_WAV)
+    match output {
+        Some(Ok(bytes)) => raw_reply(Some(bytes), crate::voices::MAX_WAV),
+        Some(Err(error)) => envelope(session_problem(error)),
+        None => raw_reply(None, crate::voices::MAX_WAV),
+    }
 }
 
 /// Decode a locally chosen SILK file without opening a network session.
@@ -4097,10 +4109,9 @@ pub unsafe extern "C" fn xm_session_fetch_sticker(
         let handle = unsafe { handle.as_ref() }.ok_or(ReadError::Cancelled)?;
         let transfer = unsafe { transfer.as_ref() }.ok_or(ReadError::Cancelled)?;
         let control = unsafe { checked_bytes(control, len, MAX_REQUEST) }.ok_or(ReadError::NoSource)?;
-        handle.fetch_sticker(
-            serde_json::from_slice::<BudgetedRead>(control).map_err(|_| ReadError::NoSource)?,
-            transfer.0.clone(), &trace,
-        )
+        let input = serde_json::from_slice::<BudgetedRead>(control).map_err(|_| ReadError::NoSource)?;
+        crate::native_transport::with_media_downlink(&transfer.1, ||
+            handle.fetch_sticker(input, transfer.0.clone(), &trace))
     })();
     if !trace_out.is_null() && trace_len == crate::stickers::TRACE_BYTES {
         trace.copy_into(unsafe { std::slice::from_raw_parts_mut(trace_out, trace_len) });

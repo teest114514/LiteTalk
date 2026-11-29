@@ -139,7 +139,7 @@ struct LinkComposePanel: View {
                             }
                         }
                     }
-                    Button(simulated ? String(localized: "在本机演示发送") : String(localized: "发送")) {
+                    Button(simulated ? AppLanguage.text("在本机演示发送") : AppLanguage.text("发送")) {
                         guard let preview else { return }
                         send(preview)
                     }

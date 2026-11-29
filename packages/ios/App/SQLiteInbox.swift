@@ -559,6 +559,97 @@ struct SQLiteInbox: Sendable {
         }
     }
 
+    func privateFilesForDestruction(thread: String, account: String, generation: Int64) throws -> [ChatMessage] {
+        try read(account, generation) { db in
+            let query = try db.prepare("""
+                SELECT value FROM messages WHERE thread=?
+                    AND json_extract(CAST(value AS TEXT),'$.attachedFile.name') GLOB '*.xmepriv'
+                """)
+            try query.bind(thread, 1)
+            var rows: [ChatMessage] = []
+            while try query.step() {
+                let row = try db.row(query, 0)
+                if let name = row.attachedFile?.name, PrivateMessageCodec.id(for: name) != nil { rows.append(row) }
+            }
+            return rows
+        }
+    }
+
+    func destroyPrivateFiles(_ state: InboxSnapshot, thread: String, keys: Set<MessageKey>,
+                             generation: Int64) throws -> Int64 {
+        guard generation > 0, generation < Int64.max, try wasMigrated(),
+              keys.allSatisfy({ $0.threadID == thread }) else { throw InboxError.invalidSnapshot }
+        let db = try connect()
+        try db.exec("PRAGMA secure_delete=ON")
+        return try db.transaction(writing: true) {
+            try db.checkGeneration(state.account, generation)
+            let version = try db.schemaVersion()
+            guard (3...4).contains(version) else { throw InboxError.invalidSnapshot }
+            let messages = try db.prepare("DELETE FROM messages WHERE thread=? AND message=?")
+            let timeline = try db.prepare("DELETE FROM message_timeline WHERE thread=? AND message=?")
+            let quote = try db.prepare("DELETE FROM message_quotes WHERE thread=? AND message=?")
+            let work = try db.hasMediaArrivals() ?
+                db.prepare("DELETE FROM received_media_work WHERE thread=? AND message=?") : nil
+            let search = version == 4 ? try MessageSearchWriter(db: db) : nil
+            for key in keys {
+                for delete in [messages, timeline, quote, work].compactMap({ $0 }) {
+                    try delete.bind(thread, 1)
+                    try delete.bind(key.serverOrLocalID, 2)
+                    try delete.finish()
+                }
+                try search?.remove(key)
+            }
+            try db.writeState(state, generation: generation + 1)
+            return generation + 1
+        }
+    }
+
+    func privateFileRows(thread: String, account: String, generation: Int64, offset: Int,
+                         recalled: Set<String>) throws -> [ChatMessage] {
+        guard (0...100_000).contains(offset) else { throw InboxError.overLimit }
+        let recallIDs = String(decoding: try JSONEncoder().encode(recalled.sorted()), as: UTF8.self)
+        return try read(account, generation) { db in
+            let query = try db.prepare("""
+                SELECT m.value FROM message_timeline t JOIN messages m USING(thread,message)
+                WHERE t.thread=? AND t.visible=1 AND t.local=0
+                    AND t.service NOT IN (SELECT value FROM json_each(?))
+                    AND json_extract(CAST(m.value AS TEXT),'$.attachedFile.name') GLOB '*.xmepriv'
+                ORDER BY t.stamp DESC,t.tie DESC,t.part DESC,t.message DESC LIMIT 60 OFFSET ?
+                """)
+            try query.bind(thread, 1); try query.bind(recallIDs, 2); try query.bind(Int64(offset), 3)
+            var result: [ChatMessage] = []
+            while try query.step() { result.append(try db.row(query, 0)) }
+            return result
+        }
+    }
+
+    /// Resolve only local metadata for already recalled service IDs. Include
+    /// sent rows whose synchronized counterpart was redacted on first arrival.
+    func privateFileRecalls(thread: String, account: String, generation: Int64,
+                            recalled: Set<String>) throws -> [PrivateMessageCodec.AttachmentIdentity: Date] {
+        guard !recalled.isEmpty else { return [:] }
+        let recallIDs = String(decoding: try JSONEncoder().encode(recalled.sorted()), as: UTF8.self)
+        return try read(account, generation) { db in
+            let query = try db.prepare("""
+                SELECT json_extract(CAST(m.value AS TEXT),'$.attachedFile.name'),
+                       json_extract(CAST(m.value AS TEXT),'$.outgoing'),
+                       json_extract(CAST(m.value AS TEXT),'$.attachedFile.byteCount'), t.stamp
+                FROM message_timeline t JOIN messages m USING(thread,message)
+                WHERE t.thread=? AND t.service IN (SELECT value FROM json_each(?))
+                    AND json_extract(CAST(m.value AS TEXT),'$.attachedFile.name') GLOB '*.xmepriv'
+                """)
+            try query.bind(thread, 1); try query.bind(recallIDs, 2)
+            var result: [PrivateMessageCodec.AttachmentIdentity: Date] = [:]
+            while try query.step() {
+                guard let file = PrivateMessageCodec.AttachmentIdentity(filename: try query.text(0),
+                    outgoing: query.int(1) != 0, bytes: Int(exactly: query.int(2))) else { continue }
+                let date = Date(timeIntervalSince1970: query.double(3))
+                result[file] = min(result[file] ?? date, date)
+            }
+            return result
+        }
+    }
+
     func selectedRows(_ keys: Set<MessageKey>, account: String, generation: Int64) throws -> [ChatMessage] {
         try read(account, generation) { db in
             let query = try db.prepare("SELECT value FROM messages WHERE thread=? AND message=?")
@@ -670,14 +761,28 @@ struct SQLiteInbox: Sendable {
     }
 
     func nextMediaArrival(account: String) throws -> MediaArrival? {
+        try mediaArrivals(account: account, limit: 1).first
+    }
+
+    func mediaArrivals(account: String, after: MediaArrival? = nil, limit: Int = 16) throws -> [MediaArrival] {
         let db = try connect()
         try db.checkMediaAccount(account)
-        guard try db.hasMediaArrivals() else { return nil }
-        let query = try db.prepare("SELECT id,thread,message,completed,retry_bit,attempts,ready_at FROM received_media_work ORDER BY ready_at,id LIMIT 1")
-        guard try query.step() else { return nil }
-        return .init(id: query.int(0), key: .init(threadID: try query.text(1), serverOrLocalID: try query.text(2)),
-                     completed: query.int(3), retryBit: query.int(4), attempts: query.int(5),
-                     readyAt: Date(timeIntervalSince1970: query.double(6)))
+        guard try db.hasMediaArrivals() else { return [] }
+        let query = try db.prepare("""
+            SELECT id,thread,message,completed,retry_bit,attempts,ready_at
+            FROM received_media_work WHERE (ready_at,id) > (?,?)
+            ORDER BY ready_at,id LIMIT ?
+            """)
+        try query.bind(after?.readyAt.timeIntervalSince1970 ?? -Double.greatestFiniteMagnitude, 1)
+        try query.bind(after?.id ?? 0, 2)
+        try query.bind(Int64(max(1, min(32, limit))), 3)
+        var arrivals: [MediaArrival] = []
+        while try query.step() {
+            arrivals.append(.init(id: query.int(0), key: .init(threadID: try query.text(1), serverOrLocalID: try query.text(2)),
+                completed: query.int(3), retryBit: query.int(4), attempts: query.int(5),
+                readyAt: Date(timeIntervalSince1970: query.double(6))))
+        }
+        return arrivals
     }
 
     func updateMediaArrival(_ arrival: MediaArrival, account: String, bit: Int64?, retry: Bool = false,
@@ -701,11 +806,23 @@ struct SQLiteInbox: Sendable {
         }
     }
 
-    func clearMediaArrivals(account: String) throws {
+    func clearMediaArrivals(account: String, mask: Int64? = nil) throws {
         let db = try connect()
         try db.transaction(writing: true) {
             try db.checkMediaAccount(account)
-            if try db.hasMediaArrivals() { try db.exec("DELETE FROM received_media_work") }
+            guard try db.hasMediaArrivals() else { return }
+            if let mask {
+                let update = try db.prepare("""
+                    UPDATE received_media_work SET completed=completed|?,
+                        attempts=CASE WHEN (retry_bit & ?) != 0 THEN 0 ELSE attempts END,
+                        ready_at=CASE WHEN (retry_bit & ?) != 0 THEN 0 ELSE ready_at END,
+                        retry_bit=CASE WHEN (retry_bit & ?) != 0 THEN 0 ELSE retry_bit END
+                    """)
+                for index: Int32 in 1...4 { try update.bind(mask, index) }
+                try update.finish()
+            } else {
+                try db.exec("DELETE FROM received_media_work")
+            }
         }
     }
 

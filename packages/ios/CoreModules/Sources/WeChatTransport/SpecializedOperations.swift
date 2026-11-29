@@ -28,7 +28,7 @@ public struct RustTransferFiles: @unchecked Sendable {
 
 extension RustSession {
     public enum OperationError: Error {
-        case unavailable, sourceCannotOpen, stickerStatus(UInt8, [UInt8])
+        case unavailable, sourceCannotOpen, stickerStatus(UInt8, [UInt8]), mediaStatus(String)
     }
 
     public enum DiskSubmission: Sendable { case file, picture(Data), video(Data, Data) }
@@ -121,10 +121,11 @@ extension RustSession {
         } onCancel: { signal.cancel() }
     }
 
-    public func fetchMedia(_ input: Data, kind: FetchKind, maximum: Int, exactSize: UInt64?) async throws -> Data {
+    public func fetchMedia(_ input: Data, kind: FetchKind, maximum: Int, exactSize: UInt64?,
+                           transfer supplied: RustTransferSignal? = nil) async throws -> Data {
         let signal: RustTransferSignal?
         switch kind {
-        case .voice, .sticker: signal = try RustTransferSignal()
+        case .voice, .sticker: signal = try supplied ?? RustTransferSignal()
         case .librarySticker, .packArchive: signal = nil
         }
         return try await withTaskCancellationHandler {
@@ -149,6 +150,12 @@ extension RustSession {
                 }
                 defer { xm_session_reply_free(reply) }
                 if stickerStatus != 0 { throw OperationError.stickerStatus(stickerStatus, trace) }
+                if case .voice = kind, let bytes = reply.bytes, (1...512).contains(reply.len), bytes.pointee == 123 {
+                    struct Failure: Decodable { let kind: String; let error: String }
+                    let decoded = try JSONDecoder().decode(Failure.self, from: Data(bytes: bytes, count: reply.len))
+                    guard decoded.kind == "error" else { throw SessionReplyError.invalidReply }
+                    throw OperationError.mediaStatus(decoded.error)
+                }
                 guard let bytes = reply.bytes, reply.len > 0, reply.len <= maximum,
                       exactSize.map({ UInt64(reply.len) == $0 }) ?? true else { throw SessionReplyError.invalidReply }
                 return Data(bytes: bytes, count: reply.len)
@@ -156,8 +163,9 @@ extension RustSession {
         } onCancel: { signal?.cancel() }
     }
 
-    public func fetchPicturePreview<Response: Decodable>(_ input: Data, as type: Response.Type) async throws -> Response {
-        let signal = try RustTransferSignal()
+    public func fetchPicturePreview<Response: Decodable>(_ input: Data, as type: Response.Type,
+                                                            transfer: RustTransferSignal? = nil) async throws -> Response {
+        let signal = try transfer ?? RustTransferSignal()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await onSessionQueue { handle in

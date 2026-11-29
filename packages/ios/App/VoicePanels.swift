@@ -20,7 +20,7 @@ struct VoiceCard: View {
                 .background(.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(String(localized: "语音")).font(.subheadline.weight(.semibold))
+                Text(AppLanguage.text("语音")).font(.subheadline.weight(.semibold))
                 let detail = [voice.lengthLabel, voice.localPart?.label, note].compactMap { $0 }.joined(separator: " · ")
                 if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary) }
             }
@@ -59,29 +59,29 @@ struct VoiceComposePanel: View {
                             .foregroundStyle(capture.recording ? Color.red : Color.teal)
                             .accessibilityHidden(true)
                         if importTask != nil {
-                            ProgressView(String(localized: "正在导入音频…"))
+                            ProgressView(AppLanguage.text("正在导入音频…"))
                         } else if capture.recording {
                             Text(VoiceWave.duration(capture.elapsed)).monospacedDigit().font(.title)
-                                .accessibilityLabel(String(localized: "media.voice.recorded", defaultValue: "已录制 \(Int(capture.elapsed)) 秒"))
+                                .accessibilityLabel(AppLanguage.text("media.voice.recorded", defaultValue: "已录制 \(Int(capture.elapsed)) 秒"))
                             ProgressView(value: capture.elapsed, total: VoiceRecording.maxSeconds)
                                 .tint(.red)
-                                .accessibilityLabel(String(localized: "录音时长"))
+                                .accessibilityLabel(AppLanguage.text("录音时长"))
                             ProgressView(value: capture.level).tint(.teal).accessibilityHidden(true)
                         } else if let note {
                             if let importedName {
                                 Label(importedName, systemImage: "doc")
                                     .font(.subheadline).lineLimit(1).truncationMode(.middle)
-                                Text(String(localized: "将作为语音消息发送，不发送源文件。"))
+                                Text(AppLanguage.text("将作为语音消息发送，不发送源文件。"))
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
                             Text(VoiceWave.duration(Double(note.durationMS) / 1000)).monospacedDigit().font(.title)
                             if note.partCount > 1 {
-                                Text(String(localized: "media.voice.segmentAdvice", defaultValue: "将分成 \(note.partCount) 段发送，每段不超过 60 秒。"))
+                                Text(AppLanguage.text("media.voice.segmentAdvice", defaultValue: "将分成 \(note.partCount) 段发送，每段不超过 60 秒。"))
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
                             if player.duration > 0 {
                                 Slider(value: Binding(get: { player.progress }, set: { player.seek($0) }))
-                                    .accessibilityLabel(String(localized: "试听进度"))
+                                    .accessibilityLabel(AppLanguage.text("试听进度"))
                             }
                             Button {
                                 if player.playing { player.pause() }
@@ -89,15 +89,15 @@ struct VoiceComposePanel: View {
                                     do {
                                         if player.duration == 0 { try player.start(note.wav) }
                                         else { try player.resume() }
-                                    } catch { failure = String(localized: "暂时无法试听这段音频。") }
+                                    } catch { failure = AppLanguage.text("暂时无法试听这段音频。") }
                                 }
                             } label: {
-                                Label(player.playing ? String(localized: "暂停试听") : String(localized: "试听"), systemImage: player.playing ? "pause.fill" : "play.fill")
+                                Label(player.playing ? AppLanguage.text("暂停试听") : AppLanguage.text("试听"), systemImage: player.playing ? "pause.fill" : "play.fill")
                                     .frame(minHeight: 44)
                             }
                             .buttonStyle(.bordered)
                         } else {
-                            Text(capture.requesting ? String(localized: "等待麦克风授权") : String(localized: "可录音或从「文件」导入，最长 5 分钟"))
+                            Text(capture.requesting ? AppLanguage.text("等待麦克风授权") : AppLanguage.text("可录音或从「文件」导入，最长 5 分钟"))
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
@@ -107,26 +107,26 @@ struct VoiceComposePanel: View {
                     .frame(maxWidth: .infinity)
                     .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
                     if simulated {
-                        Text(String(localized: "仅在本机演示，不会上传音频。")).font(.footnote).foregroundStyle(.secondary)
+                        Text(AppLanguage.text("仅在本机演示，不会上传音频。")).font(.footnote).foregroundStyle(.secondary)
                     }
                 }
                 .padding(20)
             }
-            .navigationTitle(String(localized: "语音消息"))
+            .navigationTitle(AppLanguage.text("语音消息"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "取消")) { clear(); dismiss() }
+                    Button(AppLanguage.text("取消")) { clear(); dismiss() }
                 }
             }
             .safeAreaInset(edge: .bottom) {
                 HStack(spacing: 12) {
                     if importTask != nil {
-                        action(String(localized: "取消导入"), icon: "xmark") { cancelImport() }
+                        action(AppLanguage.text("取消导入"), icon: "xmark") { cancelImport() }
                     } else if capture.recording {
-                        action(String(localized: "结束录音"), icon: "stop.circle") { finish() }
+                        action(AppLanguage.text("结束录音"), icon: "stop.circle") { finish() }
                     } else if let note {
-                        Button(importedName == nil ? String(localized: "重录") : String(localized: "更换")) {
+                        Button(importedName == nil ? AppLanguage.text("重录") : AppLanguage.text("更换")) {
                             let wasImported = importedName != nil
                             player.stop()
                             self.note = nil
@@ -136,7 +136,7 @@ struct VoiceComposePanel: View {
                         }
                             .buttonStyle(.bordered)
                             .frame(minHeight: 44)
-                        action(simulated ? String(localized: "本机演示") : (note.partCount == 1 ? String(localized: "发送语音") : String(localized: "media.voice.sendParts", defaultValue: "发送 \(note.partCount) 段")),
+                        action(simulated ? AppLanguage.text("本机演示") : (note.partCount == 1 ? AppLanguage.text("发送语音") : AppLanguage.text("media.voice.sendParts", defaultValue: "发送 \(note.partCount) 段")),
                                icon: "arrow.up.circle.fill") {
                             player.stop()
                             submit(note)
@@ -148,11 +148,11 @@ struct VoiceComposePanel: View {
                             failure = nil
                             chooseAudio = true
                         } label: {
-                            Label(String(localized: "导入音频"), systemImage: "folder").frame(minHeight: 44)
+                            Label(AppLanguage.text("导入音频"), systemImage: "folder").frame(minHeight: 44)
                         }
                         .buttonStyle(.bordered)
                         .disabled(capture.requesting)
-                        action(String(localized: "开始录音"), icon: "mic.fill") {
+                        action(AppLanguage.text("开始录音"), icon: "mic.fill") {
                             failure = nil
                             Task {
                                 guard visible, scenePhase != .background else { return }
@@ -160,9 +160,9 @@ struct VoiceComposePanel: View {
                                     try await capture.start()
                                     if !visible || scenePhase == .background { capture.discard() }
                                 }
-                                catch VoiceIssue.denied { failure = String(localized: "未授予麦克风权限。可在系统设置中开启后再录制。") }
+                                catch VoiceIssue.denied { failure = AppLanguage.text("未授予麦克风权限。可在系统设置中开启后再录制。") }
                                 catch VoiceIssue.interrupted { return }
-                                catch { failure = String(localized: "无法启动麦克风。") }
+                                catch { failure = AppLanguage.text("无法启动麦克风。") }
                             }
                         }
                         .disabled(capture.requesting)
@@ -174,7 +174,7 @@ struct VoiceComposePanel: View {
         }
         .fileImporter(isPresented: $chooseAudio, allowedContentTypes: [.data]) { result in
             if case .success(let url) = result { importAudio(url) }
-            else if visible, scenePhase != .background { failure = String(localized: "无法从「文件」读取音频。") }
+            else if visible, scenePhase != .background { failure = AppLanguage.text("无法从「文件」读取音频。") }
         }
         .task(id: capture.recording) {
             while capture.recording && !Task.isCancelled {
@@ -196,7 +196,7 @@ struct VoiceComposePanel: View {
                 let wasRecording = capture.recording
                 capture.discard()
                 player.stop()
-                if wasRecording { failure = String(localized: "录音被系统中断，未发送。") }
+                if wasRecording { failure = AppLanguage.text("录音被系统中断，未发送。") }
             }
         }
         .onAppear { visible = true }
@@ -212,8 +212,8 @@ struct VoiceComposePanel: View {
 
     private func finish() {
         do { note = try capture.finish(); importedName = nil }
-        catch VoiceIssue.tooShort { failure = String(localized: "录音太短，请重试。") }
-        catch { failure = String(localized: "无法读取这段录音。") }
+        catch VoiceIssue.tooShort { failure = AppLanguage.text("录音太短，请重试。") }
+        catch { failure = AppLanguage.text("无法读取这段录音。") }
     }
 
     private func importAudio(_ url: URL) {
@@ -233,10 +233,10 @@ struct VoiceComposePanel: View {
             } catch {
                 guard !Task.isCancelled, importToken == token, visible, scenePhase != .background else { return }
                 switch error {
-                case VoiceImportIssue.fileTooLarge: failure = String(localized: "请选择非空且大小不超过 25 MiB 的音频。")
-                case VoiceImportIssue.tooLong: failure = String(localized: "音频超过 5 分钟。请先裁剪后再导入。")
-                case VoiceIssue.tooShort: failure = String(localized: "这段音频太短，无法作为语音发送。")
-                default: failure = String(localized: "无法读取这个音频。可尝试 M4A、MP3、WAV、CAF 或 SILK。")
+                case VoiceImportIssue.fileTooLarge: failure = AppLanguage.text("请选择非空且大小不超过 25 MiB 的音频。")
+                case VoiceImportIssue.tooLong: failure = AppLanguage.text("音频超过 5 分钟。请先裁剪后再导入。")
+                case VoiceIssue.tooShort: failure = AppLanguage.text("这段音频太短，无法作为语音发送。")
+                default: failure = AppLanguage.text("无法读取这个音频。可尝试 M4A、MP3、WAV、CAF 或 SILK。")
                 }
             }
         }
@@ -306,7 +306,7 @@ struct VoicePlaybackPanel: View {
                                 .foregroundStyle(.teal).accessibilityHidden(true)
                             if wav != nil, player.duration > 0 {
                                 Slider(value: Binding(get: { player.progress }, set: { player.seek($0) }))
-                                    .accessibilityLabel(String(localized: "播放进度"))
+                                    .accessibilityLabel(AppLanguage.text("播放进度"))
                                     .accessibilityValue(VoiceWave.duration(player.elapsed) + " / " + VoiceWave.duration(player.duration))
                                 Text(VoiceWave.duration(player.elapsed) + " / " + VoiceWave.duration(player.duration))
                                     .font(.subheadline.monospacedDigit())
@@ -314,8 +314,8 @@ struct VoicePlaybackPanel: View {
                                 Text(time).font(.title2.monospacedDigit())
                             }
                             if loading {
-                                ProgressView(String(localized: "正在获取语音…"))
-                                Button(String(localized: "取消下载")) { clear() }
+                                ProgressView(AppLanguage.text("正在获取语音…"))
+                                Button(AppLanguage.text("取消下载")) { clear() }
                                     .frame(minHeight: 44)
                             } else {
                                 Button {
@@ -325,7 +325,7 @@ struct VoicePlaybackPanel: View {
                                         do { try player.resume(); failed = false } catch { failed = true }
                                     } else { load(voice) }
                                 } label: {
-                                    Label(player.playing ? String(localized: "暂停播放") : (failed ? String(localized: "重试播放") : String(localized: "播放语音")),
+                                    Label(player.playing ? AppLanguage.text("暂停播放") : (failed ? AppLanguage.text("重试播放") : AppLanguage.text("播放语音")),
                                           systemImage: player.playing ? "pause.fill" : "play.fill")
                                         .frame(minHeight: 44)
                                 }
@@ -333,7 +333,7 @@ struct VoicePlaybackPanel: View {
                                 .disabled(preparingExport != nil || exporting != nil)
                             }
                             if failed {
-                                Text(String(localized: "暂时无法播放，或此语音格式不受支持。")).font(.footnote).foregroundStyle(.secondary)
+                                Text(AppLanguage.text("暂时无法播放，或此语音格式不受支持。")).font(.footnote).foregroundStyle(.secondary)
                                 if let failureLog { DownloadLogButton(diagnostic: failureLog) }
                             }
                             if workspace != nil {
@@ -345,12 +345,12 @@ struct VoicePlaybackPanel: View {
                         .frame(maxWidth: .infinity)
                     }
                 } else {
-                    ContentUnavailableView(String(localized: "语音已不可播放"), systemImage: "lock")
+                    ContentUnavailableView(AppLanguage.text("语音已不可播放"), systemImage: "lock")
                 }
             }
-            .navigationTitle(String(localized: "语音"))
+            .navigationTitle(AppLanguage.text("语音"))
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(String(localized: "完成")) { clear(); dismiss() } } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(AppLanguage.text("完成")) { clear(); dismiss() } } }
         }
         .task(id: player.playing) {
             while player.playing && !Task.isCancelled {
@@ -375,12 +375,12 @@ struct VoicePlaybackPanel: View {
             if let workspace, draft.copy.ready, currentExport(draft.source, lease: draft.lease, workspace: workspace) {
                 VerifiedAttachmentExporter(file: draft.copy.staging, exportURL: draft.copy.url) { saved in
                     if saved, exportDraft?.id == draft.id, currentExport(draft.source, lease: draft.lease, workspace: workspace) {
-                        exportNote = String(localized: "已保存到「文件」。")
+                        exportNote = AppLanguage.text("已保存到「文件」。")
                     }
                     exporting = nil
                 }
             } else {
-                ContentUnavailableView(String(localized: "语音副本已不可用"), systemImage: "lock")
+                ContentUnavailableView(AppLanguage.text("语音副本已不可用"), systemImage: "lock")
             }
         }
         .onDisappear { clear() }
@@ -389,10 +389,10 @@ struct VoicePlaybackPanel: View {
 
     private var exportCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Label(String(localized: "导出语音"), systemImage: "square.and.arrow.up").font(.headline)
+            Label(AppLanguage.text("导出语音"), systemImage: "square.and.arrow.up").font(.headline)
             if preparingExport != nil {
-                ProgressView(String(localized: "正在准备已校验的语音…"))
-                Button(String(localized: "取消准备"), role: .cancel) { clearExport() }.frame(minHeight: 44)
+                ProgressView(AppLanguage.text("正在准备已校验的语音…"))
+                Button(AppLanguage.text("取消准备"), role: .cancel) { clearExport() }.frame(minHeight: 44)
             } else if let draft = exportDraft, let workspace,
                       currentExport(draft.source, lease: draft.lease, workspace: workspace), draft.copy.ready {
                 LabeledContent(draft.format.title,
@@ -403,25 +403,25 @@ struct VoicePlaybackPanel: View {
                     exportNote = nil
                     exporting = draft
                 } label: {
-                    Label(String(localized: "保存语音到「文件」"), systemImage: "folder").frame(minHeight: 44)
+                    Label(AppLanguage.text("保存语音到「文件」"), systemImage: "folder").frame(minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
-                Button(String(localized: "移除临时副本")) { clearExport() }.frame(minHeight: 44)
+                Button(AppLanguage.text("移除临时副本")) { clearExport() }.frame(minHeight: 44)
             } else {
-                Text(String(localized: "WAV 适合播放；SILK 保留微信原件，系统可能无法直接播放。"))
+                Text(AppLanguage.text("WAV 适合播放；SILK 保留微信原件，系统可能无法直接播放。"))
                     .font(.footnote).foregroundStyle(.secondary)
                 Menu {
                     ForEach(VoiceExportFormat.allCases) { format in
                         Button(format.title) { prepareExport(format) }
                     }
                 } label: {
-                    Label(String(localized: "选择导出格式"), systemImage: "doc.badge.arrow.up").frame(minHeight: 44)
+                    Label(AppLanguage.text("选择导出格式"), systemImage: "doc.badge.arrow.up").frame(minHeight: 44)
                 }
                 .disabled(scene != .active || loading || exporting != nil)
             }
             if let exportNote { Text(exportNote).font(.footnote).foregroundStyle(.secondary) }
             if let exportFailureLog { DownloadLogButton(diagnostic: exportFailureLog) }
-            Text(String(localized: "只有你选择保存位置才会导出；保存到 iCloud Drive 的文件可能会同步。"))
+            Text(AppLanguage.text("只有你选择保存位置才会导出；保存到 iCloud Drive 的文件可能会同步。"))
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .padding(16)
@@ -462,7 +462,7 @@ struct VoicePlaybackPanel: View {
                 exportDraft = .init(source: source, lease: lease, format: format, copy: copy)
             } catch {
                 if !Task.isCancelled, allowed() {
-                    exportNote = String(localized: "没有取得所选格式的已校验副本，未保存任何文件。")
+                    exportNote = AppLanguage.text("没有取得所选格式的已校验副本，未保存任何文件。")
                     exportFailureLog = .init(format.encoded ? .originalVoice : .voice, error: error, stage: stage)
                 }
             }

@@ -400,7 +400,7 @@ struct DirectPhoneAccountsPanel: View {
                                 Image(systemName: "pencil").frame(width: 44, height: 44)
                             }
                             .buttonStyle(.borderless)
-                            .accessibilityLabel(Text(String(localized: "auth.account.label.edit", defaultValue: "编辑 \(account.title) 的本机备注")))
+                            .accessibilityLabel(Text(AppLanguage.text("auth.account.label.edit", defaultValue: "编辑 \(account.title) 的本机备注")))
                             .disabled(!canRename)
                         }
                     }
@@ -408,14 +408,14 @@ struct DirectPhoneAccountsPanel: View {
                     Text("其他账号")
                 } footer: {
                     Text(canChange
-                         ? String(localized: "切换只选择本机账号，不会登录。接下来可以手动恢复授权或扫码。")
-                         : String(localized: "请先在「授权连接」中断开当前连接，或等正在进行的操作结束。"))
+                         ? AppLanguage.text("切换只选择本机账号，不会登录。接下来可以手动恢复授权或扫码。")
+                         : AppLanguage.text("请先在「授权连接」中断开当前连接，或等正在进行的操作结束。"))
                 }
                 Section {
                     Button(action: add) { Label("添加直连账号", systemImage: "person.badge.plus") }
                         .disabled(!canChange || accounts.count >= DirectPhoneRoutes.maxAccounts)
                 } footer: {
-                    Text(String(localized: "auth.accounts.limit", defaultValue: "最多保存 \(DirectPhoneRoutes.maxAccounts) 个账号，同时只连接一个。各账号的聊天和授权分别保存在本机。"))
+                    Text(AppLanguage.text("auth.accounts.limit", defaultValue: "最多保存 \(DirectPhoneRoutes.maxAccounts) 个账号，同时只连接一个。各账号的聊天和授权分别保存在本机。"))
                 }
             } else {
                 ContentUnavailableView("暂不可查看账号", systemImage: "lock")
@@ -442,9 +442,9 @@ struct DirectPhoneAccountsPanel: View {
             Button("取消", role: .cancel) { target = nil }
         } message: { account in
             if let entry = accounts.first(where: { $0.id == account }), entry.title != account {
-                Text(String(localized: "auth.account.switch.label", defaultValue: "切换至「\(entry.title)」（\(account)）。不会自动恢复授权或登录。"))
+                Text(AppLanguage.text("auth.account.switch.label", defaultValue: "切换至「\(entry.title)」（\(account)）。不会自动恢复授权或登录。"))
             } else {
-                Text(String(localized: "auth.account.switch.id", defaultValue: "切换至 \(account)。不会自动恢复授权或登录。"))
+                Text(AppLanguage.text("auth.account.switch.id", defaultValue: "切换至 \(account)。不会自动恢复授权或登录。"))
             }
         }
         .sheet(item: $editing) { entry in
@@ -496,7 +496,7 @@ struct DirectPhoneAccountsPanel: View {
     }
 
     private func routeProbeLabel(_ reachable: Bool) -> String {
-        reachable ? String(localized: "TCP 已连通") : String(localized: "未能建立 TCP 连接")
+        reachable ? AppLanguage.text("TCP 已连通") : AppLanguage.text("未能建立 TCP 连接")
     }
 
     private func clearRouteProbe() {
@@ -560,7 +560,7 @@ private struct DirectPhoneRouteCoverageDetails: View {
 
     private func row(_ title: LocalizedStringKey, _ flag: DirectPhoneRouteCoverage) -> some View {
         LabeledContent(title, value: coverage.contains(flag)
-                       ? String(localized: "有已固定地址") : String(localized: "暂无固定地址"))
+                       ? AppLanguage.text("有已固定地址") : AppLanguage.text("暂无固定地址"))
     }
 }
 
@@ -600,7 +600,7 @@ struct DirectPhoneSetupPanel: View {
                                             .frame(maxWidth: .infinity).accessibilityLabel("微信授权二维码")
                                     }
                                     if left > 0 {
-                                        LabeledContent("二维码有效至", value: String(localized: "auth.qr.seconds", defaultValue: "\(left) 秒"))
+                                        LabeledContent("二维码有效至", value: AppLanguage.text("auth.qr.seconds", defaultValue: "\(left) 秒"))
                                             .monospacedDigit()
                                     }
                                 }
@@ -710,7 +710,7 @@ struct DirectPhoneSetupPanel: View {
                 return
             }
             guard let route, let pending = try? NativeWorkspace.discoveryWorkspace(route) else {
-                failure = String(localized: "无法准备微信直连，请检查网络后重试。")
+                failure = AppLanguage.text("无法准备微信直连，请检查网络后重试。")
                 return
             }
             workspace = pending
@@ -735,11 +735,11 @@ struct DirectPhoneSetupPanel: View {
                 guard attempt == ticket, !Task.isCancelled else { return }
                 switch error {
                 case DirectPhoneProfile.Issue.existingAccount:
-                    failure = String(localized: "这个微信账号已添加，请在「直连账号」中选择它。原授权和聊天记录未改动。")
+                    failure = AppLanguage.text("这个微信账号已添加，请在「直连账号」中选择它。原授权和聊天记录未改动。")
                 case DirectPhoneProfile.Issue.pairing(let message):
                     failure = message
                 default:
-                    failure = String(localized: "未能保存新账号，请重新扫码。已有账号未改动。")
+                    failure = AppLanguage.text("未能保存新账号，请重新扫码。已有账号未改动。")
                 }
                 pending.close()
             }

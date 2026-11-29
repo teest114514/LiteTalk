@@ -412,7 +412,7 @@ enum ConversationMetadataPass {
 enum MemberRole: String, Codable {
     case owner, admin
 
-    var title: String { self == .owner ? String(localized: "群主") : String(localized: "管理员") }
+    var title: String { self == .owner ? AppLanguage.text("群主") : AppLanguage.text("管理员") }
 }
 
 struct GroupMember: Codable, Equatable, Identifiable {
@@ -575,11 +575,11 @@ enum DirectoryStatus: Equatable {
 
     var title: String {
         switch self {
-        case .ready: String(localized: "同步通讯录")
-        case .loading: String(localized: "正在同步通讯录")
-        case .partial: String(localized: "继续同步通讯录")
-        case .updated: String(localized: "重新同步通讯录")
-        case .failed: String(localized: "同步中断，重试")
+        case .ready: AppLanguage.text("同步通讯录")
+        case .loading: AppLanguage.text("正在同步通讯录")
+        case .partial: AppLanguage.text("继续同步通讯录")
+        case .updated: AppLanguage.text("重新同步通讯录")
+        case .failed: AppLanguage.text("同步中断，重试")
         }
     }
 }
@@ -616,12 +616,12 @@ enum ContactRemarkStatus: String, Codable, Equatable {
 
     var title: String {
         switch self {
-        case .confirmed: String(localized: "备注已同步")
-        case .stale: String(localized: "微信上的备注或联系人资料已变化，请核对后再保存。")
-        case .awaitingReadback: String(localized: "微信已受理，等待读取新备注。")
-        case .submitting, .needsReview: String(localized: "保存结果待确认，不会自动重试。")
-        case .rejected: String(localized: "微信未接受此次修改。")
-        case .notSubmitted: String(localized: "未提交修改。请重新读取联系人资料。")
+        case .confirmed: AppLanguage.text("备注已同步")
+        case .stale: AppLanguage.text("微信上的备注或联系人资料已变化，请核对后再保存。")
+        case .awaitingReadback: AppLanguage.text("微信已受理，等待读取新备注。")
+        case .submitting, .needsReview: AppLanguage.text("保存结果待确认，不会自动重试。")
+        case .rejected: AppLanguage.text("微信未接受此次修改。")
+        case .notSubmitted: AppLanguage.text("未提交修改。请重新读取联系人资料。")
         }
     }
 
@@ -686,14 +686,14 @@ enum ContactPrivacyStatus: String, Codable, Equatable {
 
     var title: String {
         switch self {
-        case .confirmed: String(localized: "权限已同步")
-        case .stale: String(localized: "微信上的权限已变化，请核对当前设置后再保存。")
-        case .partial: String(localized: "微信只接受了部分修改。下方显示的是重新读取的实际设置。")
-        case .partialPending: String(localized: "微信只接受了部分修改，重新读取后才能继续设置。")
-        case .awaitingReadback: String(localized: "微信已受理，等待读取实际权限。")
-        case .submitting, .needsReview: String(localized: "保存结果待确认，不会自动重试。")
-        case .rejected: String(localized: "微信未接受此次修改。")
-        case .notSubmitted: String(localized: "未提交修改。请重新读取权限。")
+        case .confirmed: AppLanguage.text("权限已同步")
+        case .stale: AppLanguage.text("微信上的权限已变化，请核对当前设置后再保存。")
+        case .partial: AppLanguage.text("微信只接受了部分修改。下方显示的是重新读取的实际设置。")
+        case .partialPending: AppLanguage.text("微信只接受了部分修改，重新读取后才能继续设置。")
+        case .awaitingReadback: AppLanguage.text("微信已受理，等待读取实际权限。")
+        case .submitting, .needsReview: AppLanguage.text("保存结果待确认，不会自动重试。")
+        case .rejected: AppLanguage.text("微信未接受此次修改。")
+        case .notSubmitted: AppLanguage.text("未提交修改。请重新读取权限。")
         }
     }
 
@@ -768,12 +768,12 @@ enum ContactRemovalStatus: String, Codable, Equatable {
 
     var title: String {
         switch self {
-        case .confirmed: String(localized: "好友关系已解除，聊天记录仍保留。")
-        case .stale: String(localized: "联系人状态已变化，请重新核对。")
-        case .rejected: String(localized: "微信未接受此次删除。")
-        case .awaitingReadback: String(localized: "微信已受理，等待同步好友状态。")
-        case .submitting, .needsReview: String(localized: "删除结果待确认，不会自动重试。")
-        case .notSubmitted: String(localized: "未提交删除。请重新读取好友状态。")
+        case .confirmed: AppLanguage.text("好友关系已解除，聊天记录仍保留。")
+        case .stale: AppLanguage.text("联系人状态已变化，请重新核对。")
+        case .rejected: AppLanguage.text("微信未接受此次删除。")
+        case .awaitingReadback: AppLanguage.text("微信已受理，等待同步好友状态。")
+        case .submitting, .needsReview: AppLanguage.text("删除结果待确认，不会自动重试。")
+        case .notSubmitted: AppLanguage.text("未提交删除。请重新读取好友状态。")
         }
     }
 
@@ -941,12 +941,12 @@ enum GroupChangeKind: String, Codable, CaseIterable, Identifiable {
     var id: Self { self }
     var title: String {
         switch self {
-        case .rename: String(localized: "修改群名称")
-        case .add: String(localized: "添加成员")
-        case .remove: String(localized: "移除成员")
-        case .myName: String(localized: "我在本群的昵称")
-        case .clearAnnouncement: String(localized: "清空群公告")
-        case .leave: String(localized: "退出群聊")
+        case .rename: AppLanguage.text("修改群名称")
+        case .add: AppLanguage.text("添加成员")
+        case .remove: AppLanguage.text("移除成员")
+        case .myName: AppLanguage.text("我在本群的昵称")
+        case .clearAnnouncement: AppLanguage.text("清空群公告")
+        case .leave: AppLanguage.text("退出群聊")
         }
     }
     var symbol: String {
@@ -1097,11 +1097,11 @@ enum GroupEditStatus: String, Decodable {
 
     var title: String {
         switch self {
-        case .confirmed: String(localized: "已核对：更改已生效")
-        case .stale: String(localized: "群资料已变化，请重新核对后再确认。")
-        case .rejected: String(localized: "微信未接受此次更改。")
-        case .notSubmitted: String(localized: "未提交更改。请更新群资料并检查所选成员。")
-        case .needsReview: String(localized: "更改结果待核对，不会自动重试。")
+        case .confirmed: AppLanguage.text("已核对：更改已生效")
+        case .stale: AppLanguage.text("群资料已变化，请重新核对后再确认。")
+        case .rejected: AppLanguage.text("微信未接受此次更改。")
+        case .notSubmitted: AppLanguage.text("未提交更改。请更新群资料并检查所选成员。")
+        case .needsReview: AppLanguage.text("更改结果待核对，不会自动重试。")
         }
     }
 }
@@ -1152,15 +1152,15 @@ protocol GroupEditDriver {
 enum ThreadPreferenceKind: String, Codable, Identifiable {
     case mute, pin
     var id: Self { self }
-    var title: String { self == .mute ? String(localized: "消息免打扰") : String(localized: "置顶聊天") }
+    var title: String { self == .mute ? AppLanguage.text("消息免打扰") : AppLanguage.text("置顶聊天") }
     var symbol: String { self == .mute ? "bell.slash" : "pin" }
 
     func action(_ enabled: Bool) -> String {
         switch (self, enabled) {
-        case (.mute, true): String(localized: "开启免打扰")
-        case (.mute, false): String(localized: "关闭免打扰")
-        case (.pin, true): String(localized: "置顶聊天")
-        case (.pin, false): String(localized: "取消置顶")
+        case (.mute, true): AppLanguage.text("开启免打扰")
+        case (.mute, false): AppLanguage.text("关闭免打扰")
+        case (.pin, true): AppLanguage.text("置顶聊天")
+        case (.pin, false): AppLanguage.text("取消置顶")
         }
     }
 }
@@ -1278,10 +1278,10 @@ enum ConversationReadStatus: String, Codable {
 
     var message: String {
         switch self {
-        case .accepted: String(localized: "已标为本机已读，微信已接收同步通知。")
-        case .rejected: String(localized: "已标为本机已读，但微信未接受同步通知。")
-        case .submitting, .needsReview: String(localized: "本机已读；微信端结果待确认，不会重复提交。")
-        case .notSubmitted: String(localized: "未发送已读通知。请在会话仍打开且账户已连接时重试。")
+        case .accepted: AppLanguage.text("已标为本机已读，微信已接收同步通知。")
+        case .rejected: AppLanguage.text("已标为本机已读，但微信未接受同步通知。")
+        case .submitting, .needsReview: AppLanguage.text("本机已读；微信端结果待确认，不会重复提交。")
+        case .notSubmitted: AppLanguage.text("未发送已读通知。请在会话仍打开且账户已连接时重试。")
         }
     }
 }

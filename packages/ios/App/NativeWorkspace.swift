@@ -118,10 +118,10 @@ struct AccountLogoutJournal {
 
         var title: String {
             switch outcome {
-            case .submitting, .unknown: String(localized: "已断开本机，服务器退出结果未确认。")
-            case .confirmed: String(localized: "微信已确认退出。")
-            case .rejected: String(localized: "微信未接受退出请求。本机已断开。")
-            case .notSubmitted: String(localized: "未向微信提交退出。本机已断开。")
+            case .submitting, .unknown: AppLanguage.text("已断开本机，服务器退出结果未确认。")
+            case .confirmed: AppLanguage.text("微信已确认退出。")
+            case .rejected: AppLanguage.text("微信未接受退出请求。本机已断开。")
+            case .notSubmitted: AppLanguage.text("未向微信提交退出。本机已断开。")
             }
         }
     }
@@ -187,10 +187,10 @@ struct AccountLogoutJournal {
 extension ReceiveLinkState {
     var title: String {
         switch self {
-        case .starting: String(localized: "正在启动前台接收")
-        case .listening: String(localized: "前台自动接收")
-        case .reconnecting: String(localized: "正在重连，期间会检查新消息")
-        case .polling: String(localized: "前台备用心跳接收")
+        case .starting: AppLanguage.text("正在启动前台接收")
+        case .listening: AppLanguage.text("前台自动接收")
+        case .reconnecting: AppLanguage.text("正在重连，期间会检查新消息")
+        case .polling: AppLanguage.text("前台备用心跳接收")
         }
     }
 }
@@ -338,16 +338,16 @@ enum NativeConnectionPhase: Equatable {
 
     var title: String {
         switch self {
-        case .idle: String(localized: "未连接")
-        case .requesting: String(localized: "正在请求登录")
-        case .waiting: String(localized: "等待扫码")
-        case .scanned: String(localized: "已扫码，等待授权")
-        case .approved: String(localized: "已获授权")
-        case .finishing: String(localized: "正在确认账户")
-        case .resuming: String(localized: "正在恢复授权连接")
-        case .connected: String(localized: "已连接")
-        case .loggingOut: String(localized: "正在退出微信")
-        case .closing: String(localized: "正在断开")
+        case .idle: AppLanguage.text("未连接")
+        case .requesting: AppLanguage.text("正在请求登录")
+        case .waiting: AppLanguage.text("等待扫码")
+        case .scanned: AppLanguage.text("已扫码，等待授权")
+        case .approved: AppLanguage.text("已获授权")
+        case .finishing: AppLanguage.text("正在确认账户")
+        case .resuming: AppLanguage.text("正在恢复授权连接")
+        case .connected: AppLanguage.text("已连接")
+        case .loggingOut: AppLanguage.text("正在退出微信")
+        case .closing: AppLanguage.text("正在断开")
         case .failed(let reason): reason
         }
     }
@@ -421,6 +421,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var foregroundNoticeDrain = ForegroundNoticeDrain()
     @ObservationIgnored var passivePhoneReceive = false
     @ObservationIgnored var backgroundReceiveSince: Date?
+    var downloadQueueRevision = UUID()
+    @ObservationIgnored var mediaQueueReadRetries = 0
+    @ObservationIgnored var mediaCatchUpFrom: (account: String, date: Date)?
     @ObservationIgnored var catchUpOnReusedLinkAt: Date?
     // The socket generation survives a short background visit. Reads and
     // notifications admitted in the old scene must not survive it.
@@ -450,13 +453,13 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var connectionTitle: String {
         guard isPhoneDirectSetup else { return phase.title }
         if directNetworkAvailable == false, savedOnDevice || phase == .connected || phase == .resuming {
-            return String(localized: "离线")
+            return AppLanguage.text("离线")
         }
         if phase == .resuming || (phase == .connected && directSyncUnreachable) {
-            return String(localized: "正在重连")
+            return AppLanguage.text("正在重连")
         }
         if pairingUsesSavedDevice && phase == .scanned {
-            return String(localized: "等待另一台设备确认")
+            return AppLanguage.text("等待另一台设备确认")
         }
         return phase.title
     }
@@ -536,6 +539,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var automaticMediaTask: Task<Void, Never>?
     @ObservationIgnored var mediaResumeWake: (at: ContinuousClock.Instant, task: Task<Void, Never>)?
     @ObservationIgnored var mediaClearingPending = false
+    @ObservationIgnored var mediaQueueBlockedAccount: String?
+    var automaticMediaQueueIssue: String?
     @ObservationIgnored var automaticMediaToken = UUID()
     @ObservationIgnored var automaticMediaQueue = AutomaticMediaQueue()
     @ObservationIgnored var nextAutomaticMediaAfter: ContinuousClock.Instant?
@@ -743,7 +748,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             pairingWindow = window
             phase = .waiting
         } catch {
-            if lease == request && phase == .requesting { retire(as: .failed(String(localized: "无法启动授权连接"))) }
+            if lease == request && phase == .requesting { retire(as: .failed(AppLanguage.text("无法启动授权连接"))) }
         }
     }
 
@@ -758,7 +763,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 return
             }
         } catch {
-            vaultMessage = String(localized: "暂时无法核对退出记录，请稍后重试")
+            vaultMessage = AppLanguage.text("暂时无法核对退出记录，请稍后重试")
             return
         }
         #if os(iOS)
@@ -833,15 +838,15 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     private func deviceApprovalIssue(_ code: String?) -> String {
         if connectionDiagnosticCode?.hasPrefix("AUTH-DEVICE-ROUTE-") == true {
-            return String(localized: "无法准备微信接入地址。确认请求未发出，本机授权已保留。")
+            return AppLanguage.text("无法准备微信接入地址。确认请求未发出，本机授权已保留。")
         }
         return switch code {
-        case "expired": String(localized: "等待确认超时。本机授权已保留，可重新请求。")
+        case "expired": AppLanguage.text("等待确认超时。本机授权已保留，可重新请求。")
         case "rejected", "approval_required", "not_approved":
-            String(localized: "微信未完成本次确认。本机授权已保留，可重新请求。")
+            AppLanguage.text("微信未完成本次确认。本机授权已保留，可重新请求。")
         case "unsupported_confirmation":
-            String(localized: "当前无法完成微信要求的确认。本机授权已保留。")
-        case nil: String(localized: "未能发起设备确认，本机授权已保留。")
+            AppLanguage.text("当前无法完成微信要求的确认。本机授权已保留。")
+        case nil: AppLanguage.text("未能发起设备确认，本机授权已保留。")
         default: issue(code)
         }
     }
@@ -915,7 +920,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             }
         } catch {
             if current(owner, request), canAccessPairingData, pairingWindow?.id == window.id {
-                retire(as: .failed(String(localized: "无法核对授权结果")))
+                retire(as: .failed(AppLanguage.text("无法核对授权结果")))
             }
         }
     }
@@ -991,7 +996,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 guard current(owner, request), appInForeground, canAccessPairingData, !Task.isCancelled
                 else { return .interrupted }
                 if !saved, vaultMessage == nil {
-                    vaultMessage = String(localized: "未能保存本机授权")
+                    vaultMessage = AppLanguage.text("未能保存本机授权")
                 }
             }
             guard try await openConnectedInbox(owner, request: request, opening: .finishing) else { return .interrupted }
@@ -1006,7 +1011,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             return inbox?.hasOpenLiveInbox == true ? .opened : .inboxUnavailable
         } catch {
             guard current(owner, request) else { return .interrupted }
-            return reject(String(localized: "无法打开账户收件箱"))
+            return reject(AppLanguage.text("无法打开账户收件箱"))
         }
     }
 
@@ -1033,7 +1038,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 return
             }
         } catch {
-            vaultMessage = String(localized: "暂时无法核对退出记录，请稍后重试")
+            vaultMessage = AppLanguage.text("暂时无法核对退出记录，请稍后重试")
             return
         }
         retainingMessageInboxForReconnect = canDisplayInboxDuringRestore && accountStore?.hasOpenLiveInbox == true
@@ -1079,7 +1084,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 let transient = reply.kind != "connected" &&
                     ["rejected", "transport_unavailable"].contains(reply.error ?? "")
                 let detail = transient ?
-                    String(localized: "暂时无法恢复连接，已保留本机授权，请稍后重试") : issue(reply.error)
+                    AppLanguage.text("暂时无法恢复连接，已保留本机授权，请稍后重试") : issue(reply.error)
                 retire(as: .failed(detail), keepingMessageInbox: transient)
                 return
             }
@@ -1091,7 +1096,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             if lease == request {
                 connectionDiagnosticCode = appInForeground && !Task.isCancelled ? "AUTH-RESTORE-LOCAL" : nil
                 retire(as: appInForeground && !Task.isCancelled
-                    ? .failed(String(localized: "未能恢复连接，已保留本机授权")) : .idle,
+                    ? .failed(AppLanguage.text("未能恢复连接，已保留本机授权")) : .idle,
                     keepingMessageInbox: true)
             }
         }
@@ -1252,7 +1257,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             workspace.accountStore = DemoStore.openPreparedLiveInbox(prepared)
             workspace.publishConnectedInbox()
         } else {
-            workspace.retire(as: .failed(String(localized: "已保存授权，暂时无法打开账户收件箱")))
+            workspace.retire(as: .failed(AppLanguage.text("已保存授权，暂时无法打开账户收件箱")))
         }
         return workspace
     }
@@ -1418,7 +1423,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             // matter whether the server hears the following request.
             intent = try journal.begin()
         } catch {
-            vaultMessage = String(localized: "无法保存退出记录，未向微信发送请求")
+            vaultMessage = AppLanguage.text("无法保存退出记录，未向微信发送请求")
             return
         }
         #if os(iOS)
@@ -1507,7 +1512,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             }
         } catch {
             if lease == request {
-                vaultMessage = String(localized: "本机授权记录暂不可用")
+                vaultMessage = AppLanguage.text("本机授权记录暂不可用")
             }
             return false
         }
@@ -1616,6 +1621,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 self.link?.setPushNetworkPath(available, generation: self.receptionGeneration)
                 if self.phase == .connected, self.voiceDisplay == nil,
                    !available || recovered || changed {
+                    self.noteMediaCatchUpBoundary()
                     self.stopForegroundReception()
                     if available {
                         self.directSyncUnreachable = true
@@ -1707,6 +1713,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             #endif
             activateForeground()
         } else {
+            if phase == .connected { noteMediaCatchUpBoundary() }
             #if os(iOS)
             stopForegroundRinging()
             stopDirectPathMonitor()
@@ -1760,9 +1767,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             if !directRenewedAfterSessionRejection {
                 directRenewedAfterSessionRejection = true
                 foregroundReturnRestore.foreground()
-                retire(as: .failed(String(localized: "正在重连")), keepingMessageInbox: true)
+                retire(as: .failed(AppLanguage.text("正在重连")), keepingMessageInbox: true)
             } else {
-                retire(as: .failed(String(localized: "微信会话暂不可用，已保留本机授权")), keepingMessageInbox: true)
+                retire(as: .failed(AppLanguage.text("微信会话暂不可用，已保留本机授权")), keepingMessageInbox: true)
             }
             return
         }
@@ -1873,29 +1880,29 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     func issue(_ code: String?) -> String {
         switch code {
-        case "approval_required": String(localized: "需要重新授权")
-        case "saved_device_approval_required": String(localized: "当前会话已失效，可以请求另一台设备确认登录")
+        case "approval_required": AppLanguage.text("需要重新授权")
+        case "saved_device_approval_required": AppLanguage.text("当前会话已失效，可以请求另一台设备确认登录")
         case "saved_device_trust_rejected":
-            String(localized: "没有可用的本机设备授权，请重新扫码")
-        case "account_mismatch": String(localized: "账号与授权范围不符")
-        case "transport_unavailable": String(localized: "无法连接授权服务")
-        case "unsupported_confirmation": String(localized: "微信需要局域网确认；启用后请重新扫码")
-        case "not_approved": String(localized: "微信尚未确认本次授权，请重新扫码并在微信中确认")
-        case "login_service_error": String(localized: "微信返回了授权错误，未打开收件箱。")
-        case "login_route_unapproved": String(localized: "授权接入地址尚未获准，未发送登录请求到该地址。")
-        case "login_region_unapproved": String(localized: "微信要求换到另一个地区的接入地址，本机没有批准该地址。")
-        case "login_challenge_invalid": String(localized: "本次扫码授权已失效，未打开收件箱。")
-        case "login_exchange_unverified": String(localized: "未能核验最后的登录响应，未打开收件箱。")
-        case "rejected": String(localized: "微信未完成本次授权，请重新扫码")
-        case "lan_configuration": String(localized: "Wi-Fi 地址变更或不可用，请重新核对扫码设备地址")
-        case "lan_confirmation_failed": String(localized: "局域网确认未完成，请核对 Wi-Fi 和扫码设备地址后重新扫码")
-        case "expired": String(localized: "授权已过期")
-        case "qr_refresh_failed": String(localized: "未能换码，请重新发起扫码授权")
-        case "vault_missing": String(localized: "本机没有可恢复的授权，请扫码")
-        case "vault_invalid": isPhoneDirectSetup ? String(localized: "本机授权已失效，请重新扫码") :
-            String(localized: "本机授权记录无效，请删除记录后重新扫码")
-        case "vault_unavailable": String(localized: "无法访问本机钥匙串。请解锁设备并确认已设置锁屏密码")
-        default: String(localized: "授权连接未完成")
+            AppLanguage.text("没有可用的本机设备授权，请重新扫码")
+        case "account_mismatch": AppLanguage.text("账号与授权范围不符")
+        case "transport_unavailable": AppLanguage.text("无法连接授权服务")
+        case "unsupported_confirmation": AppLanguage.text("微信需要局域网确认；启用后请重新扫码")
+        case "not_approved": AppLanguage.text("微信尚未确认本次授权，请重新扫码并在微信中确认")
+        case "login_service_error": AppLanguage.text("微信返回了授权错误，未打开收件箱。")
+        case "login_route_unapproved": AppLanguage.text("授权接入地址尚未获准，未发送登录请求到该地址。")
+        case "login_region_unapproved": AppLanguage.text("微信要求换到另一个地区的接入地址，本机没有批准该地址。")
+        case "login_challenge_invalid": AppLanguage.text("本次扫码授权已失效，未打开收件箱。")
+        case "login_exchange_unverified": AppLanguage.text("未能核验最后的登录响应，未打开收件箱。")
+        case "rejected": AppLanguage.text("微信未完成本次授权，请重新扫码")
+        case "lan_configuration": AppLanguage.text("Wi-Fi 地址变更或不可用，请重新核对扫码设备地址")
+        case "lan_confirmation_failed": AppLanguage.text("局域网确认未完成，请核对 Wi-Fi 和扫码设备地址后重新扫码")
+        case "expired": AppLanguage.text("授权已过期")
+        case "qr_refresh_failed": AppLanguage.text("未能换码，请重新发起扫码授权")
+        case "vault_missing": AppLanguage.text("本机没有可恢复的授权，请扫码")
+        case "vault_invalid": isPhoneDirectSetup ? AppLanguage.text("本机授权已失效，请重新扫码") :
+            AppLanguage.text("本机授权记录无效，请删除记录后重新扫码")
+        case "vault_unavailable": AppLanguage.text("无法访问本机钥匙串。请解锁设备并确认已设置锁屏密码")
+        default: AppLanguage.text("授权连接未完成")
         }
     }
 }

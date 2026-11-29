@@ -55,7 +55,7 @@ struct IncomingFriendsPanel: View {
                                         .font(.title2).foregroundStyle(.teal).accessibilityHidden(true)
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text(verbatim: event.peer).font(.headline)
-                                        Text(verbatim: event.greeting.isEmpty ? String(localized: "好友申请") : event.greeting)
+                                        Text(verbatim: event.greeting.isEmpty ? AppLanguage.text("好友申请") : event.greeting)
                                             .font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
                                     }
                                     Spacer(minLength: 8)
@@ -176,7 +176,7 @@ struct IncomingFriendDetail: View {
                     } else if let latest = latestIncoming,
                               store.friendAcceptance(for: peer)?.outcome.blocksAnotherRequest != true {
                         Section {
-                            Text(latest.fresh(at: Date()) ? String(localized: "这条申请目前不能接受。") : String(localized: "这条申请已不在可接受的时间内。"))
+                            Text(latest.fresh(at: Date()) ? AppLanguage.text("这条申请目前不能接受。") : AppLanguage.text("这条申请已不在可接受的时间内。"))
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
                     }
@@ -190,7 +190,7 @@ struct IncomingFriendDetail: View {
                         ForEach(history) { event in
                             VStack(alignment: .leading, spacing: 5) {
                                 FriendDirectionLabel(incoming: event.incoming)
-                                Text(verbatim: event.greeting.isEmpty ? String(localized: "没有填写验证消息") : event.greeting)
+                                Text(verbatim: event.greeting.isEmpty ? AppLanguage.text("没有填写验证消息") : event.greeting)
                                     .font(.body).textSelection(.enabled)
                                 Text(event.date, format: .dateTime.month().day().hour().minute())
                                     .font(.caption).foregroundStyle(.secondary)
@@ -211,9 +211,9 @@ struct IncomingFriendDetail: View {
         .navigationBarTitleDisplayMode(.inline)
         .alert("接受好友申请？", isPresented: $confirm, presenting: selection) { frozen in
             Button("确认接受") { accept(frozen) }
-            Button(String(localized: "取消"), role: .cancel) { selection = nil }
+            Button(AppLanguage.text("取消"), role: .cancel) { selection = nil }
         } message: { frozen in
-            Text(String(localized: "friends.request.accept", defaultValue: "准备接受「\(frozen.event.peer)」的申请。"))
+            Text(AppLanguage.text("friends.request.accept", defaultValue: "准备接受「\(frozen.event.peer)」的申请。"))
         }
         .onChange(of: scene) { _, phase in
             if phase == .background { resetSelection() }
@@ -240,9 +240,9 @@ struct IncomingFriendDetail: View {
             .confirmationDialog("删除本机申请记录？", isPresented: $confirmDeletion, titleVisibility: .visible,
                                 presenting: historyDeletion) { frozen in
                 Button("删除本机记录", role: .destructive) { deleteHistory(frozen) }
-                Button(String(localized: "取消"), role: .cancel) { historyDeletion = nil }
+                Button(AppLanguage.text("取消"), role: .cancel) { historyDeletion = nil }
             } message: { frozen in
-                Text(String(localized: "friends.request.deleteLocal", defaultValue: "将删除这台 iPhone 与「\(frozen.displayPeer)」的 \(frozen.target.count) 条申请记录。不会拒绝或撤回申请，也不会删除联系人。"))
+                Text(AppLanguage.text("friends.request.deleteLocal", defaultValue: "将删除这台 iPhone 与「\(frozen.displayPeer)」的 \(frozen.target.count) 条申请记录。不会拒绝或撤回申请，也不会删除联系人。"))
             }
         } footer: {
             Text("仅删除这台 iPhone 上的申请记录，不影响聊天记录或好友关系。")
@@ -266,17 +266,17 @@ struct IncomingFriendDetail: View {
 
     private func status(_ outcome: FriendRequestOutcome) -> String {
         switch outcome {
-        case .accepted: String(localized: "微信已确认接受；联系人资料以同步结果为准。")
-        case .needsReview, .submitting: String(localized: "接受结果待确认，不会自动重试。")
-        case .rejected: String(localized: "微信未接受此次操作。")
-        case .notSubmitted: String(localized: "未提交接受操作。")
+        case .accepted: AppLanguage.text("微信已确认接受；联系人资料以同步结果为准。")
+        case .needsReview, .submitting: AppLanguage.text("接受结果待确认，不会自动重试。")
+        case .rejected: AppLanguage.text("微信未接受此次操作。")
+        case .notSubmitted: AppLanguage.text("未提交接受操作。")
         }
     }
 
     private func accept(_ frozen: PendingAcceptance) {
         guard mayReviewIncoming, connected, scene == .active, selection?.event == frozen.event,
               store.canAcceptFriend(frozen.event), !working else {
-            note = String(localized: "申请已经变化，请刷新后重新查看。")
+            note = AppLanguage.text("申请已经变化，请刷新后重新查看。")
             return
         }
         let request = generation
@@ -289,7 +289,7 @@ struct IncomingFriendDetail: View {
             working = false
             guard request == generation, connected, scene == .active else { return }
             if result == .notSubmitted && store.friendAcceptance(for: peer)?.matches(frozen.event) != true {
-                note = String(localized: "未提交，可能是申请已变化或本机无法保存。")
+                note = AppLanguage.text("未提交，可能是申请已变化或本机无法保存。")
             } else if result == .needsReview {
                 note = status(result)
             }

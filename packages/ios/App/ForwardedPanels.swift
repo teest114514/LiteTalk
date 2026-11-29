@@ -10,12 +10,12 @@ struct ForwardedCardView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             Label("合并转发", systemImage: "text.bubble").font(.caption.weight(.semibold)).foregroundStyle(.teal)
-            Text(verbatim: record.title ?? String(localized: "聊天记录")).font(.subheadline.weight(.semibold)).lineLimit(2)
+            Text(verbatim: record.title ?? AppLanguage.text("聊天记录")).font(.subheadline.weight(.semibold)).lineLimit(2)
             if let summary = record.summary {
                 Text(verbatim: summary).font(.caption).foregroundStyle(.secondary).lineLimit(2)
             }
             HStack(spacing: 6) {
-                Text(record.protectedPacket != nil ? String(localized: "需加载完整记录") : (record.text != nil ? String(localized: "查看聊天记录") : String(localized: "仅有摘要")))
+                Text(record.protectedPacket != nil ? AppLanguage.text("需加载完整记录") : (record.text != nil ? AppLanguage.text("查看聊天记录") : AppLanguage.text("仅有摘要")))
                 Image(systemName: "chevron.right").accessibilityHidden(true)
             }
             .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
@@ -54,7 +54,7 @@ struct ForwardedPanel: View {
                                     ProgressView("正在加载聊天记录…").frame(maxWidth: .infinity, minHeight: 44)
                                 } else {
                                     Button(action: load) {
-                                        Label(failed ? String(localized: "重新加载") : String(localized: "加载完整记录"), systemImage: "arrow.down.circle")
+                                        Label(failed ? AppLanguage.text("重新加载") : AppLanguage.text("加载完整记录"), systemImage: "arrow.down.circle")
                                             .frame(maxWidth: .infinity, minHeight: 44)
                                     }
                                     .buttonStyle(.borderedProminent)
@@ -88,7 +88,7 @@ struct ForwardedPanel: View {
     private func header(_ record: ForwardedRecord) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("合并转发", systemImage: "text.bubble.fill").font(.caption.weight(.semibold)).foregroundStyle(.teal)
-            Text(verbatim: record.title ?? String(localized: "聊天记录")).font(.title2.bold())
+            Text(verbatim: record.title ?? AppLanguage.text("聊天记录")).font(.title2.bold())
             if let summary = record.summary {
                 Text(verbatim: summary).font(.subheadline).foregroundStyle(.secondary).textSelection(.enabled)
             }

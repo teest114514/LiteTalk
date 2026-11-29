@@ -611,12 +611,12 @@ enum LocalProjectionRepairResult: Equatable {
     var message: String {
         switch self {
         case .applied(let processed, let added, let remaining):
-            String(localized: "history.sync.repair.applied", defaultValue: "已处理 \(processed) 条，新增 \(added) 条本机消息；仍有 \(remaining) 条待处理。未推进同步游标。")
+            AppLanguage.text("history.sync.repair.applied", defaultValue: "已处理 \(processed) 条，新增 \(added) 条本机消息；仍有 \(remaining) 条待处理。未推进同步游标。")
         case .unchanged(let remaining):
-            String(localized: "history.sync.repair.unchanged", defaultValue: "没有可恢复的变化。\(remaining) 条记录仍保留在本机。")
-        case .changed: String(localized: "账号或待处理记录已变化。请重新核对；没有写入。")
-        case .invalidProjection: String(localized: "无法安全重解析这些记录，原有记录与游标均未改变。")
-        case .storageUnavailable: String(localized: "无法保存修复结果，原同步游标未改变。已识别的撤回内容仍会在本机隐藏。")
+            AppLanguage.text("history.sync.repair.unchanged", defaultValue: "没有可恢复的变化。\(remaining) 条记录仍保留在本机。")
+        case .changed: AppLanguage.text("账号或待处理记录已变化。请重新核对；没有写入。")
+        case .invalidProjection: AppLanguage.text("无法安全重解析这些记录，原有记录与游标均未改变。")
+        case .storageUnavailable: AppLanguage.text("无法保存修复结果，原同步游标未改变。已识别的撤回内容仍会在本机隐藏。")
         }
     }
 }
@@ -775,10 +775,10 @@ enum CallDeclineOutcome: String, Decodable {
 
     var title: String {
         switch self {
-        case .declined: String(localized: "微信已确认拒接。")
-        case .ended: String(localized: "这通邀请已结束。")
-        case .notSubmitted: String(localized: "未向微信提交拒接。")
-        case .unconfirmed: String(localized: "拒接结果未确认，不会自动重试。")
+        case .declined: AppLanguage.text("微信已确认拒接。")
+        case .ended: AppLanguage.text("这通邀请已结束。")
+        case .notSubmitted: AppLanguage.text("未向微信提交拒接。")
+        case .unconfirmed: AppLanguage.text("拒接结果未确认，不会自动重试。")
         }
     }
 }
@@ -809,15 +809,15 @@ struct CallTerminalReceipt: Codable, Equatable {
 
     var title: String? {
         switch (action, evidence) {
-        case (.cancel, .confirmed): String(localized: "微信已确认取消呼叫。")
-        case (.exit, .confirmed): String(localized: "微信已确认退出通话。")
-        case (.reject, .confirmed): String(localized: "微信已确认拒接。")
-        case (.cancel, .notSubmitted): String(localized: "未向微信提交取消呼叫。")
-        case (.exit, .notSubmitted): String(localized: "未向微信提交退出通话。")
-        case (.reject, .notSubmitted): String(localized: "未向微信提交拒接。")
-        case (.cancel, .unconfirmed): String(localized: "取消呼叫的结果未确认，不会自动重试。")
-        case (.exit, .unconfirmed): String(localized: "退出通话的结果未确认，不会自动重试。")
-        case (.reject, .unconfirmed): String(localized: "拒接结果未确认，不会自动重试。")
+        case (.cancel, .confirmed): AppLanguage.text("微信已确认取消呼叫。")
+        case (.exit, .confirmed): AppLanguage.text("微信已确认退出通话。")
+        case (.reject, .confirmed): AppLanguage.text("微信已确认拒接。")
+        case (.cancel, .notSubmitted): AppLanguage.text("未向微信提交取消呼叫。")
+        case (.exit, .notSubmitted): AppLanguage.text("未向微信提交退出通话。")
+        case (.reject, .notSubmitted): AppLanguage.text("未向微信提交拒接。")
+        case (.cancel, .unconfirmed): AppLanguage.text("取消呼叫的结果未确认，不会自动重试。")
+        case (.exit, .unconfirmed): AppLanguage.text("退出通话的结果未确认，不会自动重试。")
+        case (.reject, .unconfirmed): AppLanguage.text("拒接结果未确认，不会自动重试。")
         default: nil
         }
     }
@@ -841,17 +841,17 @@ struct VoiceCallReceipt: Decodable {
 
         var title: String {
             switch self {
-            case .connecting: String(localized: "正在连接语音…")
-            case .ringing: String(localized: "等待对方接听…")
-            case .ready: String(localized: "语音已连接")
-            case .ending: String(localized: "正在结束…")
-            case .ended: String(localized: "通话已结束。")
-            case .notSubmitted: String(localized: "未向微信提交本次通话请求。")
-            case .relayUnavailable: String(localized: "语音连接失败，通话已结束。")
-            case .peerBusy: String(localized: "对方正忙。")
-            case .peerDeclined: String(localized: "对方已拒接。")
-            case .noAnswer: String(localized: "对方未接听。")
-            case .unconfirmed: String(localized: "通话结果未确认，不会自动重试。")
+            case .connecting: AppLanguage.text("正在连接语音…")
+            case .ringing: AppLanguage.text("等待对方接听…")
+            case .ready: AppLanguage.text("语音已连接")
+            case .ending: AppLanguage.text("正在结束…")
+            case .ended: AppLanguage.text("通话已结束。")
+            case .notSubmitted: AppLanguage.text("未向微信提交本次通话请求。")
+            case .relayUnavailable: AppLanguage.text("语音连接失败，通话已结束。")
+            case .peerBusy: AppLanguage.text("对方正忙。")
+            case .peerDeclined: AppLanguage.text("对方已拒接。")
+            case .noAnswer: AppLanguage.text("对方未接听。")
+            case .unconfirmed: AppLanguage.text("通话结果未确认，不会自动重试。")
             }
         }
     }
@@ -871,9 +871,9 @@ struct CallRosterSnapshot: Decodable, Equatable {
 
         var title: String {
             switch self {
-            case .invited: String(localized: "邀请已发出，等待对方设备确认…")
-            case .acknowledged: String(localized: "对方设备已收到邀请，等待接听…")
-            case .joined: String(localized: "对方已加入，正在连接音视频…")
+            case .invited: AppLanguage.text("邀请已发出，等待对方设备确认…")
+            case .acknowledged: AppLanguage.text("对方设备已收到邀请，等待接听…")
+            case .joined: AppLanguage.text("对方已加入，正在连接音视频…")
             }
         }
     }
@@ -901,10 +901,10 @@ struct GroupVoiceInvitationSummary: Decodable {
     let verificationRequired: Bool
 
     var text: String {
-        if verificationRequired { return String(localized: "微信要求验证，本机不会自动重试。") }
-        var parts = [String(localized: "call.invite.submitted", defaultValue: "已受理 \(submitted)")]
-        if rejected > 0 { parts.append(String(localized: "call.invite.rejected", defaultValue: "未受理 \(rejected)")) }
-        if unknown > 0 { parts.append(String(localized: "call.invite.unknown", defaultValue: "未确认 \(unknown)")) }
+        if verificationRequired { return AppLanguage.text("微信要求验证，本机不会自动重试。") }
+        var parts = [AppLanguage.text("call.invite.submitted", defaultValue: "已受理 \(submitted)")]
+        if rejected > 0 { parts.append(AppLanguage.text("call.invite.rejected", defaultValue: "未受理 \(rejected)")) }
+        if unknown > 0 { parts.append(AppLanguage.text("call.invite.unknown", defaultValue: "未确认 \(unknown)")) }
         return parts.joined(separator: " · ")
     }
 }
@@ -931,8 +931,8 @@ struct VoiceCallDisplay {
     var endRequested = false
     var terminalReceipt: CallTerminalReceipt?
     var statusTitle: String {
-        if phase == .ready && muted { return String(localized: "已连接 · 麦克风静音") }
-        if conference && phase == .ringing { return String(localized: "等待群成员加入…") }
+        if phase == .ready && muted { return AppLanguage.text("已连接 · 麦克风静音") }
+        if conference && phase == .ringing { return AppLanguage.text("等待群成员加入…") }
         if !conference, phase == .connecting || phase == .ringing, let progress = roster?.peerProgress {
             return progress.title
         }
@@ -1402,6 +1402,19 @@ struct InboxSnapshot: Codable, Equatable {
     var quoteBlockedThreads: Set<String>?
     var directory: DirectoryCache?
     var contactChanges: ContactChangeCheckpoint?
+    struct PrivateEraseFence: Codable, Equatable {
+        var through: TimeInterval
+        var ids: Set<UUID>
+    }
+    // Only a cutoff and random envelope IDs, never keys or message payloads.
+    var privateEraseFences: [String: PrivateEraseFence]?
+
+    func erasedPrivateFile(_ row: ChatMessage) -> Bool {
+        guard let fence = privateEraseFences?[row.threadID],
+              let name = row.attachedFile?.name, let id = PrivateMessageCodec.id(for: name) else { return false }
+        return row.timestamp <= fence.through || fence.ids.contains(id)
+    }
+
     var mediaDownloadPolicy: MediaDownloadPolicy?
     var syncJournal: LocalSyncJournal?
     var stickerRefreshRevision: UUID?
@@ -1859,12 +1872,12 @@ enum InboxStatus: Equatable {
 
     var title: String {
         switch self {
-        case .ready: String(localized: "演示收件箱")
-        case .caughtUp: String(localized: "已是最新")
-        case .updated(let count): String(localized: "chat.sync.count", defaultValue: "已同步 \(count) 条")
-        case .continuing(let count): count > 0 ? String(localized: "chat.sync.more", defaultValue: "已同步 \(count) 条，仍有待同步消息") : String(localized: "仍有待同步消息")
-        case .storageLimit: String(localized: "本机收件箱已达上限")
-        case .failed: String(localized: "未能更新")
+        case .ready: AppLanguage.text("演示收件箱")
+        case .caughtUp: AppLanguage.text("已是最新")
+        case .updated(let count): AppLanguage.text("chat.sync.count", defaultValue: "已同步 \(count) 条")
+        case .continuing(let count): count > 0 ? AppLanguage.text("chat.sync.more", defaultValue: "已同步 \(count) 条，仍有待同步消息") : AppLanguage.text("仍有待同步消息")
+        case .storageLimit: AppLanguage.text("本机收件箱已达上限")
+        case .failed: AppLanguage.text("未能更新")
         }
     }
 }
@@ -3207,7 +3220,8 @@ final class DemoStore {
 
     func canReviewForegroundReply(_ key: MessageKey, now: Date = .now) -> Bool {
         // A banner alone does not extend the stricter gate for submitting a reply.
-        guard TextDelivery.validServerID(key.serverOrLocalID),
+        guard !PrivateThread(account: boundAccount, peer: key.threadID).enabled,
+              TextDelivery.validServerID(key.serverOrLocalID),
               pendingThreadPreference(key.threadID) == nil,
               snapshot.contactChanges?.pending.contains(key.threadID) != true,
               snapshot.threadPreferences?[key.threadID]?.muted == false,
@@ -3248,7 +3262,8 @@ final class DemoStore {
         let time = now.timeIntervalSince1970.rounded(.down)
         let id = TextDelivery.protocolID(for: review.operation)
         let recipient = review.source.threadID
-        guard !Task.isCancelled, permitted(), permitsForegroundReply(review, now: now, at: instant),
+        guard !PrivateThread(account: boundAccount, peer: recipient).enabled,
+              !Task.isCancelled, permitted(), permitsForegroundReply(review, now: now, at: instant),
               review.account == driver.account, let body = ForegroundReplyReview.body(input),
               (1...Double(UInt32.max)).contains(time), id != 0, canReserveSendSlots(),
               !snapshot.messages.contains(where: { $0.delivery?.clientID == id })
@@ -4509,7 +4524,7 @@ final class DemoStore {
 
     @MainActor
     func refreshLive(authorized: () -> Bool, queueReceivedMedia: Bool = false,
-                     didCommit: () -> Void = {}, fetch: ([UInt8]) async throws -> SyncPage) async {
+                     mediaArrivalWindow: ClosedRange<TimeInterval>? = nil, didCommit: () -> Void = {}, fetch: ([UInt8]) async throws -> SyncPage) async {
         guard source == nil, !receiveCommitInProgress, !Task.isCancelled, authorized() else { return }
         lastReceiveCode = nil
         if !isOpen {
@@ -4556,7 +4571,10 @@ final class DemoStore {
                         let commitResult = try await receiveStorageWorker.run {
                             try Task.checkCancellation()
                             let mediaArrivals = queueReceivedMedia
-                                ? prepared.received.filter(AutomaticMediaItem.supportsDurableArrival).map(\.key) : []
+                                ? prepared.received.filter {
+                                    AutomaticMediaItem.supportsDurableArrival($0)
+                                        && (mediaArrivalWindow?.contains($0.timestamp) ?? true)
+                                }.map(\.key) : []
                             let generation: Int64
                             if let rows = prepared.changed {
                                 generation = try sqliteInbox.saveChanges(prepared.staged, rows: rows, generation: baselineGeneration,
@@ -4623,10 +4641,104 @@ final class DemoStore {
         }
     }
 
-    func nextMediaArrival() async throws -> SQLiteInbox.MediaArrival? {
-        guard let database = sqliteInbox else { return nil }
+    struct PrivateDestructionSelection {
+        let generation: Int64
+        let keys: Set<MessageKey>
+        let serviceKeys: Set<MessageKey>
+        let ids: Set<UUID>
+    }
+
+    func selectPrivateDestruction(thread: String) throws -> PrivateDestructionSelection {
+        guard isCachedOrdinaryContact(thread), !receiveCommitInProgress,
+              let database = sqliteInbox, let generation = inboxGeneration else { throw InboxError.conflictingReplay }
+        let rows = try database.privateFilesForDestruction(thread: thread, account: boundAccount, generation: generation)
+        guard !rows.contains(where: { activeText.contains($0.key) }) else { throw InboxError.conflictingReplay }
+        let serviceKeys = Set(rows.map(\.serviceKey))
+        return .init(generation: generation, keys: Set(rows.map(\.key)).union(serviceKeys), serviceKeys: serviceKeys,
+                     ids: Set(rows.compactMap { $0.attachedFile.flatMap { PrivateMessageCodec.id(for: $0.name) } }))
+    }
+
+    func commitPrivateDestruction(_ selection: PrivateDestructionSelection, thread: String,
+                                  through: TimeInterval, archivedIDs: Set<UUID>) throws {
+        guard !receiveCommitInProgress, isCachedOrdinaryContact(thread),
+              let database = sqliteInbox, let generation = inboxGeneration, selection.generation == generation
+        else { throw InboxError.conflictingReplay }
+        var next = snapshot.metadata()
+        var fences = next.privateEraseFences ?? [:]
+        var fence = fences[thread] ?? .init(through: through, ids: [])
+        fence.through = max(fence.through, through)
+        fence.ids.formUnion(selection.ids)
+        fence.ids.formUnion(archivedIDs)
+        fences[thread] = fence
+        next.privateEraseFences = fences
+        let affected = selection.keys.union(selection.serviceKeys)
+        next.localRecallHistory?.remove(affected)
+        next.recalled?.subtract(affected)
+        next.recallAttempts?.removeAll { affected.contains($0.key) }
+        Self.storeUnread(Self.exactUnread(in: snapshot).subtracting(affected), in: &next)
+        try next.validate(for: boundAccount, sqlite: true, partialRows: true)
+        let committed = try database.destroyPrivateFiles(next, thread: thread, keys: selection.keys, generation: generation)
+        inboxGeneration = committed
+        scopedChangedThreads = [thread]
+        scopedSummaryChanges = nil
+        snapshot = database.deferHistory(next, generation: committed)
+        scopedChangedThreads = nil
+        invalidateSentMediaPreviews()
+    }
+
+    func privateRecallIDs(in thread: String) -> Set<String> {
+        Set((snapshot.recalled ?? []).lazy.filter { $0.threadID == thread }.map(\.serverOrLocalID))
+    }
+
+    func privateFileRecalls(thread: String) async throws -> [PrivateMessageCodec.AttachmentIdentity: Date] {
+        guard isCachedOrdinaryContact(thread), canReadLocalThread(thread),
+              let database = sqliteInbox, let generation = inboxGeneration else { throw InboxError.missingDatabase }
         let account = boundAccount
-        return try await receiveStorageWorker.run { try database.nextMediaArrival(account: account) }
+        let recalled = privateRecallIDs(in: thread)
+        let files = try await receiveStorageWorker.run {
+            try database.privateFileRecalls(thread: thread, account: account, generation: generation, recalled: recalled)
+        }
+        guard boundAccount == account, inboxGeneration == generation, canReadLocalThread(thread)
+        else { throw InboxError.conflictingReplay }
+        return files
+    }
+
+    func privateFileRows(thread: String, offset: Int) async throws -> [ChatMessage] {
+        guard isCachedOrdinaryContact(thread), canReadLocalThread(thread),
+              let database = sqliteInbox, let generation = inboxGeneration else { throw InboxError.missingDatabase }
+        let account = boundAccount
+        let recalled = privateRecallIDs(in: thread)
+        let rows = try await receiveStorageWorker.run {
+            try database.privateFileRows(thread: thread, account: account, generation: generation, offset: offset, recalled: recalled)
+        }
+        guard inboxGeneration == generation, canReadLocalThread(thread) else { throw InboxError.conflictingReplay }
+        return rows.filter(isLocalReadRecord)
+    }
+
+    func privateFileRetry(thread: String, filename: String) -> FailedFileRetry? {
+        guard isCachedOrdinaryContact(thread),
+              let row = snapshot.messages.first(where: {
+                  $0.threadID == thread && $0.isLocal && $0.attachedFile?.name == filename && !isRecalled($0.serviceKey)
+              }) else { return nil }
+        return failedFileRetry(row.key)
+    }
+
+    /// A successful empty read is distinct from an unavailable database.
+    /// The downloader must not acknowledge jobs against an unread inbox.
+    func mediaArrivalRows(_ keys: Set<MessageKey>) async throws -> [MessageKey: ChatMessage] {
+        guard let database = sqliteInbox, let generation = inboxGeneration else { throw InboxError.missingDatabase }
+        let account = boundAccount
+        let rows = try await receiveStorageWorker.run {
+            try database.selectedRows(keys, account: account, generation: generation)
+        }
+        guard boundAccount == account, inboxGeneration == generation else { throw InboxError.conflictingReplay }
+        return Dictionary(rows.lazy.filter(isLocalReadRecord).map { ($0.key, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    func mediaArrivals(after: SQLiteInbox.MediaArrival?, limit: Int = 16) async throws -> [SQLiteInbox.MediaArrival] {
+        guard let database = sqliteInbox else { return [] }
+        let account = boundAccount
+        return try await receiveStorageWorker.run { try database.mediaArrivals(account: account, after: after, limit: limit) }
     }
 
     func updateMediaArrival(_ arrival: SQLiteInbox.MediaArrival, bit: Int64?, retry: Bool = false) async throws {
@@ -4635,10 +4747,10 @@ final class DemoStore {
         try await receiveStorageWorker.run { try database.updateMediaArrival(arrival, account: account, bit: bit, retry: retry) }
     }
 
-    func clearMediaArrivals() async throws {
+    func clearMediaArrivals(mask: Int64? = nil) async throws {
         guard let database = sqliteInbox else { return }
         let account = boundAccount
-        try await receiveStorageWorker.run { try database.clearMediaArrivals(account: account) }
+        try await receiveStorageWorker.run { try database.clearMediaArrivals(account: account, mask: mask) }
     }
 
     private struct ReceiveBatch: @unchecked Sendable {
@@ -4984,6 +5096,7 @@ final class DemoStore {
                   raw.attachedVoice?.unreadOnSettlement == nil, raw.attachedVoice?.streamState != .incomplete,
                   raw.expandedFromBigXML == nil
             else { throw InboxError.invalidPayload }
+            if staged.erasedPrivateFile(raw) { continue }
             let redacted = staged.recalled?.contains(raw.serviceKey) ?? false
             // A recall locks the already committed row. Replayed packets
             // cannot overwrite it or reconstruct a previously erased body.
@@ -5654,6 +5767,7 @@ final class DemoStore {
         mentioning ids: [String] = [], mentionEveryone: Bool = false,
         consuming draft: ComposerDraftConsumption = .unchanged, now: Date = Date()
     ) -> MessageKey? {
+        guard source != nil || !PrivateThread(account: boundAccount, peer: recipient).enabled else { return nil }
         if case .editor(let expectedRevision) = draft,
            savedComposerDraft(in: recipient)?.revision != expectedRevision { return nil }
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5834,18 +5948,20 @@ final class DemoStore {
     @MainActor
     func submitReviewedFileRetry(_ reviewed: FailedFileRetry, selected: PickedOutgoingFile, confirmedRecipient: String,
                                  permitted: () -> Bool, using driver: any FileSubmissionDriver & DiskFileSubmissionDriver,
-                                 now: Date = .now) async -> FailedSendRetryResult {
+                                 now: Date = .now, privateSubmit: ((FileSubmission) async -> TextSubmissionOutcome)? = nil) async -> FailedSendRetryResult {
         guard !Task.isCancelled, permitted(), driver.account == boundAccount,
               confirmedRecipient == reviewed.key.threadID, failedFileRetry(reviewed.key) == reviewed,
               reviewed.matches(selected) else { return .noLongerEligible }
         guard canReserveSendSlots() else { return .noCapacity }
         let result = await performMediaSend(to: confirmedRecipient, confirmed: confirmedRecipient, account: driver.account,
-            media: .file(selected.summary, manualDigest: selected.sha256), now: now, retrying: .file(reviewed), preview: .file(selected)) { record in
+            media: .file(selected.summary, manualDigest: selected.sha256), now: now, retrying: .file(reviewed), preview: .file(selected), privateMessage: privateSubmit != nil) { record in
             guard !Task.isCancelled, permitted(), self.ownsFileRetry(record, file: selected, reviewed: reviewed)
             else { return .notSubmitted }
             switch selected {
             case .ordinary(let file):
-                return await driver.submitFile(.init(delivery: record, file: file, confirmedRecipient: confirmedRecipient))
+                let submission = FileSubmission(delivery: record, file: file, confirmedRecipient: confirmedRecipient)
+                if let privateSubmit { return await privateSubmit(submission) }
+                return await driver.submitFile(submission)
             case .disk(let file):
                 return await driver.submitDiskFile(.init(delivery: record, file: file, confirmedRecipient: confirmedRecipient))
             }
@@ -6342,6 +6458,18 @@ final class DemoStore {
     }
 
     @MainActor
+    func sendPrivateFile(_ file: OutgoingFile, to peer: String, using driver: NativeWorkspace,
+                         permitted: () -> Bool) async -> Bool {
+        guard permitted(), isCachedOrdinaryContact(peer), PrivateMessageCodec.id(for: file.name) != nil else { return false }
+        let outcome = await performMediaSend(to: peer, confirmed: peer, account: driver.account,
+            media: .file(file.summary, manualDigest: file.sha256), now: .now, privateMessage: true) { delivery in
+            await driver.submitPrivateFile(.init(delivery: delivery, file: file, confirmedRecipient: peer), permitted: permitted)
+        }
+        if case .recorded(.accepted) = outcome { return true }
+        return false
+    }
+
+    @MainActor
     @discardableResult
     func sendDiskFile(_ file: DiskOutgoingFile, to recipient: String, confirmedRecipient: String,
                       using driver: any DiskFileSubmissionDriver, now: Date = Date()) async -> Bool {
@@ -6686,8 +6814,10 @@ final class DemoStore {
                                   media: LocalMedia, now: Date,
                                   reviewed: ReviewedMediaSend? = nil,
                                   retrying: ManualMediaRetry? = nil, preview: SentMediaSource? = nil,
+                                  privateMessage: Bool = false,
                                   submit: (TextDelivery) async -> TextSubmissionOutcome) async -> MediaSendResult {
         let time = now.timeIntervalSince1970.rounded(.down)
+        guard source != nil || PrivateThread(account: boundAccount, peer: recipient).enabled == privateMessage else { return .notStarted }
         guard !Task.isCancelled, recipient == confirmed, canMessageIdentity(recipient),
               account == snapshot.account, time.isFinite, (1...Double(UInt32.max)).contains(time),
               canReserveSendSlots() else { return .notStarted }

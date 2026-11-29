@@ -7,12 +7,12 @@ struct LocalSyncEvent: Codable, Equatable, Identifiable {
 
         var title: String {
             switch self {
-            case .messageCommitted: String(localized: "消息已同步")
-            case .messageUpdated: String(localized: "消息信息已更新")
-            case .messageRecalled: String(localized: "消息已撤回")
-            case .contactUpdated: String(localized: "联系人信息已更新")
-            case .contactRemoved: String(localized: "联系人已移除")
-            case .groupUpdated: String(localized: "群聊信息已更新")
+            case .messageCommitted: AppLanguage.text("消息已同步")
+            case .messageUpdated: AppLanguage.text("消息信息已更新")
+            case .messageRecalled: AppLanguage.text("消息已撤回")
+            case .contactUpdated: AppLanguage.text("联系人信息已更新")
+            case .contactRemoved: AppLanguage.text("联系人已移除")
+            case .groupUpdated: AppLanguage.text("群聊信息已更新")
             }
         }
 
@@ -172,17 +172,17 @@ struct LocalRecallSnapshot: Codable, Equatable, Identifiable {
 
         var title: String {
             switch self {
-            case .text: String(localized: "文字")
-            case .quote: String(localized: "引用回复")
-            case .photo: String(localized: "图片")
-            case .file: String(localized: "文件")
-            case .video: String(localized: "视频")
-            case .voice: String(localized: "语音")
-            case .sticker: String(localized: "表情")
-            case .link: String(localized: "链接或分享")
-            case .forwarded: String(localized: "合并转发")
-            case .contact: String(localized: "联系人名片")
-            case .location: String(localized: "位置")
+            case .text: AppLanguage.text("文字")
+            case .quote: AppLanguage.text("引用回复")
+            case .photo: AppLanguage.text("图片")
+            case .file: AppLanguage.text("文件")
+            case .video: AppLanguage.text("视频")
+            case .voice: AppLanguage.text("语音")
+            case .sticker: AppLanguage.text("表情")
+            case .link: AppLanguage.text("链接或分享")
+            case .forwarded: AppLanguage.text("合并转发")
+            case .contact: AppLanguage.text("联系人名片")
+            case .location: AppLanguage.text("位置")
             }
         }
 
@@ -299,6 +299,10 @@ struct LocalRecallSnapshotLog: Codable, Equatable {
     private static let byteBudget = 384 * 1024
     private(set) var entries: [LocalRecallSnapshot] = []
 
+    mutating func remove(_ keys: Set<MessageKey>) {
+        entries.removeAll { keys.contains($0.id) }
+    }
+
     func validates(recalled: Set<MessageKey>) -> Bool {
         entries.count <= Self.capacity &&
             entries.reduce(0, { $0 + $1.retainedBytes }) <= Self.byteBudget &&
@@ -410,13 +414,18 @@ final class ForegroundNoticeSound {
         guard let file = Bundle.main.url(forResource: asset, withExtension: "wav") else { return nil }
         var id: SystemSoundID = 0
         guard AudioServicesCreateSystemSoundID(file as CFURL, &id) == 0, id != 0 else { return nil }
+        // Let iOS evaluate its sound settings on every play, without changing
+        // the audio session shared with voice messages and active calls.
+        var respectsSystemSounds: UInt32 = 1
+        let size = UInt32(MemoryLayout<UInt32>.size)
+        // The property defaults to 1 for a new ID even if the setter is unavailable.
+        _ = AudioServicesSetProperty(kAudioServicesPropertyIsUISound, size, &id, size, &respectsSystemSounds)
         sound = id
     }
 
     deinit { AudioServicesDisposeSystemSoundID(sound) }
 
     func play() {
-        // Keep kAudioServicesPropertyIsUISound at its OS default.
         AudioServicesPlaySystemSound(sound)
     }
 
@@ -476,7 +485,7 @@ struct LocalSyncActivity<Destination: View>: View {
                             let page = journal.replay()
                             Section {
                                 if page.discarded > 0 {
-                                    Label(String(localized: "history.sync.pruned", defaultValue: "有 \(page.discarded) 条较早的事件已超出本机保留范围。"), systemImage: "clock.badge.exclamationmark")
+                                    Label(AppLanguage.text("history.sync.pruned", defaultValue: "有 \(page.discarded) 条较早的事件已超出本机保留范围。"), systemImage: "clock.badge.exclamationmark")
                                         .font(.footnote).foregroundStyle(.secondary)
                                 }
                                 if let last = page.events.last {
@@ -513,9 +522,9 @@ struct LocalSyncActivity<Destination: View>: View {
         .alert("修复本机同步记录？", isPresented: $confirmRepair,
                             presenting: repairReview) { frozen in
             Button("重新解析本机记录") { repair(frozen) }
-            Button(String(localized: "取消"), role: .cancel) { repairReview = nil }
+            Button(AppLanguage.text("取消"), role: .cancel) { repairReview = nil }
         } message: { frozen in
-            Text(String(localized: "history.sync.repair.scope", defaultValue: "将用当前版本重新解析 \(frozen.review.count) 条已保存在这台 iPhone 的消息记录。不会联网或推进同步游标。"))
+            Text(AppLanguage.text("history.sync.repair.scope", defaultValue: "将用当前版本重新解析 \(frozen.review.count) 条已保存在这台 iPhone 的消息记录。不会联网或推进同步游标。"))
         }
         .alert("未保存回看位置", isPresented: $couldNotMark) {
             Button("好", role: .cancel) {}
@@ -628,7 +637,7 @@ private struct PendingProjectionPreview: View {
                         NavigationLink {
                             PendingRecordDetail(record: cached, store: store, permitted: permitted)
                         } label: {
-                            LabeledContent(String(localized: "pending.record.kind", defaultValue: "指令类型 \(cached.kind)"),
+                            LabeledContent(AppLanguage.text("pending.record.kind", defaultValue: "指令类型 \(cached.kind)"),
                                            value: ByteCountFormatter.string(fromByteCount: Int64(cached.payload.count), countStyle: .file))
                         }
                     }

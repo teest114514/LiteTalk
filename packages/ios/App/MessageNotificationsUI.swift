@@ -65,8 +65,8 @@ struct MessageNotificationAccess {
 
     func makeTestRequest() -> UNNotificationRequest {
         let content = UNMutableNotificationContent()
-        content.title = String(localized: "小而美 · 测试通知")
-        content.body = String(localized: "这是一条本机测试通知，不会发送微信消息或改变未读角标。")
+        content.title = AppLanguage.text("小而美 · 测试通知")
+        content.body = AppLanguage.text("这是一条本机测试通知，不会发送微信消息或改变未读角标。")
         if sound { content.sound = .default }
         return UNNotificationRequest(identifier: Self.testID, content: content,
                                      trigger: UNTimeIntervalNotificationTrigger(timeInterval: 3, repeats: false))
@@ -150,18 +150,18 @@ struct MessageNotificationSettingsPanel: View {
                 let center = UNUserNotificationCenter.current()
                 let updated = try await MessageNotificationAccess.read(requestIfEligible: true, center: center)
                 access = updated
-                let settingsHint = String(localized: "请在系统通知设置中为小而美开启横幅和声音。")
+                let settingsHint = AppLanguage.text("请在系统通知设置中为小而美开启横幅和声音。")
                 if test {
                     guard updated.canTest else { feedback = settingsHint; return }
                     center.removeDeliveredNotifications(withIdentifiers: [MessageNotificationAccess.testID])
                     try await center.add(updated.makeTestRequest())
-                    feedback = String(localized: "已安排测试通知，约 3 秒后送达。")
+                    feedback = AppLanguage.text("已安排测试通知，约 3 秒后送达。")
                 } else if !updated.banner || !updated.sound {
                     feedback = settingsHint
                 }
             } catch {
                 access = try? await MessageNotificationAccess.read()
-                feedback = String(localized: "未能完成通知操作，请稍后重试。")
+                feedback = AppLanguage.text("未能完成通知操作，请稍后重试。")
             }
         }
     }

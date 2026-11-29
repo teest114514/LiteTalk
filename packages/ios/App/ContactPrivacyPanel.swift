@@ -24,13 +24,13 @@ struct ContactPrivacyPanel: View {
         var differences: String {
             var names: [String] = []
             if desired.chatsOnly != baseline.settings.chatsOnly {
-                names.append(desired.chatsOnly ? String(localized: "切换为仅聊天") : String(localized: "恢复聊天、朋友圈等"))
+                names.append(desired.chatsOnly ? AppLanguage.text("切换为仅聊天") : AppLanguage.text("恢复聊天、朋友圈等"))
             }
             if desired.hideMyPosts != baseline.settings.hideMyPosts {
-                names.append(desired.hideMyPosts ? String(localized: "不让对方看我的朋友圈") : String(localized: "取消不让对方看我的朋友圈"))
+                names.append(desired.hideMyPosts ? AppLanguage.text("不让对方看我的朋友圈") : AppLanguage.text("取消不让对方看我的朋友圈"))
             }
             if desired.hideTheirPosts != baseline.settings.hideTheirPosts {
-                names.append(desired.hideTheirPosts ? String(localized: "不看对方的朋友圈") : String(localized: "取消不看对方的朋友圈"))
+                names.append(desired.hideTheirPosts ? AppLanguage.text("不看对方的朋友圈") : AppLanguage.text("取消不看对方的朋友圈"))
             }
             return ListFormatter.localizedString(byJoining: names)
         }
@@ -51,9 +51,9 @@ struct ContactPrivacyPanel: View {
                     }
                     if let live {
                         Section("微信上的当前权限") {
-                            LabeledContent(String(localized: "范围"), value: live.settings.chatsOnly ? String(localized: "仅聊天") : String(localized: "聊天、朋友圈等"))
-                            LabeledContent(String(localized: "不让对方看我的朋友圈"), value: live.settings.hideMyPosts ? String(localized: "已开启") : String(localized: "未开启"))
-                            LabeledContent(String(localized: "不看对方的朋友圈"), value: live.settings.hideTheirPosts ? String(localized: "已开启") : String(localized: "未开启"))
+                            LabeledContent(AppLanguage.text("范围"), value: live.settings.chatsOnly ? AppLanguage.text("仅聊天") : AppLanguage.text("聊天、朋友圈等"))
+                            LabeledContent(AppLanguage.text("不让对方看我的朋友圈"), value: live.settings.hideMyPosts ? AppLanguage.text("已开启") : AppLanguage.text("未开启"))
+                            LabeledContent(AppLanguage.text("不看对方的朋友圈"), value: live.settings.hideTheirPosts ? AppLanguage.text("已开启") : AppLanguage.text("未开启"))
                         }
                         if !blocked {
                             Section {
@@ -112,9 +112,9 @@ struct ContactPrivacyPanel: View {
         }
         .alert("保存朋友权限？", isPresented: $confirm, presenting: proposed) { frozen in
             Button("确认保存") { submit(frozen) }
-            Button(String(localized: "取消"), role: .cancel) { proposed = nil }
+            Button(AppLanguage.text("取消"), role: .cancel) { proposed = nil }
         } message: { frozen in
-            Text(String(localized: "contacts.privacy.review", defaultValue: "「\(chat.id)」：\(frozen.differences)"))
+            Text(AppLanguage.text("contacts.privacy.review", defaultValue: "「\(chat.id)」：\(frozen.differences)"))
         }
     }
 
@@ -137,7 +137,7 @@ struct ContactPrivacyPanel: View {
             } catch {
                 if request == generation, !Task.isCancelled {
                     live = nil
-                    note = String(localized: "暂时无法编辑。需要微信返回这位联系人的完整权限。")
+                    note = AppLanguage.text("暂时无法编辑。需要微信返回这位联系人的完整权限。")
                 }
             }
         }

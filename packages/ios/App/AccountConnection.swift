@@ -86,8 +86,8 @@ enum PhoneWorkspaceEntry: Equatable {
 
     var title: String {
         switch self {
-        case .offlineDemo: String(localized: "离线演示")
-        case .needsAuthorization, .inboxUnavailable, .liveInbox: String(localized: "iPhone 直连")
+        case .offlineDemo: AppLanguage.text("离线演示")
+        case .needsAuthorization, .inboxUnavailable, .liveInbox: AppLanguage.text("iPhone 直连")
         }
     }
 

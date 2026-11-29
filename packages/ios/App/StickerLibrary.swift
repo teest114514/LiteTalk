@@ -7,7 +7,7 @@ struct StickerPackRow: Decodable, Identifiable, Equatable {
     let eligible: Bool
 
     var title: String { name.isEmpty ? "表情包" : name }
-    var displayTitle: String { name.isEmpty ? String(localized: "表情包") : name }
+    var displayTitle: String { name.isEmpty ? AppLanguage.text("表情包") : name }
     var isValid: Bool {
         StickerLibraryEdit.validPack(id) && name.utf8.count <= 512 && caption.utf8.count <= 2048 &&
             (name + caption).unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
@@ -49,10 +49,10 @@ enum StickerLibraryOutcome: String, Codable {
 
     var title: String {
         switch self {
-        case .accepted: String(localized: "已同步")
-        case .rejected: String(localized: "服务端拒绝了此操作")
-        case .notSubmitted: String(localized: "未提交。请刷新列表后检查。")
-        case .needsReview: String(localized: "结果待确认。请刷新列表，勿重复操作。")
+        case .accepted: AppLanguage.text("已同步")
+        case .rejected: AppLanguage.text("服务端拒绝了此操作")
+        case .notSubmitted: AppLanguage.text("未提交。请刷新列表后检查。")
+        case .needsReview: AppLanguage.text("结果待确认。请刷新列表，勿重复操作。")
         }
     }
 }

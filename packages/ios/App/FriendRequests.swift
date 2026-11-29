@@ -66,10 +66,10 @@ enum FriendRequestOutcome: String, Codable, Equatable {
 
     var title: String {
         switch self {
-        case .submitting, .needsReview: String(localized: "申请结果待确认")
-        case .accepted: String(localized: "微信已接受申请，等待对方处理")
-        case .rejected: String(localized: "微信未接受申请")
-        case .notSubmitted: String(localized: "申请未提交")
+        case .submitting, .needsReview: AppLanguage.text("申请结果待确认")
+        case .accepted: AppLanguage.text("微信已接受申请，等待对方处理")
+        case .rejected: AppLanguage.text("微信未接受申请")
+        case .notSubmitted: AppLanguage.text("申请未提交")
         }
     }
 }
@@ -244,10 +244,10 @@ enum FriendHistoryDeletionResult: Equatable {
     var failureMessage: String? {
         switch self {
         case .deleted: nil
-        case .changed: String(localized: "申请记录已变化，请重新核对后再删除。")
-        case .accepting: String(localized: "正在接受这位用户的申请，请等提交结束后再删除。")
-        case .storageUnavailable: String(localized: "本机无法保存更改，申请记录未删除。")
-        case .replayLimit: String(localized: "本机防止旧记录重新出现的存储已达上限，申请记录未删除。")
+        case .changed: AppLanguage.text("申请记录已变化，请重新核对后再删除。")
+        case .accepting: AppLanguage.text("正在接受这位用户的申请，请等提交结束后再删除。")
+        case .storageUnavailable: AppLanguage.text("本机无法保存更改，申请记录未删除。")
+        case .replayLimit: AppLanguage.text("本机防止旧记录重新出现的存储已达上限，申请记录未删除。")
         }
     }
 }

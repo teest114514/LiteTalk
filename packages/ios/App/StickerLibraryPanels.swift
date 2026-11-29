@@ -39,7 +39,7 @@ struct StickerLibraryPanel: View {
         .navigationBarTitleDisplayMode(.inline)
         .task(id: tab) { data = nil; status = nil; await load() }
         .onChange(of: workspace.phase) { _, phase in
-            if phase != .connected { data = nil; message = String(localized: "账户已断开。") }
+            if phase != .connected { data = nil; message = AppLanguage.text("账户已断开。") }
         }
         .onChange(of: workspace.stickerLibraryUpdate) { _, _ in
             guard tab != .catalog, !mutating, !loadingMore, workspace.phase == .connected,
@@ -61,7 +61,7 @@ struct StickerLibraryPanel: View {
                 if let id = pendingRemoval { mutate(.remove(id)) }
                 pendingRemoval = nil
             }
-            Button(String(localized: "取消"), role: .cancel) { pendingRemoval = nil }
+            Button(AppLanguage.text("取消"), role: .cancel) { pendingRemoval = nil }
         }
     }
 
@@ -75,7 +75,7 @@ struct StickerLibraryPanel: View {
                     NavigationLink {
                         StickerLibraryAssetPanel(workspace: workspace, id: id, pack: nil, select: select)
                     } label: {
-                        Label(String(localized: "stickers.index", defaultValue: "表情 \(index + 1)"), systemImage: "face.smiling")
+                        Label(AppLanguage.text("stickers.index", defaultValue: "表情 \(index + 1)"), systemImage: "face.smiling")
                     }
                     .contextMenu {
                         if index > 0 {
@@ -87,7 +87,7 @@ struct StickerLibraryPanel: View {
                         if index + 1 < ids.count {
                             Button { mutate(.move(id, after: ids[index + 1])) } label: { Label("下移一位", systemImage: "arrow.down") }
                         }
-                        Button(role: .destructive) { pendingRemoval = id } label: { Label(String(localized: "从收藏移除"), systemImage: "heart.slash") }
+                        Button(role: .destructive) { pendingRemoval = id } label: { Label(AppLanguage.text("从收藏移除"), systemImage: "heart.slash") }
                     }
                     .disabled(mutating)
                 }
@@ -99,7 +99,7 @@ struct StickerLibraryPanel: View {
         if rows.isEmpty {
             ContentUnavailableView("暂时没有表情包", systemImage: "square.stack")
         } else {
-            Section(tab == .added ? String(localized: "已添加的表情包") : String(localized: "目录精选")) {
+            Section(tab == .added ? AppLanguage.text("已添加的表情包") : AppLanguage.text("目录精选")) {
                 ForEach(rows) { row in
                     NavigationLink {
                         StickerPackPanel(workspace: workspace, pack: row, select: select)
@@ -114,7 +114,7 @@ struct StickerLibraryPanel: View {
             }
         }
         if !complete && tab == .catalog {
-            Button(loadingMore ? String(localized: "正在加载…") : String(localized: "加载更多表情包")) {
+            Button(loadingMore ? AppLanguage.text("正在加载…") : AppLanguage.text("加载更多表情包")) {
                 Task { await loadMore() }
             }
             .disabled(loadingMore || mutating)
@@ -133,7 +133,7 @@ struct StickerLibraryPanel: View {
         } catch {
             guard !Task.isCancelled, current == tab else { return }
             data = nil
-            message = String(localized: "未能读取微信表情库，可下拉重试。")
+            message = AppLanguage.text("未能读取微信表情库，可下拉重试。")
         }
     }
 
@@ -145,7 +145,7 @@ struct StickerLibraryPanel: View {
            !Task.isCancelled, tab == .catalog {
             data = page
         } else if !Task.isCancelled && tab == .catalog {
-            message = String(localized: "无法继续读取目录，请刷新后重试。")
+            message = AppLanguage.text("无法继续读取目录，请刷新后重试。")
         }
     }
 
@@ -195,13 +195,13 @@ private struct StickerPackPanel: View {
                 if detail.detail?.eligible == true, let isAdded = detail.isAdded {
                     Section {
                         Button(role: isAdded ? .destructive : nil) { ask = true } label: {
-                            Label(isAdded ? String(localized: "从微信移除") : String(localized: "免费添加到微信"), systemImage: isAdded ? "minus.circle" : "plus.circle")
+                            Label(isAdded ? AppLanguage.text("从微信移除") : AppLanguage.text("免费添加到微信"), systemImage: isAdded ? "minus.circle" : "plus.circle")
                         }
                         .disabled(busy)
                     }
-                    .alert(isAdded ? String(localized: "移除此表情包？") : String(localized: "添加这个免费表情包？"),
+                    .alert(isAdded ? AppLanguage.text("移除此表情包？") : AppLanguage.text("添加这个免费表情包？"),
                                         isPresented: $ask) {
-                        Button(isAdded ? String(localized: "移除") : String(localized: "免费添加"), role: isAdded ? .destructive : nil) {
+                        Button(isAdded ? AppLanguage.text("移除") : AppLanguage.text("免费添加"), role: isAdded ? .destructive : nil) {
                             change(added: !isAdded)
                         }
                         Button("取消", role: .cancel) {}
@@ -211,15 +211,15 @@ private struct StickerPackPanel: View {
                 }
                 if cached == nil || !idsMatch {
                     let entries = detail.entries ?? []
-                    Section(String(localized: "stickers.pack.contents", defaultValue: "内容 · \(entries.count)")) {
+                    Section(AppLanguage.text("stickers.pack.contents", defaultValue: "内容 · \(entries.count)")) {
                         ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
                             if entry.isLoadable {
                                 NavigationLink {
                                     StickerLibraryAssetPanel(workspace: workspace, id: entry.id, pack: pack.id, select: select)
-                                } label: { Label(String(localized: "stickers.index", defaultValue: "表情 \(index + 1)"), systemImage: "face.smiling") }
+                                } label: { Label(AppLanguage.text("stickers.index", defaultValue: "表情 \(index + 1)"), systemImage: "face.smiling") }
                                 .disabled(busy)
                             } else {
-                                Label(String(localized: "stickers.index", defaultValue: "表情 \(index + 1)"), systemImage: "face.smiling")
+                                Label(AppLanguage.text("stickers.index", defaultValue: "表情 \(index + 1)"), systemImage: "face.smiling")
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -274,7 +274,7 @@ private struct StickerPackPanel: View {
                     HStack(spacing: 10) {
                         PackArchiveThumbnail(bytes: cached.iconBytes(), edge: 42)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(String(localized: "stickers.pack.cached", defaultValue: "已下载 · \(cached.entries.count) 个表情")).font(.headline)
+                            Text(AppLanguage.text("stickers.pack.cached", defaultValue: "已下载 · \(cached.entries.count) 个表情")).font(.headline)
                             Text("可从本机预览").font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -294,7 +294,7 @@ private struct StickerPackPanel: View {
                     ProgressView("正在下载并校验整包…")
                 } else if detail?.detail?.eligible == true {
                     Button { downloadPack() } label: {
-                        Label(downloadStatus == .resumeAvailable ? String(localized: "继续下载") : String(localized: "下载整包"),
+                        Label(downloadStatus == .resumeAvailable ? AppLanguage.text("继续下载") : AppLanguage.text("下载整包"),
                               systemImage: "arrow.down.circle")
                     }
                     .disabled(busy)
@@ -317,7 +317,7 @@ private struct StickerPackPanel: View {
                         } label: {
                             HStack(spacing: 10) {
                                 PackArchiveThumbnail(bytes: cached.thumbnail(entry), edge: 44)
-                                Text(entry.caption.isEmpty ? String(localized: "stickers.index", defaultValue: "表情 \(index + 1)") : entry.caption)
+                                Text(entry.caption.isEmpty ? AppLanguage.text("stickers.index", defaultValue: "表情 \(index + 1)") : entry.caption)
                             }
                         }
                         .disabled(busy)
@@ -402,7 +402,7 @@ private struct StickerLibraryAssetPanel: View {
                     Button("选用此表情") { select(draft); dismiss() }
                         .buttonStyle(.borderedProminent).frame(minHeight: 44)
                 } else {
-                    Text(canSelect ? String(localized: "此格式可查看，不能作为 GIF 表情发送。") : String(localized: "本机预览 · 尚未确认当前发送权限"))
+                    Text(canSelect ? AppLanguage.text("此格式可查看，不能作为 GIF 表情发送。") : AppLanguage.text("本机预览 · 尚未确认当前发送权限"))
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } else if failed {

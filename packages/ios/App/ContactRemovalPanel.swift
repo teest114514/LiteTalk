@@ -36,7 +36,7 @@ struct ContactRemovalPanel: View {
                             Text("会话和已同步的聊天记录仍可查看。")
                                 .font(.footnote).foregroundStyle(.secondary)
                         } else if let pending = store.contactRemovalAttempt(for: peer) {
-                            Text(removing ? String(localized: "正在提交…") : pending.phase.title)
+                            Text(removing ? AppLanguage.text("正在提交…") : pending.phase.title)
                                 .foregroundStyle(.secondary)
                             Text("未确认前不会从通讯录移除，也不会自动重试。")
                                 .font(.footnote).foregroundStyle(.secondary)
@@ -87,9 +87,9 @@ struct ContactRemovalPanel: View {
         .onDisappear(perform: clear)
         .alert("删除这位联系人？", isPresented: $confirm, presenting: confirmation) { item in
             Button("确认删除", role: .destructive) { submit(item) }
-            Button(String(localized: "取消"), role: .cancel) { confirmation = nil }
+            Button(AppLanguage.text("取消"), role: .cancel) { confirmation = nil }
         } message: { item in
-            Text(String(localized: "contacts.remove.confirm", defaultValue: "解除与「\(item.peer)」的好友关系。已同步的聊天记录仍保留。"))
+            Text(AppLanguage.text("contacts.remove.confirm", defaultValue: "解除与「\(item.peer)」的好友关系。已同步的聊天记录仍保留。"))
         }
     }
 
@@ -115,7 +115,7 @@ struct ContactRemovalPanel: View {
                 if wasPending && store.isContactRemoved(peer) { note = nil }
             } catch {
                 if id == generation && !Task.isCancelled && !store.isContactRemoved(peer) {
-                    note = String(localized: "微信没有返回可核对的好友资料。")
+                    note = AppLanguage.text("微信没有返回可核对的好友资料。")
                 }
             }
         }

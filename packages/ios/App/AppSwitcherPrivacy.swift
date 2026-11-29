@@ -132,7 +132,7 @@ struct AppSwitcherPrivacyCover: UIViewRepresentable {
             name.textAlignment = .center
 
             let message = UILabel()
-            message.text = String(localized: "已隐藏聊天预览")
+            message.text = AppLanguage.text("已隐藏聊天预览")
             message.font = .preferredFont(forTextStyle: .footnote)
             message.adjustsFontForContentSizeCategory = true
             message.textColor = .secondaryLabel

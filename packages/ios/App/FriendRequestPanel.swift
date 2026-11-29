@@ -86,9 +86,9 @@ struct FriendRequestPanel: View {
         }
         .alert("发送好友申请？", isPresented: $confirm, presenting: draft) { frozen in
             Button("确认发送") { send(frozen) }
-            Button(String(localized: "取消"), role: .cancel) { draft = nil }
+            Button(AppLanguage.text("取消"), role: .cancel) { draft = nil }
         } message: { frozen in
-            Text(String(localized: "friends.request.send", defaultValue: "申请将发给「\(frozen.match.peer)」。微信接受申请不代表对方已经同意。"))
+            Text(AppLanguage.text("friends.request.send", defaultValue: "申请将发给「\(frozen.match.peer)」。微信接受申请不代表对方已经同意。"))
         }
     }
 
@@ -117,7 +117,7 @@ struct FriendRequestPanel: View {
             Label {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(verbatim: match.peer).font(.body.weight(.semibold)).textSelection(.enabled)
-                    Text(String(localized: "friends.request.searched", defaultValue: "查找：\(match.query)")).font(.caption).foregroundStyle(.secondary)
+                    Text(AppLanguage.text("friends.request.searched", defaultValue: "查找：\(match.query)")).font(.caption).foregroundStyle(.secondary)
                 }
             } icon: {
                 Image(systemName: "person.crop.circle.fill").font(.title2).foregroundStyle(.teal)
@@ -168,9 +168,9 @@ struct FriendRequestPanel: View {
                 updateHistory()
                 match = found
             } catch FriendIssue.noUsableMatch {
-                if request == generation, !Task.isCancelled { note = String(localized: "微信未返回可用结果。请核对微信号。") }
+                if request == generation, !Task.isCancelled { note = AppLanguage.text("微信未返回可用结果。请核对微信号。") }
             } catch {
-                if request == generation, !Task.isCancelled { note = String(localized: "暂时无法查找，请稍后手动再试。") }
+                if request == generation, !Task.isCancelled { note = AppLanguage.text("暂时无法查找，请稍后手动再试。") }
             }
         }
     }
@@ -180,7 +180,7 @@ struct FriendRequestPanel: View {
               !submitting, FriendDiscovery.validGreeting(frozen.greeting) else { return }
         submitting = true
         draft = nil
-        note = String(localized: "正在提交申请…")
+        note = AppLanguage.text("正在提交申请…")
         let request = generation
         Task {
             let result = await workspace.submitFriend(frozen.match, greeting: frozen.greeting, privacy: frozen.privacy)
@@ -189,7 +189,7 @@ struct FriendRequestPanel: View {
             match = nil
             greeting = ""
             privacy = .init()
-            note = result == .needsReview ? String(localized: "申请结果待确认。不会自动重发。") : result.title
+            note = result == .needsReview ? AppLanguage.text("申请结果待确认。不会自动重发。") : result.title
             updateHistory()
         }
     }
@@ -199,7 +199,7 @@ struct FriendRequestPanel: View {
         do { recent = try workspace.friendRequestHistory() }
         catch {
             recent = []
-            note = String(localized: "无法读取本机申请记录。修复本机存储前无法提交新申请。")
+            note = AppLanguage.text("无法读取本机申请记录。修复本机存储前无法提交新申请。")
         }
     }
 

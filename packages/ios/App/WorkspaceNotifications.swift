@@ -95,6 +95,7 @@ extension NativeWorkspace {
     }
 
     func scheduleCallNoticeExpiry() {
+        mediaCallStateChanged()
         #if os(iOS)
         if let ringing = foregroundRinging, ringing.cue != callNotices.presentedRingtone {
             stopForegroundRinging()
@@ -137,8 +138,8 @@ extension NativeWorkspace {
         let badge = store.homeUnreadBadgeEnabled ? store.homeUnreadBadgeCount : nil
         if let known, let key = store.newestForegroundChatAlert(excluding: known, since: start) {
             let content = UNMutableNotificationContent()
-            content.title = String(localized: "小而美")
-            content.body = String(localized: "有一条新消息")
+            content.title = AppLanguage.text("小而美")
+            content.body = AppLanguage.text("有一条新消息")
             if let badge { content.badge = NSNumber(value: badge) }
             if store.permitsForegroundChatSound(key) { content.sound = .default }
             center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))

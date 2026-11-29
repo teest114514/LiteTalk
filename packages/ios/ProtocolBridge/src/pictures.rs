@@ -366,28 +366,34 @@ pub(crate) fn saved_format(bytes: &[u8]) -> anyhow::Result<&'static str> {
     }
 }
 
-pub(crate) fn verify_download(
+#[cfg(test)]
+pub(crate) fn verify_download(fetched: DownloadedMedia, plan: &DownloadPlan, variant: Variant) -> Option<Preview> {
+    verified_preview(fetched, plan, variant).ok()
+}
+
+pub(crate) fn verified_preview(
     fetched: DownloadedMedia,
     plan: &DownloadPlan,
     variant: Variant,
-) -> Option<Preview> {
+) -> Result<Preview, crate::native_session::SessionError> {
+    use crate::native_session::SessionError;
     let (bytes, receipt) = fetched.into_parts();
     if !matches_copy(&receipt, plan)
         || (variant == Variant::Original && receipt.advertised_size_matches == Some(false))
     {
-        return None;
+        return Err(SessionError::MediaIntegrity);
     }
     if variant == Variant::VideoPoster {
-        return Some(Preview::Still { bytes: first_preview(&bytes)?, limited: false });
+        return Ok(Preview::Still { bytes: first_preview(&bytes).ok_or(SessionError::MediaFormat)?, limited: false });
     }
     if matches!(
         image::guess_format(&bytes),
         Ok(ImageFormat::Gif | ImageFormat::WebP)
     ) {
-        return motion_preview(&bytes);
+        return motion_preview(&bytes).ok_or(SessionError::MediaFormat);
     }
-    Some(Preview::Still {
-        bytes: preview(&bytes)?,
+    Ok(Preview::Still {
+        bytes: preview(&bytes).ok_or(SessionError::MediaFormat)?,
         limited: false,
     })
 }

@@ -100,8 +100,41 @@ struct Conversation: View {
     }
 
     var body: some View {
+        if let native, !chat.group {
+            let thread = PrivateThread(account: native.account, peer: chat.id)
+            PrivateModeRoute(thread: thread) {
+                PrivateConversation(chat: chat, store: store, workspace: native, thread: thread) {
+                    thread.setEnabled(false)
+                }
+            } ordinary: {
+                normal
+            }.id(thread.token)
+        } else { normal }
+    }
+
+    private var normal: some View {
         ConversationScreen(chat: chat, store: store, native: native, initialSearchTarget: initialSearchTarget)
             .id(Route(store: ObjectIdentifier(store), thread: chat.id, searchTarget: initialSearchTarget))
+    }
+}
+
+private struct PrivateModeRoute<Private: View, Ordinary: View>: View {
+    let thread: PrivateThread
+    @AppStorage private var privateMode: Bool
+    @ViewBuilder let hidden: () -> Private
+    @ViewBuilder let ordinary: () -> Ordinary
+
+    init(thread: PrivateThread, @ViewBuilder hidden: @escaping () -> Private,
+         @ViewBuilder ordinary: @escaping () -> Ordinary) {
+        self.thread = thread
+        self.hidden = hidden
+        self.ordinary = ordinary
+        _privateMode = AppStorage(wrappedValue: false, thread.modeKey)
+    }
+
+    var body: some View {
+        if privateMode || thread.destroyCutoff != nil { hidden() }
+        else { ordinary() }
     }
 }
 
@@ -502,13 +535,13 @@ private struct ConversationScreen: View {
 
     private func searchPositionNotice(found: Bool, newest: @escaping () -> Void) -> some View {
         HStack(spacing: 8) {
-            Label(found ? String(localized: "搜索定位") : String(localized: "原消息已撤回或不在本机"),
+            Label(found ? AppLanguage.text("搜索定位") : AppLanguage.text("原消息已撤回或不在本机"),
                   systemImage: found ? "scope" : "exclamationmark.circle")
                 .font(.footnote)
                 .foregroundStyle(found ? Color.teal : Color.secondary)
             Spacer(minLength: 2)
             Button(action: newest) {
-                Label(String(localized: "回到最新"), systemImage: "arrow.down")
+                Label(AppLanguage.text("回到最新"), systemImage: "arrow.down")
                     .font(.footnote.weight(.semibold))
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
@@ -525,8 +558,8 @@ private struct ConversationScreen: View {
             if canView {
                 conversation
             } else {
-                ContentUnavailableView(String(localized: "账户已断开"), systemImage: "lock", description: Text(String(localized: "重新连接后可查看会话。")))
-                    .navigationTitle(String(localized: "会话"))
+                ContentUnavailableView(AppLanguage.text("账户已断开"), systemImage: "lock", description: Text(AppLanguage.text("重新连接后可查看会话。")))
+                    .navigationTitle(AppLanguage.text("会话"))
             }
         }
         // Keep the first request attached to the destination, not to the
@@ -548,8 +581,8 @@ private struct ConversationScreen: View {
         let timelineView = ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    let accountLabel = native == nil ? String(localized: "离线演示 · 内容仅保存在本机")
-                        : canView ? String(localized: "授权账户 · 已连接") : String(localized: "授权账户 · 已断开")
+                    let accountLabel = native == nil ? AppLanguage.text("离线演示 · 内容仅保存在本机")
+                        : canView ? AppLanguage.text("授权账户 · 已连接") : AppLanguage.text("授权账户 · 已断开")
                     Label(accountLabel, systemImage: "lock")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -561,8 +594,8 @@ private struct ConversationScreen: View {
                             .padding(.vertical, 24)
                     } else if history.isEmpty {
                         if chat.isFileTransfer {
-                            ContentUnavailableView(String(localized: "在设备之间传文件"), systemImage: chat.symbol,
-                                                   description: Text(String(localized: "发送给当前微信账号的文件传输助手。用回形针选取文件，发送前可以核对。")))
+                            ContentUnavailableView(AppLanguage.text("在设备之间传文件"), systemImage: chat.symbol,
+                                                   description: Text(AppLanguage.text("发送给当前微信账号的文件传输助手。用回形针选取文件，发送前可以核对。")))
                         } else if store.usesIndexedHistory {
                             ContentUnavailableView("暂无本机消息", systemImage: "bubble.left")
                         }
@@ -574,7 +607,7 @@ private struct ConversationScreen: View {
                                   let previousFirst = timeline.revealOlder(in: history) else { return }
                             positionTimeline(at: previousFirst, in: history, placement: .top, animated: false)
                         } label: {
-                            Label(String(localized: "查看更早的本机消息"), systemImage: "clock.arrow.circlepath")
+                            Label(AppLanguage.text("查看更早的本机消息"), systemImage: "clock.arrow.circlepath")
                                 .font(.footnote.weight(.medium))
                                 .padding(.horizontal, 12)
                                 .frame(minHeight: 44)
@@ -617,7 +650,7 @@ private struct ConversationScreen: View {
                             }
                         }
                         .accessibilityElement(children: .contain)
-                        .accessibilityLabel(message.isSystemNotice ? String(localized: "系统提示") : (message.outgoing ? "我" : chat.title))
+                        .accessibilityLabel(message.isSystemNotice ? AppLanguage.text("系统提示") : (message.outgoing ? "我" : chat.title))
                     }
                     if historyNewer {
                         Button("查看较新的本机消息", action: revealStoredNewer)
@@ -693,7 +726,7 @@ private struct ConversationScreen: View {
                     Button {
                         returnToLatest(history, endingSearch: false)
                     } label: {
-                        Label(String(localized: "回到最新"), systemImage: "arrow.down")
+                        Label(AppLanguage.text("回到最新"), systemImage: "arrow.down")
                             .font(.footnote.weight(.semibold))
                             .padding(.horizontal, 13)
                             .frame(minHeight: 44)
@@ -775,14 +808,14 @@ private struct ConversationScreen: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     NavigationLink {
                         DirectoryDetail(chat: chat, store: store, workspace: native)
-                    } label: { Label(String(localized: "群聊详情"), systemImage: "person.2") }
+                    } label: { Label(AppLanguage.text("群聊详情"), systemImage: "person.2") }
                 }
             }
             if let native, canSend, !chat.group, !chat.isFileTransfer, ThreadPreferences.validThread(chat.id) {
                 ToolbarItem(placement: .topBarTrailing) {
                     NavigationLink {
                         ThreadPreferencesPanel(chat: chat, store: store, workspace: native)
-                    } label: { Label(String(localized: "聊天设置"), systemImage: "ellipsis.circle") }
+                    } label: { Label(AppLanguage.text("聊天设置"), systemImage: "ellipsis.circle") }
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
@@ -798,7 +831,7 @@ private struct ConversationScreen: View {
                         Button {
                             showGroupVoicePicker = true
                         } label: {
-                            Label(String(localized: "发起群通话"), systemImage: "phone")
+                            Label(AppLanguage.text("发起群通话"), systemImage: "phone")
                         }
                     }
                     if store.canReadLocalThread(chat.id) {
@@ -807,7 +840,7 @@ private struct ConversationScreen: View {
                                 Conversation(chat: thread, store: store, native: native, initialSearchTarget: key)
                             }
                         } label: {
-                            Label(String(localized: "聊天文件与媒体"), systemImage: "photo.on.rectangle")
+                            Label(AppLanguage.text("聊天文件与媒体"), systemImage: "photo.on.rectangle")
                         }
                     }
                     if native != nil, canSend, let boundary = store.cachedConversationReadBoundary(chat.id) {
@@ -836,7 +869,7 @@ private struct ConversationScreen: View {
                     Button {
                         composerFocused = false
                         chooseSticker = true
-                    } label: { Label(String(localized: "表情"), systemImage: "face.smiling") }
+                    } label: { Label(AppLanguage.text("表情"), systemImage: "face.smiling") }
                     Button {
                         composerFocused = false
                         recordingVoice = true
@@ -897,23 +930,23 @@ private struct ConversationScreen: View {
         }
         .alert("同步已读到微信？", isPresented: $confirmReadSync, presenting: readBoundary) { boundary in
             Button("同步此会话") { submitReadSync(boundary) }
-            Button(String(localized: "取消"), role: .cancel) {}
+            Button(AppLanguage.text("取消"), role: .cancel) {}
         } message: { boundary in
-            Text(String(localized: "thread.read.scope", defaultValue: "将「\(store.currentTitle(chat))」同步为已读，截至 \(Date(timeIntervalSince1970: TimeInterval(boundary.throughTime)).formatted(date: .abbreviated, time: .shortened))。不会同步其他会话。"))
+            Text(AppLanguage.text("thread.read.scope", defaultValue: "将「\(store.currentTitle(chat))」同步为已读，截至 \(Date(timeIntervalSince1970: TimeInterval(boundary.throughTime)).formatted(date: .abbreviated, time: .shortened))。不会同步其他会话。"))
         }
         .alert("已读同步", isPresented: $showReadFeedback) {
-            Button(String(localized: "好"), role: .cancel) {}
+            Button(AppLanguage.text("好"), role: .cancel) {}
         } message: {
             Text(readFeedback ?? "")
         }
-        .alert(String(localized: "重新载入本机草稿？"), isPresented: $confirmReloadComposer) {
-            Button(String(localized: "载入"), role: .destructive) {
+        .alert(AppLanguage.text("重新载入本机草稿？"), isPresented: $confirmReloadComposer) {
+            Button(AppLanguage.text("载入"), role: .destructive) {
                 guard canSend, scenePhase == .active else { return }
                 restoreComposerDraft()
             }
-            Button(String(localized: "取消"), role: .cancel) {}
+            Button(AppLanguage.text("取消"), role: .cancel) {}
         } message: {
-            Text(String(localized: "将替换此编辑框中尚未保存的内容，不会发送消息。"))
+            Text(AppLanguage.text("将替换此编辑框中尚未保存的内容，不会发送消息。"))
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { confirmReadSync = false; readBoundary = nil }
@@ -926,7 +959,7 @@ private struct ConversationScreen: View {
                         openAttachmentReview(draft)
                     } label: {
                         HStack(spacing: 9) {
-                            Label(String(localized: "media.attachment.draft", defaultValue: "附件草稿 · \(draft.items.count) 项"), systemImage: "paperclip")
+                            Label(AppLanguage.text("media.attachment.draft", defaultValue: "附件草稿 · \(draft.items.count) 项"), systemImage: "paperclip")
                             Spacer(minLength: 5)
                             Text("编辑").fontWeight(.semibold)
                             Image(systemName: "chevron.right").font(.caption)
@@ -942,7 +975,7 @@ private struct ConversationScreen: View {
                 if let progress = store.attachmentBatchProgress, progress.recipient == chat.id {
                     HStack(spacing: 12) {
                         ProgressView(value: Double(progress.confirmed), total: Double(progress.total)) {
-                            Text(String(localized: "media.attachment.progress", defaultValue: "发送已确认 \(progress.confirmed)/\(progress.total) 项")).font(.footnote)
+                            Text(AppLanguage.text("media.attachment.progress", defaultValue: "发送已确认 \(progress.confirmed)/\(progress.total) 项")).font(.footnote)
                         }
                         Button("停止后续") { attachmentSendTask?.cancel() }
                             .font(.footnote).frame(minHeight: 44)
@@ -954,7 +987,7 @@ private struct ConversationScreen: View {
                 if let progress = store.voiceSendProgress, progress.recipient == chat.id, progress.total > 1 {
                     HStack(spacing: 12) {
                         ProgressView(value: Double(progress.confirmed), total: Double(progress.total)) {
-                            Text(String(localized: "media.voice.progress", defaultValue: "语音已确认 \(progress.confirmed)/\(progress.total) 段")).font(.footnote)
+                            Text(AppLanguage.text("media.voice.progress", defaultValue: "语音已确认 \(progress.confirmed)/\(progress.total) 段")).font(.footnote)
                         }
                         Button("停止后续") { voiceSendTask?.cancel() }
                             .font(.footnote).frame(minHeight: 44)
@@ -974,7 +1007,7 @@ private struct ConversationScreen: View {
                             }
                         }
                         if progress.stage < 5 {
-                            Button(String(localized: "取消")) { native.cancelDiskFileSend(in: chat.id) }
+                            Button(AppLanguage.text("取消")) { native.cancelDiskFileSend(in: chat.id) }
                                 .font(.footnote)
                                 .frame(minHeight: 44)
                         }
@@ -986,7 +1019,7 @@ private struct ConversationScreen: View {
                     HStack(spacing: 8) {
                         Image(systemName: "quote.bubble").foregroundStyle(.tint)
                             .accessibilityHidden(true)
-                        Text(verbatim: WeChatEmojiDisplay.bundled.render(store.quoteOriginal(quoting)?.body ?? String(localized: "原消息已不可引用")))
+                        Text(verbatim: WeChatEmojiDisplay.bundled.render(store.quoteOriginal(quoting)?.body ?? AppLanguage.text("原消息已不可引用")))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
@@ -998,7 +1031,7 @@ private struct ConversationScreen: View {
                                 .foregroundStyle(.secondary)
                                 .frame(minWidth: 44, minHeight: 44)
                         }
-                        .accessibilityLabel(String(localized: "移除引用"))
+                        .accessibilityLabel(AppLanguage.text("移除引用"))
                     }
                     .padding(.leading, 12)
                     .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
@@ -1010,7 +1043,7 @@ private struct ConversationScreen: View {
                             .padding(.horizontal, 10).frame(minHeight: 44)
                             .background(.orange.opacity(0.15), in: Capsule())
                     }
-                    .accessibilityHint(String(localized: "移除全体提醒"))
+                    .accessibilityHint(AppLanguage.text("移除全体提醒"))
                 } else if !mentioning.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
@@ -1023,21 +1056,21 @@ private struct ConversationScreen: View {
                                         .frame(minHeight: 44)
                                         .background(.teal.opacity(0.12), in: Capsule())
                                 }
-                                .accessibilityHint(String(localized: "移除此提及"))
+                                .accessibilityHint(AppLanguage.text("移除此提及"))
                             }
                         }
                     }
                 }
                 if composerDraftConflict {
                     HStack {
-                        Text(String(localized: "此会话的本机草稿已在别处更新。"))
+                        Text(AppLanguage.text("此会话的本机草稿已在别处更新。"))
                         Spacer(minLength: 4)
-                        Button(String(localized: "重新载入")) { confirmReloadComposer = true }
+                        Button(AppLanguage.text("重新载入")) { confirmReloadComposer = true }
                             .frame(minHeight: 44)
                     }
                     .font(.footnote)
                 } else if composerDraftNotSaved {
-                    Label(String(localized: "草稿未能保存；关闭前可复制当前文字。"), systemImage: "exclamationmark.circle")
+                    Label(AppLanguage.text("草稿未能保存；关闭前可复制当前文字。"), systemImage: "exclamationmark.circle")
                         .font(.footnote).foregroundStyle(.orange)
                 }
                 composerInput(importing: importing)
@@ -1114,13 +1147,13 @@ private struct ConversationScreen: View {
         .fileImporter(isPresented: $chooseFile, allowedContentTypes: [.data], allowsMultipleSelection: true) { selection in
             switch selection {
             case .success(let urls): readFiles(urls, mode: fileImportMode)
-            case .failure: fileError = String(localized: "无法从「文件」读取附件。")
+            case .failure: fileError = AppLanguage.text("无法从「文件」读取附件。")
             }
         }
         .sheet(isPresented: $showAttachmentPaste) {
             VStack(alignment: .center, spacing: 14) {
                 Text("粘贴附件").font(.headline)
-                Text(String(localized: "media.attachment.paste", defaultValue: "将支持的图片、视频或文件加入「\(store.currentTitle(chat))」的草稿，不会发送。"))
+                Text(AppLanguage.text("media.attachment.paste", defaultValue: "将支持的图片、视频或文件加入「\(store.currentTitle(chat))」的草稿，不会发送。"))
                     .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 PasteButton(supportedContentTypes: ProviderAttachmentBatch.contentTypes) { providers in
                     showAttachmentPaste = false
@@ -1128,7 +1161,7 @@ private struct ConversationScreen: View {
                 }
                 .controlSize(.large)
                 .disabled(!canSend)
-                Button(String(localized: "取消")) { showAttachmentPaste = false }
+                Button(AppLanguage.text("取消")) { showAttachmentPaste = false }
             }
             .padding(24)
             .presentationDetents([.medium])
@@ -1145,7 +1178,7 @@ private struct ConversationScreen: View {
                     let driver: any LinkSubmissionDriver
                     if let native { driver = native } else { driver = FixtureTextDriver() }
                     if !(await store.sendLink(card, to: chat.id, confirmedRecipient: chat.id, using: driver)) {
-                        linkNotice = String(localized: "无法保存链接卡片的发送状态。请先检查会话，避免重复发送。")
+                        linkNotice = AppLanguage.text("无法保存链接卡片的发送状态。请先检查会话，避免重复发送。")
                     }
                 }
             }
@@ -1156,12 +1189,12 @@ private struct ConversationScreen: View {
                     guard linkToOpen == selection, canView, scenePhase == .active,
                           selection.id.threadID == chat.id, store.isCurrentWebLink(selection) else {
                         linkToOpen = nil
-                        linkNotice = String(localized: "此链接已不可打开。")
+                        linkNotice = AppLanguage.text("此链接已不可打开。")
                         return
                     }
                     linkToOpen = nil
                     openURL(selection.address) { accepted in
-                        if !accepted { linkNotice = String(localized: "系统无法打开此地址。") }
+                        if !accepted { linkNotice = AppLanguage.text("系统无法打开此地址。") }
                     }
                 }
             } else {
@@ -1237,7 +1270,7 @@ private struct ConversationScreen: View {
                                          textPermitted: text.map(permitsCombinedText) ?? false) { order in
                 guard scenePhase == .active, canSend, attachmentReview?.id == media.id else { return }
                 if !store.editAttachmentDraft(in: chat.id, revision: media.id, order: order) {
-                    attachmentError = String(localized: "附件已更新，请重新核对。")
+                    attachmentError = AppLanguage.text("附件已更新，请重新核对。")
                 }
                 attachmentReview = nil
             } submit: { order, includeText in
@@ -1266,13 +1299,13 @@ private struct ConversationScreen: View {
                     .frame(minWidth: 44, minHeight: 44)
                 }
                 .disabled(openingPhoto || !canSend || store.attachmentBatchProgress != nil || attachmentSendTask != nil)
-                .accessibilityLabel(String(localized: "chat.composer.photos", defaultValue: "从相册选图，最多 \(ReviewedPictureBatch.limit) 张"))
+                .accessibilityLabel(AppLanguage.text("chat.composer.photos", defaultValue: "从相册选图，最多 \(ReviewedPictureBatch.limit) 张"))
                 if chat.id.hasSuffix("@chatroom") {
                     Button { chooseMembers = true } label: {
                         Image(systemName: "at").font(.title3.weight(.semibold))
                             .frame(minWidth: 44, minHeight: 44)
                     }
-                    .accessibilityLabel(String(localized: "提及群成员"))
+                    .accessibilityLabel(AppLanguage.text("提及群成员"))
                     .disabled(!canSend)
                 }
             }
@@ -1282,7 +1315,7 @@ private struct ConversationScreen: View {
     }
 
     private var composerEditor: some View {
-        TextField(native == nil ? String(localized: "输入演示消息") : String(localized: "输入消息"), text: $draft, axis: .vertical)
+        TextField(native == nil ? AppLanguage.text("输入演示消息") : AppLanguage.text("输入消息"), text: $draft, axis: .vertical)
             .textFieldStyle(.roundedBorder)
             .lineLimit(typeSize.isAccessibilitySize ? 2...3 : 1...4)
             .frame(maxWidth: .infinity, minHeight: 44)
@@ -1302,7 +1335,7 @@ private struct ConversationScreen: View {
                     .font(.system(size: 32))
                     .frame(minWidth: 44, minHeight: 44)
             }
-            .accessibilityLabel(String(localized: "录制或导入语音消息"))
+            .accessibilityLabel(AppLanguage.text("录制或导入语音消息"))
             .disabled(!canSend || native?.voiceDisplay != nil || voiceSendTask != nil || store.voiceSendProgress != nil)
         } else {
             Button {
@@ -1317,8 +1350,8 @@ private struct ConversationScreen: View {
                     .font(.system(size: 32))
                     .frame(minWidth: 44, minHeight: 44)
             }
-            .accessibilityLabel(attachments?.containsOriginalMedia == true ? String(localized: "核对附件") :
-                                (native == nil ? String(localized: "提交本机演示消息") : String(localized: "发送消息")))
+            .accessibilityLabel(attachments?.containsOriginalMedia == true ? AppLanguage.text("核对附件") :
+                                (native == nil ? AppLanguage.text("提交本机演示消息") : AppLanguage.text("发送消息")))
             .disabled(!canSend || (text.map { !permitsCombinedText($0) } ?? false) ||
                       (attachments != nil && (attachmentSendTask != nil || store.attachmentBatchProgress != nil ||
                                               openingPhoto || importingVideo || importingFile)))
@@ -1326,25 +1359,25 @@ private struct ConversationScreen: View {
     }
 
     private func conversationDialogs<Content: View>(for content: Content) -> some View {
-        content.alert(String(localized: "提醒群内所有人？"),
+        content.alert(AppLanguage.text("提醒群内所有人？"),
                             isPresented: $confirmEveryoneSend) {
-            Button(String(localized: "发送并提醒所有人")) {
+            Button(AppLanguage.text("发送并提醒所有人")) {
                 let intent = pending
                 pending = nil
                 if let intent, mentionsEveryone(intent) { dispatch(intent) }
             }
-            Button(String(localized: "取消"), role: .cancel) { pending = nil }
+            Button(AppLanguage.text("取消"), role: .cancel) { pending = nil }
         } message: {
-            Text(String(localized: "chat.send.everyone", defaultValue: "会在「\(store.currentTitle(chat))」提醒全体成员。发送前将重新核验你的群权限。"))
+            Text(AppLanguage.text("chat.send.everyone", defaultValue: "会在「\(store.currentTitle(chat))」提醒全体成员。发送前将重新核验你的群权限。"))
         }
-        .alert(String(localized: "未取消发送"), isPresented: Binding(get: { queuedCancellationError != nil },
+        .alert(AppLanguage.text("未取消发送"), isPresented: Binding(get: { queuedCancellationError != nil },
                                                  set: { if !$0 { queuedCancellationError = nil } })) {
-            Button(String(localized: "好"), role: .cancel) { queuedCancellationError = nil }
+            Button(AppLanguage.text("好"), role: .cancel) { queuedCancellationError = nil }
         } message: {
             if let queuedCancellationError { Text(queuedCancellationError) }
         }
-        .alert(String(localized: "撤回这条消息？"), isPresented: $confirmRecall) {
-            Button(String(localized: "撤回消息"), role: .destructive) {
+        .alert(AppLanguage.text("撤回这条消息？"), isPresented: $confirmRecall) {
+            Button(AppLanguage.text("撤回消息"), role: .destructive) {
                 if let prompt = pendingRecall, let native, canSend, !native.syncing, scenePhase == .active {
                     Task {
                         guard canSend, !native.syncing, scenePhase == .active else { return }
@@ -1357,54 +1390,54 @@ private struct ConversationScreen: View {
                 } else { recallNotice = true }
                 pendingRecall = nil
             }
-            Button(String(localized: "取消"), role: .cancel) { pendingRecall = nil }
+            Button(AppLanguage.text("取消"), role: .cancel) { pendingRecall = nil }
         } message: {
-            Text(String(localized: "chat.recall.scope", defaultValue: "「\(store.currentTitle(chat))」中的消息将尝试撤回。如果超出微信允许的时间，可能无法撤回。"))
+            Text(AppLanguage.text("chat.recall.scope", defaultValue: "「\(store.currentTitle(chat))」中的消息将尝试撤回。如果超出微信允许的时间，可能无法撤回。"))
         }
         .alert("链接卡片", isPresented: Binding(get: { linkNotice != nil }, set: { if !$0 { linkNotice = nil } })) {
-            Button(String(localized: "好"), role: .cancel) { linkNotice = nil }
+            Button(AppLanguage.text("好"), role: .cancel) { linkNotice = nil }
         } message: {
             Text(linkNotice ?? "")
         }
-        .alert(String(localized: "未能提交撤回"), isPresented: $recallNotice) {
-            Button(String(localized: "好"), role: .cancel) {}
+        .alert(AppLanguage.text("未能提交撤回"), isPresented: $recallNotice) {
+            Button(AppLanguage.text("好"), role: .cancel) {}
         } message: {
-            Text(String(localized: "请刷新会话，确认所选消息仍可撤回。"))
+            Text(AppLanguage.text("请刷新会话，确认所选消息仍可撤回。"))
         }
         .alert("无法保存表情发送状态", isPresented: $stickerError) {
-            Button(String(localized: "好"), role: .cancel) {}
+            Button(AppLanguage.text("好"), role: .cancel) {}
         } message: {
             Text("请先检查会话记录，不要重复发送。")
         }
         .alert("语音发送", isPresented: Binding(get: { voiceStatus != nil }, set: { if !$0 { voiceStatus = nil } })) {
-            Button(String(localized: "好"), role: .cancel) { voiceStatus = nil }
+            Button(AppLanguage.text("好"), role: .cancel) { voiceStatus = nil }
         } message: {
             Text(voiceStatus ?? "")
         }
         .alert("附件草稿", isPresented: Binding(get: { attachmentError != nil }, set: { if !$0 { attachmentError = nil } })) {
-            Button(String(localized: "好"), role: .cancel) { attachmentError = nil }
+            Button(AppLanguage.text("好"), role: .cancel) { attachmentError = nil }
         } message: {
             Text(attachmentError ?? "")
         }
         .alert("视频", isPresented: Binding(get: { videoError != nil }, set: { if !$0 { videoError = nil } })) {
-            Button(String(localized: "好"), role: .cancel) { videoError = nil }
+            Button(AppLanguage.text("好"), role: .cancel) { videoError = nil }
         } message: {
             Text(videoError ?? "")
         }
-        .alert(String(localized: "文件"), isPresented: Binding(get: { fileError != nil }, set: { if !$0 { fileError = nil } })) {
-            Button(String(localized: "好"), role: .cancel) { fileError = nil }
+        .alert(AppLanguage.text("文件"), isPresented: Binding(get: { fileError != nil }, set: { if !$0 { fileError = nil } })) {
+            Button(AppLanguage.text("好"), role: .cancel) { fileError = nil }
         } message: {
             Text(fileError ?? "")
         }
         .alert("图片", isPresented: Binding(get: { pictureError != nil }, set: { if !$0 { pictureError = nil } })) {
-            Button(String(localized: "好"), role: .cancel) { pictureError = nil }
+            Button(AppLanguage.text("好"), role: .cancel) { pictureError = nil }
         } message: {
             Text(pictureError ?? "")
         }
-        .alert(String(localized: "无法保存消息"), isPresented: $invalid) {
-            Button(String(localized: "好"), role: .cancel) {}
+        .alert(AppLanguage.text("无法保存消息"), isPresented: $invalid) {
+            Button(AppLanguage.text("好"), role: .cancel) {}
         } message: {
-            Text(String(localized: "请检查本机存储和引用状态，或缩短消息后重试。"))
+            Text(AppLanguage.text("请检查本机存储和引用状态，或缩短消息后重试。"))
         }
     }
 
@@ -1434,9 +1467,9 @@ private struct ConversationScreen: View {
                 guard scenePhase == .active, canView, message.threadID == chat.id,
                       let source = store.currentCopyableChatText(for: message.key) else { return }
                 ChatClipboard.copy(source)
-                UIAccessibility.post(notification: .announcement, argument: String(localized: "已复制原文"))
+                UIAccessibility.post(notification: .announcement, argument: AppLanguage.text("已复制原文"))
             } label: {
-                Label(String(localized: "复制原文"), systemImage: "document.on.document")
+                Label(AppLanguage.text("复制原文"), systemImage: "document.on.document")
             }
         }
         if canSend, store.quoteOriginal(message.key, cachedOnly: true) != nil {
@@ -1445,7 +1478,7 @@ private struct ConversationScreen: View {
                 quoting = message.key
                 composerFocused = true
             } label: {
-                Label(String(localized: "引用回复"), systemImage: "quote.bubble")
+                Label(AppLanguage.text("引用回复"), systemImage: "quote.bubble")
             }
         }
         if native != nil, canSend, let target = store.recallTarget(message.key, cachedOnly: true) {
@@ -1454,7 +1487,7 @@ private struct ConversationScreen: View {
                 pendingRecall = .init(visibleKey: message.key, target: target)
                 confirmRecall = true
             } label: {
-                Label(String(localized: "撤回消息"), systemImage: "arrow.uturn.backward")
+                Label(AppLanguage.text("撤回消息"), systemImage: "arrow.uturn.backward")
             }
         }
     }
@@ -1582,7 +1615,7 @@ private struct ConversationScreen: View {
                     if phase == .queued {
                         VStack(alignment: .trailing, spacing: 2) {
                             Button { prepare(.queued(message.key)) } label: {
-                                Label(native == nil ? "提交本机演示" : String(localized: "发送"), systemImage: "arrow.up.circle")
+                                Label(native == nil ? "提交本机演示" : AppLanguage.text("发送"), systemImage: "arrow.up.circle")
                                     .font(.footnote)
                                     .padding(.vertical, 5)
                             }
@@ -1591,7 +1624,7 @@ private struct ConversationScreen: View {
                             Button(role: .destructive) {
                                 cancelQueuedSend(message.key)
                             } label: {
-                                Label(String(localized: "取消发送"), systemImage: "xmark.circle")
+                                Label(AppLanguage.text("取消发送"), systemImage: "xmark.circle")
                                     .font(.footnote)
                                     .padding(.vertical, 5)
                             }
@@ -1614,7 +1647,7 @@ private struct ConversationScreen: View {
     @ViewBuilder
     private func messageContent(_ message: ChatMessage) -> some View {
         if message.isUnsupportedApplicationMessage {
-            Label(String(localized: "暂不支持的消息"), systemImage: "questionmark.bubble")
+            Label(AppLanguage.text("暂不支持的消息"), systemImage: "questionmark.bubble")
                 .font(.subheadline).foregroundStyle(.secondary)
                 .padding(12)
                 .background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
@@ -1663,7 +1696,7 @@ private struct ConversationScreen: View {
                     InlineStickerBubble(key: message.key, sticker: sticker, store: store, workspace: native)
                 }
                 .buttonStyle(.plain)
-                .accessibilityHint(String(localized: "轻点查看"))
+                .accessibilityHint(AppLanguage.text("轻点查看"))
             } else {
                 let issue: StickerDownloadIssue = sticker.hasBlockedAddress == true ? .addressNotApproved : .noSource
                 VStack(alignment: .leading, spacing: 2) {
@@ -1677,34 +1710,34 @@ private struct ConversationScreen: View {
             if !message.isLocal && voice.protectedPacket != nil {
                 Button { playingVoice = .init(key: message.key) } label: {
                     VoiceCard(voice: voice, note: native?.hasCachedVoice(message.key, cachedOnly: true) == true
-                              ? String(localized: "已下载 · 轻点播放") : String(localized: "轻点播放"))
+                              ? AppLanguage.text("已下载 · 轻点播放") : AppLanguage.text("轻点播放"))
                 }
                 .buttonStyle(.plain)
                 .disabled(native?.voiceDisplay != nil)
             } else {
-                VoiceCard(voice: voice, note: message.isLocal ? nil : String(localized: "暂不可播放"))
+                VoiceCard(voice: voice, note: message.isLocal ? nil : AppLanguage.text("暂不可播放"))
             }
         } else if let video = message.attachedVideo {
             if !message.isLocal && !video.copies.isEmpty {
                 Button { openGallery(message.key) } label: {
-                    VideoCard(video: video, note: String(localized: "轻点播放"), enabled: true,
+                    VideoCard(video: video, note: AppLanguage.text("轻点播放"), enabled: true,
                               poster: native?.cachedVideoPoster(message.key, in: store, cachedOnly: true))
                 }
                 .buttonStyle(.plain)
             } else {
-                VideoCard(video: video, note: message.isLocal ? nil : String(localized: "暂不可播放"), enabled: false)
+                VideoCard(video: video, note: message.isLocal ? nil : AppLanguage.text("暂不可播放"), enabled: false)
             }
         } else if let file = message.attachedFile {
             if !message.isLocal && file.protectedPacket != nil {
                 Button { filePreview = .init(key: message.key) } label: {
                     let ready = native?.cachedFile(message.key, cachedOnly: true) != nil
-                    AttachmentCard(file: file, status: ready ? String(localized: "已下载") : String(localized: "查看文件"),
+                    AttachmentCard(file: file, status: ready ? AppLanguage.text("已下载") : AppLanguage.text("查看文件"),
                                    action: ready ? "checkmark.circle" : "arrow.down.circle")
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("打开文件详情")
             } else {
-                AttachmentCard(file: file, status: message.isLocal ? nil : String(localized: "暂不支持下载"), action: nil)
+                AttachmentCard(file: file, status: message.isLocal ? nil : AppLanguage.text("暂不支持下载"), action: nil)
             }
         } else if let attached = message.attachedImage {
             if attached.variants.isEmpty {
@@ -2207,7 +2240,7 @@ private struct ConversationGalleryControls: View {
             Text("\(position + 1) / \(count)")
                 .font(.subheadline.monospacedDigit().weight(.medium))
                 .foregroundStyle(.secondary)
-                .accessibilityLabel(String(localized: "media.item.position", defaultValue: "第 \(position + 1) 项，共 \(count) 项"))
+                .accessibilityLabel(AppLanguage.text("media.item.position", defaultValue: "第 \(position + 1) 项，共 \(count) 项"))
             arrow(.next, enabled: position + 1 < count, title: "下一项", symbol: "chevron.forward")
             Spacer(minLength: 4)
             Button(action: locate) {
@@ -2747,19 +2780,19 @@ private struct VideoPlaybackPanel: View {
                         } else {
                             VStack(spacing: 12) {
                                 Image(systemName: "play.rectangle").font(.largeTitle).foregroundStyle(.teal).accessibilityHidden(true)
-                                Text(failed ? String(localized: "暂时无法下载") : (verified != nil ? String(localized: "已校验，可以保存") : String(localized: "下载后播放"))).font(.headline)
+                                Text(failed ? AppLanguage.text("暂时无法下载") : (verified != nil ? AppLanguage.text("已校验，可以保存") : AppLanguage.text("下载后播放"))).font(.headline)
                                 if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
                                 Text(ByteCountFormatter.string(fromByteCount: Int64(copy.byteCount), countStyle: .file))
                                     .font(.subheadline).foregroundStyle(.secondary)
                                 if loading {
                                     ProgressView(value: Double(min(receivedBytes, copy.byteCount)), total: Double(copy.byteCount)) {
-                                        Text(receivedBytes < copy.byteCount ? String(localized: "正在下载…") : String(localized: "正在校验…"))
+                                        Text(receivedBytes < copy.byteCount ? AppLanguage.text("正在下载…") : AppLanguage.text("正在校验…"))
                                     }
                                     .padding(.horizontal, 20)
                                     Button("取消下载", role: .cancel) { clear() }
                                 } else if verified == nil {
                                     let cached = workspace?.cachedVideo(key, kind: copy.kind) != nil
-                                    Button(cached ? String(localized: "播放已下载的视频") : (failed ? String(localized: "重试下载") : String(localized: "下载视频"))) { load(copy, from: video) }
+                                    Button(cached ? AppLanguage.text("播放已下载的视频") : (failed ? AppLanguage.text("重试下载") : AppLanguage.text("下载视频"))) { load(copy, from: video) }
                                         .buttonStyle(.borderedProminent)
                                         .frame(minHeight: 44)
                                 }
@@ -2771,9 +2804,13 @@ private struct VideoPlaybackPanel: View {
                             Button {
                                 if available == video && verified.ready { exportSelection = verified }
                             } label: {
-                                Label(exported ? String(localized: "已保存 · 再存一份") : String(localized: "保存到「文件」"), systemImage: "square.and.arrow.down")
+                                Label(exported ? AppLanguage.text("已保存 · 再存一份") : AppLanguage.text("保存到「文件」"), systemImage: "square.and.arrow.down")
                             }
                             .buttonStyle(.bordered)
+                            if copy.kind == .original, let workspace {
+                                KeepLocalOriginalButton(staging: verified.staging, url: verified.url, key: key,
+                                                        kind: .originalVideo, store: store, workspace: workspace)
+                            }
                             if playback != nil, let source = PhotosMediaSource(video: verified) {
                                 PhotosMediaSaveButton(source: source) {
                                     scene == .active && available == video && self.verified === verified &&
@@ -2951,7 +2988,7 @@ private struct ChannelsPlaybackPanel: View {
                                             playback.player.pause()
                                             exportCopy = verified
                                         } label: {
-                                            Label(savedCopy ? String(localized: "已保存 · 再存一份") : String(localized: "保存视频到「文件」"),
+                                            Label(savedCopy ? AppLanguage.text("已保存 · 再存一份") : AppLanguage.text("保存视频到「文件」"),
                                                   systemImage: "square.and.arrow.down")
                                                 .frame(minHeight: 44)
                                         }
@@ -2970,20 +3007,20 @@ private struct ChannelsPlaybackPanel: View {
                                 VStack(spacing: 12) {
                                     Image(systemName: failed ? "exclamationmark.circle" : "play.rectangle.fill")
                                         .font(.largeTitle).foregroundStyle(.teal).accessibilityHidden(true)
-                                    Text(failed ? String(localized: "暂时无法下载视频") : String(localized: "下载后播放或保存")).font(.headline)
-                                    Text(failed ? String(localized: "请检查连接和视频是否仍可播放。") :
+                                    Text(failed ? AppLanguage.text("暂时无法下载视频") : AppLanguage.text("下载后播放或保存")).font(.headline)
+                                    Text(failed ? AppLanguage.text("请检查连接和视频是否仍可播放。") :
                                             "通过当前微信账户加载，支持 32 MiB 以内的单个视频。")
                                         .font(.footnote).foregroundStyle(.secondary)
                                         .multilineTextAlignment(.center)
                                     if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
                                     if pending != nil {
                                         ProgressView(receivedBytes > 0
-                                            ? String(localized: "media.received.pending", defaultValue: "已接收 \(ByteCountFormatter.string(fromByteCount: Int64(receivedBytes), countStyle: .file)) · 尚未校验")
-                                            : String(localized: "正在连接视频服务…"))
+                                            ? AppLanguage.text("media.received.pending", defaultValue: "已接收 \(ByteCountFormatter.string(fromByteCount: Int64(receivedBytes), countStyle: .file)) · 尚未校验")
+                                            : AppLanguage.text("正在连接视频服务…"))
                                         Button("取消下载", role: .cancel) { clear() }
                                             .frame(minHeight: 44)
                                     } else {
-                                        Button(failed ? String(localized: "重试下载") : String(localized: "下载视频")) { load(card) }
+                                        Button(failed ? AppLanguage.text("重试下载") : AppLanguage.text("下载视频")) { load(card) }
                                             .buttonStyle(.borderedProminent).frame(minHeight: 44)
                                     }
                                 }
@@ -3153,7 +3190,7 @@ private struct ConversationAttachmentReview: View {
                             if text.mentionEveryone {
                                 Label("将提醒群内所有人", systemImage: "at").foregroundStyle(.orange)
                             } else if !text.mentions.isEmpty {
-                                Text(String(localized: "media.attachment.mentions", defaultValue: "将提及 \(text.mentions.count) 位群成员"))
+                                Text(AppLanguage.text("media.attachment.mentions", defaultValue: "将提及 \(text.mentions.count) 位群成员"))
                                     .font(.footnote).foregroundStyle(.secondary)
                             }
                             Text(verbatim: text.text.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -3180,7 +3217,7 @@ private struct ConversationAttachmentReview: View {
                 } header: {
                     Text("附件发送顺序")
                 } footer: {
-                    Text(simulated ? String(localized: "仅在本机演示，不会上传。") :
+                    Text(simulated ? AppLanguage.text("仅在本机演示，不会上传。") :
                          "点「编辑」可排序或移除。原图和原视频可能保留拍摄信息。选了文字时，文字确认后才发送附件。")
                 }
             }
@@ -3193,8 +3230,8 @@ private struct ConversationAttachmentReview: View {
             .safeAreaInset(edge: .bottom) {
                 VStack(spacing: 5) {
                     Button { submit(order, includeText) } label: {
-                        Label(simulated ? String(localized: "本机演示") :
-                              (includeText && text?.mentionEveryone == true ? String(localized: "发送并提醒所有人") : String(localized: "发送")),
+                        Label(simulated ? AppLanguage.text("本机演示") :
+                              (includeText && text?.mentionEveryone == true ? AppLanguage.text("发送并提醒所有人") : AppLanguage.text("发送")),
                               systemImage: "arrow.up.circle.fill")
                             .frame(maxWidth: .infinity, minHeight: 44)
                     }
@@ -3215,13 +3252,13 @@ private struct ConversationAttachmentReview: View {
         switch entry {
         case .file(let item):
             AttachmentCard(file: item.summary,
-                           status: item.summary.sourceSHA256 != nil ? String(localized: "分段上传并回读校验") : nil, action: nil)
+                           status: item.summary.sourceSHA256 != nil ? AppLanguage.text("分段上传并回读校验") : nil, action: nil)
         case .picture(let item):
             PhotoBatchThumbnail(jpeg: item.picture.jpeg)
                 .frame(width: 64, height: 60)
                 .clipped()
-            let title = item.picture.original == nil ? String(localized: "压缩图片") :
-                (item.picture.convertedToJPEG ? String(localized: "原尺寸 JPEG（已转换）") : String(localized: "原图"))
+            let title = item.picture.original == nil ? AppLanguage.text("压缩图片") :
+                (item.picture.convertedToJPEG ? AppLanguage.text("原尺寸 JPEG（已转换）") : AppLanguage.text("原图"))
             VStack(alignment: .leading, spacing: 4) {
                 Text(title).font(.subheadline.weight(.semibold))
                 if item.firstFrameOnly {
@@ -3238,8 +3275,8 @@ private struct ConversationAttachmentReview: View {
                     .accessibilityHidden(true)
             }
             VStack(alignment: .leading, spacing: 4) {
-                Text(item.payload.original == nil ? String(localized: "压缩视频") : String(localized: "原视频及播放版")).font(.subheadline.weight(.semibold))
-                Text(String(localized: "media.video.duration", defaultValue: "\(item.payload.seconds) 秒 · \(size(entry.memoryBytes + entry.stagedBytes))"))
+                Text(item.payload.original == nil ? AppLanguage.text("压缩视频") : AppLanguage.text("原视频及播放版")).font(.subheadline.weight(.semibold))
+                Text(AppLanguage.text("media.video.duration", defaultValue: "\(item.payload.seconds) 秒 · \(size(entry.memoryBytes + entry.stagedBytes))"))
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
@@ -3277,6 +3314,50 @@ struct VerifiedAttachmentExporter: UIViewControllerRepresentable {
 }
 
 @MainActor
+private struct KeepLocalOriginalButton: View {
+    let staging: AttachmentStaging
+    let url: URL
+    let key: MessageKey
+    let kind: LocalMediaStatus.Variant
+    var quoted = false
+    let store: DemoStore
+    let workspace: NativeWorkspace
+    @State private var kept: Bool?
+    @State private var operation: Task<Void, Never>?
+    @State private var failed = false
+
+    var body: some View {
+        if let kept {
+            Button {
+                guard operation == nil else { return }
+                failed = false
+                operation = Task {
+                    let saved = await workspace.setOriginalKept(!kept, staging: staging, url: url,
+                        key: key, kind: kind, quoted: quoted, in: store)
+                    guard !Task.isCancelled else { return }
+                    if saved { self.kept = !kept }
+                    else { failed = true }
+                    operation = nil
+                }
+            } label: {
+                Label(kept ? "取消保留在本机" : "保留在本机", systemImage: kept ? "pin.slash" : "pin")
+            }
+            .disabled(operation != nil)
+            if operation != nil { ProgressView("正在更新本机副本…").font(.caption) }
+            if failed {
+                Text("无法更新本机副本，请检查剩余空间后重试。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        Color.clear.frame(height: 0)
+            .accessibilityHidden(true)
+            .task(id: staging.id) {
+                kept = await workspace.isOriginalKept(staging, key: key, kind: kind, quoted: quoted, in: store)
+            }
+            .onDisappear { operation?.cancel(); operation = nil }
+    }
+}
+
 private struct FileDownloadPanel: View {
     let key: MessageKey
     let store: DemoStore
@@ -3307,7 +3388,7 @@ private struct FileDownloadPanel: View {
                 if let file = available {
                     Form {
                         Section {
-                            AttachmentCard(file: file, status: exported ? String(localized: "已保存") : (checkedCopy == nil ? nil : String(localized: "已下载")), action: nil)
+                            AttachmentCard(file: file, status: exported ? AppLanguage.text("已保存") : (checkedCopy == nil ? nil : AppLanguage.text("已下载")), action: nil)
                         }
                         Section {
                             if let verified = checkedCopy {
@@ -3316,10 +3397,14 @@ private struct FileDownloadPanel: View {
                                 } label: {
                                     Label("保存到「文件」", systemImage: "square.and.arrow.down")
                                 }
+                                if let workspace {
+                                    KeepLocalOriginalButton(staging: verified, url: verified.url, key: key, kind: .file,
+                                                            store: store, workspace: workspace)
+                                }
                             } else if let pending {
                                 VStack(alignment: .leading, spacing: 8) {
                                     ProgressView(value: Double(receivedBytes), total: Double(pending.expectedBytes)) {
-                                        Text(receivedBytes < pending.expectedBytes ? String(localized: "正在下载…") : String(localized: "正在校验…"))
+                                        Text(receivedBytes < pending.expectedBytes ? AppLanguage.text("正在下载…") : AppLanguage.text("正在校验…"))
                                     }
                                     Text(ByteCountFormatter.string(fromByteCount: Int64(receivedBytes), countStyle: .file)
                                          + " / " + (file.sizeLabel ?? ""))
@@ -3328,7 +3413,7 @@ private struct FileDownloadPanel: View {
                                 Button("取消下载", role: .destructive) { clear() }
                             } else {
                                 Button { download(file) } label: {
-                                    Label(failed ? String(localized: "重新下载") : String(localized: "下载文件"), systemImage: "arrow.down.circle")
+                                    Label(failed ? AppLanguage.text("重新下载") : AppLanguage.text("下载文件"), systemImage: "arrow.down.circle")
                                 }
                             }
                             if failed {
@@ -3493,7 +3578,7 @@ private struct PicturePreviewPanel: View {
                                 pictureCanvas(picture)
                                     .frame(width: proxy.size.width * factor, height: proxy.size.height * factor)
                                     .contentShape(Rectangle())
-                                    .accessibilityLabel(picture.isAnimated ? String(localized: "动图预览") : String(localized: "图片预览"))
+                                    .accessibilityLabel(picture.isAnimated ? AppLanguage.text("动图预览") : AppLanguage.text("图片预览"))
                             }
                             .scrollDisabled(gallery != nil && zoom == 1 && pinch == 1)
                             .simultaneousGesture(DragGesture(minimumDistance: 30)
@@ -3516,7 +3601,7 @@ private struct PicturePreviewPanel: View {
                             Button {
                                 togglePlayback(picture)
                             } label: {
-                                Label(playingSince == nil ? String(localized: "播放动图") : String(localized: "暂停动图"),
+                                Label(playingSince == nil ? AppLanguage.text("播放动图") : AppLanguage.text("暂停动图"),
                                       systemImage: playingSince == nil ? "play.fill" : "pause.fill")
                                     .font(.subheadline.weight(.medium))
                                     .padding(.horizontal, 8)
@@ -3526,17 +3611,17 @@ private struct PicturePreviewPanel: View {
                             .buttonBorderShape(.capsule)
                         } else {
                             Text(picture.limited
-                                 ? (originalOffer == nil ? String(localized: "动图过大，仅显示首帧。") : String(localized: "动图过大，仅显示首帧；可下载原图。"))
-                                 : String(localized: "预览不会自动保存"))
+                                 ? (originalOffer == nil ? AppLanguage.text("动图过大，仅显示首帧。") : AppLanguage.text("动图过大，仅显示首帧；可下载原图。"))
+                                 : AppLanguage.text("预览不会自动保存"))
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     } else {
                         ContentUnavailableView {
-                            Label(previewVariant == nil && originalOffer != nil ? String(localized: "可下载原图")
-                                  : (failed ? String(localized: "暂时无法加载图片") : String(localized: "准备预览")), systemImage: "photo")
+                            Label(previewVariant == nil && originalOffer != nil ? AppLanguage.text("可下载原图")
+                                  : (failed ? AppLanguage.text("暂时无法加载图片") : AppLanguage.text("准备预览")), systemImage: "photo")
                         } description: {
-                            Text(previewVariant == nil && originalOffer != nil ? String(localized: "这张图没有可用的小图预览。")
-                                 : (failed ? String(localized: "请检查连接，或尝试其他版本。") : String(localized: "按需获取，不会自动保存。")))
+                            Text(previewVariant == nil && originalOffer != nil ? AppLanguage.text("这张图没有可用的小图预览。")
+                                 : (failed ? AppLanguage.text("请检查连接，或尝试其他版本。") : AppLanguage.text("按需获取，不会自动保存。")))
                         } actions: {
                             if failed {
                                 Button("重试") { retryCount += 1 }
@@ -3658,12 +3743,12 @@ private struct PicturePreviewPanel: View {
                 switch staging.boundary {
                 case .exact(let size):
                     ProgressView(value: Double(downloadedBytes), total: Double(size)) {
-                        Text(downloadedBytes == size ? String(localized: "正在校验原图…") : String(localized: "正在下载原图…"))
+                        Text(downloadedBytes == size ? AppLanguage.text("正在校验原图…") : AppLanguage.text("正在下载原图…"))
                     }
                 case .atMost:
                     ProgressView("正在下载并校验原图…")
                     if downloadedBytes > 0 {
-                        Text(String(localized: "media.received", defaultValue: "已接收 \(pictureSizeLabel(downloadedBytes))"))
+                        Text(AppLanguage.text("media.received", defaultValue: "已接收 \(pictureSizeLabel(downloadedBytes))"))
                             .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                     }
                 }
@@ -3674,10 +3759,14 @@ private struct PicturePreviewPanel: View {
                           original.ready else { return }
                     exportingOriginal = original
                 } label: {
-                    Label(originalExported ? String(localized: "再次保存原图") : String(localized: "保存原图到「文件」"), systemImage: "square.and.arrow.down")
+                    Label(originalExported ? AppLanguage.text("再次保存原图") : AppLanguage.text("保存原图到「文件」"), systemImage: "square.and.arrow.down")
                         .frame(maxWidth: .infinity, minHeight: 34)
                 }
                 .buttonStyle(.borderedProminent)
+                if let workspace {
+                    KeepLocalOriginalButton(staging: original.staging, url: original.url, key: key,
+                                            kind: .originalImage, quoted: quoted, store: store, workspace: workspace)
+                }
                 if let source = PhotosMediaSource(picture: original), let currentOffer = offer {
                     PhotosMediaSaveButton(source: source) {
                         scene == .active && offer == currentOffer && checkedOriginal?.id == original.id &&
@@ -3688,15 +3777,15 @@ private struct PicturePreviewPanel: View {
                 Text(pictureSizeLabel(original.byteCount))
                     .font(.caption).monospacedDigit().foregroundStyle(.secondary)
                 Text(original.format == .wxgf
-                     ? String(localized: "这是微信原始格式（WXGF），系统可能无法直接打开。")
-                     : String(localized: "按原文件保存，可能包含拍摄时间、位置等信息。"))
+                     ? AppLanguage.text("这是微信原始格式（WXGF），系统可能无法直接打开。")
+                     : AppLanguage.text("按原文件保存，可能包含拍摄时间、位置等信息。"))
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 Button { downloadOriginal(originalOffer) } label: {
                     HStack {
-                        Label(originalFailed ? String(localized: "重新下载原图") : String(localized: "下载原图"), systemImage: "arrow.down.circle")
+                        Label(originalFailed ? AppLanguage.text("重新下载原图") : AppLanguage.text("下载原图"), systemImage: "arrow.down.circle")
                         Spacer()
-                        Text(originalOffer.expectedBytes.map(pictureSizeLabel) ?? String(localized: "大小未知"))
+                        Text(originalOffer.expectedBytes.map(pictureSizeLabel) ?? AppLanguage.text("大小未知"))
                             .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                     }
                     .frame(minHeight: 34)
@@ -3850,12 +3939,12 @@ private struct MemberPicker: View {
                                     if everyone { chosen = [] }
                                 } label: {
                                     HStack {
-                                        Label(String(localized: "group.mention.everyone", defaultValue: "@所有人"), systemImage: "person.3")
+                                        Label(AppLanguage.text("group.mention.everyone", defaultValue: "@所有人"), systemImage: "person.3")
                                         Spacer()
                                         if everyone { Image(systemName: "checkmark.circle.fill").accessibilityHidden(true) }
                                     }
                                 }
-                                .accessibilityValue(everyone ? String(localized: "已选") : String(localized: "未选"))
+                                .accessibilityValue(everyone ? AppLanguage.text("已选") : AppLanguage.text("未选"))
                             } else if fetching {
                                 ProgressView("正在核验群权限")
                             } else if failed {
@@ -3906,7 +3995,7 @@ private struct MemberPicker: View {
                                         .accessibilityHidden(true)
                                 }.frame(minHeight: 44)
                             }
-                            .accessibilityValue(chosen.contains(member.id) ? String(localized: "已选") : String(localized: "未选"))
+                            .accessibilityValue(chosen.contains(member.id) ? AppLanguage.text("已选") : AppLanguage.text("未选"))
                             .disabled(everyone)
                         }
                         if matches.count > limit { Button("显示更多成员") { limit += 50 } }
@@ -3919,7 +4008,7 @@ private struct MemberPicker: View {
             .onChange(of: query) { limit = 50 }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(everyone ? String(localized: "完成（所有人）") : (chosen.isEmpty ? String(localized: "完成") : String(localized: "group.mention.done", defaultValue: "完成（\(chosen.count)）"))) { dismiss() }
+                    Button(everyone ? AppLanguage.text("完成（所有人）") : (chosen.isEmpty ? AppLanguage.text("完成") : AppLanguage.text("group.mention.done", defaultValue: "完成（\(chosen.count)）"))) { dismiss() }
                 }
             }
         }

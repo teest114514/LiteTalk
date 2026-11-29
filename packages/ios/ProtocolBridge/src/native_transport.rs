@@ -1195,6 +1195,33 @@ fn accept_media_response(
     Ok((HttpResponseHead { status, headers }, Some((reply, cap))))
 }
 
+// The session FFI runs these downloads on a current-thread runtime. Meter
+// only bytes read under the exact download capability; uploads, sync and
+// calls on other threads never share it.
+thread_local! {
+    static MEDIA_DOWNLINK: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicU64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn with_media_downlink<T>(counter: &Arc<std::sync::atomic::AtomicU64>, read: impl FnOnce() -> T) -> T {
+    struct Reset(Option<Arc<std::sync::atomic::AtomicU64>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            MEDIA_DOWNLINK.with(|slot| { slot.replace(self.0.take()); });
+        }
+    }
+    let _reset = Reset(MEDIA_DOWNLINK.with(|slot| slot.replace(Some(counter.clone()))));
+    read()
+}
+
+fn record_media_downlink(bytes: usize) {
+    MEDIA_DOWNLINK.with(|slot| {
+        if let Some(counter) = slot.borrow().as_ref() {
+            counter.fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    });
+}
+
 async fn read_media_body(
     mut reply: reqwest::Response,
     cap: usize,
@@ -1211,6 +1238,7 @@ async fn read_media_body(
             TransportError::Disconnected
         }
     })? {
+        record_media_downlink(chunk.len());
         if chunk.len() > cap - received {
             trace_phase(TraceStage::Body, TraceCause::TooLarge, 0);
             anyhow::bail!(TransportError::ResponseTooLarge);
@@ -1347,7 +1375,10 @@ impl AsyncByteStream for NativeSocket {
                     self.0.take();
                     Ok(ReadOutcome::Eof)
                 }
-                Ok(Ok(count)) => Ok(ReadOutcome::Bytes(count)),
+                Ok(Ok(count)) => {
+                    record_media_downlink(count);
+                    Ok(ReadOutcome::Bytes(count))
+                },
                 Ok(Err(_)) => {
                     self.0.take();
                     Err(TransportError::Disconnected.into())
@@ -1464,6 +1495,21 @@ pub fn loopback_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_downlink_counts_only_bytes_inside_the_transfer_scope() {
+        let first = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let second = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        record_media_downlink(500);
+        with_media_downlink(&first, || {
+            record_media_downlink(5);
+            with_media_downlink(&second, || record_media_downlink(7));
+            record_media_downlink(8);
+        });
+        record_media_downlink(900);
+        assert_eq!(first.load(Ordering::Relaxed), 13);
+        assert_eq!(second.load(Ordering::Relaxed), 7);
+    }
 
     #[test]
     fn phone_region_routes_are_learned_atomically_only_for_the_exact_authenticated_pair() {

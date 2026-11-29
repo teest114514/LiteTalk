@@ -116,6 +116,13 @@ struct DownloadDiagnostic: Equatable {
             case "busy": .init(stage: .prepare, code: .busy)
             case "cancelled": .init(stage: .request, code: .cancelled)
             case "transport_unavailable": .init(stage: .request, code: .transport)
+            case "media_timeout": .init(stage: .request, code: .timeout)
+            case "media_expired": .init(stage: .request, code: .expired)
+            case "media_no_source": .init(stage: .prepare, code: .noSource)
+            case "media_integrity": .init(stage: .validate, code: .integrity)
+            case "media_format": .init(stage: .decode, code: .unsupported)
+            case "media_limit": .init(stage: .budget, code: .limit)
+            case "media_storage": .init(stage: .storage, code: .storage)
             case "invalid_request", "invalid_state", "invalid_page", "rejected": .init(stage: .prepare, code: .requestRejected)
             case "not_approved", "approval_required": .init(stage: .prepare, code: .blockedAddress)
             case "media_unavailable": .init(stage: .request, code: .unavailable)
@@ -197,10 +204,10 @@ struct LocalSendTask: Identifiable {
     var awaitsSync: Bool { phase == .accepted && syncedKey == nil && !recalled }
 
     var statusTitle: String {
-        if recalled { return String(localized: "消息已撤回") }
-        if retryRecorded { return String(localized: "已另建重试任务") }
-        if syncedKey != nil { return String(localized: "已同步到会话") }
-        if awaitsSync { return String(localized: "微信已接受 · 待同步") }
+        if recalled { return AppLanguage.text("消息已撤回") }
+        if retryRecorded { return AppLanguage.text("已另建重试任务") }
+        if syncedKey != nil { return AppLanguage.text("已同步到会话") }
+        if awaitsSync { return AppLanguage.text("微信已接受 · 待同步") }
         return phase.title
     }
 
@@ -213,20 +220,20 @@ struct LocalSendTask: Identifiable {
     }
 
     static func describe(_ row: ChatMessage) -> String {
-        if row.delivery?.mcpApproved == true { return String(localized: "MCP 已核对文字") }
-        if row.delivery?.mcpShareFingerprint != nil { return String(localized: "MCP 已核对链接") }
-        if row.delivery?.keywordForward != nil { return String(localized: "关键词转发") }
-        if row.delivery?.keywordTestRevision != nil { return String(localized: "关键词通道测试") }
+        if row.delivery?.mcpApproved == true { return AppLanguage.text("MCP 已核对文字") }
+        if row.delivery?.mcpShareFingerprint != nil { return AppLanguage.text("MCP 已核对链接") }
+        if row.delivery?.keywordForward != nil { return AppLanguage.text("关键词转发") }
+        if row.delivery?.keywordTestRevision != nil { return AppLanguage.text("关键词通道测试") }
         if row.delivery?.scheduledSummary != nil {
-            return row.delivery?.manualSummaryBatch == nil ? String(localized: "定时摘要投递") : String(localized: "手动摘要投递")
+            return row.delivery?.manualSummaryBatch == nil ? AppLanguage.text("定时摘要投递") : AppLanguage.text("手动摘要投递")
         }
-        if row.localPicture == true { return row.originalPhotoSource == nil ? String(localized: "图片") : String(localized: "原图") }
-        if row.attachedVideo != nil { return row.attachedVideo?.originalSource == nil ? String(localized: "视频") : String(localized: "原始视频") }
-        if row.attachedFile != nil { return String(localized: "文件") }
-        if row.attachedVoice != nil { return String(localized: "语音") }
-        if row.attachedSticker != nil { return String(localized: "表情") }
-        if row.attachedLink != nil { return String(localized: "链接") }
-        return row.quoteServerID == nil ? String(localized: "文字") : String(localized: "引用回复")
+        if row.localPicture == true { return row.originalPhotoSource == nil ? AppLanguage.text("图片") : AppLanguage.text("原图") }
+        if row.attachedVideo != nil { return row.attachedVideo?.originalSource == nil ? AppLanguage.text("视频") : AppLanguage.text("原始视频") }
+        if row.attachedFile != nil { return AppLanguage.text("文件") }
+        if row.attachedVoice != nil { return AppLanguage.text("语音") }
+        if row.attachedSticker != nil { return AppLanguage.text("表情") }
+        if row.attachedLink != nil { return AppLanguage.text("链接") }
+        return row.quoteServerID == nil ? AppLanguage.text("文字") : AppLanguage.text("引用回复")
     }
 
     static func classify(_ row: ChatMessage) -> String {
@@ -308,10 +315,10 @@ struct LocalDownloadTask: Identifiable, Equatable {
             switch self {
             case .media(let slot), .quotedMedia(let slot):
                 let title = if case .preview(let variant) = slot.kind { variant.title } else { slot.kind.title }
-                return quoted ? String(localized: "tasks.quote.title", defaultValue: "引用 · \(title)") : title
-            case .encodedVoice: return String(localized: "语音原件（SILK）")
-            case .channels: return String(localized: "视频号")
-            case .stickerPack: return String(localized: "免费表情包")
+                return quoted ? AppLanguage.text("tasks.quote.title", defaultValue: "引用 · \(title)") : title
+            case .encodedVoice: return AppLanguage.text("语音原件（SILK）")
+            case .channels: return AppLanguage.text("视频号")
+            case .stickerPack: return AppLanguage.text("免费表情包")
             }
         }
 
@@ -330,14 +337,14 @@ struct LocalDownloadTask: Identifiable, Equatable {
 
         var title: String {
             switch self {
-            case .queued: String(localized: "等待自动下载")
-            case .downloading, .receiving: String(localized: "下载中")
-            case .verifying: String(localized: "正在校验")
-            case .verified: String(localized: "已校验")
-            case .cached: String(localized: "本机有已校验副本")
-            case .unavailable: String(localized: "未取得已校验副本")
-            case .limited: String(localized: "超出自动下载额度")
-            case .cancelled: String(localized: "已取消")
+            case .queued: AppLanguage.text("等待自动下载")
+            case .downloading, .receiving: AppLanguage.text("下载中")
+            case .verifying: AppLanguage.text("正在校验")
+            case .verified: AppLanguage.text("已校验")
+            case .cached: AppLanguage.text("本机有已校验副本")
+            case .unavailable: AppLanguage.text("未取得已校验副本")
+            case .limited: AppLanguage.text("超出自动下载额度")
+            case .cancelled: AppLanguage.text("已取消")
             }
         }
 
@@ -397,7 +404,7 @@ struct LocalDownloadRetry: Identifiable {
     let quote: EmbeddedQuoteExcerpt?
 
     init?(task: LocalDownloadTask, lease: UUID, store: DemoStore, originalOffered: Bool) {
-        guard task.phase.retryable, store.hasOpenLiveInbox else { return nil }
+        guard task.phase.retryable || task.phase == .queued, store.hasOpenLiveInbox else { return nil }
         self.subject = task.id
         self.lease = lease
         if case .stickerPack(let pack) = subject {
@@ -455,6 +462,11 @@ struct LocalDownloadJournal {
     }
 
     var recentRows: [LocalDownloadTask] { recent }
+    mutating func removeMessages(_ keys: Set<MessageKey>) {
+        active = active.filter { $0.key.key.map { !keys.contains($0) } ?? true }
+        recent.removeAll { $0.id.key.map(keys.contains) ?? false }
+    }
+
     mutating func clearCompleted() { recent.removeAll() }
 
     mutating func begin(_ subject: LocalDownloadTask.Subject, size: AttachmentStaging.Boundary?,
@@ -513,7 +525,7 @@ struct DownloadLogButton: View {
             ])
             copied = true
         } label: {
-            Label(copied ? String(localized: "已复制日志") : String(localized: "复制下载日志"),
+            Label(copied ? AppLanguage.text("已复制日志") : AppLanguage.text("复制下载日志"),
                   systemImage: copied ? "checkmark" : "doc.on.doc")
                 .font(.footnote.weight(.medium))
                 .frame(minHeight: 30)
@@ -1491,8 +1503,8 @@ private struct LocalSendReceiptPanel<Destination: View>: View {
             }
             Section("本机任务") {
                 Text(verbatim: receipt.operation).font(.footnote.monospaced())
-                    .accessibilityLabel(String(localized: "tasks.receipt.id", defaultValue: "本机任务 ID：\(receipt.operation)"))
-                Button(copied ? String(localized: "已复制任务 ID") : String(localized: "复制任务 ID"), systemImage: "doc.on.doc") {
+                    .accessibilityLabel(AppLanguage.text("tasks.receipt.id", defaultValue: "本机任务 ID：\(receipt.operation)"))
+                Button(copied ? AppLanguage.text("已复制任务 ID") : AppLanguage.text("复制任务 ID"), systemImage: "doc.on.doc") {
                     guard accessible, store.localSendReceipt(key)?.operation == receipt.operation else { return }
                     UIPasteboard.general.setItems([[UTType.plainText.identifier: receipt.operation]],
                                                   options: [.localOnly: true, .expirationDate: Date().addingTimeInterval(120)])
@@ -1505,8 +1517,8 @@ private struct LocalSendReceiptPanel<Destination: View>: View {
             }
             if receipt.original != nil || receipt.retry != nil || row.retryRecorded {
                 Section("关联尝试") {
-                    if let original = receipt.original { related(String(localized: "查看原发送"), original) }
-                    if let retry = receipt.retry { related(String(localized: "查看重试任务"), retry) }
+                    if let original = receipt.original { related(AppLanguage.text("查看原发送"), original) }
+                    if let retry = receipt.retry { related(AppLanguage.text("查看重试任务"), retry) }
                     else if row.retryRecorded { Text("已另建重试；此任务的后续凭据暂不可查看。").foregroundStyle(.secondary) }
                 }
             }
@@ -1543,9 +1555,25 @@ private struct LocalSendReceiptPanel<Destination: View>: View {
 struct LocalTaskCenter<Destination: View>: View {
     let store: DemoStore
     let workspace: NativeWorkspace?
+    var downloadsOnly = false
     @ViewBuilder let destination: (Chat, MessageKey) -> Destination
     @Environment(\.scenePhase) private var scene
     @State private var pane = Pane.send
+    @State private var pendingDownloads: [LocalDownloadTask] = []
+    @State private var pendingReadFailed = false
+    @State private var downloadRefresh = UUID()
+    @State private var stopDownloads = false
+
+    private var showingDownloads: Bool { downloadsOnly || pane == .download }
+    private struct DownloadLoad: Equatable {
+        let revision: UUID
+        let refresh: UUID
+        let policy: MediaDownloadPolicy
+    }
+    private var downloadLoad: DownloadLoad? {
+        guard visible, showingDownloads, let workspace else { return nil }
+        return .init(revision: workspace.downloadQueueRevision, refresh: downloadRefresh, policy: workspace.mediaPolicy)
+    }
     @State private var sendScope = SendScope.all
     @State private var search = ""
     @State private var receipt: ReceiptRoute?
@@ -1588,10 +1616,10 @@ struct LocalTaskCenter<Destination: View>: View {
 
         var emptyTitle: String {
             switch self {
-            case .all: String(localized: "暂无发送记录")
-            case .attention: String(localized: "没有待处理发送")
-            case .pendingSync: String(localized: "没有等待同步的发送")
-            case .synced: String(localized: "暂无已同步发送")
+            case .all: AppLanguage.text("暂无发送记录")
+            case .attention: AppLanguage.text("没有待处理发送")
+            case .pendingSync: AppLanguage.text("没有等待同步的发送")
+            case .synced: AppLanguage.text("暂无已同步发送")
             }
         }
     }
@@ -1602,7 +1630,7 @@ struct LocalTaskCenter<Destination: View>: View {
     var body: some View {
         Group {
             if visible {
-                if pane == .send {
+                if !showingDownloads {
                     taskList.searchable(text: $search, prompt: "收件人、类型或完整任务 ID")
                 } else {
                     taskList
@@ -1612,8 +1640,32 @@ struct LocalTaskCenter<Destination: View>: View {
                                        description: Text("请返回当前账号并重新打开任务中心。"))
             }
         }
-        .navigationTitle("本机任务")
+        .navigationTitle(downloadsOnly ? "下载中心" : "本机任务")
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: downloadLoad) {
+            guard downloadLoad != nil, let workspace else {
+                pendingDownloads = []
+                pendingReadFailed = false
+                return
+            }
+            do {
+                let pending = try await workspace.downloadCenterPending(in: store)
+                guard !Task.isCancelled, visible, showingDownloads else { return }
+                pendingDownloads = pending
+                pendingReadFailed = false
+            } catch {
+                guard !Task.isCancelled, visible, showingDownloads else { return }
+                pendingReadFailed = true
+            }
+        }
+        .alert("停止本轮自动下载？", isPresented: $stopDownloads) {
+            Button("停止", role: .destructive) {
+                if visible { workspace?.cancelAutomaticMedia() }
+            }
+            Button("继续下载", role: .cancel) {}
+        } message: {
+            Text("取消本轮排队和正在运行的自动下载。不删除已下载文件，也不影响后来收到的新媒体。")
+        }
         .onChange(of: pane) { search = ""; limit = 24 }
         .onChange(of: sendScope) { limit = 24 }
         .onChange(of: search) { limit = 24 }
@@ -1644,7 +1696,7 @@ struct LocalTaskCenter<Destination: View>: View {
         }
         .alert("未完成任务操作", isPresented: Binding(get: { cancellationError != nil },
                                                   set: { if !$0 { cancellationError = nil } })) {
-            Button(String(localized: "好"), role: .cancel) { cancellationError = nil }
+            Button(AppLanguage.text("好"), role: .cancel) { cancellationError = nil }
         } message: {
             if let cancellationError { Text(cancellationError) }
         }
@@ -1652,16 +1704,18 @@ struct LocalTaskCenter<Destination: View>: View {
 
     private var taskList: some View {
         List {
-            Section {
-                Picker("任务类型", selection: $pane) {
-                    ForEach(Pane.allCases, id: \.self) { Text(LocalizedStringKey($0.rawValue)).tag($0) }
+            if !downloadsOnly {
+                Section {
+                    Picker("任务类型", selection: $pane) {
+                        ForEach(Pane.allCases, id: \.self) { Text(LocalizedStringKey($0.rawValue)).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityLabel("任务类型")
+                } footer: {
+                    Text(workspace == nil ? AppLanguage.text("离线演示只记录本机发送。") : AppLanguage.text("查看任务不会发送、重新下载或标记消息已读。"))
                 }
-                .pickerStyle(.segmented)
-                .accessibilityLabel("任务类型")
-            } footer: {
-                Text(workspace == nil ? String(localized: "离线演示只记录本机发送。") : String(localized: "查看任务不会发送、重新下载或标记消息已读。"))
             }
-            if pane == .send { sends } else { downloads }
+            if !showingDownloads { sends } else { downloads }
         }
         .listStyle(.insetGrouped)
     }
@@ -1681,14 +1735,14 @@ struct LocalTaskCenter<Destination: View>: View {
         if let voice = store.voiceSendProgress, voice.total > 1 {
             Section("分段语音") {
                 ProgressView(value: Double(voice.confirmed), total: Double(voice.total)) {
-                    Text(String(localized: "tasks.voice.confirmed", defaultValue: "已确认 \(voice.confirmed)/\(voice.total) 段"))
+                    Text(AppLanguage.text("tasks.voice.confirmed", defaultValue: "已确认 \(voice.confirmed)/\(voice.total) 段"))
                 }
             }
         }
         Section {
             if workspace != nil {
                 let occupied = store.occupiedSendSlots
-                LabeledContent(String(localized: "未结清发送"), value: "\(occupied) / \(DemoStore.sendSlotLimit)")
+                LabeledContent(AppLanguage.text("未结清发送"), value: "\(occupied) / \(DemoStore.sendSlotLimit)")
                     .foregroundStyle(occupied >= DemoStore.sendSlotLimit ? Color.orange : Color.secondary)
                     .font(.footnote)
             }
@@ -1705,7 +1759,7 @@ struct LocalTaskCenter<Destination: View>: View {
             }
             if rows.count > limit { Button("显示更多") { limit += 24 } }
             if rows.isEmpty {
-                ContentUnavailableView(query.isEmpty ? sendScope.emptyTitle : String(localized: "没有匹配的发送记录"),
+                ContentUnavailableView(query.isEmpty ? sendScope.emptyTitle : AppLanguage.text("没有匹配的发送记录"),
                                        systemImage: query.isEmpty ? "paperplane" : "magnifyingglass")
             }
         } header: { Text("发送记录") } footer: {
@@ -1822,9 +1876,34 @@ struct LocalTaskCenter<Destination: View>: View {
     }
 
     @ViewBuilder private var downloads: some View {
-        let rows = workspace?.localDownloadTasks(for: store) ?? []
+        let rows = workspace?.localDownloadTasks(for: store, pending: pendingDownloads) ?? []
         let page = rows.prefix(limit)
         let origins = store.taskDestinations(page.compactMap { row in row.id.key.map { ($0, nil) } })
+        if let workspace {
+            Section("自动下载状态") {
+                if workspace.mediaQueueBlockedAccount == workspace.account {
+                    Label("本机存储暂时不可读，待办仍保留", systemImage: "externaldrive.badge.exclamationmark")
+                    Button("重试队列") { workspace.retryAutomaticMediaQueue(); downloadRefresh = UUID() }
+                } else if pendingReadFailed {
+                    Label("暂时无法读取待办", systemImage: "exclamationmark.circle")
+                    Button("重新读取") { downloadRefresh = UUID() }
+                } else if workspace.pausesAutomaticMediaForCall {
+                    Label("通话期间暂停预取", systemImage: "phone")
+                } else if workspace.mediaPolicy.visiblePolicy.mode == .off {
+                    Label("仅手动下载", systemImage: "hand.tap")
+                } else if !workspace.mediaPolicy.visiblePolicy.allows(workspace.mediaNetwork, foreground: true) {
+                    Label("等待 Wi-Fi（非低数据模式）", systemImage: "wifi.slash")
+                } else if rows.contains(where: { $0.phase == .limited }) {
+                    Label("部分附件超过本次连接的剩余额度", systemImage: "pause.circle")
+                } else {
+                    Label("前台 Wi-Fi 自动下载", systemImage: "wifi")
+                }
+                if workspace.automaticMediaActivity.active != nil || workspace.automaticMediaWaiting > 0 ||
+                    !pendingDownloads.isEmpty {
+                    Button("停止本轮自动下载", role: .destructive) { stopDownloads = true }
+                }
+            }
+        }
         Section {
             ForEach(page) { row in
                 downloadRow(row, origin: row.id.key.flatMap { origins[$0] })
@@ -1832,7 +1911,7 @@ struct LocalTaskCenter<Destination: View>: View {
             if rows.count > limit { Button("显示更多") { limit += 24 } }
             if rows.isEmpty { ContentUnavailableView("本次连接没有下载任务", systemImage: "arrow.down.circle") }
         } header: { Text("本次连接") } footer: {
-            Text("收到全部字节仍需校验。「已校验」不代表仍有缓存。向左轻扫失败或已取消的任务可重新获取原版本。")
+            Text("显示正在处理的任务、队列中的前一批待办和本次连接的近期记录。轻扫可手动获取或重试；点有会话的记录可跳回消息。")
         }
     }
 
@@ -1846,13 +1925,13 @@ struct LocalTaskCenter<Destination: View>: View {
                 downloadLabel(row, conversation: nil)
             }
         }
-        if row.phase.retryable {
+        if row.phase.retryable || row.phase == .queued {
             content.swipeActions(allowsFullSwipe: false) {
-                Button { reviewRetry(row) } label: { Label("重新获取", systemImage: "arrow.clockwise") }
+                Button { reviewRetry(row) } label: { Label(row.phase == .queued ? "立即下载" : "重新获取", systemImage: "arrow.clockwise") }
                     .tint(.teal)
             }
             .accessibilityAction(named: Text("重新获取原版本")) { reviewRetry(row) }
-            if row.phase != .cancelled {
+            if row.phase == .unavailable {
                 DownloadLogButton(diagnostic: row.diagnostic ?? DownloadDiagnostic(task: row))
             }
         } else { content }
@@ -1860,7 +1939,22 @@ struct LocalTaskCenter<Destination: View>: View {
 
     private func reviewRetry(_ row: LocalDownloadTask) {
         guard visible else { return }
-        downloadReview = workspace?.reviewDownloadRetry(row, store: store)
+        downloadReview = workspace?.reviewDownloadRetry(row, store: store, pending: pendingDownloads)
+    }
+
+    private func downloadStatus(_ row: LocalDownloadTask) -> String {
+        switch row.diagnostic?.failure.code {
+        case .expired: return AppLanguage.text("来源已过期")
+        case .integrity: return AppLanguage.text("校验失败")
+        case .unsupported: return AppLanguage.text("格式不支持")
+        case .noSource: return AppLanguage.text("没有可用来源")
+        case .busy: return AppLanguage.text("暂忙")
+        case .timeout: return AppLanguage.text("下载超时")
+        case .transport: return AppLanguage.text("连接失败")
+        case .storage: return AppLanguage.text("本机存储不可用")
+        case .blockedAddress: return AppLanguage.text("来源地址不可用")
+        default: return row.phase.title
+        }
     }
 
     private func downloadLabel(_ row: LocalDownloadTask, conversation: String?) -> some View {
@@ -1868,7 +1962,7 @@ struct LocalTaskCenter<Destination: View>: View {
             HStack {
                 Text(row.id.title).font(.subheadline.weight(.semibold))
                 Spacer(minLength: 4)
-                Label(row.phase.title, systemImage: row.phase.symbol).font(.caption).foregroundStyle(.secondary)
+                Label(downloadStatus(row), systemImage: row.phase.symbol).font(.caption).foregroundStyle(.secondary)
             }
             if let conversation { Text(verbatim: conversation).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
             if case .receiving(let n, let total) = row.phase, total > 0 {

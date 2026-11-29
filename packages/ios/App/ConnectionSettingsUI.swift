@@ -199,7 +199,7 @@ struct AuthorizedSessionPanel: View {
                         Picker("未扫码到期后换码", selection: $qrRenewals) {
                             Text("不自动换码").tag(0)
                             ForEach(1...NativePairingWindow.maxRenewals, id: \.self) { count in
-                                Text(String(localized: "auth.qr.renewal.count", defaultValue: "\(count) 次")).tag(count)
+                                Text(AppLanguage.text("auth.qr.renewal.count", defaultValue: "\(count) 次")).tag(count)
                             }
                         }
                         Toggle("允许本次局域网确认", isOn: $allowsPairingLAN)
@@ -213,7 +213,7 @@ struct AuthorizedSessionPanel: View {
                             Text("请使用可信的同一 Wi-Fi。可在扫码设备的 Wi-Fi 详情中查看 IP；只有微信要求额外确认时才启用临时接收。")
                                 .font(.footnote).foregroundStyle(.secondary)
                         }
-                        Button(workspace.savedOnDevice ? String(localized: "改用扫码授权") : String(localized: "请求授权扫码")) {
+                        Button(workspace.savedOnDevice ? AppLanguage.text("改用扫码授权") : AppLanguage.text("请求授权扫码")) {
                             guard scenePhase == .active else { return }
                             let peer = allowsPairingLAN ? lanCandidate : nil
                             guard !allowsPairingLAN || peer != nil else { return }
@@ -282,8 +282,8 @@ struct AuthorizedSessionPanel: View {
                 }
             } footer: {
                 Text(workspace.isPhoneDirectSetup
-                     ? String(localized: "自动恢复受支持的微信连接。仅在没有可用授权时，需要另一台已登录同一账号的设备扫码。")
-                     : String(localized: "只连接构建时预先批准的服务，不会自动重连。"))
+                     ? AppLanguage.text("自动恢复受支持的微信连接。仅在没有可用授权时，需要另一台已登录同一账号的设备扫码。")
+                     : AppLanguage.text("只连接构建时预先批准的服务，不会自动重连。"))
             }
 
             if workspace.phase == .connected {
@@ -357,8 +357,8 @@ struct AuthorizedSessionPanel: View {
                         }
                     } footer: {
                         Text(workspace.isPhoneDirectSetup
-                             ? String(localized: "通话前请授权麦克风。发起或接听后，小而美会自动选择本次通话可用的公网中继地址。")
-                             : String(localized: "请在通话前完成授权。通话仅在前台可用，接通后默认静音和关闭镜头。权限也可在系统设置中修改。"))
+                             ? AppLanguage.text("通话前请授权麦克风。发起或接听后，小而美会自动选择本次通话可用的公网中继地址。")
+                             : AppLanguage.text("请在通话前完成授权。通话仅在前台可用，接通后默认静音和关闭镜头。权限也可在系统设置中修改。"))
                     }
                 }
                 Section {
@@ -421,7 +421,7 @@ struct AuthorizedSessionPanel: View {
             }
             Button("取消", role: .cancel) { logoutSelection = nil }
         } message: {
-            Text(String(localized: "auth.logout.detail", defaultValue: "账户：\(workspace.account)\n将停止本机会话、清理本机恢复凭据，并提交一次退出请求。保留聊天记录；不会确认其他设备的登录状态。"))
+            Text(AppLanguage.text("auth.logout.detail", defaultValue: "账户：\(workspace.account)\n将停止本机会话、清理本机恢复凭据，并提交一次退出请求。保留聊天记录；不会确认其他设备的登录状态。"))
         }
     }
 
@@ -443,11 +443,11 @@ struct AuthorizedSessionPanel: View {
                 if let onInboxOpened { onInboxOpened() }
                 else { dismiss() }
             case .inboxUnavailable:
-                pairingFailure = .init(message: String(localized: "微信已连接，但本机收件箱暂不可用。请重试同步。"))
+                pairingFailure = .init(message: AppLanguage.text("微信已连接，但本机收件箱暂不可用。请重试同步。"))
             case .interrupted:
                 if workspace.phase == .approved { return }
                 if case .failed = workspace.phase { return }
-                pairingFailure = .init(message: String(localized: "打开账户时连接中断。请查看连接状态或重新扫码。"))
+                pairingFailure = .init(message: AppLanguage.text("打开账户时连接中断。请查看连接状态或重新扫码。"))
             case .rejected(let message, let hint, let diagnostic):
                 pairingFailure = .init(message: message, accountHint: hint, diagnostic: diagnostic)
             }
@@ -468,28 +468,28 @@ struct AuthorizedSessionPanel: View {
                 }
                 if seconds > 0 {
                     let title: LocalizedStringKey = window.stage == .waiting ? "二维码有效至" : "确认剩余时间"
-                    LabeledContent(title, value: String(localized: "auth.qr.seconds", defaultValue: "\(seconds) 秒"))
+                    LabeledContent(title, value: AppLanguage.text("auth.qr.seconds", defaultValue: "\(seconds) 秒"))
                         .monospacedDigit()
                 } else if stillChecking {
-                    ProgressView(workspace.pairingUsesSavedDevice ? String(localized: "正在核对确认状态…") : String(localized: "正在核对最后一次扫码状态…"))
+                    ProgressView(workspace.pairingUsesSavedDevice ? AppLanguage.text("正在核对确认状态…") : AppLanguage.text("正在核对最后一次扫码状态…"))
                 }
                 if window.stage == .waiting && window.generation > 0 {
                     Label("二维码已换新，请扫描当前二维码", systemImage: "arrow.clockwise")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if window.stage == .waiting && window.renewalsRemaining > 0 {
-                    Text(String(localized: "auth.qr.renewal.remaining", defaultValue: "未扫码到期后还可换码 \(window.renewalsRemaining) 次"))
+                    Text(AppLanguage.text("auth.qr.renewal.remaining", defaultValue: "未扫码到期后还可换码 \(window.renewalsRemaining) 次"))
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 if window.stage != .approved {
                     if window.transientFailures > 0 {
-                        Text(workspace.pairingUsesSavedDevice ? String(localized: "暂时无法检查确认；网络恢复后会继续核对。") : String(localized: "暂时无法检查扫码；网络错误不会触发换码。"))
+                        Text(workspace.pairingUsesSavedDevice ? AppLanguage.text("暂时无法检查确认；网络恢复后会继续核对。") : AppLanguage.text("暂时无法检查扫码；网络错误不会触发换码。"))
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Button {
                         Task { await workspace.checkApproval() }
                     } label: {
-                        Label(stillChecking ? String(localized: "正在检查") : String(localized: "立即检查"), systemImage: "arrow.clockwise")
+                        Label(stillChecking ? AppLanguage.text("正在检查") : AppLanguage.text("立即检查"), systemImage: "arrow.clockwise")
                     }
                     .disabled(scenePhase != .active || window.step(at: instant, checking: stillChecking) != .poll)
                 }
@@ -508,6 +508,10 @@ struct LocalStorageSettings: View {
     @State private var usage: NativeWorkspace.LocalStorageUsage?
     @State private var confirmMedia = false
     @State private var confirmPacks = false
+    @State private var confirmKept = false
+    @State private var adjustingLimit = false
+    @State private var confirmCategory = false
+    @State private var cacheCategory: DownloadCacheCategory?
     @State private var refreshToken = UUID()
     @State private var feedback: String?
 
@@ -536,13 +540,36 @@ struct LocalStorageSettings: View {
                 }
                 Section {
                     footprint("媒体文件缓存", usage?.media)
+                    if let usage {
+                        Picker("媒体缓存额度", selection: Binding(
+                            get: { usage.cacheLimit },
+                            set: { bytes in
+                                guard available, !adjustingLimit, bytes != usage.cacheLimit else { return }
+                                adjustingLimit = true
+                                Task {
+                                    defer { adjustingLimit = false }
+                                    let success = await workspace.changeMediaCacheLimit(bytes, in: store)
+                                    guard available else { return }
+                                    feedback = success ? "缓存额度已更新。" : "未能更新缓存额度。"
+                                    refresh()
+                                }
+                            }
+                        )) {
+                            ForEach(AccountMediaCache.cacheLimits, id: \.self) { bytes in
+                                Text(bytes >= 1024 * MediaDownloadPolicy.mib
+                                     ? "\(bytes / (1024 * MediaDownloadPolicy.mib)) GiB"
+                                     : "\(bytes / MediaDownloadPolicy.mib) MiB").tag(bytes)
+                            }
+                        }
+                        .disabled(adjustingLimit || workspace.cleaningLocalStorage)
+                    }
                     footprint("聊天表情原件", usage?.stickers)
                     footprint("头像缓存", usage?.avatars)
                     footprint("遗留临时文件", usage?.abandoned)
                     LabeledContent("当前内存媒体", value: size(Int64(workspace.automaticMediaCachedBytes)))
                     LabeledContent("已结束的下载记录", value: "\(workspace.completedLocalDownloadCount) 条")
                     Button("清理下载缓存", role: .destructive) { confirmMedia = true }
-                        .disabled(workspace.cleaningLocalStorage)
+                        .disabled(workspace.cleaningLocalStorage || workspace.syncing)
                         .alert("清理本机缓存？", isPresented: $confirmMedia) {
                             Button("清理缓存", role: .destructive) {
                                 Task {
@@ -554,20 +581,52 @@ struct LocalStorageSettings: View {
                             }
                             Button("取消", role: .cancel) {}
                         } message: {
-                            Text("清理下载的媒体、表情、头像、下载记录和临时文件。此次保留仍与聊天对应的本机已发送媒体副本、聊天、登录凭据、草稿和在用文件。")
+                            Text("清理下载的媒体、表情、头像、下载记录和临时文件，并取消已有自动下载待办。聊天、手动保留的原件、已发送媒体副本、登录凭据、草稿和在用文件不受影响。")
                         }
                 } header: {
                     Text("媒体与缓存")
                 } footer: {
                     Text("不影响微信中的内容、收藏或已导出到「文件」和「照片」的副本。已发送媒体副本仍属于缓存，不是永久备份。")
-                    Text("磁盘占用按系统分配的文件块统计，不等于清理时可释放的空间。")
+                    Text("额度只管普通媒体磁盘缓存，不含表情原件缓存、头像、手动保留的原件或聊天记录。磁盘占用按系统分配的文件块统计。")
+                }
+                Section {
+                    if let kept = usage?.kept, kept.fileCount > 0 {
+                        footprint("已保留原件", kept)
+                        Button("移除本账号保留的原件", role: .destructive) { confirmKept = true }
+                            .disabled(workspace.cleaningLocalStorage)
+                    } else {
+                        Text("尚未保留原件").foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("保留在本机")
+                } footer: {
+                    Text("已校验的原图、原始视频和文件可在预览中选择保留，不计入普通缓存额度，也不会随缓存清理移除。")
+                }
+                Section {
+                    ForEach(DownloadCacheCategory.allCases) { category in
+                        Button(role: .destructive) {
+                            cacheCategory = category
+                            confirmCategory = true
+                        } label: {
+                            HStack {
+                                Text(category.title)
+                                Spacer()
+                                if let bytes = contentBytes(category) { Text(size(bytes)).foregroundStyle(.secondary) }
+                            }
+                        }
+                        .disabled(workspace.cleaningLocalStorage || workspace.syncing)
+                    }
+                } header: {
+                    Text("按类型清理缓存")
+                } footer: {
+                    Text("分类显示的是内容大小。其他类型和聊天记录不受影响。来源已过期的附件，清理后可能无法再下载。")
                 }
                 Section {
                     footprint("本机表情包", usage?.packs)
                     if let packUsage {
-                        LabeledContent("已下载", value: String(localized: "stickers.local.count", defaultValue: "\(packUsage.count) 个"))
+                        LabeledContent("已下载", value: AppLanguage.text("stickers.local.count", defaultValue: "\(packUsage.count) 个"))
                         if packUsage.protectedCount > 0 {
-                            LabeledContent("待确认，保留", value: String(localized: "stickers.local.count", defaultValue: "\(packUsage.protectedCount) 个"))
+                            LabeledContent("待确认，保留", value: AppLanguage.text("stickers.local.count", defaultValue: "\(packUsage.protectedCount) 个"))
                         }
                     }
                     Button("清理已下载的表情包", role: .destructive) { confirmPacks = true }
@@ -590,6 +649,32 @@ struct LocalStorageSettings: View {
         }
         .navigationTitle("本机存储")
         .navigationBarTitleDisplayMode(.inline)
+        .alert("移除本账号保留的原件？", isPresented: $confirmKept) {
+            Button("移除", role: .destructive) {
+                Task {
+                    let complete = await workspace.clearKeptMedia(in: store)
+                    guard available else { return }
+                    feedback = complete ? "已移除本账号保留的原件。" : "未能移除保留的原件。"
+                    refresh()
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("不会删除聊天记录或已导出的文件。来源已过期的原件可能无法重新下载。")
+        }
+        .alert("清理这类缓存？", isPresented: $confirmCategory, presenting: cacheCategory) { category in
+            Button("清理", role: .destructive) {
+                Task {
+                    let complete = await workspace.clearLocalCache(category, in: store)
+                    guard available else { return }
+                    feedback = complete ? "已清理：" + category.title : "未能清理：" + category.title
+                    refresh()
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { category in
+            Text("只清理「\(category.title)」的本机副本及对应旧下载待办。")
+        }
         .toolbar {
             if available {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -605,6 +690,9 @@ struct LocalStorageSettings: View {
                 usage = nil
                 confirmMedia = false
                 confirmPacks = false
+                confirmKept = false
+                confirmCategory = false
+                cacheCategory = nil
                 feedback = nil
             }
         }
@@ -612,6 +700,17 @@ struct LocalStorageSettings: View {
             guard available else { return }
             let result = await workspace.localStorageUsage(in: store)
             if available && !Task.isCancelled { usage = result }
+        }
+    }
+
+    private func contentBytes(_ category: DownloadCacheCategory) -> Int64? {
+        guard let usage else { return nil }
+        switch category {
+        case .avatars: return usage.avatars?.logicalBytes
+        case .temporary: return usage.abandoned?.logicalBytes
+        case .stickers:
+            return Int64(clamping: usage.mediaByCategory[category, default: 0]) + (usage.stickers?.logicalBytes ?? 0)
+        default: return Int64(clamping: usage.mediaByCategory[category, default: 0])
         }
     }
 
@@ -643,10 +742,10 @@ struct LocalStorageSettings: View {
 
     private func clearPacks() {
         switch workspace.clearDownloadedStickerPacks(in: store) {
-        case .cleared(let count): feedback = String(localized: "stickers.local.cleared", defaultValue: "已清理 \(count) 个本机副本。")
-        case .busy: feedback = String(localized: "表情库正在处理另一项操作，请稍后再试。")
-        case .incomplete: feedback = String(localized: "未能完成清理，请查看剩余数量后重试。")
-        case .unavailable: feedback = String(localized: "当前账号不可用，未清理。")
+        case .cleared(let count): feedback = AppLanguage.text("stickers.local.cleared", defaultValue: "已清理 \(count) 个本机副本。")
+        case .busy: feedback = AppLanguage.text("表情库正在处理另一项操作，请稍后再试。")
+        case .incomplete: feedback = AppLanguage.text("未能完成清理，请查看剩余数量后重试。")
+        case .unavailable: feedback = AppLanguage.text("当前账号不可用，未清理。")
         }
         refresh()
     }
@@ -675,23 +774,32 @@ private struct MediaDownloadSettings: View {
                     )) {
                         ForEach([MediaDownloadPolicy.Mode.off, .wifi], id: \.self) { mode in Text(mode.title).tag(mode) }
                     }
-                    if workspace.mediaPolicy.mode != .off {
-                        Picker("单项大小上限", selection: Binding(
-                            get: { workspace.mediaPolicy.limitBytes },
-                            set: { set(limit: $0) }
-                        )) {
-                            ForEach(MediaDownloadPolicy.limits, id: \.self) { bytes in
-                                Text("\(bytes / MediaDownloadPolicy.mib) MiB").tag(bytes)
+                    if workspace.mediaPolicy.visiblePolicy.mode != .off {
+                        ForEach(MediaDownloadPolicy.Category.allCases, id: \.self) { category in
+                            Picker(category.title, selection: Binding(
+                                get: { workspace.mediaPolicy.limit(for: category) },
+                                set: { set(limit: $0, category: category) }
+                            )) {
+                                ForEach(MediaDownloadPolicy.categoryLimits, id: \.self) { bytes in
+                                    Text(bytes == 0 ? AppLanguage.text("仅手动") :
+                                         bytes < MediaDownloadPolicy.mib ? "512 KiB" : "\(bytes / MediaDownloadPolicy.mib) MiB")
+                                        .tag(bytes)
+                                }
                             }
                         }
                     }
                     if failed { Text("设置未能保存，仍使用原设置。").font(.footnote).foregroundStyle(.secondary) }
                 } footer: {
-                    Text("新收到的媒体默认仅在 Wi-Fi 下自动下载。历史消息只自动加载可视范围内的图片预览、表情和视频封面。蜂窝网络和低数据模式需手动下载。")
+                    Text("新收到的媒体默认仅在 Wi-Fi 下自动下载。历史消息只自动加载可视范围内的图片预览、表情和视频封面。蜂窝网络和低数据模式需手动下载。各类别额度只约束自动任务，仍受媒体自身上限约束。")
                 }
                 if workspace.mediaPolicy.visiblePolicy.mode != .off {
                     Section("本次连接") {
-                        if let active = workspace.automaticMediaActivity.active {
+                        if workspace.mediaQueueBlockedAccount == workspace.account, let issue = workspace.automaticMediaQueueIssue {
+                            Label(issue, systemImage: "exclamationmark.circle")
+                            Button("重试下载队列") { workspace.retryAutomaticMediaQueue() }
+                        } else if workspace.pausesAutomaticMediaForCall {
+                            Label("通话期间暂停自动下载", systemImage: "pause.circle")
+                        } else if let active = workspace.automaticMediaActivity.active {
                             AutomaticMediaStatusRow(status: active)
                         } else if !workspace.mediaPolicy.visiblePolicy.allows(workspace.mediaNetwork, foreground: true) {
                             Label("等待符合设置的网络", systemImage: "wifi.slash")
@@ -734,10 +842,10 @@ private struct MediaDownloadSettings: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    private func set(mode: MediaDownloadPolicy.Mode? = nil, limit: UInt64? = nil) {
+    private func set(mode: MediaDownloadPolicy.Mode? = nil, limit: UInt64? = nil, category: MediaDownloadPolicy.Category? = nil) {
         var next = workspace.mediaPolicy
         if let mode { next.mode = mode }
-        if let limit { next.limitBytes = limit }
+        if let limit, let category { next.setLimit(limit, for: category) }
         failed = !workspace.changeMediaPolicy(next)
     }
 }
@@ -750,20 +858,20 @@ struct AutomaticMediaStatusRow: View {
         Group {
             switch status.phase {
             case .fetching:
-                ProgressView(String(localized: "media.auto.staging", defaultValue: "正在下载并校验\(title)"))
+                ProgressView(AppLanguage.text("media.auto.staging", defaultValue: "正在下载并校验\(title)"))
             case .receiving(let bytes, let total):
                 ProgressView(value: Double(bytes), total: Double(total)) {
-                    Text(String(localized: "media.auto.downloading", defaultValue: "正在下载\(title)"))
+                    Text(AppLanguage.text("media.auto.downloading", defaultValue: "正在下载\(title)"))
                 } currentValueLabel: {
                     Text("\(size(bytes)) / \(size(total))").monospacedDigit()
                 }
             case .verifying:
-                ProgressView(String(localized: "media.auto.verifying", defaultValue: "已收齐，正在校验\(title)"))
+                ProgressView(AppLanguage.text("media.auto.verifying", defaultValue: "已收齐，正在校验\(title)"))
             case .unavailable:
-                Label(String(localized: "media.auto.failed", defaultValue: "\(title)未能自动下载"), systemImage: "exclamationmark.circle")
+                Label(AppLanguage.text("media.auto.failed", defaultValue: "\(title)未能自动下载"), systemImage: "exclamationmark.circle")
                     .accessibilityHint("可以打开原消息尝试手动获取")
             case .connectionLimit:
-                Label(String(localized: "media.auto.limit", defaultValue: "\(title)未下载：已达本次连接上限"), systemImage: "pause.circle")
+                Label(AppLanguage.text("media.auto.limit", defaultValue: "\(title)未下载：已达本次连接上限"), systemImage: "pause.circle")
             }
         }
         .font(.caption)

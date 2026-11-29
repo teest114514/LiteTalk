@@ -1,6 +1,4010 @@
 {
   "sourceLanguage": "zh-Hans",
   "strings": {
+    "先查看实际地址，再选择是否打开": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review the actual address before opening it"
+          }
+        }
+      }
+    },
+    "定位到此会话中的原消息": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jumps to the original message in this chat"
+          }
+        }
+      }
+    },
+    "定位原消息，不改变已读状态": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jumps to the original message without changing read status"
+          }
+        }
+      }
+    },
+    "引用媒体已不可查看": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quoted Media Is Unavailable"
+          }
+        }
+      }
+    },
+    "当前账号不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current Account Unavailable"
+          }
+        }
+      }
+    },
+    "打开播放页面，不会自动下载": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens the player without starting a download"
+          }
+        }
+      }
+    },
+    "文件重试不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File Retry Unavailable"
+          }
+        }
+      }
+    },
+    "暂无本机消息": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Local Messages Yet"
+          }
+        }
+      }
+    },
+    "本机没有保留可用副本": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Usable Local Copy"
+          }
+        }
+      }
+    },
+    "本机记录不可查看": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Record Unavailable"
+          }
+        }
+      }
+    },
+    "此下载任务已不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download Task Unavailable"
+          }
+        }
+      }
+    },
+    "粘贴对方的公钥名片": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paste Their Public Key Card"
+          }
+        }
+      }
+    },
+    "群聊提及不可查看": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Group Mention Unavailable"
+          }
+        }
+      }
+    },
+    "记录已不可查看": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record No Longer Available"
+          }
+        }
+      }
+    },
+    "语音续发不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot Resume Voice Send"
+          }
+        }
+      }
+    },
+    "输入私密文字": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter a Private Message"
+          }
+        }
+      }
+    },
+    "选取媒体或文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose Media or a File"
+          }
+        }
+      }
+    },
+    "重试不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Unavailable"
+          }
+        }
+      }
+    },
+    "未能删除本机密文。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not delete the local encrypted file."
+          }
+        }
+      }
+    },
+    "操作未完成。请检查配对、文件大小、连接或可用空间。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not finish. Check pairing, file size, the connection, and available storage."
+          }
+        }
+      }
+    },
+    "已重置。下次解锁时生成新凭据。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pairing reset. New credentials will be created the next time you unlock."
+          }
+        }
+      }
+    },
+    "本机清理尚未完成，内容保持锁定。请稍后验证 Face ID 并继续销毁。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local removal is incomplete and content remains locked. Verify with Face ID again to continue."
+          }
+        }
+      }
+    },
+    "未通过 Face ID，未执行销毁。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Face ID verification failed. Nothing was destroyed."
+          }
+        }
+      }
+    },
+    "无法保存配对状态。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save pairing state."
+          }
+        }
+      }
+    },
+    "公钥名片已复制一次，90 秒后过期。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Public key card copied once. It expires from the clipboard in 90 seconds."
+          }
+        }
+      }
+    },
+    "无法保存领取状态，未显示凭据。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the one-time retrieval status. Credentials were not shown."
+          }
+        }
+      }
+    },
+    "此名片无效、不是该联系人签发给你的名片，或无法保存。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The card is invalid, was not issued to you by this contact, or could not be saved."
+          }
+        }
+      }
+    },
+    "暂时无法读取加密文件列表。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the encrypted file list."
+          }
+        }
+      }
+    },
+    "加密文件已提交。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted file submitted."
+          }
+        }
+      }
+    },
+    "未确认送达。已保留相同密文；仅在发送记录允许时重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delivery was not confirmed. The same encrypted file was retained. Retry only if the send record allows it."
+          }
+        }
+      }
+    },
+    "已记录本次重试，请查看发送状态。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry recorded. Check the send status."
+          }
+        }
+      }
+    },
+    "无法读取录音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the recording."
+          }
+        }
+      }
+    },
+    "解锁此联系人的私密会话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock this contact's private chat"
+          }
+        }
+      }
+    },
+    "无法移除直连配置": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could Not Remove Direct Setup"
+          }
+        }
+      }
+    },
+    "请确认设备已解锁且微信连接已断开。聊天记录未删除。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock this device and disconnect WeChat first. Chat history was not deleted."
+          }
+        }
+      }
+    },
+    "@所有人": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "@everyone"
+          }
+        }
+      }
+    },
+    "iPhone 存储空间不足": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iPhone storage is low"
+          }
+        }
+      }
+    },
+    "iPhone 存储空间不足，暂时无法打开收件箱。请释放空间后重试，旧记录不会被删除。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The inbox cannot open while iPhone storage is low. Free up space and try again. Older messages will not be deleted."
+          }
+        }
+      }
+    },
+    "下载中心": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloads"
+          }
+        }
+      }
+    },
+    "下载超时": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Download timed out"
+          }
+        }
+      }
+    },
+    "不会删除聊天记录或已导出的文件。来源已过期的原件可能无法重新下载。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages and exported files will not be deleted. Originals with expired sources may not be downloadable again."
+          }
+        }
+      }
+    },
+    "不影响微信中的内容、收藏或已导出到「文件」和「照片」的副本。已发送媒体副本仍属于缓存，不是永久备份。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat content, Favorites, and copies exported to Files or Photos are unchanged. Copies of sent media are cached and are not permanent backups."
+          }
+        }
+      }
+    },
+    "不随普通缓存清理。微信仍能看到发送时间、联系人和文件大小。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Regular cache clearing does not remove these files. WeChat can still see send times, contacts, and file sizes."
+          }
+        }
+      }
+    },
+    "与原录音指纹一致": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matches the original recording's fingerprint"
+          }
+        }
+      }
+    },
+    "主屏幕未读角标": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Home Screen Unread Badge"
+          }
+        }
+      }
+    },
+    "交给地图显示？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open in Maps?"
+          }
+        }
+      }
+    },
+    "仅在微信要求局域网确认时使用。两台设备应连接可信的同一 Wi-Fi。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Use only if WeChat requires local network confirmation. Both devices should use the same trusted Wi-Fi network."
+          }
+        }
+      }
+    },
+    "仅复制一次公钥名片": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Public Key Card Once"
+          }
+        }
+      }
+    },
+    "仅展示一次二维码": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show QR Code Once"
+          }
+        }
+      }
+    },
+    "仅影响这台设备上的小而美。跟随系统会随 iOS 外观设置切换。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applies only to LiteTalk on this device. Follow System uses the iOS appearance setting."
+          }
+        }
+      }
+    },
+    "仅手动": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Manual Only"
+          }
+        }
+      }
+    },
+    "仅更改这台 iPhone。切换模式不会删除私密记录或配对。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applies only to this iPhone. Switching modes does not delete private messages or pairing."
+          }
+        }
+      }
+    },
+    "仅此一次。关闭后不能再次展示。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shown once only. Closing this view hides it permanently."
+          }
+        }
+      }
+    },
+    "从文件选择": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose from Files"
+          }
+        }
+      }
+    },
+    "从本机删除": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete from This Device"
+          }
+        }
+      }
+    },
+    "从照片选择": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose from Photos"
+          }
+        }
+      }
+    },
+    "会为同一收件人创建一个新发送任务，原回执保留。若结果待确认，不会自动重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Creates a new send for the same recipient and keeps the original receipt. Unconfirmed sends are not retried automatically."
+          }
+        }
+      }
+    },
+    "会话模式": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat Mode"
+          }
+        }
+      }
+    },
+    "保留在本机": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep on This Device"
+          }
+        }
+      }
+    },
+    "停止本轮自动下载？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop these automatic downloads?"
+          }
+        }
+      }
+    },
+    "共享文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share File"
+          }
+        }
+      }
+    },
+    "内容与画质一致": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Content and quality match"
+          }
+        }
+      }
+    },
+    "准备离线历史样本": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prepare Offline History Sample"
+          }
+        }
+      }
+    },
+    "分类显示的是内容大小。其他类型和聊天记录不受影响。来源已过期的附件，清理后可能无法再下载。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Each category shows its content size. Other categories and messages are unchanged. Attachments with expired sources may not be downloadable again."
+          }
+        }
+      }
+    },
+    "切换到普通模式": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switch to Standard Mode"
+          }
+        }
+      }
+    },
+    "创建本机配对凭据": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create Device Pairing Credentials"
+          }
+        }
+      }
+    },
+    "删除": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete"
+          }
+        }
+      }
+    },
+    "删除这条私密记录？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete this private message?"
+          }
+        }
+      }
+    },
+    "刷新": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh"
+          }
+        }
+      }
+    },
+    "前台 Wi-Fi 自动下载": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic Downloads on Wi-Fi"
+          }
+        }
+      }
+    },
+    "前台备用心跳接收": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Foreground Fallback Heartbeat"
+          }
+        }
+      }
+    },
+    "前台显示应用内横幅。若 iOS 还在运行且原连接仍可用，后台用系统通知和角标提示；挂起后不会持续收信。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The app shows banners in the foreground. Background notifications and badges require iOS to keep the app and its existing connection running."
+          }
+        }
+      }
+    },
+    "加密发送": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send Encrypted"
+          }
+        }
+      }
+    },
+    "加密发送文字": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send Encrypted Text"
+          }
+        }
+      }
+    },
+    "单条内容上限 15 MiB。发送失败不会改发明文。群聊、通话和其他消息类型不支持。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limit: 15 MiB per message. Failed sends never fall back to plaintext. Group chats, calls, and other message types are not supported."
+          }
+        }
+      }
+    },
+    "原下载任务": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original Download"
+          }
+        }
+      }
+    },
+    "原任务已不能重试。请返回任务列表核对。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This task can no longer be retried. Check it in the task list."
+          }
+        }
+      }
+    },
+    "原任务已变化，请返回任务列表重新核对。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This task has changed. Check it again in the task list."
+          }
+        }
+      }
+    },
+    "原内容可能已撤回，或账号连接已变化。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The original may have been recalled, or the account connection changed."
+          }
+        }
+      }
+    },
+    "原发送任务": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original Send"
+          }
+        }
+      }
+    },
+    "原引用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original Quote"
+          }
+        }
+      }
+    },
+    "发送测试通知": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Send Test Notification"
+          }
+        }
+      }
+    },
+    "取消呼叫的结果未确认，不会自动重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Call cancellation was not confirmed and will not retry automatically."
+          }
+        }
+      }
+    },
+    "取消本次确认": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel Confirmation"
+          }
+        }
+      }
+    },
+    "取消本轮排队和正在运行的自动下载。不删除已下载文件，也不影响后来收到的新媒体。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancels queued and active automatic downloads. Downloaded files and future incoming media are unaffected."
+          }
+        }
+      }
+    },
+    "只删除本机副本，不撤回微信文件或删除对方的记录。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletes only the local copy. It does not recall the WeChat file or delete the other person's copy."
+          }
+        }
+      }
+    },
+    "只显示本机同步到的真实提及；不根据消息里手打的 @ 推断。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows only synced mentions, not @ symbols typed into messages."
+          }
+        }
+      }
+    },
+    "只有本机核验通过并经你确认，才会向同一收件人新建一次发送。原任务保留，图片内容不随任务保存。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A new send to the same recipient requires local verification and your confirmation. The previous task is kept without the image."
+          }
+        }
+      }
+    },
+    "只核对已保存在这台 iPhone 上的原始记录，不下载旧消息、不标记已读。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checks records already on this iPhone. It does not download older messages or mark them as read."
+          }
+        }
+      }
+    },
+    "只清理「%@」的本机副本及对应旧下载待办。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removes only local copies in “%@” and their queued downloads."
+          }
+        }
+      }
+    },
+    "只移除当前账号在这台 iPhone 上的配置与授权，不向微信提交退出，不删除聊天，也不影响其他账号。重新添加该账号后需要扫码。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removes this account's setup and authorization from this iPhone only. It does not sign out of WeChat, delete chats, or affect other accounts. Adding it again requires a QR scan."
+          }
+        }
+      }
+    },
+    "只获取此任务的原版本。不发送消息，也不改变已读状态。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Gets only the original for this task. It does not send messages or change read status."
+          }
+        }
+      }
+    },
+    "可识别内容": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recognized Content"
+          }
+        }
+      }
+    },
+    "名称、大小和 SHA-256 一致": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Name, size, and SHA-256 match"
+          }
+        }
+      }
+    },
+    "启用私密会话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Private Chat"
+          }
+        }
+      }
+    },
+    "坐标系未知，地图图钉可能偏离实际位置。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The coordinate system is unknown. The map pin may be inaccurate."
+          }
+        }
+      }
+    },
+    "复制下载日志": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Download Log"
+          }
+        }
+      }
+    },
+    "复制坐标": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Coordinates"
+          }
+        }
+      }
+    },
+    "复制最近提醒诊断": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copy Latest Alert Diagnostics"
+          }
+        }
+      }
+    },
+    "复用上传时先回读校验，再用原发送 ID 提交。另选原文件则会新建任务并重新上传。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "An existing upload is verified before submission with the original send ID. Selecting the original file again creates a new upload."
+          }
+        }
+      }
+    },
+    "大小": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Size"
+          }
+        }
+      }
+    },
+    "大文件已上传，消息尚未提交": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The file is uploaded, but the message has not been submitted"
+          }
+        }
+      }
+    },
+    "头像": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Avatars"
+          }
+        }
+      }
+    },
+    "如果这台 iPhone 从未校验过该表情，请让对方重新发送。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If this iPhone has never verified the sticker, ask the sender to send it again."
+          }
+        }
+      }
+    },
+    "媒体与缓存": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Media and Cache"
+          }
+        }
+      }
+    },
+    "媒体缓存额度": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Media Cache Limit"
+          }
+        }
+      }
+    },
+    "存储": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Storage"
+          }
+        }
+      }
+    },
+    "完整媒体自动下载": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically Download Full Media"
+          }
+        }
+      }
+    },
+    "密文大小：": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted size:"
+          }
+        }
+      }
+    },
+    "对方已加入，正在连接音视频…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The other participant joined. Connecting audio and video…"
+          }
+        }
+      }
+    },
+    "对方设备已收到邀请，等待接听…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invitation delivered. Waiting for an answer…"
+          }
+        }
+      }
+    },
+    "导入名片": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import Key Card"
+          }
+        }
+      }
+    },
+    "将发送的原文": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original Text to Send"
+          }
+        }
+      }
+    },
+    "将把「%@」交给%@。不会启动导航。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens “%1$@” in %2$@ without starting directions."
+          }
+        }
+      }
+    },
+    "尚未保留原件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Originals Kept"
+          }
+        }
+      }
+    },
+    "尚未添加微信账号": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No WeChat Account Added"
+          }
+        }
+      }
+    },
+    "局域网扫码选项": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Network Confirmation Options"
+          }
+        }
+      }
+    },
+    "展开详情": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Details"
+          }
+        }
+      }
+    },
+    "已下载 · 轻点播放": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloaded · Tap to Play"
+          }
+        }
+      }
+    },
+    "已保存授权，暂时无法打开账户收件箱": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Authorization saved, but the account inbox is temporarily unavailable"
+          }
+        }
+      }
+    },
+    "已保存表情": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved Stickers"
+          }
+        }
+      }
+    },
+    "已同步消息": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages Synced"
+          }
+        }
+      }
+    },
+    "已复制提醒诊断": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Alert Diagnostics Copied"
+          }
+        }
+      }
+    },
+    "已复制日志": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Log Copied"
+          }
+        }
+      }
+    },
+    "已安排测试通知，约 3 秒后送达。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Test notification scheduled for about 3 seconds from now."
+          }
+        }
+      }
+    },
+    "已撤回 · 无本机副本": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recalled · No Local Copy"
+          }
+        }
+      }
+    },
+    "已撤回 · 本机缓存": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recalled · Cached Locally"
+          }
+        }
+      }
+    },
+    "已撤回 · 查看本机副本": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recalled · View Local Copy"
+          }
+        }
+      }
+    },
+    "已校验图片预览": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verified Image Preview"
+          }
+        }
+      }
+    },
+    "已校验的原图、原始视频和文件可在预览中选择保留，不计入普通缓存额度，也不会随缓存清理移除。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You can keep verified original images, videos, and files from their previews. They do not count toward the regular cache limit or get removed when clearing the cache."
+          }
+        }
+      }
+    },
+    "已校验，可保存": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verified and Ready to Save"
+          }
+        }
+      }
+    },
+    "已确认": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirmed"
+          }
+        }
+      }
+    },
+    "已确认的段不会重发。若任何一段结果不确定，剩余段不会继续提交。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirmed segments will not be resent. If a segment's result is uncertain, remaining segments are not submitted."
+          }
+        }
+      }
+    },
+    "已结束的下载记录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finished Downloads"
+          }
+        }
+      }
+    },
+    "已通过线下渠道核对完整指纹": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "I Verified the Full Fingerprint Outside This App"
+          }
+        }
+      }
+    },
+    "开始补录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Start Indexing"
+          }
+        }
+      }
+    },
+    "开始重试": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry"
+          }
+        }
+      }
+    },
+    "当前会话已失效，可以请求另一台设备确认登录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The session expired. Ask another device to confirm sign-in."
+          }
+        }
+      }
+    },
+    "当前会话已失效，可以请求另一台设备确认，无需重新扫码。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The session expired. You can ask another device to confirm without scanning again."
+          }
+        }
+      }
+    },
+    "当前内存媒体": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Media in Memory"
+          }
+        }
+      }
+    },
+    "当前无法完成微信要求的确认。本机授权已保留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat confirmation is temporarily unavailable. Local authorization was retained."
+          }
+        }
+      }
+    },
+    "录制私密语音": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record Private Voice Message"
+          }
+        }
+      }
+    },
+    "微信会话暂不可用，已保留本机授权": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat session unavailable. Local authorization was retained."
+          }
+        }
+      }
+    },
+    "微信已确认取消呼叫。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat confirmed the call was canceled."
+          }
+        }
+      }
+    },
+    "微信已确认退出通话。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat confirmed that you left the call."
+          }
+        }
+      }
+    },
+    "微信授权二维码": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat Authorization QR Code"
+          }
+        }
+      }
+    },
+    "微信未完成本次确认。本机授权已保留，可重新请求。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat did not complete confirmation. Local authorization was retained. You can request it again."
+          }
+        }
+      }
+    },
+    "微信表情地址会自动识别。这个来源无法安全访问，请让对方重新发送。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat sticker sources are recognized automatically. This source cannot be reached safely. Ask the sender to send it again."
+          }
+        }
+      }
+    },
+    "打开%@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open %@"
+          }
+        }
+      }
+    },
+    "打开性能样本": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Performance Sample"
+          }
+        }
+      }
+    },
+    "打开系统通知设置": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open System Notification Settings"
+          }
+        }
+      }
+    },
+    "扫码账号不是原账号。请用原账号重新扫码；不会覆盖原授权和聊天记录。要连接其他账号，请到「直连账号」添加。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The scanned account does not match. Scan with the original account again. Its authorization and messages will not be overwritten. Add other accounts under Direct Accounts."
+          }
+        }
+      }
+    },
+    "指令类型": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Command Type"
+          }
+        }
+      }
+    },
+    "按类型清理缓存": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Cache by Type"
+          }
+        }
+      }
+    },
+    "提到了我": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mentioned Me"
+          }
+        }
+      }
+    },
+    "提及成员": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mentioned Members"
+          }
+        }
+      }
+    },
+    "提及类型": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mention Type"
+          }
+        }
+      }
+    },
+    "搜索此分类的名称或账号": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search Names or Accounts in This Category"
+          }
+        }
+      }
+    },
+    "搜索词太长，请缩短后再试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try a shorter search term."
+          }
+        }
+      }
+    },
+    "播放": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Play"
+          }
+        }
+      }
+    },
+    "播放本机语音": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Play Local Voice Message"
+          }
+        }
+      }
+    },
+    "收件会话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inbox"
+          }
+        }
+      }
+    },
+    "收起详情": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide Details"
+          }
+        }
+      }
+    },
+    "故障与记录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diagnostics and History"
+          }
+        }
+      }
+    },
+    "数据库、旧版迁移副本和媒体缓存分别统计。空间不足时可清理缓存，再手动重试同步；不会自动删除旧消息。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The database, migration copy, and media cache are listed separately. If storage is low, clear the cache and retry syncing. Older messages are not deleted automatically."
+          }
+        }
+      }
+    },
+    "文件已解密并校验。不调用外部预览或导出。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The file was decrypted and verified. External previews and export are disabled."
+          }
+        }
+      }
+    },
+    "文件数：%@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files: %@"
+          }
+        }
+      }
+    },
+    "新收到的媒体默认仅在 Wi-Fi 下自动下载。历史消息只自动加载可视范围内的图片预览、表情和视频封面。蜂窝网络和低数据模式需手动下载。各类别额度只约束自动任务，仍受媒体自身上限约束。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New media downloads automatically on Wi-Fi by default. For older messages, only visible image previews, stickers, and video covers load automatically. Cellular and Low Data Mode require manual downloads. Category limits apply only to automatic downloads; individual file limits still apply."
+          }
+        }
+      }
+    },
+    "新消息提醒": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Message Alerts"
+          }
+        }
+      }
+    },
+    "无法保存下载进度，自动下载已暂停。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save download progress. Automatic downloads are paused."
+          }
+        }
+      }
+    },
+    "无法保存表情发送状态": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could Not Save Sticker Send Status"
+          }
+        }
+      }
+    },
+    "无法准备微信接入地址。确认请求未发出，本机授权已保留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not prepare WeChat connection addresses. No confirmation was requested, and local authorization was retained."
+          }
+        }
+      }
+    },
+    "无法准备微信直连，请检查网络后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not prepare the direct WeChat connection. Check your network and try again."
+          }
+        }
+      }
+    },
+    "无法创建离线性能样本": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could Not Create Offline Performance Sample"
+          }
+        }
+      }
+    },
+    "无法安全访问表情来源": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sticker Source Cannot Be Reached Safely"
+          }
+        }
+      }
+    },
+    "无法更新本机副本，请检查剩余空间后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not update the local copy. Check available storage and try again."
+          }
+        }
+      }
+    },
+    "旧密钥将永久失效。旧密文不会上传、恢复或自动删除；可在重新配对后清理本机副本。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The old key will be permanently invalidated. Existing encrypted files will not be uploaded, recovered, or deleted automatically. You can clear local copies after pairing again."
+          }
+        }
+      }
+    },
+    "旧版未分类缓存": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Legacy Unclassified Cache"
+          }
+        }
+      }
+    },
+    "旧配对密文（不能解密）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encrypted File from Old Pairing (Cannot Decrypt)"
+          }
+        }
+      }
+    },
+    "显示更早的提及": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show Older Mentions"
+          }
+        }
+      }
+    },
+    "显示正在处理的任务、队列中的前一批待办和本次连接的近期记录。轻扫可手动获取或重试；点有会话的记录可跳回消息。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows active downloads, the next tasks in the queue, and recent activity for this connection. Swipe to download or retry. Tap a task with a chat to open the message."
+          }
+        }
+      }
+    },
+    "普通": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standard"
+          }
+        }
+      }
+    },
+    "暂不支持的消息": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unsupported Message"
+          }
+        }
+      }
+    },
+    "暂忙": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Busy"
+          }
+        }
+      }
+    },
+    "暂无私密文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Private Files Yet"
+          }
+        }
+      }
+    },
+    "暂时无法检查确认；网络恢复后会继续核对。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirmation could not be checked. It will be checked again when the network returns."
+          }
+        }
+      }
+    },
+    "暂时无法读取待办": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Queue Is Temporarily Unavailable"
+          }
+        }
+      }
+    },
+    "更早的加密文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Older Encrypted Files"
+          }
+        }
+      }
+    },
+    "有一条新消息": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Message"
+          }
+        }
+      }
+    },
+    "有一通本机通话的结果未确认，不会自动重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A local call result was not confirmed and will not retry automatically."
+          }
+        }
+      }
+    },
+    "未取得这个版本。请确认来源、连接和存储空间后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not retrieve this version. Check the source, connection, and free storage, then try again."
+          }
+        }
+      }
+    },
+    "未向微信提交取消呼叫。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The call cancellation was not submitted to WeChat."
+          }
+        }
+      }
+    },
+    "未向微信提交退出通话。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The request to leave the call was not submitted to WeChat."
+          }
+        }
+      }
+    },
+    "未能保存新账号，请重新扫码。已有账号未改动。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save the account. Scan the QR code again. Existing accounts were not changed."
+          }
+        }
+      }
+    },
+    "未能发起设备确认，本机授权已保留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not request device confirmation. Local authorization was retained."
+          }
+        }
+      }
+    },
+    "未能完成通知操作，请稍后重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not complete the notification action. Try again later."
+          }
+        }
+      }
+    },
+    "未能恢复连接，已保留本机授权": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could Not Reconnect · Local Authorization Retained"
+          }
+        }
+      }
+    },
+    "未读": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unread"
+          }
+        }
+      }
+    },
+    "本机会话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Chat"
+          }
+        }
+      }
+    },
+    "本机会话模式": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Chat Mode"
+          }
+        }
+      }
+    },
+    "本机公钥名片已领取，不能再次显示或复制。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device's public key card was already shared and cannot be shown or copied again."
+          }
+        }
+      }
+    },
+    "本机存储": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On-Device Storage"
+          }
+        }
+      }
+    },
+    "本机存储不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On-Device Storage Unavailable"
+          }
+        }
+      }
+    },
+    "本机存储暂时不可读，待办仍保留": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On-device storage is temporarily unreadable. Queued tasks were kept."
+          }
+        }
+      }
+    },
+    "本机提及 · %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Mentions · %@"
+          }
+        }
+      }
+    },
+    "本机收件箱数据库缺失。已保留旧版副本，不会用过时的同步进度自动恢复。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The inbox database is missing. The older copy was kept, but outdated sync progress will not be restored automatically."
+          }
+        }
+      }
+    },
+    "本机收件箱暂时无法继续写入": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Local Inbox Is Temporarily Read-Only"
+          }
+        }
+      }
+    },
+    "本机缓存暂不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Cache Temporarily Unavailable"
+          }
+        }
+      }
+    },
+    "本机聊天": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Chats"
+          }
+        }
+      }
+    },
+    "来源地址不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Source Address Unavailable"
+          }
+        }
+      }
+    },
+    "来源已过期": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Source Expired"
+          }
+        }
+      }
+    },
+    "查看本机缓存": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Local Cache"
+          }
+        }
+      }
+    },
+    "查看较新的本机消息": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Newer Local Messages"
+          }
+        }
+      }
+    },
+    "校验失败": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verification Failed"
+          }
+        }
+      }
+    },
+    "校验旧上传并发送": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify Existing Upload and Send"
+          }
+        }
+      }
+    },
+    "核对原视频后按原画质重新准备。确认后只向同一收件人新建一次发送，不保存视频副本。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifies and prepares the original video at its original quality. Confirm to create one new send to the same recipient, without saving a video copy."
+          }
+        }
+      }
+    },
+    "核对好友状态": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Friend Status"
+          }
+        }
+      }
+    },
+    "核对引用链接": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Quoted Link"
+          }
+        }
+      }
+    },
+    "核对当前账号本机保留的 %@ 条原始记录。只补充可证实的群聊提及。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checks %@ original records stored for this account. Adds only verified group mentions."
+          }
+        }
+      }
+    },
+    "格式不支持": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unsupported Format"
+          }
+        }
+      }
+    },
+    "检查本机授权": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check Local Authorization"
+          }
+        }
+      }
+    },
+    "正在保存已授权的账号…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving the authorized account…"
+          }
+        }
+      }
+    },
+    "正在关闭上次授权…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing the previous authorization…"
+          }
+        }
+      }
+    },
+    "正在准备微信直连…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparing the direct WeChat connection…"
+          }
+        }
+      }
+    },
+    "正在提交新尝试…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Submitting a new attempt…"
+          }
+        }
+      }
+    },
+    "正在更新本机副本…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Updating the local copy…"
+          }
+        }
+      }
+    },
+    "正在核对原素材…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the original media…"
+          }
+        }
+      }
+    },
+    "正在核对并打开账号…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying and opening the account…"
+          }
+        }
+      }
+    },
+    "正在核对本机记录…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking local records…"
+          }
+        }
+      }
+    },
+    "正在核对确认状态…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking confirmation status…"
+          }
+        }
+      }
+    },
+    "正在核验原音频…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verifying the original audio…"
+          }
+        }
+      }
+    },
+    "正在比对原文件…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comparing the original file…"
+          }
+        }
+      }
+    },
+    "正在清理本机内容…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clearing local content…"
+          }
+        }
+      }
+    },
+    "正在等待扫码设备完成局域网确认。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for the scanning device to confirm over the local network."
+          }
+        }
+      }
+    },
+    "正在续发剩余语音…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sending the remaining voice segments…"
+          }
+        }
+      }
+    },
+    "正在获取二维码…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Getting QR code…"
+          }
+        }
+      }
+    },
+    "正在获取并校验…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Downloading and verifying…"
+          }
+        }
+      }
+    },
+    "正在读取本机聊天记录…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reading local chat history…"
+          }
+        }
+      }
+    },
+    "正在读取通知权限…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking notification permissions…"
+          }
+        }
+      }
+    },
+    "正在重新发送": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resending"
+          }
+        }
+      }
+    },
+    "正在重连": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reconnecting"
+          }
+        }
+      }
+    },
+    "正在重连，期间会检查新消息": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reconnecting and checking for new messages"
+          }
+        }
+      }
+    },
+    "此分类暂无记录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Items in This Category"
+          }
+        }
+      }
+    },
+    "此次最多续发": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Maximum to Resume"
+          }
+        }
+      }
+    },
+    "每次连接最多自动下载 64 MiB，内存暂存上限为 32 MiB。本机磁盘缓存可重复使用，但不是长期备份。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic downloads are limited to 64 MiB per connection, with up to 32 MiB cached in memory. The disk cache is reusable but is not a backup."
+          }
+        }
+      }
+    },
+    "永久移除本机的私密消息、密文缓存和配对凭据，完成后返回普通模式。普通聊天不受影响；不会撤回微信端文件或删除对方副本。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permanently removes this device's private messages, encrypted cache, and pairing credentials, then returns to Standard mode. Standard chats, WeChat files, and the other person's copies are unchanged."
+          }
+        }
+      }
+    },
+    "没有取得原图，正在显示已校验的转码副本。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The original is unavailable. Showing a verified converted copy."
+          }
+        }
+      }
+    },
+    "没有可安全预览的消息正文；原记录仍保留在本机。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No message body can be previewed safely. The original record remains on this device."
+          }
+        }
+      }
+    },
+    "没有可用来源": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Available Source"
+          }
+        }
+      }
+    },
+    "没有可用的本机设备授权，请重新扫码": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Usable Device Authorization · Scan Again"
+          }
+        }
+      }
+    },
+    "消息提示音": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message Sound"
+          }
+        }
+      }
+    },
+    "消息通知": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message Notifications"
+          }
+        }
+      }
+    },
+    "添加微信账号": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add WeChat Account"
+          }
+        }
+      }
+    },
+    "清理": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear"
+          }
+        }
+      }
+    },
+    "清理下载的媒体、表情、头像、下载记录和临时文件，并取消已有自动下载待办。聊天、手动保留的原件、已发送媒体副本、登录凭据、草稿和在用文件不受影响。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removes downloaded media, stickers, avatars, download history, and temporary files, and cancels existing queued automatic downloads. Chats, saved originals, sent-media copies, sign-in credentials, drafts, and files in use are unchanged."
+          }
+        }
+      }
+    },
+    "清理下载缓存": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Download Cache"
+          }
+        }
+      }
+    },
+    "清理本机缓存？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear the local cache?"
+          }
+        }
+      }
+    },
+    "清理缓存": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear Cache"
+          }
+        }
+      }
+    },
+    "清理这类缓存？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Clear this cache category?"
+          }
+        }
+      }
+    },
+    "现有消息和同步进度均已保留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Existing messages and sync progress were kept."
+          }
+        }
+      }
+    },
+    "用另一台已登录的设备打开微信扫一扫并确认。小而美会识别微信返回的账号，不需要输入 wxid，也不需要电脑常驻。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan and confirm in WeChat on another signed-in device. LiteTalk identifies the account returned by WeChat. No wxid or always-on computer is needed."
+          }
+        }
+      }
+    },
+    "用局域网确认重新扫码": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scan Again with Local Network Confirmation"
+          }
+        }
+      }
+    },
+    "由聊天消息提供，未验证联系人身份。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Provided by a chat message. The contact's identity has not been verified."
+          }
+        }
+      }
+    },
+    "申请通知权限": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Request Notification Permission"
+          }
+        }
+      }
+    },
+    "画质": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quality"
+          }
+        }
+      }
+    },
+    "界面外观": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Appearance"
+          }
+        }
+      }
+    },
+    "真实微信": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat"
+          }
+        }
+      }
+    },
+    "确认续发 %@ 段语音": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm Sending %@ More Voice Segments"
+          }
+        }
+      }
+    },
+    "确认重新上传并发送": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm Reupload and Send"
+          }
+        }
+      }
+    },
+    "确认重试发送": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm Retry"
+          }
+        }
+      }
+    },
+    "离线": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Offline"
+          }
+        }
+      }
+    },
+    "私密 · ": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Private · "
+          }
+        }
+      }
+    },
+    "私密会话已锁定": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Private Chat Locked"
+          }
+        }
+      }
+    },
+    "私密会话已锁定，销毁尚未完成": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Private Chat Locked · Removal Incomplete"
+          }
+        }
+      }
+    },
+    "私密发送": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Private Send"
+          }
+        }
+      }
+    },
+    "私密记录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Private History"
+          }
+        }
+      }
+    },
+    "私钥不会展示、复制或备份。换机、重录 Face ID 或密钥丢失后，旧记录无法恢复。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The private key is never shown, copied, or backed up. Older messages cannot be restored after changing devices, re-enrolling Face ID, or losing the key."
+          }
+        }
+      }
+    },
+    "移除 iPhone 直连配置": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove iPhone Direct Setup"
+          }
+        }
+      }
+    },
+    "移除当前账号的直连配置？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove direct setup for this account?"
+          }
+        }
+      }
+    },
+    "移除待发文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove File from Draft"
+          }
+        }
+      }
+    },
+    "移除本账号保留的原件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Originals Kept for This Account"
+          }
+        }
+      }
+    },
+    "移除本账号保留的原件？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove originals kept for this account?"
+          }
+        }
+      }
+    },
+    "移除配置和本机授权": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Remove Setup and Local Authorization"
+          }
+        }
+      }
+    },
+    "等待 Wi-Fi（非低数据模式）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for Wi-Fi Without Low Data Mode"
+          }
+        }
+      }
+    },
+    "等待另一台设备确认": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for Confirmation on Another Device"
+          }
+        }
+      }
+    },
+    "等待确认超时。本机授权已保留，可重新请求。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirmation timed out. Local authorization was retained. You can request confirmation again."
+          }
+        }
+      }
+    },
+    "系统未允许角标。可在 iPhone 的小而美设置中开启。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Badges are disabled. Enable them in LiteTalk's iPhone settings."
+          }
+        }
+      }
+    },
+    "系统通知与测试": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System Notifications and Test"
+          }
+        }
+      }
+    },
+    "系统通知权限": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "System Notification Permissions"
+          }
+        }
+      }
+    },
+    "约 3 秒后由 iOS 发出，可留在此页测试横幅和声音，也可返回主屏幕测试通知中心。静音、专注模式和定时摘要可能影响显示或声音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "iOS delivers it in about 3 seconds. Stay here to test banners and sound, or return to the Home Screen to test Notification Center. Silent Mode, Focus, and Scheduled Summary may affect delivery or sound."
+          }
+        }
+      }
+    },
+    "线下配对": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Out-of-Band Pairing"
+          }
+        }
+      }
+    },
+    "续发范围": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Segments to Resume"
+          }
+        }
+      }
+    },
+    "编辑": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit"
+          }
+        }
+      }
+    },
+    "聊天配色预览": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat Color Preview"
+          }
+        }
+      }
+    },
+    "聊天预览": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chat Preview"
+          }
+        }
+      }
+    },
+    "自动下载状态": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic Download Status"
+          }
+        }
+      }
+    },
+    "自动加载聊天预览": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically Load Chat Previews"
+          }
+        }
+      }
+    },
+    "自动恢复受支持的微信连接。仅在没有可用授权时，需要另一台已登录同一账号的设备扫码。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically restores supported WeChat connections. If no usable authorization remains, scan with another device signed in to the same account."
+          }
+        }
+      }
+    },
+    "获取加密文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Get Encrypted File"
+          }
+        }
+      }
+    },
+    "补录本机提及": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Index Local Mentions"
+          }
+        }
+      }
+    },
+    "补录本机提及？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Index local mentions?"
+          }
+        }
+      }
+    },
+    "表情下载失败": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sticker Download Failed"
+          }
+        }
+      }
+    },
+    "表情下载超时": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sticker Download Timed Out"
+          }
+        }
+      }
+    },
+    "表情加载已停止": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sticker Loading Stopped"
+          }
+        }
+      }
+    },
+    "表情包 ID": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sticker Pack ID"
+          }
+        }
+      }
+    },
+    "表情服务繁忙，请稍后重试": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sticker service is busy. Try again later."
+          }
+        }
+      }
+    },
+    "表情来源已过期": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sticker Source Expired"
+          }
+        }
+      }
+    },
+    "表情校验失败": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sticker Verification Failed"
+          }
+        }
+      }
+    },
+    "表情格式不支持": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unsupported Sticker Format"
+          }
+        }
+      }
+    },
+    "表情缩略图": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sticker Thumbnail"
+          }
+        }
+      }
+    },
+    "视频封面": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Video Cover"
+          }
+        }
+      }
+    },
+    "视频时长": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Video Duration"
+          }
+        }
+      }
+    },
+    "记录大小": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record Size"
+          }
+        }
+      }
+    },
+    "记录预览": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Record Preview"
+          }
+        }
+      }
+    },
+    "语音发送": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice Send"
+          }
+        }
+      }
+    },
+    "请先恢复此账号的连接。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reconnect this account first."
+          }
+        }
+      }
+    },
+    "请先检查会话记录，不要重复发送。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the chat history first to avoid sending a duplicate."
+          }
+        }
+      }
+    },
+    "请在另一台已登录同一账号的设备上打开微信并确认登录": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open WeChat on another device signed in to the same account and confirm sign-in."
+          }
+        }
+      }
+    },
+    "请在扫码设备的微信中确认": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm in WeChat on the scanning device."
+          }
+        }
+      }
+    },
+    "请在系统通知设置中为小而美开启横幅和声音。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable banners and sounds for LiteTalk in system notification settings."
+          }
+        }
+      }
+    },
+    "请求其他设备确认": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Request Confirmation on Another Device"
+          }
+        }
+      }
+    },
+    "请释放空间后重试。现有消息和同步进度均已保留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Free up space and try again. Messages and sync progress were kept."
+          }
+        }
+      }
+    },
+    "账号连接已变化。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The account connection changed."
+          }
+        }
+      }
+    },
+    "账号连接已变化，请返回任务列表。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The account connection changed. Return to the task list."
+          }
+        }
+      }
+    },
+    "转码副本 · 非原图": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Converted Copy · Not the Original"
+          }
+        }
+      }
+    },
+    "这个微信账号已添加，请在「直连账号」中选择它。原授权和聊天记录未改动。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This WeChat account was already added. Select it under Direct Accounts. Authorization and chat history were unchanged."
+          }
+        }
+      }
+    },
+    "这台 iPhone 的授权仍保留。网络恢复后可以继续连接，无需电脑驻留。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This iPhone's authorization was retained. You can reconnect when the network returns without a computer."
+          }
+        }
+      }
+    },
+    "这是一条本机测试通知，不会发送微信消息或改变未读角标。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This test notification does not send a WeChat message or change the unread badge."
+          }
+        }
+      }
+    },
+    "这条消息将提及所有人": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This message will mention everyone."
+          }
+        }
+      }
+    },
+    "这里显示已识别的公众号和订阅类账号。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows recognized official and subscription accounts."
+          }
+        }
+      }
+    },
+    "进入私密会话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Private Chat"
+          }
+        }
+      }
+    },
+    "连接失败": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connection Failed"
+          }
+        }
+      }
+    },
+    "退出通话的结果未确认，不会自动重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Leaving the call was not confirmed and will not retry automatically."
+          }
+        }
+      }
+    },
+    "通讯录分类": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contact Categories"
+          }
+        }
+      }
+    },
+    "通话期间暂停自动下载": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause Automatic Downloads During Calls"
+          }
+        }
+      }
+    },
+    "通话期间暂停预取": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause Prefetching During Calls"
+          }
+        }
+      }
+    },
+    "遗留临时文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Leftover Temporary Files"
+          }
+        }
+      }
+    },
+    "邀请已发出，等待对方设备确认…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invitation sent. Waiting for the other device…"
+          }
+        }
+      }
+    },
+    "部分附件超过本次连接的剩余额度": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some attachments exceed the remaining allowance for this connection"
+          }
+        }
+      }
+    },
+    "配对二维码": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pairing QR Code"
+          }
+        }
+      }
+    },
+    "配对仅限本机。换机、重录 Face ID 或密钥丢失后，旧记录无法恢复。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pairing is tied to this device. Older messages cannot be restored after changing devices, re-enrolling Face ID, or losing the key."
+          }
+        }
+      }
+    },
+    "重新获取二维码": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Get Another QR Code"
+          }
+        }
+      }
+    },
+    "重新读取": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reload"
+          }
+        }
+      }
+    },
+    "重置": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset"
+          }
+        }
+      }
+    },
+    "重置本机配对": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset Device Pairing"
+          }
+        }
+      }
+    },
+    "重置本机配对？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset device pairing?"
+          }
+        }
+      }
+    },
+    "重试下载队列": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Download Queue"
+          }
+        }
+      }
+    },
+    "重试发送文件": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Sending File"
+          }
+        }
+      }
+    },
+    "重试同步": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Sync"
+          }
+        }
+      }
+    },
+    "重试读取本机历史": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Loading Local History"
+          }
+        }
+      }
+    },
+    "重试队列": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Queue"
+          }
+        }
+      }
+    },
+    "销毁此联系人的私密会话？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permanently remove this contact's private chat?"
+          }
+        }
+      }
+    },
+    "销毁私密会话": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Destroy Private Chat"
+          }
+        }
+      }
+    },
+    "隐私": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Privacy"
+          }
+        }
+      }
+    },
+    "额度只管普通媒体磁盘缓存，不含表情原件缓存、头像、手动保留的原件或聊天记录。磁盘占用按系统分配的文件块统计。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The limit applies only to the regular media disk cache, not sticker originals, avatars, manually kept originals, or messages. Disk usage reflects allocated file blocks."
+          }
+        }
+      }
+    },
+    "验证 Face ID 并继续销毁": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify Face ID and Continue Removal"
+          }
+        }
+      }
+    },
+    "验证 Face ID 并销毁": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verify Face ID and Destroy"
+          }
+        }
+      }
+    },
+    "高级诊断": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Advanced Diagnostics"
+          }
+        }
+      }
+    },
+    "高级通知测试": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Advanced Notification Test"
+          }
+        }
+      }
+    },
+    "高级通知诊断": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Advanced Notification Diagnostics"
+          }
+        }
+      }
+    },
+    "语言": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Language"
+          }
+        }
+      }
+    },
+    "小而美": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LiteTalk"
+          }
+        }
+      }
+    },
+    "小而美 · 测试通知": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "LiteTalk · Test Notification"
+          }
+        }
+      }
+    },
+    "提示音和来电铃声遵循 iPhone 的静音设置，横幅和角标独立显示。后台通知仅在 iOS 仍让应用运行且原连接可用时送达。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sounds and ringtones honor iPhone Silent Mode. Banners and badges are independent. Background alerts require iOS to keep the app running and its connection available."
+          }
+        }
+      }
+    },
     "messages.title.unread": {
       "extractionState": "manual",
       "localizations": {

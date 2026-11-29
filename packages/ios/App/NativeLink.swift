@@ -95,7 +95,7 @@ final class NativeLink: @unchecked Sendable {
         let request = try JSONSerialization.data(withJSONObject: object)
         do {
             return try await session.stream(request, as: NativeReply.self, descriptor: staging.descriptor,
-                                            retaining: staging, kind: kind, signal: signal)
+                                            retaining: staging, kind: kind, signal: signal ?? AutomaticMediaDownlink.signal)
         } catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
           catch RustSession.OperationError.unavailable { throw NativeIssue.unavailable }
     }
@@ -109,7 +109,10 @@ final class NativeLink: @unchecked Sendable {
         case .packArchive: .packArchive
         }
         do {
-            return try await session.fetchMedia(request, kind: operation, maximum: kind.limit, exactSize: size)
+            return try await session.fetchMedia(request, kind: operation, maximum: kind.limit, exactSize: size,
+                                                transfer: AutomaticMediaDownlink.signal)
+        } catch RustSession.OperationError.mediaStatus(let code) {
+            throw DownloadDiagnostic.Failure.bridge(code)
         } catch RustSession.OperationError.stickerStatus(let code, let trace) {
             throw StickerReadFailure(issue: StickerDownloadIssue(rawValue: code) ?? .download,
                                      attempts: DownloadDiagnostic.Attempt.decode(trace))
@@ -119,7 +122,8 @@ final class NativeLink: @unchecked Sendable {
 
     func picturePreview(_ object: [String: Any]) async throws -> NativeReply {
         let request = try JSONSerialization.data(withJSONObject: object)
-        do { return try await session.fetchPicturePreview(request, as: NativeReply.self) }
+        do { return try await session.fetchPicturePreview(request, as: NativeReply.self,
+                                                          transfer: AutomaticMediaDownlink.signal) }
         catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
         catch RustSession.OperationError.unavailable { throw NativeIssue.unavailable }
     }
