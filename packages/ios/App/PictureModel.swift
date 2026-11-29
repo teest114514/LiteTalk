@@ -277,53 +277,6 @@ struct PictureSubmission {
     let confirmedRecipient: String
 }
 
-enum MCPPictureQuality: String, Sendable {
-    case standard, original
-
-    var title: String { self == .original ? "原图" : "压缩照片" }
-
-    func fingerprint(_ identity: MCPFileIdentity) -> String {
-        MCPFileIdentity.digest(Data(("xiaomei.mcp-image.v1\u{0}" + rawValue + "\u{0}" + identity.fingerprint).utf8))
-    }
-}
-
-/// Prepared only on the phone after the owner chooses to preview. Keeps
-/// the checked JPEG and its preview together; the client cannot supply one
-/// image for review and a different image for submission.
-struct MCPPreparedPicture: @unchecked Sendable {
-    let identity: MCPFileIdentity
-    let quality: MCPPictureQuality
-    let photo: PickedPhoto
-    let thumbnail: CGImage
-
-    private init(identity: MCPFileIdentity, quality: MCPPictureQuality, photo: PickedPhoto, thumbnail: CGImage) {
-        self.identity = identity
-        self.quality = quality
-        self.photo = photo
-        self.thumbnail = thumbnail
-    }
-
-    static func prepare(_ file: OutgoingFile, identity: MCPFileIdentity, quality: MCPPictureQuality) throws -> Self {
-        try Task.checkCancellation()
-        guard identity.matches(file),
-              let source = CGImageSourceCreateWithData(file.bytes as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              CGImageSourceGetStatus(source) == .statusComplete
-        else { throw PhotoImportError.unsupported }
-        let still = try PickedPhoto.stillImage(source, edgeLimit: 8192, pixelLimit: 16_777_216)
-        let photo: PickedPhoto
-        if quality == .original {
-            let staging = try AttachmentStaging(name: "photo.jpg", boundary: .exact(UInt64(identity.count)), readable: false)
-            try staging.writeVerifiedPayload(file.bytes, maximum: MCPFileIdentity.maximumBytes)
-            photo = try PickedOriginalPhoto.importStagedImage(.init(staging: staging, sha256: identity.sha256))
-        } else {
-            photo = try PickedPhoto.display(still.source, firstFrameOnly: still.firstFrameOnly)
-        }
-        try Task.checkCancellation()
-        guard let thumbnail = PickedPhoto.reviewThumbnail(photo.picture.jpeg) else { throw PhotoImportError.unsupported }
-        return .init(identity: identity, quality: quality, photo: photo, thumbnail: thumbnail)
-    }
-}
-
 @MainActor
 protocol PictureSubmissionDriver {
     var account: String { get }

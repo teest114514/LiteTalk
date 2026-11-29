@@ -9,6 +9,11 @@ private final class DisplayDisk: InboxPersistence {
 @MainActor @main
 private enum ChatDisplayChecks {
     static func main() async throws {
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let local = TimeZone(secondsFromGMT: 8 * 3_600)!
+        let moment = Date(timeIntervalSince1970: 16 * 3_600 + 4 * 60 + 7)
+        precondition(moment.formatted(ConversationTimestamp.style(in: utc)) == "1970-01-01 16:04:07")
+        precondition(moment.formatted(ConversationTimestamp.style(in: local)) == "1970-01-02 00:04:07")
         let catalog = URL(fileURLWithPath: CommandLine.arguments[1])
         let emoji = WeChatEmojiDisplay(data: try Data(contentsOf: catalog))
         let raw = "🧪 你好 [微笑][Smile] /::) [不存在]"

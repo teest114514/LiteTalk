@@ -112,13 +112,28 @@ final class FriendRequestJournal {
 
     private let account: String
     private let disk: any InboxPersistence
+    private let database: SQLiteInbox?
+    private var persistedRows: [SQLiteInbox.LocalRecord] = []
     private(set) var records: [Record] = []
 
-    init(account: String, disk: any InboxPersistence) throws {
+    init(account: String, disk: any InboxPersistence, database: SQLiteInbox? = nil) throws {
         self.account = account
         self.disk = disk
-        guard let bytes = try disk.load() else { return }
-        let doc = try JSONDecoder().decode(Document.self, from: bytes)
+        self.database = database
+        let saved = try database?.localRecords(account, .friendRequests)
+        let doc: Document
+        if let saved {
+            let decoded = try saved.map { row in
+                let record = try JSONDecoder().decode(Record.self, from: row.value)
+                guard record.operation == row.key else { throw FriendIssue.unavailable }
+                return record
+            }
+            doc = .init(account: account, records: decoded)
+        } else if let bytes = try disk.load() {
+            doc = try JSONDecoder().decode(Document.self, from: bytes)
+        } else {
+            doc = .init(account: account, records: [])
+        }
         let keys = doc.records.compactMap(\.key)
         guard doc.account == account, doc.records.count <= 512,
               keys.count == doc.records.count,
@@ -131,6 +146,16 @@ final class FriendRequestJournal {
               Dictionary(grouping: doc.records, by: \.key).values.allSatisfy({ records in
                   records.dropFirst().allSatisfy { $0.reviewFingerprint != nil && !$0.outcome.blocksAnotherRequest }
               }) else { throw FriendIssue.unavailable }
+        if let database {
+            if let saved {
+                persistedRows = saved
+            } else {
+                let rows = try Self.sqlRows(doc.records)
+                guard try database.importLocalRecords(account, .friendRequests, rows: rows)
+                else { throw InboxError.conflictingReplay }
+                persistedRows = rows
+            }
+        }
         records = doc.records
     }
 
@@ -165,8 +190,18 @@ final class FriendRequestJournal {
         try commit(next)
     }
 
+    private static func sqlRows(_ records: [Record]) throws -> [SQLiteInbox.LocalRecord] {
+        try records.map { try .init(key: $0.operation, record: $0) }
+    }
+
     private func commit(_ next: [Record]) throws {
-        try disk.save(JSONEncoder().encode(Document(account: account, records: next)))
+        if let database {
+            let rows = try Self.sqlRows(next)
+            try database.changeLocalRecords(account, .friendRequests, from: persistedRows, to: rows)
+            persistedRows = rows
+        } else {
+            try disk.save(JSONEncoder().encode(Document(account: account, records: next)))
+        }
         records = next
     }
 }

@@ -327,6 +327,23 @@ struct LocalRecallSnapshotLog: Codable, Equatable {
 
 /// Transient, account-scoped pacing. No deferred playback: a burst within
 /// the quiet interval is dropped instead of scheduled after the app leaves.
+/// Keep an automatic receive's initial baseline through a multi-burst drain.
+struct ForegroundNoticeDrain {
+    private enum Scope { case initialSync, known(Set<MessageKey>) }
+    private var pending: Scope?
+
+    mutating func committed(automatically: Bool, known: Set<MessageKey>?, hasMore: Bool) -> Set<MessageKey>? {
+        guard automatically else {
+            pending = nil
+            return nil
+        }
+        let scope = pending ?? known.map(Scope.known) ?? .initialSync
+        pending = hasMore ? scope : nil
+        guard !hasMore, case .known(let baseline) = scope else { return nil }
+        return baseline
+    }
+}
+
 struct ForegroundChatSoundPacer {
     private var recent: [MessageKey] = []
     private var last: ContinuousClock.Instant?
@@ -407,186 +424,6 @@ final class ForegroundNoticeSound {
         // Alert playback requests vibration alongside the sound according to
         // the iPhone's haptic settings. It does not switch AVAudioSession.
         AudioServicesPlayAlertSoundWithCompletion(sound, nil)
-    }
-}
-
-@MainActor
-struct LocalRecallHistoryPanel: View {
-    let store: DemoStore
-    let workspace: NativeWorkspace
-    @Environment(\.scenePhase) private var scene
-    @State private var protected = true
-    @State private var query = ""
-    @State private var expanded: MessageKey?
-    @State private var pending: Change?
-    @State private var confirm = false
-    @State private var feedback: String?
-
-    private enum Change {
-        case enable, disable, clear
-
-        var title: String {
-            switch self {
-            case .enable: String(localized: "开启撤回快照？")
-            case .disable: String(localized: "关闭并清除撤回快照？")
-            case .clear: String(localized: "清除所有撤回快照？")
-            }
-        }
-
-        var action: String {
-            switch self {
-            case .enable: String(localized: "开启本机留存")
-            case .disable: String(localized: "关闭并清除")
-            case .clear: String(localized: "清除全部快照")
-            }
-        }
-
-        var explanation: String {
-            switch self {
-            case .enable: String(localized: "仅保留开启后撤回、且这台 iPhone 已收到的正文或附件摘要。不补取历史，不恢复原附件，也不更改会话里的撤回状态。")
-            case .disable: String(localized: "停止后续留存，并删除当前账号的全部快照。不会删除聊天记录。")
-            case .clear: String(localized: "仅清除当前账号的快照，仍会保留之后符合条件的新快照。")
-            }
-        }
-    }
-
-    private var available: Bool {
-        scene == .active && protected && UIApplication.shared.isProtectedDataAvailable &&
-            workspace.canManageLocalStorage(in: store)
-    }
-
-    var body: some View {
-        Group {
-            if available {
-                Form {
-                    controls
-                    if store.localRecallHistoryEnabled { records }
-                    if let feedback { Section { Text(feedback).font(.footnote).foregroundStyle(.secondary) } }
-                }
-                .searchable(text: $query, prompt: "搜索会话或快照内容")
-            } else {
-                ContentUnavailableView("撤回快照暂不可用", systemImage: "lock", description: Text("请解锁并连接当前账号。"))
-            }
-        }
-        .navigationTitle("本机撤回快照")
-        .navigationBarTitleDisplayMode(.inline)
-        .privacySensitive()
-        .alert(pending?.title ?? String(localized: "修改本机留存"), isPresented: $confirm,
-                            presenting: pending) { change in
-            Button(change.action, role: change == .enable ? nil : .destructive) { apply(change) }
-            Button("取消", role: .cancel) {}
-        } message: { change in
-            Text(change.explanation)
-        }
-        .onChange(of: available) { _, value in if !value { hidePrivateContent() } }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
-            protected = false
-            hidePrivateContent()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-            protected = true
-        }
-    }
-
-    private var controls: some View {
-        Section {
-            LabeledContent(String(localized: "留存状态"), value: store.localRecallHistoryEnabled ? String(localized: "已开启") : String(localized: "未开启"))
-            if store.localRecallHistoryEnabled {
-                LabeledContent(String(localized: "本机快照"), value: String(localized: "history.recall.count", defaultValue: "\(store.localRecallSnapshotCount) 条"))
-                if store.localRecallSnapshotCount > 0 {
-                    Button("清除已留存快照", role: .destructive) { ask(.clear) }
-                }
-                Button("关闭本机留存", role: .destructive) { ask(.disable) }
-            } else {
-                Button { ask(.enable) } label: {
-                    Label("开启撤回快照", systemImage: "archivebox").frame(minHeight: 44)
-                }
-            }
-        } footer: {
-            Text(String(localized: "history.recall.limit", defaultValue: "最多留存最近 \(LocalRecallSnapshotLog.capacity) 条或达到空间上限。应用不会发送或导出这些快照。"))
-        }
-    }
-
-    private var records: some View {
-        let input = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rows = store.localRecallSnapshots().filter { row in
-            input.isEmpty || [store.localConversationDisplayName(row.id.threadID), row.id.threadID,
-                              row.kind.title, row.text, row.detail]
-                .compactMap { $0 }.contains { $0.localizedStandardContains(input) }
-        }
-        return Section(String(localized: "已留存")) {
-            if rows.isEmpty {
-                ContentUnavailableView(input.isEmpty ? String(localized: "暂无可查看的快照") : String(localized: "未找到快照"),
-                                       systemImage: input.isEmpty ? "archivebox" : "magnifyingglass")
-            }
-            ForEach(rows) { row in
-                DisclosureGroup(isExpanded: Binding(get: { expanded == row.id },
-                                                     set: { expanded = $0 ? row.id : nil })) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if let text = row.text { Text(verbatim: text).textSelection(.disabled) }
-                        if let detail = row.detail { Text(verbatim: detail).font(.subheadline).foregroundStyle(.secondary) }
-                        if row.text == nil && row.detail == nil {
-                            Text("只留存消息类型，原附件不可打开。").foregroundStyle(.secondary)
-                        }
-                        if row.shortened {
-                            Label("有部分内容未留存", systemImage: "ellipsis").font(.footnote).foregroundStyle(.secondary)
-                        }
-                        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
-                            GridRow {
-                                Text("原消息").foregroundStyle(.secondary)
-                                Text(row.messageDate, format: .dateTime.month().day().hour().minute())
-                            }
-                            GridRow {
-                                Text("留存于").foregroundStyle(.secondary)
-                                Text(row.observedAt, format: .dateTime.month().day().hour().minute())
-                            }
-                        }
-                        .font(.caption)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 5)
-                } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(verbatim: store.localConversationDisplayName(row.id.threadID))
-                                .font(.subheadline.weight(.semibold)).lineLimit(1)
-                            Text(row.outgoing ? String(localized: "history.recall.outgoing", defaultValue: "我 · \(row.kind.title)") : row.kind.title)
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: row.kind.symbol).foregroundStyle(.teal)
-                    }
-                    .frame(minHeight: 44)
-                }
-            }
-        }
-    }
-
-    private func ask(_ change: Change) {
-        guard available else { return }
-        pending = change
-        confirm = true
-    }
-
-    private func apply(_ change: Change) {
-        guard available else { return }
-        let success: Bool
-        switch change {
-        case .enable: success = store.setLocalRecallHistory(enabled: true)
-        case .disable: success = store.setLocalRecallHistory(enabled: false)
-        case .clear: success = store.clearLocalRecallHistory()
-        }
-        if success { expanded = nil }
-        feedback = success ? nil : String(localized: "未能保存本机更改，原设置未变。")
-        pending = nil
-    }
-
-    private func hidePrivateContent() {
-        expanded = nil
-        query = ""
-        confirm = false
-        pending = nil
-        feedback = nil
     }
 }
 
@@ -701,7 +538,7 @@ struct LocalSyncActivity<Destination: View>: View {
                 } else if let review = store.reviewLocalProjection() {
                     Button {
                         guard permitted, !workspace.syncing, UIApplication.shared.isProtectedDataAvailable,
-                              let scope = workspace.shortcutDraftScope(store: store) else { return }
+                              let scope = workspace.foregroundInboxScope(store: store) else { return }
                         repairReview = .init(scope: scope, review: review)
                         confirmRepair = true
                     } label: { Label("修复本机同步记录", systemImage: "arrow.clockwise.doc") }
@@ -724,7 +561,7 @@ struct LocalSyncActivity<Destination: View>: View {
         let generation = repairGeneration
         let allowed = {
             repairGeneration == generation && permitted && UIApplication.shared.isProtectedDataAvailable &&
-                !workspace.syncing && workspace.shortcutDraftScope(store: store) == prompt.scope
+                !workspace.syncing && workspace.foregroundInboxScope(store: store) == prompt.scope
         }
         guard allowed() else { return }
         repairMessage = nil

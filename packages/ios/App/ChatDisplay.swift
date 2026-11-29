@@ -104,3 +104,22 @@ enum ChatClipboard {
     }
 }
 #endif
+
+
+enum MessageInboxTitle {
+    static func text(unread: Int, reconnecting: Bool) -> String {
+        if reconnecting { return String(localized: "正在重连") }
+        guard unread > 0 else { return String(localized: "消息") }
+        return String(localized: "messages.title.unread", defaultValue: "消息（\(unread)）")
+    }
+}
+
+/// Use the device's time zone, but keep the same unambiguous 24-hour date
+/// and second precision on every message and in the conversation list.
+enum ConversationTimestamp {
+    static func style(in timeZone: TimeZone) -> Date.VerbatimFormatStyle {
+        .init(format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+              locale: Locale(identifier: "en_US_POSIX"), timeZone: timeZone,
+              calendar: Calendar(identifier: .gregorian))
+    }
+}

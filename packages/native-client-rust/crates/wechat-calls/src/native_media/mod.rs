@@ -92,6 +92,11 @@ pub trait DirectMediaHost {
     fn video_generation(&self) -> u32 {
         0
     }
+    /// Orientation of the encoded outgoing pixels for media and metadata packets.
+    /// Existing hosts encode rotated pixels and expect a clockwise quarter turn.
+    fn outgoing_video_orientation(&self) -> u8 {
+        1
+    }
     /// A paced camera datagram carries its original generation through final
     /// handoff. Hosts with a revocable camera serialize this check with the
     /// operating system send, not merely with packet construction.

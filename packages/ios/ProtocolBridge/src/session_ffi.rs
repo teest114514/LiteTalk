@@ -4,14 +4,13 @@
 
 use crate::{
     checked_bytes,
-    foreground_push::{Foreground, PushError, WakeCallback},
+    foreground_push::{Foreground, NetworkPath, PushError, WakeCallback},
     native_session::{
         ConnectionStep,
         NativeConnector, NativePairing, NativeSession, PairingCompletion, PairingObservation, PairingRenewal, RecallIntent, SessionError,
     },
     native_transport::{
-        ApprovedTcp, ChannelsCoverHttp, KeywordWebhookHttp, KeywordWebhookMessage, SummaryModelHttp,
-        WebhookOutcome, DEEPSEEK_SUMMARY_HOST, DEEPSEEK_SUMMARY_URL,
+        ApprovedTcp, ChannelsCoverHttp, DEEPSEEK_SUMMARY_HOST, DEEPSEEK_SUMMARY_URL,
     },
     session_vault::{Remembered, VaultError},
     text_send::{PersistedText, QuoteOriginal, ShareFields, TextOutcome},
@@ -218,6 +217,7 @@ fn replace_direct_pins(mut existing: Provisioning, endpoints: Vec<Endpoint>) -> 
     Some(existing).filter(valid_direct_profile)
 }
 
+#[cfg(test)]
 fn set_direct_deepseek(mut profile: Provisioning, address: Option<SocketAddr>) -> Option<Provisioning> {
     if !valid_direct_profile(&profile) { return None; }
     profile.summary_model_urls.clear();
@@ -246,6 +246,7 @@ fn direct_webhook_host(raw: &str) -> Option<String> {
     Some(host.into())
 }
 
+#[cfg(test)]
 fn set_direct_webhook(mut profile: Provisioning, target: Option<(&str, SocketAddr)>) -> Option<Provisioning> {
     if !valid_direct_profile(&profile) { return None; }
     if let Some(previous) = profile.keyword_webhook_urls.first().and_then(|url| direct_webhook_host(url)) {
@@ -645,21 +646,6 @@ enum Request {
         generation: u64,
         media: FileLookupInput,
     },
-    KeywordWebhook {
-        generation: u64,
-        account: String,
-        url: String,
-        event: String,
-        message: Option<KeywordWebhookMessage>,
-    },
-    SummaryModel {
-        generation: u64,
-        account: String,
-        url: String,
-        model: String,
-        key: String,
-        prompt: Option<String>,
-    },
     Image {
         thread: String,
         server_id: String,
@@ -747,9 +733,6 @@ pub struct XMNativeSession {
     avatar_allowed: bool,
     direct_cdn: bool,
     channels_covers: ChannelsCoverHttp,
-    keyword_webhooks: KeywordWebhookHttp,
-    summary_models: SummaryModelHttp,
-    model_busy: AtomicBool,
     foreground: Foreground,
 }
 
@@ -833,20 +816,6 @@ impl XMNativeSession {
                 &options.long_host,
             )
             .ok()?;
-        let keyword_webhooks = tcp
-            .keyword_webhooks(
-                &profile.keyword_webhook_urls,
-                &options.short_host,
-                &options.long_host,
-                &profile.channels_cover_hosts,
-            )
-            .ok()?;
-        let summary_models = tcp
-            .summary_models(
-                &profile.summary_model_urls, &options.short_host, &options.long_host,
-                &profile.channels_cover_hosts, &profile.keyword_webhook_urls,
-            )
-            .ok()?;
         // Direct external pins belong only to their own HTTPS clients, not
         // the account transport used by the existing WeChat protocol.
         let allowed = Arc::new(AtomicBool::new(true));
@@ -866,8 +835,6 @@ impl XMNativeSession {
         session.avatar_allowed = avatar_allowed;
         session.direct_cdn = direct;
         session.channels_covers = channels_covers;
-        session.keyword_webhooks = keyword_webhooks;
-        session.summary_models = summary_models;
         session.installation = installation;
         session.vault =
             installation.map(|id| Arc::new(Remembered::new(bytes, id, session.allowed.clone())));
@@ -894,9 +861,6 @@ impl XMNativeSession {
             avatar_allowed: false,
             direct_cdn: false,
             channels_covers: ChannelsCoverHttp::default(),
-            keyword_webhooks: KeywordWebhookHttp::default(),
-            summary_models: SummaryModelHttp::default(),
-            model_busy: AtomicBool::new(false),
             foreground: Foreground::default(),
         })
     }
@@ -2755,56 +2719,6 @@ impl XMNativeSession {
                     Err(_) => problem("transport_unavailable"),
                 }
             }
-            Request::KeywordWebhook { generation, account, url, event, message } => {
-                let Some(scope) = self.foreground.permit(generation) else {
-                    return json!({"kind":"webhook_not_submitted"});
-                };
-                let SessionState::Active(session) = &*state else {
-                    return json!({"kind":"webhook_not_submitted"});
-                };
-                if session.bound_account() != Ok(account.as_str()) || !valid_logout_operation(&event) {
-                    return json!({"kind":"webhook_not_submitted"});
-                }
-                let kind = match self.runtime.block_on(self.keyword_webhooks.push(
-                    &url, &event, &account, message,
-                    || self.is_allowed() && scope.load(Ordering::Acquire),
-                )) {
-                    WebhookOutcome::Accepted => "webhook_accepted",
-                    WebhookOutcome::Rejected => "webhook_rejected",
-                    WebhookOutcome::NotSubmitted => "webhook_not_submitted",
-                    WebhookOutcome::Uncertain => "webhook_uncertain",
-                };
-                json!({"kind":kind})
-            }
-            Request::SummaryModel { generation, account, url, model, key, prompt } => {
-                let key = zeroize::Zeroizing::new(key);
-                let Some(scope) = self.foreground.permit(generation) else {
-                    return problem("cancelled");
-                };
-                let SessionState::Active(session) = &*state else {
-                    return problem("invalid_state");
-                };
-                if session.bound_account() != Ok(account.as_str()) {
-                    return problem("account_mismatch");
-                }
-                // A model request owns neither the chat queue nor its runtime.
-                drop(state);
-                let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build()
-                else { return problem("model_unavailable"); };
-                if self.model_busy.swap(true, Ordering::AcqRel) {
-                    return problem("busy");
-                }
-                let reply = runtime.block_on(self.summary_models.complete(
-                    &url, &model, &key, prompt.as_deref(),
-                    || self.is_allowed() && scope.load(Ordering::Acquire),
-                ));
-                self.model_busy.store(false, Ordering::Release);
-                match reply {
-                    Ok(Some(text)) => json!({"kind":"model_summary", "summaryText":text}),
-                    Ok(None) => json!({"kind":"model_probe"}),
-                    Err(error) => problem(error.code()),
-                }
-            }
             Request::Image {
                 thread,
                 server_id,
@@ -3217,65 +3131,6 @@ pub unsafe extern "C" fn xm_session_refresh_direct_profile(input: *const u8, len
     let Some(current) = unsafe { checked_bytes(input, len, MAX_PROFILE) }.and_then(decode_direct)
     else { return envelope(problem("invalid_configuration")); };
     direct_profile_reply(|endpoints| replace_direct_pins(current, endpoints))
-}
-
-/// Enable/re-pin only the fixed DeepSeek endpoint, or remove it. Enabling
-/// performs DNS only, never an HTTP request or credential read.
-///
-/// # Safety
-/// Nonempty input must be readable for len bytes.
-#[no_mangle]
-pub unsafe extern "C" fn xm_session_set_direct_deepseek(input: *const u8, len: usize, enabled: u8) -> XMNativeReply {
-    let Some(current) = unsafe { checked_bytes(input, len, MAX_PROFILE) }.and_then(decode_direct)
-    else { return envelope(problem("invalid_configuration")); };
-    let pin = match enabled {
-        0 => None,
-        1 => {
-            if tokio::runtime::Handle::try_current().is_ok() { return envelope(problem("busy")); }
-            let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build()
-            else { return envelope(problem("transport_unavailable")); };
-            let resolved = runtime.block_on(resolve_direct_pin(DEEPSEEK_SUMMARY_HOST, 443));
-            runtime.shutdown_timeout(Duration::from_millis(50));
-            let Some(address) = resolved else { return envelope(problem("direct_dns_unavailable")); };
-            Some(address)
-        }
-        _ => return envelope(problem("invalid_request")),
-    };
-    encoded_direct_profile(set_direct_deepseek(current, pin))
-}
-
-/// Check the exact user-facing URL syntax without DNS or HTTP.
-///
-/// # Safety
-/// Nonempty input must be readable for len bytes.
-#[no_mangle]
-pub unsafe extern "C" fn xm_session_is_direct_webhook_url(input: *const u8, len: usize) -> u8 {
-    u8::from(unsafe { checked_bytes(input, len, 512) }
-        .and_then(|bytes| std::str::from_utf8(bytes).ok()).and_then(direct_webhook_host).is_some())
-}
-
-/// Resolve and pin one explicitly reviewed HTTPS webhook independently of
-/// the account transport. A zero-length target removes the route offline.
-///
-/// # Safety
-/// Nonempty inputs must be readable for their declared lengths.
-#[no_mangle]
-pub unsafe extern "C" fn xm_session_set_direct_webhook(
-    input: *const u8, len: usize, target: *const u8, target_len: usize,
-) -> XMNativeReply {
-    let Some(current) = unsafe { checked_bytes(input, len, MAX_PROFILE) }.and_then(decode_direct)
-    else { return envelope(problem("invalid_configuration")); };
-    if target_len == 0 { return encoded_direct_profile(set_direct_webhook(current, None)); }
-    let Some(url) = unsafe { checked_bytes(target, target_len, 512) }.and_then(|bytes| std::str::from_utf8(bytes).ok())
-    else { return envelope(problem("invalid_request")); };
-    let Some(host) = direct_webhook_host(url) else { return envelope(problem("invalid_configuration")); };
-    if tokio::runtime::Handle::try_current().is_ok() { return envelope(problem("busy")); }
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build()
-    else { return envelope(problem("transport_unavailable")); };
-    let resolved = runtime.block_on(resolve_direct_pin(&host, 443));
-    runtime.shutdown_timeout(Duration::from_millis(50));
-    let Some(address) = resolved else { return envelope(problem("direct_dns_unavailable")); };
-    encoded_direct_profile(set_direct_webhook(current, Some((url, address))))
 }
 
 /// Validate the stored bootstrap profile without opening the network or vault.
@@ -4332,43 +4187,6 @@ pub unsafe extern "C" fn xm_make_sticker(
     raw_reply(output, crate::stickers::MAX_GIF)
 }
 
-/// Build a local ZIP from a verified, selected pack. Never opens a session.
-/// # Safety
-/// Keep the declared buffers and the empty destination descriptor live, with
-/// no concurrent writers. Free the reply exactly once.
-#[no_mangle]
-pub unsafe extern "C" fn xm_export_sticker_pack(
-    control: *const u8,
-    len: usize,
-    source: *const u8,
-    source_len: usize,
-    destination: i32,
-    transfer: *const XMFileTransfer,
-) -> XMNativeReply {
-    let result = (|| {
-        let transfer = unsafe { transfer.as_ref() }?;
-        if destination < 0 || !transfer.0.load(Ordering::Acquire) {
-            return None;
-        }
-        let request: crate::pack_archive::ExportRequest =
-            serde_json::from_slice(unsafe { checked_bytes(control, len, 4096) }?).ok()?;
-        if !valid_logout_operation(&request.operation) {
-            return None;
-        }
-        let bytes = unsafe { checked_bytes(source, source_len, crate::pack_archive::MAX_WIRE) }?;
-        let owned = unsafe { BorrowedFd::borrow_raw(destination) }
-            .try_clone_to_owned()
-            .ok()?;
-        let mut file = std::fs::File::from(owned);
-        let result = crate::pack_archive::export(bytes, &request, &mut file, || {
-            transfer.0.load(Ordering::Acquire)
-        })
-        .ok()?;
-        serde_json::to_vec(&result).ok()
-    })();
-    raw_reply(result, 4096)
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PreparedSave {
@@ -4483,6 +4301,37 @@ pub unsafe extern "C" fn xm_session_enter_passive_push(handle: *const XMNativeSe
     let Some(handle) = (unsafe { handle.as_ref() }) else { return 0; };
     u8::from(handle.scene.lock().is_ok_and(|scene| !scene.paused && handle.is_allowed() && handle.direct_cdn
         && handle.foreground.enter_passive(generation)))
+}
+
+/// Resume the existing phone socket only if its passive generation is still live.
+///
+/// # Safety
+/// The handle must remain live until this returns.
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_resume_passive_push(
+    handle: *const XMNativeSession,
+    generation: u64,
+) -> u8 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else { return 0; };
+    u8::from(handle.scene.lock().is_ok_and(|scene| !scene.paused && handle.is_allowed()
+        && handle.direct_cdn && handle.foreground.resume_passive(generation)))
+}
+
+/// Publish the foreground system path to the current direct connection.
+///
+/// # Safety
+/// The handle must remain live until this returns.
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_set_push_network_path(
+    handle: *const XMNativeSession,
+    generation: u64,
+    path: u8,
+) -> u8 {
+    let (Some(handle), Some(path)) = (unsafe { handle.as_ref() }, NetworkPath::from_ffi(path)) else {
+        return 0;
+    };
+    u8::from(handle.scene.lock().is_ok_and(|scene| !scene.paused && handle.is_allowed()
+        && handle.direct_cdn && handle.foreground.set_network_path(generation, path)))
 }
 
 /// Consume coalesced local events without updating the committed cursor.
@@ -4854,13 +4703,19 @@ mod tests {
         assert!(!valid_direct_profile(&no_pin));
         let refresh = replace_direct_pins(decode_direct(&json).unwrap(), seed()).unwrap();
         assert!(refresh.endpoints.iter().any(|rule| rule.host == DEEPSEEK_SUMMARY_HOST));
-        let disabled = unsafe { xm_session_set_direct_deepseek(json.as_ptr(), json.len(), 0) };
-        let bytes = unsafe { std::slice::from_raw_parts(disabled.bytes, disabled.len) };
-        let reply: Value = serde_json::from_slice(bytes).unwrap();
-        let result = decode_direct(&STANDARD.decode(reply["profile"].as_str().unwrap()).unwrap()).unwrap();
-        unsafe { xm_session_reply_free(disabled) };
+        let result = set_direct_deepseek(decode_direct(&json).unwrap(), None).unwrap();
         assert!(result.summary_model_urls.is_empty() && result.endpoints.iter().all(|rule| rule.host != DEEPSEEK_SUMMARY_HOST));
         assert!(direct_routes_match(&original, &result));
+    }
+
+    #[test]
+    fn retired_automation_actions_are_not_bridge_requests() {
+        for action in ["keyword_webhook", "summary_model"] {
+            assert!(matches!(
+                serde_json::from_value::<Request>(json!({"action": action})),
+                Err(error) if error.to_string().contains("unknown variant")
+            ));
+        }
     }
 
     #[test]
@@ -5203,6 +5058,9 @@ mod tests {
         assert_ne!(generation, 0);
         assert_eq!(unsafe { xm_session_set_push_wake(handle, generation + 1, Some(unexpected), context) }, 0);
         assert_eq!(unsafe { xm_session_enter_passive_push(handle, generation) }, 0);
+        assert_eq!(unsafe { xm_session_resume_passive_push(handle, generation) }, 0);
+        assert_eq!(unsafe { xm_session_set_push_network_path(handle, generation + 1, 1) }, 0);
+        assert_eq!(unsafe { xm_session_set_push_network_path(handle, generation, 3) }, 0);
         assert_eq!(unsafe { xm_session_set_push_wake(handle, generation, Some(unexpected), context) }, 1);
         assert_eq!(unsafe { xm_session_take_push_events(handle, generation) }, 0);
         assert_eq!(unsafe { xm_session_update_push_cursor(handle, generation, std::ptr::null(), 0) }, 0);

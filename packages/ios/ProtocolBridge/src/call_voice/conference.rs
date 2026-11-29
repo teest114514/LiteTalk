@@ -391,11 +391,9 @@ pub(super) fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let owner = if rules.uses_restored_phone_session() {
-        prepare_phone_call(CallHostRoute::AppAuth, &runtime, client, &mut state, owner)?
-    } else {
-        owner
-    };
+    if rules.uses_restored_phone_session() {
+        require_phone_call_policy(&state, CallHostRoute::AppAuth)?;
+    }
     let mut host = Host {
         client,
         runtime,
@@ -1129,6 +1127,9 @@ impl DirectMediaHost for Media {
     fn record(&self, _: MediaMetric, _: u64) {}
     fn video_generation(&self) -> u32 {
         self.base.video_generation()
+    }
+    fn outgoing_video_orientation(&self) -> u8 {
+        self.base.outgoing_video_orientation()
     }
     fn on_peer_keyframe_requested(&self) {
         self.base.on_peer_keyframe_requested();

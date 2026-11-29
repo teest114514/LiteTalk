@@ -44,20 +44,15 @@ struct DirectRouteProbe: Decodable, Sendable {
 }
 
 struct DirectPhoneProfile: Equatable, Sendable {
-    static let deepSeekEndpoint = "https://api.deepseek.com/chat/completions"
     let data: Data
     let account: String
     let endpointCount: Int
     let routeCoverage: DirectPhoneRouteCoverage
-    let deepSeekEnabled: Bool
-    let webhookURL: String?
 
     private struct Identity: Decodable {
         struct Endpoint: Decodable { let host: String }
         let account: String
         let endpoints: [Endpoint]
-        let summaryModelUrls: [String]?
-        let keywordWebhookUrls: [String]?
     }
 
     init?(_ data: Data) {
@@ -67,8 +62,6 @@ struct DirectPhoneProfile: Equatable, Sendable {
         account = shape.account
         endpointCount = shape.endpoints.count
         self.routeCoverage = routeCoverage
-        deepSeekEnabled = shape.summaryModelUrls == [Self.deepSeekEndpoint]
-        webhookURL = shape.keywordWebhookUrls?.first
     }
 
     static func accountID(_ input: String) -> String? {
@@ -108,39 +101,6 @@ struct DirectPhoneProfile: Equatable, Sendable {
         let profile = try Self.parse(reply)
         guard profile.matchesIdentity(self) else { throw Issue.invalidProfile }
         return profile
-    }
-
-    /// Optional external service; unlike the default setup this resolves only
-    /// the named provider. It does not test the API or touch Keychain.
-    func settingDeepSeek(enabled: Bool) throws -> Self {
-        let reply = data.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            return xm_session_set_direct_deepseek(bytes.baseAddress, bytes.count, enabled ? 1 : 0)
-        }
-        let updated = try Self.parse(reply)
-        guard updated.matchesIdentity(self), updated.deepSeekEnabled == enabled else { throw Issue.invalidProfile }
-        return updated
-    }
-
-    static func validWebhookURL(_ url: String) -> Bool {
-        guard KeywordWebhookTarget.valid(url) else { return false }
-        return Array(url.utf8).withUnsafeBufferPointer {
-            xm_session_is_direct_webhook_url($0.baseAddress, $0.count) == 1
-        }
-    }
-
-    func settingWebhook(_ url: String?) throws -> Self {
-        if let url, !Self.validWebhookURL(url) { throw Issue.invalidProfile }
-        let target = Array((url ?? "").utf8)
-        let reply = data.withUnsafeBytes { raw in
-            let bytes = raw.bindMemory(to: UInt8.self)
-            return target.withUnsafeBufferPointer {
-                xm_session_set_direct_webhook(bytes.baseAddress, bytes.count, $0.baseAddress, $0.count)
-            }
-        }
-        let updated = try Self.parse(reply)
-        guard updated.matchesIdentity(self), updated.webhookURL == url else { throw Issue.invalidProfile }
-        return updated
     }
 
     func matchesIdentity(_ other: Self) -> Bool {
@@ -567,94 +527,6 @@ struct DirectPhoneAccountsPanel: View {
         .frame(minHeight: 44)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
-    }
-}
-
-@MainActor
-struct DirectWebhookSetupPanel: View {
-    let workspace: NativeWorkspace
-    let apply: (String?) async throws -> Void
-    @Environment(\.scenePhase) private var scene
-    @State private var draft = ""
-    @State private var review = false
-    @State private var proposal: Proposal?
-    @State private var updating = false
-    @State private var failed = false
-
-    private struct Proposal: Equatable { let target: String? }
-    private var available: Bool { scene == .active && workspace.canRemovePhoneSetup && !updating }
-    private var url: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var current: String? { workspace.keywordWebhookURLs.first }
-
-    var body: some View {
-        Form {
-            Section {
-                if let current {
-                    Text(verbatim: current).font(.footnote.monospaced()).textSelection(.enabled)
-                } else {
-                    Text("尚未设置").foregroundStyle(.secondary)
-                }
-            } header: { Text("当前接收地址") }
-            Section {
-                TextField("https://hooks.example.com/inbox", text: $draft)
-                    .keyboardType(.URL).textContentType(.URL)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .disabled(!available)
-                Button(url == current ? "重新解析地址" : "核对并准备地址") {
-                    propose(.init(target: url))
-                }
-                .disabled(!available || !DirectPhoneProfile.validWebhookURL(url))
-            } footer: {
-                Text("仅支持公网 HTTPS 域名和明确路径，不可带端口、参数或登录信息。不要在地址中填写密钥。准备地址只查询 DNS，不会发送数据。")
-            }
-            if current != nil {
-                Button("移除接收地址", role: .destructive) { propose(.init(target: nil)) }
-                    .disabled(!available)
-            }
-            if updating {
-                ProgressView("正在保存接收地址…")
-            } else if !available {
-                Label("请先断开微信连接", systemImage: "lock").foregroundStyle(.secondary)
-            }
-            if failed {
-                Text("未能更新。请检查域名是否可解析到公网地址，或稍后再试。现有设置未更改。")
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .navigationTitle("Webhook 接收地址")
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { if draft.isEmpty { draft = current ?? "" } }
-        .onChange(of: scene) {
-            if scene == .background { proposal = nil; review = false; draft = "" }
-        }
-        .alert("确认 Webhook 接收地址？", isPresented: $review, presenting: proposal) { item in
-            Button(item.target == nil ? "移除" : "确认并准备", role: item.target == nil ? .destructive : nil) {
-                save(item)
-            }
-            Button("取消", role: .cancel) { proposal = nil }
-        } message: { item in
-            Text(item.target.map { "接收端：\($0)\n旧规则不会自动投递。连接微信后，请在关键词转发里重新授权。" }
-                 ?? "停止向原地址投递，保留本机记录和微信收件人。")
-        }
-    }
-
-    private func propose(_ item: Proposal) {
-        guard available else { return }
-        proposal = item
-        review = true
-    }
-
-    private func save(_ item: Proposal) {
-        guard available, proposal == item, item.target.map({ $0 == url && DirectPhoneProfile.validWebhookURL($0) }) ?? (current != nil)
-        else { return }
-        proposal = nil
-        failed = false
-        updating = true
-        Task {
-            defer { updating = false }
-            do { try await apply(item.target) }
-            catch { if scene == .active { failed = true } }
-        }
     }
 }
 

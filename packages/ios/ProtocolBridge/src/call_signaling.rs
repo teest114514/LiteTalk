@@ -211,7 +211,7 @@ pub(crate) fn decline(
     let Ok(lease) = client.account_lease() else {
         return DeclineOutcome::NotSubmitted;
     };
-    let mut permit = Arc::new(Authority {
+    let permit = Arc::new(Authority {
         lease,
         account_open: owner,
         foreground,
@@ -227,24 +227,10 @@ pub(crate) fn decline(
     if state.own_username != expected || generation == 0 {
         return DeclineOutcome::NotSubmitted;
     }
-    if restored_phone {
-        let before = permit.clone();
-        match crate::call_voice::refresh_phone_call_policy(
-            CallHostRoute::AppAuth, runtime, client, &state, move || before.current(),
-        ) {
-            Ok(Some((fresh, lease))) => {
-                permit = Arc::new(Authority {
-                    lease,
-                    account_open: permit.account_open.clone(),
-                    foreground: permit.foreground.clone(),
-                    deadline: permit.deadline,
-                    offer_current: permit.offer_current.clone(),
-                });
-                state = fresh;
-            }
-            Ok(None) => {}
-            Err(_) => return DeclineOutcome::NotSubmitted,
-        }
+    if restored_phone
+        && crate::call_voice::require_phone_call_policy(&state, CallHostRoute::AppAuth).is_err()
+    {
+        return DeclineOutcome::NotSubmitted;
     }
     if !permit.current() {
         return DeclineOutcome::NotSubmitted;

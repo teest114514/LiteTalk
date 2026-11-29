@@ -274,8 +274,6 @@ struct VoicePlaybackPanel: View {
     @State private var failed = false
     @State private var exportFailureLog: DownloadDiagnostic?
     @State private var failureLog: DownloadDiagnostic?
-    @State private var transcription = VoiceTranscription()
-    @State private var language = VoiceTranscriptionLanguage.mandarin
     @State private var preparingExport: Task<Void, Never>?
     @State private var exportGeneration = UUID()
     @State private var exportDraft: ExportDraft?
@@ -332,14 +330,13 @@ struct VoicePlaybackPanel: View {
                                         .frame(minHeight: 44)
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(transcription.phase.busy || preparingExport != nil || exporting != nil)
+                                .disabled(preparingExport != nil || exporting != nil)
                             }
                             if failed {
                                 Text(String(localized: "暂时无法播放，或此语音格式不受支持。")).font(.footnote).foregroundStyle(.secondary)
                                 if let failureLog { DownloadLogButton(diagnostic: failureLog) }
                             }
                             if workspace != nil {
-                                transcriptionCard(voice)
                                 exportCard
                             }
                         }
@@ -364,7 +361,6 @@ struct VoicePlaybackPanel: View {
         .onChange(of: available) { _, _ in clear() }
         .onChange(of: key) { _, _ in clear() }
         .onChange(of: workspace?.connectedInboxLease(store: store)) { _, _ in clearExport() }
-        .onChange(of: language) { _, _ in transcription.clear() }
         .onChange(of: scene) { _, phase in
             if phase == .background { clear() }
             else if phase != .active { player.pause() }
@@ -390,56 +386,6 @@ struct VoicePlaybackPanel: View {
         .onDisappear { clear() }
     }
 
-    private func transcriptionCard(_ voice: AttachedVoice) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Label(String(localized: "本机转文字"), systemImage: "text.bubble").font(.headline)
-                Spacer()
-                Picker(String(localized: "语音语言"), selection: $language) {
-                    ForEach(VoiceTranscriptionLanguage.allCases) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.menu)
-                .disabled(transcription.phase.busy)
-            }
-            switch transcription.phase {
-            case .idle:
-                Text(String(localized: "仅在这台 iPhone 上识别，不会上传语音或保存识别结果。"))
-                    .font(.footnote).foregroundStyle(.secondary)
-            case .authorizing:
-                ProgressView(String(localized: "正在检查语音识别权限…"))
-            case .loading:
-                ProgressView(String(localized: "正在获取这条语音…"))
-            case .recognizing(let part, let total):
-                ProgressView(total == 1 ? String(localized: "正在本机识别…") : String(localized: "media.voice.transcribing", defaultValue: "正在本机识别第 \(part)/\(total) 段…"))
-            case .result(let text):
-                if scene == .active {
-                    Text(verbatim: text).frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityLabel(String(localized: "识别结果：") + text)
-                }
-            case .failed(let message):
-                Label(message, systemImage: "info.circle")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-            if transcription.phase.busy {
-                Button(String(localized: "取消转写"), role: .cancel) { transcription.clear() }
-                    .frame(minHeight: 44)
-            } else if case .result = transcription.phase {
-                Button(String(localized: "清除文字")) { transcription.clear() }
-                    .frame(minHeight: 44)
-            } else {
-                Button {
-                    transcribe(voice)
-                } label: {
-                    Label(String(localized: "转成文字"), systemImage: "waveform.and.magnifyingglass")
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.bordered)
-                .disabled(loading || preparingExport != nil || exporting != nil || scene != .active)
-            }
-        }
-        .padding(16)
-        .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
-    }
 
     private var exportCard: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -471,7 +417,7 @@ struct VoicePlaybackPanel: View {
                 } label: {
                     Label(String(localized: "选择导出格式"), systemImage: "doc.badge.arrow.up").frame(minHeight: 44)
                 }
-                .disabled(scene != .active || loading || transcription.phase.busy || exporting != nil)
+                .disabled(scene != .active || loading || exporting != nil)
             }
             if let exportNote { Text(exportNote).font(.footnote).foregroundStyle(.secondary) }
             if let exportFailureLog { DownloadLogButton(diagnostic: exportFailureLog) }
@@ -489,8 +435,8 @@ struct VoicePlaybackPanel: View {
     }
 
     private func prepareExport(_ format: VoiceExportFormat) {
-        guard scene == .active, !loading, !transcription.phase.busy, preparingExport == nil, exporting == nil,
-              let workspace, let lease = workspace.shortcutDraftScope(store: store),
+        guard scene == .active, !loading, preparingExport == nil, exporting == nil,
+              let workspace, let lease = workspace.foregroundInboxScope(store: store),
               let source = VoiceExportSource(key: key, store: store),
               currentExport(source, lease: lease, workspace: workspace) else { return }
         player.pause()
@@ -533,18 +479,6 @@ struct VoicePlaybackPanel: View {
         exportFailureLog = nil
     }
 
-    private func transcribe(_ voice: AttachedVoice) {
-        guard let workspace, let scope = workspace.shortcutDraftScope(store: store),
-              scene == .active, available == voice, !loading, preparingExport == nil, exporting == nil else { return }
-        player.pause()
-        let allowed = {
-            scene != .background && available == voice && workspace.connectedInboxLease(store: store) == scope
-        }
-        transcription.start(driver: .system(language), permits: allowed) {
-            if let wav { return wav }
-            return try await workspace.downloadVoice(key, permits: allowed)
-        }
-    }
 
     private func load(_ voice: AttachedVoice) {
         guard !loading, preparingExport == nil, exporting == nil, available == voice, scene == .active else { return }
@@ -577,7 +511,6 @@ struct VoicePlaybackPanel: View {
         token = UUID()
         pending?.cancel()
         pending = nil
-        transcription.clear()
         clearExport()
         player.stop()
         wav = nil

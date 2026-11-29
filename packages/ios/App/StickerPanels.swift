@@ -48,6 +48,19 @@ struct AnimatedSticker: View {
     }
 }
 
+/// A cached outgoing sticker may retain its frames after its lazy row
+/// scrolls off screen. Render a still without scheduling animation ticks.
+struct VisibleAnimatedSticker: View {
+    let frames: StickerFrames
+    @State private var visible = false
+
+    var body: some View {
+        AnimatedSticker(frames: frames, animated: visible)
+            .mediaRowVisibility { visible = $0 }
+            .onDisappear { visible = false }
+    }
+}
+
 extension View {
     @ViewBuilder
     func mediaRowVisibility(_ changed: @escaping (Bool) -> Void) -> some View {
@@ -87,11 +100,11 @@ struct InlineStickerBubble: View {
     }
 
     var body: some View {
-        let onScreen = visible && scene == .active && store.sticker(for: key) == sticker
-        let original = onScreen ? workspace?.cachedStickerAnimation(key, in: store) : nil
+        let onScreen = visible && scene == .active && store.sticker(for: key, cachedOnly: true) == sticker
+        let original = onScreen ? workspace?.cachedStickerAnimation(key, in: store, cachedOnly: true) : nil
         let demand: Demand? = onScreen && (original != nil || sticker.protectedPacket != nil)
             ? .init(source: sticker, data: original, cacheRevision: workspace?.verifiedStickerCacheRevision) : nil
-        let still = onScreen ? workspace?.cachedStickerThumbnail(key, in: store) : nil
+        let still = onScreen ? workspace?.cachedStickerThumbnail(key, in: store, cachedOnly: true) : nil
         Group {
             if let decoded, decoded.demand == demand, onScreen {
                 AnimatedSticker(frames: decoded.frames)

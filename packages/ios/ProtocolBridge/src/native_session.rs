@@ -113,6 +113,45 @@ fn classify_saved_device_start(error: anyhow::Error) -> SessionError {
     }
 }
 
+/// Publish a restored session only after this preflight has finished.
+async fn prepare_restored_connection(
+    probe_cursor: Option<&[u8]>,
+    call_policy_missing: bool,
+    step: &std::cell::Cell<ConnectionStep>,
+    mut heartbeat: impl AsyncFnMut(&[u8]) -> Result<(), SessionError>,
+    renew: impl AsyncFnOnce() -> Result<(), SessionError>,
+) -> Result<(), (SessionError, ConnectionStep)> {
+    let mut verified_cursor = None;
+    if let Some(cursor) = probe_cursor {
+        match heartbeat(cursor).await {
+            Ok(()) if !call_policy_missing => return Ok(()),
+            Ok(()) => verified_cursor = Some(cursor),
+            Err(SessionError::ServiceRequiresApproval) => {}
+            Err(error) => return Err((error, ConnectionStep::RestoreHeartbeat)),
+        }
+    }
+    step.set(ConnectionStep::RestoreRenew);
+    if let Err(error) = renew().await {
+        if let Some(cursor) = verified_cursor {
+            if !matches!(error, SessionError::Terminal | SessionError::AccountMismatch) {
+                // A renewal might have reached WeChat despite a lost reply.
+                // Don't publish a chat-only session without a fresh heartbeat.
+                step.set(ConnectionStep::RestoreHeartbeat);
+                return heartbeat(cursor).await.map_err(|error| {
+                    let step = if error == SessionError::ServiceRequiresApproval {
+                        ConnectionStep::RestoreRenew
+                    } else {
+                        ConnectionStep::RestoreHeartbeat
+                    };
+                    (error, step)
+                });
+            }
+        }
+        return Err((error, ConnectionStep::RestoreRenew));
+    }
+    Ok(())
+}
+
 fn valid_account(account: &str) -> bool {
     !account.is_empty()
         && account.len() <= 256
@@ -260,6 +299,8 @@ impl NativeConnector {
         if !allowed.load(Ordering::Acquire) {
             return Err((SessionError::Terminal, ConnectionStep::RestoreState));
         }
+        let call_policy_missing = probe_cursor.is_some()
+            && crate::call_voice::phone_call_policy_missing(&accepted.auth_snapshot);
         let session = NativeSession::bind_with_persistence(
             accepted,
             self.options.clone(),
@@ -268,23 +309,32 @@ impl NativeConnector {
             Some(persistence),
         ).map_err(|error| (error, ConnectionStep::RestoreState))?;
         let step = std::cell::Cell::new(ConnectionStep::RestoreHeartbeat);
-        let checked = tokio::time::timeout(std::time::Duration::from_secs(35), async {
-            if let Some(cursor) = probe_cursor {
-                match session.inbox_heartbeat(cursor, allowed.clone(), allowed.clone()).await {
-                    Ok(_) => return Ok(()),
-                    Err(SessionError::ServiceRequiresApproval) => {}
-                    // Offline, freshness, and malformed replies do not prove
-                    // expiry and must not trigger a credential exchange.
-                    Err(error) => return Err((error, ConnectionStep::RestoreHeartbeat)),
-                }
-            }
-            step.set(ConnectionStep::RestoreRenew);
-            let permit = allowed.clone();
-            session.client.renew_session_guarded(label, move || {
-                anyhow::ensure!(permit.load(Ordering::Acquire), "Account restore cancelled");
-                Ok(())
-            }).await.map_err(|error| (classify(error), ConnectionStep::RestoreRenew))
-        }).await;
+        let checked = tokio::time::timeout(
+            std::time::Duration::from_secs(35),
+            prepare_restored_connection(
+                probe_cursor,
+                call_policy_missing,
+                &step,
+                async |cursor| {
+                    session
+                        .inbox_heartbeat(cursor, allowed.clone(), allowed.clone())
+                        .await
+                        .map(|_| ())
+                },
+                async || {
+                    let permit = allowed.clone();
+                    session
+                        .client
+                        .renew_session_guarded(label, move || {
+                            anyhow::ensure!(permit.load(Ordering::Acquire), "Account restore cancelled");
+                            Ok(())
+                        })
+                        .await
+                        .map_err(classify)
+                },
+            ),
+        )
+        .await;
         let result = match checked {
             Ok(Ok(())) if allowed.load(Ordering::Acquire) => session.ensure_identity()
                 .map_err(|error| (error, ConnectionStep::RestoreState)),
@@ -5475,6 +5525,80 @@ mod tests {
         assert_eq!(
             classify(TransportError::Interrupted.into()),
             SessionError::TransportUnavailable
+        );
+    }
+
+    #[test]
+    fn restore_prepares_call_policy_before_publishing_phone_session() {
+        use std::cell::RefCell;
+
+        let run = |probe, missing, first, renewal, recheck| {
+            let events = RefCell::new(Vec::new());
+            let step = std::cell::Cell::new(ConnectionStep::RestoreHeartbeat);
+            let outcome = runtime().block_on(prepare_restored_connection(
+                probe,
+                missing,
+                &step,
+                async |cursor| {
+                    assert_eq!(cursor, [4, 2]);
+                    let mut events = events.borrow_mut();
+                    let reply = if events.is_empty() { first } else { recheck };
+                    events.push("heartbeat");
+                    reply
+                },
+                async || {
+                    events.borrow_mut().push("renew");
+                    renewal
+                },
+            ));
+            (outcome, events.into_inner())
+        };
+        use ConnectionStep::{RestoreHeartbeat, RestoreRenew};
+        use SessionError::{AccountMismatch, ServiceRequiresApproval, Terminal, TransportUnavailable};
+
+        let probe = Some(&[4, 2][..]);
+        assert_eq!(
+            run(probe, true, Ok(()), Ok(()), Err(Terminal)),
+            (Ok(()), vec!["heartbeat", "renew"])
+        );
+        assert_eq!(
+            run(probe, false, Ok(()), Err(Terminal), Err(Terminal)),
+            (Ok(()), vec!["heartbeat"])
+        );
+        assert_eq!(
+            run(probe, true, Ok(()), Err(TransportUnavailable), Ok(())),
+            (Ok(()), vec!["heartbeat", "renew", "heartbeat"])
+        );
+        assert_eq!(
+            run(
+                probe,
+                true,
+                Ok(()),
+                Err(TransportUnavailable),
+                Err(ServiceRequiresApproval)
+            ),
+            (
+                Err((ServiceRequiresApproval, RestoreRenew)),
+                vec!["heartbeat", "renew", "heartbeat"]
+            )
+        );
+        for error in [Terminal, AccountMismatch] {
+            assert_eq!(
+                run(probe, true, Ok(()), Err(error), Ok(())),
+                (Err((error, RestoreRenew)), vec!["heartbeat", "renew"])
+            );
+        }
+        assert_eq!(
+            run(probe, true, Err(TransportUnavailable), Ok(()), Ok(())),
+            (Err((TransportUnavailable, RestoreHeartbeat)), vec!["heartbeat"])
+        );
+        assert_eq!(
+            run(probe, false, Err(ServiceRequiresApproval), Ok(()), Err(Terminal)),
+            (Ok(()), vec!["heartbeat", "renew"])
+        );
+        assert_eq!(
+            run(None, false, Err(Terminal), Ok(()), Err(Terminal)),
+            (Ok(()), vec!["renew"])
         );
     }
 

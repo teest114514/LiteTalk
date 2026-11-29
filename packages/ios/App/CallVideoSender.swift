@@ -237,10 +237,10 @@ final class CallCameraCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         session.addOutput(data)
         if session.isMultitaskingCameraAccessSupported { session.isMultitaskingCameraAccessEnabled = true }
         guard let connection = data.connection(with: .video) else { throw CallVideoError.invalidFormat }
-        // The upstream direct video path signals a +90° display correction.
-        // Apply the inverse adjustment to the device's upright capture angle.
+        // Encode upright pixels. Remote clients need not apply a rotation to
+        // the Annex-B stream to display it, matching the upright wire flag.
         let orientation = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: nil)
-        let angle = (orientation.videoRotationAngleForHorizonLevelCapture + 270).truncatingRemainder(dividingBy: 360)
+        let angle = orientation.videoRotationAngleForHorizonLevelCapture
         guard connection.isVideoRotationAngleSupported(angle) else { throw CallVideoError.invalidFormat }
         connection.videoRotationAngle = angle
         if connection.isVideoMirroringSupported {

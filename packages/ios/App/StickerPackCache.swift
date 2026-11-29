@@ -112,31 +112,6 @@ struct StickerPackBundle: Sendable {
     func thumbnail(_ entry: Entry) -> Data { Self.part(wire, entry.thumbnail) }
     func original(_ entry: Entry) -> Data { Self.part(wire, entry.original) }
 
-    func export(name: String, signal: OpaquePointer) throws -> StickerPackExport {
-        struct Request: Encodable {
-            let account: String
-            let pack: String
-            let operation: String
-            let name: String
-        }
-        try Task.checkCancellation()
-        guard status == .ready, !entries.isEmpty, name.utf8.count <= 512 else { throw StickerPackCacheError.damaged }
-        let control = try JSONEncoder().encode(Request(account: account, pack: pack, operation: operation, name: name))
-        let file = try AttachmentStaging(name: "XiaoeMei-stickers.zip", boundary: .atMost(64 * 1024 * 1024), readable: true)
-        let reply = control.withUnsafeBytes { input in
-            wire.withUnsafeBytes { source in
-                xm_export_sticker_pack(input.bindMemory(to: UInt8.self).baseAddress, input.count,
-                    source.bindMemory(to: UInt8.self).baseAddress, source.count, file.descriptor, signal)
-            }
-        }
-        defer { xm_session_reply_free(reply) }
-        try Task.checkCancellation()
-        guard let bytes = reply.bytes, (1...4096).contains(reply.len),
-              let receipt = try? JSONDecoder().decode(StickerPackExport.Receipt.self, from: Data(bytes: bytes, count: reply.len)),
-              receipt.total == entries.count, (1...entries.count).contains(receipt.exported),
-              file.ready(at: file.url, confirmedBytes: receipt.byteCount) else { throw StickerPackCacheError.damaged }
-        return .init(file: file, receipt: receipt)
-    }
 
     fileprivate static func sha(_ bytes: Data) -> String {
         SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
@@ -147,18 +122,6 @@ struct StickerPackBundle: Sendable {
     }
 }
 
-struct StickerPackExport: Identifiable, Sendable {
-    struct Receipt: Decodable, Sendable {
-        let byteCount: UInt64
-        let exported: Int
-        let total: Int
-    }
-
-    let file: AttachmentStaging
-    let receipt: Receipt
-    var id: UUID { file.id }
-    var ready: Bool { file.ready(at: file.url, confirmedBytes: receipt.byteCount) }
-}
 
 /// App-private cache. Each file is atomically replaced and separately scoped
 /// by the account and the product identity. No automatic removal of packs.

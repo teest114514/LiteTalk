@@ -177,21 +177,12 @@ private struct StickerPackPanel: View {
     @State private var downloading = false
     @State private var askCacheRemoval = false
     @State private var cacheRemovalFailed = false
-    @State private var askExport = false
-    @State private var exportTask: Task<Void, Never>?
-    @State private var exportRequest = UUID()
-    @State private var stagedExport: StickerPackExport?
-    @State private var exportMessage: String?
 
-    private var busy: Bool { mutating || downloading || exportTask != nil || stagedExport != nil }
+    private var busy: Bool { mutating || downloading }
     private var idsMatch: Bool {
         guard let cached, let live = detail?.entries else { return false }
         return cached.entries.map(\.id) == live.map(\.id)
     }
-    private var canExport: Bool {
-        workspace.phase == .connected && detail?.detail?.eligible == true && idsMatch
-    }
-
     var body: some View {
         List {
             Section {
@@ -242,32 +233,9 @@ private struct StickerPackPanel: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await load() }
         .onChange(of: workspace.phase) { _, phase in
-            if phase != .connected { detail = nil; cached = nil; failed = true; cancelExport() }
+            if phase != .connected { detail = nil; cached = nil; failed = true }
         }
-        .onChange(of: scene) { if scene == .background { cancelExport() } }
-        .onDisappear { if exportTask != nil { cancelExport() } }
         .refreshable { await load() }
-        .alert("导出这个免费表情包？", isPresented: $askExport) {
-            Button("准备 ZIP") { startExport() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("以 GIF 和索引文件保存到你选的目录。导出使用已校验的本机缓存，不会重新领取或添加表情。")
-        }
-        .sheet(item: $stagedExport) { output in
-            if output.ready, canExport {
-                VerifiedAttachmentExporter(file: output.file) { saved in
-                    if saved {
-                        let receipt = output.receipt
-                        exportMessage = receipt.exported == receipt.total
-                            ? String(localized: "stickers.export.complete", defaultValue: "已导出 \(receipt.exported) 个 GIF。")
-                            : String(localized: "stickers.export.partial", defaultValue: "已导出 \(receipt.exported)/\(receipt.total) 个 GIF，未导出的项目已记录在索引。")
-                    }
-                    stagedExport = nil
-                }
-            } else {
-                ContentUnavailableView("导出副本已不可用", systemImage: "lock")
-            }
-        }
         .alert("清除本机整包缓存？", isPresented: $askCacheRemoval) {
             Button("清除", role: .destructive) {
                 Task {
@@ -321,17 +289,6 @@ private struct StickerPackPanel: View {
                         Label("清除本机缓存", systemImage: "trash")
                     }
                     .disabled(busy)
-                    if exportTask != nil {
-                        ProgressView("正在生成并校验 ZIP…")
-                        Button("取消导出", role: .cancel) { cancelExport() }
-                    } else if canExport {
-                        Button { askExport = true } label: {
-                            Label("将表情导出为 GIF", systemImage: "square.and.arrow.up")
-                                .frame(minHeight: 44)
-                        }
-                        .disabled(busy)
-                    }
-                    if let exportMessage { Text(exportMessage).font(.caption).foregroundStyle(.secondary) }
                     if cacheRemovalFailed { Text("无法清除该缓存，请重试。").font(.caption) }
                 } else if downloading {
                     ProgressView("正在下载并校验整包…")
@@ -382,33 +339,7 @@ private struct StickerPackPanel: View {
         }
     }
 
-    private func startExport() {
-        guard !busy, canExport, scene == .active, let cached else { return }
-        let request = UUID()
-        exportRequest = request
-        exportMessage = nil
-        exportTask = Task {
-            defer { if request == exportRequest { exportTask = nil } }
-            do {
-                let output = try await workspace.exportStickerPack(pack.id, name: pack.title, operation: cached.operation)
-                guard request == exportRequest, !Task.isCancelled, scene == .active, canExport,
-                      self.cached?.operation == cached.operation else { return }
-                stagedExport = output
-            } catch {
-                if request == exportRequest, !Task.isCancelled {
-                    exportMessage = String(localized: "暂时无法生成 GIF 压缩包。请检查本机存储或重新校验缓存。")
-                }
-            }
-        }
-    }
 
-    private func cancelExport() {
-        exportRequest = UUID()
-        exportTask?.cancel()
-        exportTask = nil
-        stagedExport = nil
-        askExport = false
-    }
 
     private func change(added: Bool) {
         guard !busy else { return }

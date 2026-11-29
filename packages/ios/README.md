@@ -1,36 +1,12 @@
 # XiaoeMei · 小而美
 
-A SwiftUI iOS app in the `dev2ios` worktree. The default build runs offline,
-without a desktop sidecar or live login. The Rust static library uses the
-adjacent upstream `wechat-protocol` crate, not a Swift reimplementation.
-The app decodes synthetic sync pages in-process with the upstream Rust
-decoder. The first launch shows six records. Pull to refresh for ten
-new messages across two pages, including a quoted reply, a picture, a file,
-a video, a voice note, a sticker, a shared contact and a static location,
-plus one recall. Replayed messages should not appear twice. Tap the quote to locate its original
-inside the same conversation. If it was recalled or isn't cached, the app
-does not display the XML's embedded excerpt. Long-press an eligible message
-to reply with a quote. The app rechecks the original in the same conversation
-before submission; it never substitutes a plain text send if the reference
-is no longer valid. Incoming group messages need a verified member identity
-before they can be quoted. The app saves messages, recall
-markers, cursor and unhandled commands together in protected app storage. Pinning, unread state, and replies
-are local; the app does not connect to WeChat. The text outbox saves its
-operation ID and recipient before submission. A missing or mismatched receipt
-is shown as requiring confirmation and is not replayed after a restart.
-The bundled driver records a local demonstration, not a server receipt.
-
-In Settings → Account Session, the bundled local driver lets you try approval,
-cancellation, and foreground resume without opening a socket. The separate
-Check Local Transport button opens a bounded connection to a temporary
-loopback HTTP server on the device and does not contact the internet.
+A SwiftUI chat app for iPhone with a direct WeChat connection. It does not need a Mac, Hub or desktop service. The Rust bridge reuses the adjacent upstream protocol crate.
 
 The Rust native adapter uses upstream QR, account-sync, and guarded text-send APIs. Its TCP driver
 requires explicit host, port and address rules. The upstream HTTP layer does
 not follow redirects, and the driver cannot silently connect outside the
 rules. The adapter keeps accepted credentials in Rust and exposes no
-credential-import path. The default iOS app starts in demo mode. On an iPhone,
-choose Add WeChat Account to display a QR without typing an account ID.
+credential-import path. On an iPhone, choose Add WeChat Account to display a QR without typing an account ID.
 Preparation resolves only compiled service names, rejects
 non-public addresses, and freezes one address per supported host. For the
 two bootstrap hosts it follows the system resolver’s IPv4/IPv6 order. It
@@ -41,8 +17,11 @@ sticker, WeCom, and Channels cover pins. This reads the validated configuration
 only: it does not contact WeChat or check whether a pinned address is reachable.
 For received stickers, iPhone Direct can resolve an exact supported WeChat CDN
 name when it has no saved pin. There is no per-source confirmation. Legacy
-HTTP sticker links use HTTPS on the same host and path; private DNS answers
-and redirects are refused, and the original digest and length are still checked.
+HTTP sticker links first try HTTPS on the same host and path. If the connection
+fails before a response, the app can try the original HTTP URL once. Both
+routes accept the system resolver’s VPN Fake-IP for supported sticker hosts;
+LAN addresses and redirects remain blocked. The original digest and length
+are still checked.
 If an admitted login/sync socket or supported HTTPS media connection cannot
 connect, iPhone Direct re-resolves the same service name, checks every result,
 and tries at most one different address within the operation deadline. DNS
@@ -90,7 +69,6 @@ attempt.
 If the last authorization step fails, Settings shows a short diagnostic code
 for the failed stage. Report that code rather than the QR or the account ID.
 The diagnostic does not retry authorization or approve new addresses.
-MCP login requests do not opt into automatic replacement.
 If WeChat requires additional LAN confirmation, start a new QR attempt with
 Allow LAN Confirmation enabled. Use a trusted Wi-Fi network, enter the
 scanner's private IPv4 address, and check that it is on the iPhone's subnet.
@@ -114,7 +92,7 @@ retained. Under Settings → Direct Accounts (直连账号), save up to eight
 accounts on this iPhone and select one at a time. Disconnect before adding
 or switching. The previously saved setup is retained as the first account.
 Selection persists and only restores credentials bound to that exact
-account. Accounts without valid saved credentials still require QR approval. Shortcuts use that selection;
+account. Accounts without valid saved credentials still require QR approval.
 an unsubmitted draft for the previous account is discarded on switch.
 Removing the selected setup clears only that account's saved authorization,
 not its chat history or other accounts. If another setup remains, it is
@@ -203,64 +181,12 @@ there is activity. Use the existing attachment and recipient review to
 send. Opening the chat does not create a contact, make a call or send
 anything. It is not available in the offline demo.
 
-Use the chat menu to copy a local conversation link, or long-press a synced
-message to copy its message link. A photo or video can also have a media link.
-Paste the link into a note and open it on the same iPhone. In XiaoeMei, connect
-to the same account yourself and tap Open on the link banner. Message links
-locate the original; media links offer a separate preview action. Opening
-does not connect, send, mark the chat read, or automatically download media.
-The URLs contain encrypted references, not plaintext IDs or message bodies.
-They don't grant access, work on another device, or recover recalled messages.
-If the other app does not open custom links, use Settings → Paste Local Link
-(粘贴本机链接) and paste it yourself. This is the same confirmation flow,
-not an automatic clipboard read.
-
 A chat message containing just one HTTP or HTTPS address opens the same
 destination review as a link card. Confirm the visible address before
 handing it to iOS. The app does not load a preview automatically, and
 mixed text remains non-tappable. Copy Original still copies the source text.
 
-To inspect differences against a previously exported dev WCDB mirror, open a
-conversation and choose Compare Mirror Copy (对比镜像副本) from the attachment
-menu. Select a standalone SQLite snapshot of the account's `wcdb_sync.sqlite`
-mirror in Files, not a live database or a `-wal` file. SQLite's `VACUUM INTO`
-can make a standalone copy without changing the source. The app accepts up
-to 64 MiB and 5,000 rows for the selected conversation. It matches exact
-server IDs, compares plain text when possible, and shows recall differences.
-For longer conversations, choose a smaller date range before selecting the
-file. Tap a result to compare short plain-text excerpts side by side; both
-excerpts stay hidden if either side has a recall. Switch to **时间线** to browse
-dated groups of up to 40 results, with clearly labeled phone and mirror
-excerpts. Only phone originals can be opened in chat. A session change or
-backgrounding clears the temporary comparison. It checks only the snapshot's time window
-when reporting phone-only rows. The comparison is temporary and never merges
-records, downloads media, or needs a running desktop host. It is not a live
-WCDB connection or a reader for the official iOS app's private database.
-
-For several conversations, open Settings → Storage → **多会话镜像对比**.
-Select up to 16 local conversations and a date range, then choose one mirror
-snapshot. The 5,000-row limit is shared across the selection. Open a
-conversation's result to see its differences without selecting the file again.
-A conversation missing from the snapshot is shown as missing, not as evidence
-that any messages were deleted. Results are cleared on session change or
-backgrounding. No live desktop connection is needed to read the file.
-
-In a connected conversation, **导出会话镜像** prepares a SQLite copy for
-read-only comparison of the chosen dates. The default omits all message text. A separate
-option includes comparable, non-recalled plain text. The copy contains
-only this conversation's synced server IDs, timestamps and recall markers,
-never credentials, drafts, attachments, quoted originals or retained recall
-snapshots. Review the counts before saving to Files. A newly recalled
-source invalidates an unsaved review. Each copy is limited to 5,000
-messages and 16 MiB, and can be used in **对比镜像副本**. This is not
-an official profile backup or an import that changes the inbox.
-
-In Settings → Storage → **导出多会话镜像**, review up to 16 exact conversations
-and their row counts, then save one SQLite file with the same privacy defaults.
-The row and byte caps apply to the entire file. This output can be compared
-in the multi-conversation view; neither action requires a running desktop.
-
-Messages → Group Mentions lists mentions already projected into this phone's
+Messages → Search → Group Mentions lists mentions already projected into this phone's
 inbox by the Rust bridge. Filter direct mentions or mentions of everyone, or
 search group names, verified sender names and message excerpts. An item that
 mentions both is shown once as a direct mention. Tapping an item locates its
@@ -277,49 +203,7 @@ source cannot be recovered by this action.
 Search group members by mixing their room name, nickname, saved contact
 remark, alias, or ID. The same local search works in the @ picker, roster,
 group call picker, and member management. In Group Mentions, local contact
-names can help find a verified sender; MCP searches do not use those
-private names. Search labels never become the name sent in an @ mention.
-
-Open Local Conversation Search from a conversation menu or its directory card
-to page through already synced history, search text, or inspect an exact result
-without changing unread state or downloading attachments. **按日期查找**
-filters the visible local results by one day in the phone’s time zone, and can
-be combined with a keyword. The reader and on-device assistant filter history
-in the background. The date filter does not change the assistant’s read
-scope. The native read capability cannot select another account or conversation. Its opaque cursors
-and message IDs are scoped to the open view, and recalled rows are excluded.
-On iOS 26 and later, if Apple Intelligence's on-device model is available, you
-can explicitly ask it about the selected conversation. It can read bounded
-previews through the same history, search and exact-message tool. It has no
-write tools or cloud model fallback. Closing the view revokes access.
-The reader and model can check which variants a synced media message offers,
-including verified temporary copies and automatic transfer progress. They
-never initiate a transfer or return a file path or attachment contents. Open
-the exact original message to use the normal, user-controlled attachment actions.
-Long-press a synced incoming text message and choose the on-device reply
-action to draft a reply directly, or expand it in the conversation reader.
-Only the selected
-message preview and the person's optional direction are supplied for drafting.
-Edit the suggestion and choose to fill the empty composer; it cannot replace
-an existing draft or send a message. To include a quote, explicitly enable it
-in the editor. The chat's Send button submits to that conversation without a
-second tap. An invalid quote is never silently downgraded to plain text, and
-a recalled original invalidates its suggestion. Mentions of everyone still
-require confirmation.
-
-Settings → Local Chat Archive grants one foreground session read access to
-explicitly selected conversations. You can list threads, read history, search
-across the selection, locate an exact message and check media status. The
-archive view and on-device model filter message history in the background. Paging
-keeps the result order while rechecking the current scope and recalls; newer
-messages appear on a fresh search. Asking the optional on-device model about
-the archive requires a separate confirmation for each question.
-Tap View Attachment on an eligible result to open the normal iOS preview,
-playback or verified download controls. This reuses the existing media cache
-and protocol, and rechecks the original message and archive grant before
-loading and using a copy. Browsing an archive does not download media. The
-on-device model can still check only media status, never bytes, and archive
-sticker previews cannot change the WeChat sticker library.
+names can help find a verified sender. Search labels never become the name sent in an @ mention.
 
 Open Chat Files and Media from a conversation menu or its contact card.
 Browse and filter images, videos (including Channels), files, links, voice
@@ -329,7 +213,7 @@ eligible item for its regular preview and explicit save options, or locate
 the exact original. Previous and Next move among the loaded previewable
 items. The shelf does not mark the conversation read.
 
-Settings → Local Tasks shows this phone's local send receipts and the current
+Settings → Troubleshooting and Records → Local Tasks shows this phone's local send receipts and the current
 connection's media downloads. Filter for sends that need attention, are waiting
 to sync, or already appear in the conversation. A service receipt is not a
 sync or read receipt. Once the exact sent message appears, the task opens that
@@ -398,7 +282,7 @@ disconnect, credential renewal or app restart. The upload descriptor stays
 in Rust memory; only the send state is saved. An uncertain final result
 cannot be retried.
 
-Settings → Sync Activity shows the latest message sync, recall and confirmed
+Settings → Troubleshooting and Records → Sync Activity shows the latest message sync, recall and confirmed
 directory changes recorded on this phone. Its per-account journal retains the
 latest 1,024 events in protected inbox storage, without copying message bodies
 or media. Continue Reviewing replays the retained records after your last
@@ -414,496 +298,6 @@ read and recall controls can still update the local projection. Records the
 decoder cannot handle remain stored; a save failure never reveals newly
 recognized recalled text on screen.
 
-Settings → Storage → Local Recall Snapshots (**本机撤回快照**) is off by
-default. When explicitly enabled, subsequent verified recalls can leave a
-display-only snapshot of the body or attachment summary already present in
-the same account's protected inbox. It does not backfill history, recover
-attachments or keep embedded quote text. Normal timelines, search results,
-exports, notifications and Local MCP still treat recalled content as
-unavailable. The separate viewer works only while the phone is unlocked
-and the selected account is connected in the foreground. Clear the log
-without stopping retention or turn retention off and clear it atomically.
-Retention is bounded to 256 recent entries and a local byte budget.
-
-Settings → Shortcuts optionally allows the authorized account's last saved
-counts to be read by Apple Shortcuts on this iPhone. In Shortcuts, add the
-Read Local Count action and choose unread messages, sends to review, retained
-sync events to review, or unseen events pruned locally. The action returns an
-integer for use by later shortcut steps. It requires the phone to be unlocked,
-does not reconnect, and cannot read identities, message bodies or attachments.
-This permission is off by default. It can be turned off while disconnected;
-terminal logout also revokes it. No HTTP or SSE listener is started.
-
-In an authorized build, Settings → Automation → Keyword Forwarding can
-send excerpts of newly committed live incoming messages to up to four
-selected WeChat conversations. It is off by default. Choose sources,
-case-insensitive keywords, or the all-new-messages mode, then confirm the
-exact recipient IDs. The source conversation and a short excerpt are sent
-as text, never attachments. History and outgoing messages are not forwarded;
-the active receive session and current rule are rechecked before sending.
-The existing outbox records each source and recipient before one attempt.
-The app caps forwarding bursts and never retries an uncertain outcome.
-Use Pause to stop future attempts; check Local Tasks for WeChat outcomes.
-Choose **测试已保存的微信收件人** to test one exact saved recipient at a time,
-even when the rule is paused. Confirm the ID and the fixed test text before
-sending. The test includes no chat excerpt, has its own Local Tasks entry
-and is not retried automatically. Server acceptance does not confirm delivery.
-Open **关键词投递记录** to review recent WeChat and Webhook attempts together.
-Filter by channel or outcome, or search by source, destination, or match.
-The history uses existing receipts and shows short source excerpts only while
-the original is still readable; it does not make a new copy of the message.
-
-Choose **从 Chatlog 导入** and select a copy of `chatlog.json` in Files to
-fill the rule editor for the exact signed-in account. No last-account fallback,
-database keys, historical messages, or login data are imported. A Webhook
-can be selected only if its exact address was already configured on the
-iPhone. The import does not change the running rule. Review, save and, if
-needed, separately enable the new rule.
-
-The shared conversation picker in Keyword Forwarding, Scheduled Summaries,
-and MCP Access searches the active account's local directory. Filter to
-groups or non-groups without losing your selection. The Selected section
-shows exact IDs and lets you remove a conversation even when it no longer
-matches the current search. Picking or clearing a conversation does not
-send anything or save a rule.
-
-In the same panel, an authorized build can offer a Webhook instead of,
-or in addition to, WeChat recipients. An integrator provisions up to four
-exact URLs in the optional profile field `keywordWebhookUrls`. Each URL
-must use HTTPS on the default port with an explicit path, no userinfo,
-query string or fragment, and an independently approved public `:443`
-hostname/address pin in `endpoints`. Do not embed secrets in bundle URLs.
-For iPhone Direct Connection, disconnect and choose Settings → Webhook
-Receiver to prepare one exact public HTTPS URL. Preparation resolves
-only its hostname and sends no test or chat. Adding, re-pinning, or
-removing the route prevents previous Webhook approvals from taking
-effect; reconnect and separately review the forwarding rule. WeChat
-recipients and prior delivery records are not changed.
-The app only posts to the selected exact address after a local confirmation.
-Rust verifies TLS for the hostname and does not use DNS fallback, proxies,
-redirects or retries. The JSON event uses the upstream field names, but
-limits `body` to 240 Unicode scalars and never includes attachments. The
-optional test button sends synthetic JSON without account or chat data.
-Webhook history shows whether the endpoint accepted the request; acceptance
-is not evidence the receiver processed it. Neither route runs in the background.
-
-For login before the inbox is connected, open **Authorized Connection → MCP Login
-Management**. This is a separate endpoint and token from MCP Access. It exposes
-only `wechat_login` for the single configured account (`accountId: "iphone"`),
-not chats, contacts or session credentials. It uses the same loopback or trusted
-Wi-Fi HTTPS setup described below. The grant ends after ten minutes, on leaving
-the page, or when the app loses the foreground or the phone locks.
-
-1. Use `status` to read the connection state. `start` proposes a new login;
-   use `force: true` to prefer a new QR instead of restoring saved authorization.
-   Approve the request on the iPhone, then use `wait` with its `operationId`.
-   iOS returns immediately; clients should poll no faster than `pollAfterMs`.
-2. Scan the QR shown on the iPhone. If you need to display it on a trusted MCP
-   client instead, tap **Share this QR for 30 seconds** on the iPhone.
-   `start` and `wait` can then return that QR until it is scanned or the share
-   expires. Sharing does not approve the login.
-3. `disconnect`, `logout` and `forget` each need iPhone confirmation.
-   Disconnect retains saved authorization. Logout reports the native result
-   (which can be unknown). Forget needs `confirm: true` in the client and only
-   removes local saved authorization; it does not erase messages.
-
-Settings → Automation → MCP Access gives an explicitly authorized
-client up to ten minutes to read previews of selected local conversations.
-Use the loopback option for on-device debugging. Clients on a trusted
-Wi-Fi network can connect directly to the iPhone using the LAN HTTPS option.
-Enter this iPhone's private Wi-Fi IPv4 address and import a password-protected
-PKCS #12 server identity whose certificate covers that IP. Install the
-appropriate public certificate trust in the client; do not bypass TLS
-verification or forward the port outside the LAN. The app never saves the
-PKCS #12 password or copies the identity file into its storage.
-
-This is a stateless Streamable HTTP endpoint on `/mcp`, using protocol
-version `2025-06-18`, JSON POST responses and no SSE. Use the exact URL
-and the temporary Bearer token. Requests from browser Origins are refused.
-Tools list the current local account alias and granted conversations, read
-or search message previews, and inspect scoped mention, Webhook and summary
-records. They do not return credentials or recalled text. Use
-`wechat_message` for an exact saved message ID returned by this grant, and
-`wechat_media` for the attachment's availability. Enable Allow Small Cached
-Attachments at grant time to let an explicit `includeBytes: true` request
-return one already verified copy, when supported. There is a 96 KiB limit
-per copy and 3 MiB per grant. A requested variant never falls back to
-another one. Returned originals can contain source metadata. Missing media
-is not downloaded, private file paths are never returned, and an image
-preview of an animation shows only its first frame.
-
-To follow local sync changes, turn on **Allow replaying sync events** before
-granting MCP Access. `wechat_events` lists message commits, updates, and
-scoped recall and group changes for the selected conversations only. Archive
-access alone does not grant events. Event records do not contain message
-content. When a message is still readable, its `messageId` works with
-`wechat_message` during the current grant.
-
-Start from the retained history, or use `newest: true` to get a checkpoint
-without older events. If there is no journal yet, retry without `after`.
-After processing a page, save its `nextCursor` on the
-client and pass it as `after`; keep paging while `hasMore` is true. The saved
-cursor can resume on the same iPhone after the owner grants the same set of
-conversations again. `cursor_expired` means earlier records were pruned;
-`cursor_invalid` means the checkpoint no longer matches. In either case,
-choose a new starting point. There is no SSE stream, background listener,
-or server-side acknowledgement. Reading the feed does not mark messages read
-or advance the phone's Sync Activity review position.
-
-Enable **Allow Reading Task Status** to use `wechat_tasks` without operation
-permissions. Call `list` with a selected `threadId` and `kind: "send"` or
-`"download"`, then use `get` with the same thread and a returned `taskId`.
-Download entries distinguish an encoded voice original from decoded audio.
-An entry with `quote: true` refers to media in the message's quoted source.
-Send receipts distinguish WeChat acceptance from synchronization into the
-conversation. Downloads show current or recent local progress; those records
-do not survive reconnecting the phone's session. Task IDs apply only to the
-current MCP grant. A returned `messageId` works with `wechat_message` when the
-message is still readable. Task status does not share file bytes, start a
-transfer, mark a message read, cancel a send, or retry an uncertain task.
-
-With task status and operation requests enabled, separately opt in to proposing
-cancellation of queued text. Call `wechat_cancel_queued_text` with the selected
-`threadId`, a queued text `taskId` from that grant and a stable
-`idempotencyKey`. Nothing changes until the iPhone owner confirms the exact
-text and recipient. Use `xiaomei_request_status` with the returned `requestId`
-to check for `queued_text_cancelled`. That status means the local queue was
-updated, not that a notification was sent to WeChat. Submission already in
-progress, accepted sends, uncertain sends and downloads cannot be cancelled
-this way.
-
-Use wechat_history or wechat_search with a threadId from wechat_threads
-to read or search one selected conversation. For a separate account-wide
-read scope, turn on Allow Local Account Archive. The confirmation shows
-how many locally retained conversations are included; new conversations
-are not added to that grant. Use wechat_archive_threads, wechat_archive_history,
-wechat_archive_search, wechat_archive_message and wechat_archive_media
-with archive IDs and cursors. Archive search may span that grant or one
-archive thread. Neither set of tools marks a chat read or backfills history.
-An archive ID cannot be used to send, call or recall in the normal tools.
-Showing full link destinations, sharing small cached attachments, or
-proposing reviewed downloads in the archive each needs a separate
-archive switch, even if the corresponding selected-chat switch is on.
-Quote results distinguish an excerpt carried in the reply from an
-original retained on this iPhone. wechat_media with quote: true reads
-that state without a download. If the same-conversation original is
-available, originalMessageId is a grant-scoped ID for separate media
-lookup. A supported image or ordinary sticker embedded in the reply
-can also be opened from its chat bubble without the original. For MCP,
-use an advertised embeddedVariants value with quote: true and download:
-true on the parent message. The same iPhone approval and size limits
-apply. Quoted web cards use the iPhone's address review before opening
-in the browser; the app does not fetch their thumbnail or preview.
-With Allow Reading Link Card Addresses, exact message and quote lookup
-also return the card metadata and full destination (including its query
-string). This is off by default and does not extend the selected chats.
-History pages still omit structured addresses. When a recall is synced,
-the app removes the excerpt and blocks the quoted address, new downloads
-and further chunks for that source.
-Enable Allow Proposing Attachment Downloads to request an exact version
-from one selected conversation. Call wechat_media with messageId,
-variant (or quality), download: true and a stable idempotencyKey. The owner confirms
-each request on the iPhone. Poll xiaomei_request_status; when it returns
-transferId, call wechat_media with that ID and the original messageId.
-Follow nextOffset and check the whole copy's byteCount and sha256 before
-using it. The grant allows two copies up to 8 MiB each, in chunks of
-at most 256 KiB. Specify either variant or quality (best, original,
-standard, thumbnail, normal or encoded). Explicit quality does not
-fall back to another representation. For a supported Channels card,
-thumbnail selects the cover rather than the video. For voice, normal
-is decoded WAV and encoded is the verified SILK stream. Plain image
-previews are JPEG stills and files/videos use the selected variant.
-Some sources have no size until downloaded; oversized results are not
-shared. No paths or source packets leave the phone. A recall, changed
-source, or closed grant blocks further chunks; it cannot retract bytes
-already received. Downloads do not mark messages read.
-Enable Allow Local Group Members when reviewing the grant to expose
-`wechat_group_info` for selected ordinary groups only. It pages cached names
-and roles and uses the grant's opaque group and member IDs. It does not
-refresh a roster, send messages, or return your private contact remarks.
-Missing names or members are not proof of absence.
-
-To propose group changes, also enable **Allow Proposing Group Management**
-and operation requests. Call `wechat_manage_group` with a selected
-`groupId`, an `idempotencyKey`, and one `action`:
-
-| Action | Additional input |
-| --- | --- |
-| `rename` or `my_name` | `name`; use an empty name only to clear your group nickname. |
-| `remove_members` | `memberIds` from `wechat_group_info` for the same group. |
-| `add_members` | `contactIds` from `wechat_contacts`; requires the contacts grant. |
-| `clear_announcement` or `leave` | None. Leaving keeps the saved transcript on the iPhone. |
-
-On iPhone, first read the latest WeChat group information, then confirm
-the specific change. Role, membership, and current group data are
-checked again before submission. Poll `xiaomei_request_status` for the
-result. Uncertain operations are not replayed; use the iPhone's group
-management screen to check the result of an uncertain departure.
-
-Separately enable Allow Local Friend Requests to expose `wechat_contact_request`
-for synced incoming and outgoing records, including accounts outside the
-selected conversations. It returns account names and greetings, never
-verification packets. With operation requests enabled, an actionable
-incoming record can be submitted for review. The iPhone owner must approve
-it separately; acceptance does not extend the MCP grant.
-
-Separately enable Allow Local WeChat Contacts for `wechat_contacts` list,
-find, get and lookup. This covers the active account's cached ordinary
-contacts, not just the selected chats. It shares usernames, nicknames and
-aliases without private remarks or the iPhone address book. Results may
-be incomplete; reads never refresh the directory. Use grant-scoped IDs
-from list/find for exact get or lookup (up to two IDs).
-With operation requests also enabled, remove stages one contact by that
-opaque ID and a caller-supplied idempotency key. The owner first approves
-a live check, then explicitly confirms deletion of that exact contact.
-Local chat history is kept. Poll status by requestId or the original
-idempotency key; an uncertain or previously recorded attempt is never
-replayed automatically.
-
-To propose a new group, enable **Allow Proposing Group Creation** as well
-as contact access and operation requests. Call `wechat_create_group` with
-2 to 40 distinct `contactIds` from `wechat_contacts`, an optional `name`,
-and an `idempotencyKey`. Review the exact name and list on iPhone before
-confirming. The new group is not added to the grant. Poll
-`xiaomei_request_status`, or submit the same draft and key after a new
-grant to retrieve its recorded outcome. For an uncertain result, check
-the group on the iPhone rather than trying the same list with a new title
-or key.
-
-With **Allow Proposing Remark and Privacy Changes** enabled,
-`wechat_contact_settings` accepts one `contactId` from the active contacts
-grant and an `idempotencyKey`. Use `action: "remark"` with the new `remark`
-(an empty string clears it), or `action: "privacy"` with a Boolean `value`
-and one `field`: `chats_only`, `hide_my_posts`, or `hide_their_posts`.
-The iPhone owner first reads the current setting from WeChat, then
-confirms the exact change. Chats Only preserves existing Moments limits.
-Poll `xiaomei_request_status` for the result without revealing the old
-remark or privacy values. An uncertain or partially confirmed change
-is not automatically retried.
-
-With Allow Proposing Friend Discovery and Addition enabled, the client can
-request `wechat_contacts` search for one exact WeChat ID, then poll its status
-for a short-lived `recipientRef`. The iPhone owner approves the lookup first.
-To request a send, use `wechat_contact_request` send with that reference,
-an optional greeting, and an idempotency key. The owner separately reviews
-the exact matched account and greeting before submission. The reference
-does not expose a verification ticket and is scoped to this grant. Check
-send status with the same key rather than repeating an uncertain request.
-By default the grant is read-only. A separate switch exposes
-`wechat_send_text`, `wechat_send_share`, `wechat_recall`, and `wechat_scheduled_summary_run` as **requests**,
-not direct actions. Each request is reviewed in the app; `sendNow`
-requires a second approval that displays the generated text and the
-configured recipients, all of whom must be in the grant. Poll
-`xiaomei_request_status` with the returned `requestId`. For text, keep
-the same `idempotencyKey` when polling or retrying the request; the
-local outbox does not submit that key a second time. A successful MCP
-request does not mean the message was sent or received.
-
-To quote a supported saved text, pass its opaque `messageId` as `replyTo`
-with the same conversation's `threadId`. To add a real group mention, grant
-group-member access and set `mentionMemberIds` to member IDs returned by
-`wechat_group_info` for that group. Owners and admins can instead request
-`mentionEveryone: true` where the group supports it. The app shows the
-quoted text and mention recipients before approval. If the source is
-recalled, members change, or permissions are lost before sending, the
-request is not submitted. Do not reuse the same idempotency key for
-different text, quotes, or mention recipients.
-
-A link card request shows the exact conversation, full URL, title,
-description and any thumbnail URL before approval. Review does not open or
-fetch those URLs. Reusing the same link key and card returns the existing
-receipt even after the grant ends, so it does not send again. A changed
-recipient or changed card requires a different request.
-
-To send a client-supplied original file, enable **Allow Proposing File
-Sends**. Call `wechat_send_file` with `action: "begin"`, a selected
-`threadId`, the `name`, `byteCount`, lowercase hex `sha256`, and a stable
-`idempotencyKey`. Use the returned `uploadId` to `append` base64 `data` at
-the returned `nextOffset` (up to 10 KiB raw per call). Use `status` to
-resume a partial upload within the grant, or `discard` to remove it
-before proposing the send. One file of up to 4 MiB may be staged at a
-time, with an 8 MiB upload budget per grant.
-
-Call `send` with the upload ID to verify the full byte count and SHA‑256
-and ask for approval. The iPhone shows the destination, filename, size,
-and digest without opening the file. After approval, the app sends it
-as a regular file, not as a photo, video, or voice note. Poll
-`xiaomei_request_status`; if the grant has changed, repeat `begin` with
-the same file details and key to look up the receipt without uploading
-again. Uncertain sends are never retried. Closing the grant discards
-unsent files. Use the iPhone's attachment picker for larger files.
-
-Enable **Allow Proposing Image Sends** separately to use
-`wechat_send_image` with the same staging actions and limits. Set
-`quality: "standard"` (the default) for a compressed JPEG, or
-`quality: "original"` for the native original-picture route. Original
-JPEG bytes are preserved; other supported formats are converted to
-full-size JPEG. Animations send the first frame. The iPhone shows a
-preview and discloses conversions or possible source metadata before
-the owner approves. The image and file tools share one upload slot;
-an upload ID and its approved quality cannot be changed at send time.
-
-Enable **Allow Proposing Video Sends** separately to use
-`wechat_send_video` with those same staging actions and limits.
-`quality: "normal"` (the default) sends the app's compatible MP4;
-`quality: "original"` preserves the uploaded video bytes and creates
-a separate compatible playback copy. The tool accepts supported local
-MP4/MOV-family containers with one video track, up to 120 seconds.
-Preview the compatible copy and confirm the destination and quality
-on the iPhone before sending. Video, image, and file sends share one
-upload slot, and switching tool or quality cannot reuse an active
-upload or a previous send receipt.
-
-Enable **Allow Proposing Voice Message Sends** to use `wechat_send_voice`
-with the same staging actions and upload limits. The app imports audio
-supported by its local decoder, including supported SILK, without using
-the microphone. On iPhone, review the duration and segment count, listen
-if needed, and confirm the selected conversation. Up to five minutes of
-decoded audio are sent as one to five native voice messages, at most 60
-seconds each. Longer recordings are not silently trimmed.
-
-Check `confirmedParts` and `totalParts` in the request status or repeat
-`begin` with the same metadata and key after reconnecting. If any segment
-is uncertain or rejected, later segments stop. The original request will
-not resend any segment. Use individual scoped message IDs for recalls,
-not the voice batch's request ID.
-
-`wechat_recall` takes exactly one of an opaque message ID from this grant
-or an accepted text, link, sticker, image, video, or file request ID from the same grant. The iPhone
-checks its own send receipt and shows the exact conversation and message
-before approval. An already recalled message returns its status without
-sending a second command. An uncertain attempt is never replayed.
-
-Enable Allow Proposing Voice Calls to use the wechat_call tool for a
-selected conversation. It reads local call status and can propose a
-direct dial, answer or decline of a current direct voice call, group start,
-join of an existing invitation, additional
-invites to a group call started here, or a local hangup. Each operation
-needs a separate confirmation on the iPhone. Group start and invite
-also need the group-members grant and member IDs from wechat_group_info
-for the same group. Hangup does not disband the group call. Microphone
-and call audio stay on the phone; they are not returned to MCP.
-For `answer` or `decline`, pass the `incomingId` from the selected
-conversation's current `status`. The ID expires with that call and
-cannot be used for a different conversation or a new invitation.
-Answer requires microphone permission; decline does not. Video calls
-can still be handled in the native app, not through these two actions.
-Poll the request for `call_declined`, `call_invitation_ended`, or an
-uncertain outcome. `phone_approved` for answer does not mean connected.
-Use a stable idempotencyKey with each proposal. A consumed key cannot
-dispatch again, including after reconnecting. The request status
-phone_approved is not a network or call result; poll wechat_call status
-by threadId to see current local activity.
-
-Enable Allow WeChat Saved Stickers for the wechat_stickers tool. It
-shares the account's Saved list, not official packs. The phone loads
-the list when the grant starts; refresh it in the app. List/get return
-positions and IDs for this grant. Turn on operation requests to propose
-adding a received sticker from a granted message, moving it, or removing
-it from Saved. Move and remove require the listed revision; the phone
-checks the current order again before submitting. The user can preview
-the selected sticker on the phone before confirming. These commands
-do not send messages or remove a sticker from chat history. Poll the
-request ID or the original idempotency key; an uncertain change is not
-replayed.
-
-To send a Saved sticker, enable both Saved Stickers and operation requests.
-Call `wechat_send_sticker` with a `threadId` from `wechat_threads`, a
-`stickerId` from the current Saved list, and an `idempotencyKey`. On the
-iPhone, preview the exact GIF and confirm the displayed recipient. The
-app checks that the sticker is still saved before handing off the send.
-This does not share the GIF with the client. Use the same key for the same
-sticker and conversation when checking an uncertain result; it will not
-send again. Official packs and prepared but unsaved stickers are not
-available through this tool.
-
-For media sharing, also enable Allow Proposing Sticker Creation and Sharing.
-Use prepare with an idempotency key; the owner picks an image, GIF or
-video in iPhone Photos or Files, sets the size and clip options
-in the existing maker, then confirms sharing the generated GIF only.
-Poll the request ID for preparationId. Preview and download accept
-one preparationId or stickerId; Saved media requests ask the owner to
-first load a local preview, then approve sharing that exact sticker.
-Preview returns a PNG of representative frames. Download returns chunks
-of the unchanged original: append the blob contents in nextOffset order,
-then check byteCount and sha256. Each chunk is at most 96 KiB. No path on
-the iPhone is exposed; choose a destination in the client. Prepared GIFs
-can also be added to Saved by preparationId, with separate phone approval.
-Shared bytes and handles expire when the grant closes.
-
-To request read sync, turn on **Allow Proposing Read Sync** under operation
-requests. Call `wechat_mark_read` with `action: "status"` and a selected
-`threadId`, then use `action: "request"` with the returned `boundaryId`.
-On iPhone, verify the conversation and cutoff time. The approval marks that
-conversation locally read through the shown position and sends one notification
-to WeChat. If a newer message changes the position before approval, request a
-new boundary. Poll `xiaomei_request_status` or inspect the latest receipt with
-`status`; an uncertain notification is not resent. Archive access alone does
-not allow read changes. Reading history and replaying events still do not mark
-messages read, and the client cannot automatically mark chats read after handling.
-
-To change pinning or mute settings, enable **Allow Proposing Pin and Mute
-Changes**. `wechat_thread_preferences` with `action: "status"` shows the
-cached values for a selected `threadId` without contacting WeChat. To propose
-a change, use `action: "request"`, `kind: "pin"` or `"mute"`, a Boolean
-`value`, and an `idempotencyKey`. On iPhone, first check the latest settings
-from WeChat, then confirm the exact change. The review shows if it will also
-unfold a group. If WeChat already has the requested setting, no change is
-sent. An uncertain change is checked by a fresh read, not by replaying it.
-
-MCP cannot start a message sync or independently start media downloads. Closing the settings
-screen, leaving the foreground, changing the account session or locking the
-device ends the grant. Public Internet hosting and Mac WCDB tools are not
-provided by this iPhone endpoint.
-
-Settings → Automation → Scheduled Chat Summaries saves per-account rules for
-selected conversations. Choose a daily, weekly or hourly schedule and a
-message window, or tap the rule's play button to generate a preview now. The schedule is
-checked only while the authorized app is in the foreground; after returning,
-one overdue run can catch up instead of replaying every missed interval.
-Rules default to the Apple Intelligence on-device model on iOS 26 or later.
-On an authorized build, Summary Model settings can optionally use an
-OpenAI-compatible completion service. Provision up to four exact URLs
-ending in `/chat/completions` in the optional `summaryModelUrls` profile
-array, with an explicit public HTTPS pin per host in `endpoints`. URLs
-cannot share the account route or the exact keyword webhook destination.
-Select the endpoint and enter the model name and API key in the app. The
-key is stored in the device-only Keychain and requires a device passcode.
-For iPhone Direct Connection, disconnect and use Settings → DeepSeek Access
-to explicitly resolve and pin the provider's fixed
-`https://api.deepseek.com/chat/completions` endpoint. This does not send
-an API request or change the WeChat route or saved login. Reconnect by
-choice and enter the API key under Summary Model. Pausing the route blocks
-external requests but retains the saved key and earlier rule authorizations;
-use Stop External Model to remove the key and revoke those authorizations.
-With the exact DeepSeek endpoint configured, Summary Model can fill the
-model and API key from a Chatlog DeepSeek JSON file selected in Files. It
-ignores file-supplied endpoints. Review the draft and save it explicitly
-to use the device-only Keychain; import never tests the route or enables a rule.
-Test Connection sends synthetic text only, never a chat excerpt. Each
-external rule requires separate confirmation of its sources and endpoint;
-changing model settings revokes these confirmations without falling back
-or sending to a replacement endpoint. Authorized requests contain the
-rule name, focus and bounded excerpts, but never attachment bytes.
-
-A job shows how many local messages were included and which kind of model
-generated it. If an input is recalled or its conversation becomes inaccessible,
-the result is hidden. Prepare a draft to review the wording and select a
-recipient yourself. Automatic delivery is off by default. To enable it,
-confirm the exact source conversations and up to four WeChat recipients.
-Only a fresh scheduled result is eligible for automatic delivery. Manual
-previews and past jobs never dispatch without a new explicit confirmation.
-In History, search by rule, summary text, or recipient; filter by rule
-and latest delivery status. To send an existing summary, choose up to four
-current conversations and review the exact outgoing text and recipient IDs.
-History shows per-recipient submission status for each of the latest eight
-manual batches, separate from scheduled delivery. An uncertain outcome is
-not retried automatically. In History, use **删除筛选结果** to remove only the
-records matching the current keyword, rule and delivery status, or swipe a
-row for single-record deletion. Clear all history with no filters. The
-confirmation shows the number of records and stops if that reviewed set
-changes. Clearing history leaves rules, chat messages and outbox receipts intact.
-
 Ordinary chat composer drafts retain text, the original quote ID, and
 group mentions for the same account and conversation on this iPhone.
 On narrow layouts or at accessibility text sizes, the composer gives the
@@ -913,17 +307,7 @@ Reopening a draft does not send
 anything. A recalled quote or a changed mention permission still blocks its
 send until you revise it. Adding a confirmed message to the outbox removes
 the editor draft in the same protected write; a disk failure keeps the
-draft and doesn't enqueue the send. Local model suggestions, Shortcuts
-drafts, and selected attachments still have their own temporary lifetimes.
-
-The Prepare Text Draft action takes text and an optional exact conversation
-ID. It opens the app with a draft banner but does not connect or send. Review
-the text and recipient in the app, or select a known recipient if no ID was
-provided. An explicitly supplied ID is never replaced with a similar match.
-The draft is held only in memory for up to three minutes and is discarded
-when the app goes to the background. It does not replace any conversation
-composer. Only the app's final confirmation writes the ordinary outbox
-entry and requests the existing Rust text-send path.
+draft and doesn't enqueue the send.
 
 The app automatically syncs the directory inventory when connected in the
 foreground, saves each page, and reconciles the full inventory after 24 hours.
@@ -969,7 +353,10 @@ QR approval is required to save new credentials and clear the logout fence.
 
 An authorized, foreground account starts one upstream long-link receiver.
 Verified message notifications request a sync on the associated socket
-from the last committed inbox cursor, not a separate copy of the history.
+from the last committed inbox cursor. A reconnect baseline, a live message
+hint, and a contact change are independent events: a contact notification
+does not trigger a message read or mask a simultaneous live message hint.
+Baseline catch-up is quiet until the saved cursor is caught up.
 Rust wakes Swift when the connection state or pending hints change. The
 bridge coalesces repeated hints and revokes the wake subscription when the
 foreground session ends. Swift no longer reads status on a one-second loop;
@@ -979,8 +366,11 @@ authenticated short link otherwise. Authorization settings show the last
 sync outcome code and transport, without including account or chat data.
 User operations have priority,
 and repeated hints merge into one pending read. When the notification link
-drops, the app retries it with 5–60-second backoff. While it is unavailable,
-a guarded short-link heartbeat checks the committed cursor and requests
+drops, the app retries it in the foreground. After a verified connection
+drops with a known usable network path, it can try once after 1–2 seconds.
+Otherwise it uses 5–60-second exponential backoff with small jitter. A
+rapidly flapping connection does not reset the one-shot retry. While the
+long link is unavailable, a guarded short-link heartbeat checks the committed cursor and requests
 message sync only when the reply signals pending messages. Successful backup
 heartbeats follow the server's 5–30-second bounded interval; failures back off.
 A healthy long link uses its own notifications and heartbeat, not a periodic
@@ -988,9 +378,13 @@ empty message fetch or a duplicate short-link heartbeat. Initial sync,
 foreground catch-up, explicit refresh and committed continuation still run
 without waiting for a new hint. A rejected notification link can keep using
 the guarded short-link path.
-On restore, the iPhone checks the saved session with one heartbeat. If WeChat
-explicitly rejects the session, the phone tries its saved renewal credential.
-If renewal is also rejected, the phone keeps its device authorization and
+On restore, the iPhone checks the saved session with a heartbeat. If it needs
+call authorization policy, the app prepares it with a guarded renewal before
+starting the message long link. If preparation fails but another heartbeat
+confirms that the session still works, messaging can continue. Calls without
+the required policy are not submitted and do not renew an open message
+session. If WeChat rejects the session and renewal also fails with an
+authorization requirement, the phone keeps its device authorization and
 offers confirmation on another signed-in device. It asks for a new QR only
 when device authorization is missing, unreadable, or explicitly rejected.
 Network errors, cancellation and expired confirmation requests do not clear
@@ -1000,11 +394,13 @@ or a device confirmation, the app checks the account and opens it without a
 second iPhone confirmation.
 For an unlocked phone-direct account with an already-live socket, a normal
 background transition does not close that socket. While iOS still executes
-the app, it may receive hinted pages on that socket and post a generic local
-notification and unread badge if enabled. There is no background heartbeat,
-short-link fallback, reconnect or execution extension. Picture in Picture
-still keeps its separate call-only permission. Returning starts foreground
-reception and catches up from the last committed cursor. Locking the device,
+the app, the existing connection can use normal protocol keepalive, receive
+hinted pages and post a generic local notification and unread badge if enabled.
+There is no background account heartbeat, short-link fallback, reconnect
+or execution extension. Picture in Picture keeps its separate call-only
+permission. On return the app prefers the same, still-live connection to
+catch up from the last committed cursor. If the socket is no longer usable,
+it recovers on the foreground long/short links. Locking the device,
 terminating the app, or an explicit sign-out
 does not preserve this in-memory session; valid saved authorization can
 restore it later, except after sign-out. If an account change or send is already
@@ -1020,30 +416,54 @@ When the pending-command replay window fills, additional authenticated
 commands are kept in a compact overflow archive in the same protected
 checkpoint as the messages and cursor. The original records are preserved;
 manual projection repair processes message commands in bounded batches.
-The archive has its own 8 MiB limit within the checkpoint's overall limit.
+The archive has its own 8 MiB limit, separate from the message collection.
 
-Each connected account can keep up to 24,000 inbox records, including local
-receipts, subject to an independent 32 MiB decoded checkpoint limit and an
-8 MiB attachment-evidence limit. The app reads existing JSON unchanged and
-can compress large new checkpoints. If a sync would exceed a limit, it
-pauses automatic sync without dropping existing messages or advancing the
-cursor. Older builds cannot read the new compressed checkpoints.
+Each connected account uses an app-owned, protected SQLite inbox. The first
+open validates and imports the previous JSON checkpoint without modifying it.
+A message batch and its cursor commit in the same transaction. Later commits
+write only new or changed message rows alongside the required account state.
+At normal startup the app reads account state and conversation summaries
+instead of decoding the full message history. A version-one SQLite database
+gets an index built once, transactionally, on first open. Chat history reads
+60 visible rows by a stable timestamp and message-key cursor. Older rows
+load from SQLite when scrolling up. Receive batches prepare and commit on a serial worker for the account.
+SQLite v3 adds a quote-reference index so recalls can resolve the exact original,
+receipt, and quoting rows; read cutoffs resolve only relevant unread keys.
+Global message search uses an app-private SQLite FTS5 index built in
+resumable batches on first search. It indexes character positions so one-
+and two-character queries work, rechecks candidates with localized matching,
+and never loads the account history into memory. The index changes in the
+same transaction as messages, visibility, recall and the sync cursor. If the
+derived index cannot be built, search falls back to a bounded-memory scan.
+Legacy counts-only unread state and certain explicit inbox tools can still
+load full history on demand. Older builds cannot read the v4 database.
 
-Settings → Foreground Message Alerts is an opt-in, per-account iPhone banner.
-It shows newly committed unread incoming messages only after live long-link
-activity. Pull-to-refresh, initial sync, catch-up, muted conversations and the
-conversation currently being read do not produce banners. An unmuted state
-must have been confirmed recently by normal conversation settings or contact
-sync; alerts do not request extra metadata. The banner omits message text,
-opens the exact original without changing unread state, and is cleared when
-the app leaves the foreground. Tap **快速回复** in this banner to open a
-composer for the exact conversation. Type and tap Send in the same view,
+There is no fixed message count after migration. Local Storage reports the
+database and retained migration copy separately. Once this version has opened
+a migrated database, a missing database does not fall back to the stale JSON
+cursor. If the device runs out of space, release space and retry. The app
+does not evict old messages. Clearing downloads preserves known local copies
+of sent media, but these copies are still caches, not a permanent backup.
+An older app can only read the retained pre-migration checkpoint.
+
+Settings → Message Notifications enables banners by default for an authorized
+account. Only newly committed unread incoming messages from live reception are
+eligible. Pull-to-refresh, initial sync, older catch-up messages, muted
+conversations and the conversation currently being read do not produce
+banners. A fresh message saved while the app is active can still alert when
+the same read also fills a gap. A saved mute remains in effect until updated;
+a pending mute change also suppresses the alert. The banner omits message
+text, opens the exact original without changing unread state, and is cleared
+when the app leaves the foreground. Under **消息通知**, **复制最近提醒诊断**
+copies only the build and latest reminder decision, not message content.
+When the conversation's unmuted state has been confirmed recently, tap
+**快速回复** to open a composer for the exact conversation. Type and tap Send in the same view,
 where the recipient stays visible. This sends only plain text, never a quote,
 and does not mark the original read. The two-minute review expires on leaving the
 foreground or if the original or connection is no longer eligible. A
 submission with an uncertain outcome is not repeated automatically.
-A separate **消息提示音** switch is off by
-default and plays the same short bundled chime as the desktop app. It
+A separate **消息提示音** switch is on by default and plays the same short
+bundled chime as the desktop app. It
 requires the iPhone app to be active and unlocked and an eligible banner
 event; a call or call invitation takes precedence. The app drops duplicate
 or tightly spaced chimes and never schedules one for later playback. It
@@ -1227,11 +647,7 @@ first unconfirmed result.
 
 In **聊天文件与媒体**, choose **多选** and then **查看媒体状态** to
 inspect up to 40 messages without downloading anything. The view shows
-which copies are offered, verified locally or unavailable. For MCP, use
-`wechat_media_lookup` or `wechat_archive_media_lookup` with `messageIds`
-from the matching, explicitly authorized grant. Results preserve order;
-an unavailable ID is reported per item. Batch lookup never shares bytes,
-creates download tasks, or changes unread state.
+which copies are offered, verified locally or unavailable.
 
 Select up to ten photos in the system picker for a single reviewed batch,
 in compressed or original mode. Review the recipient, remove any unwanted
@@ -1248,8 +664,9 @@ or export is needed for preview. This does not reproduce WXGF animation or alpha
 GIF and WebP animation use bounded, composited previews with pause and resume;
 Reduce Motion shows the first frame until playback is explicitly requested.
 Larger animations show a labeled still if they cannot fit the preview budget.
-The request is tied to the original message and account, and a recall removes its
-local image descriptor. Previews are resized and stripped of metadata, not
+The request is tied to the original message and account. A recall blocks a
+new download; the chat can still show an already verified local preview.
+Previews are resized and stripped of metadata, not
 exported to Photos. **下载原图** uses the upstream CDN or approved Enterprise
 WeChat HTTPS route for advertised originals up to 25 MiB. An unannounced
 length is shown as unknown; the app caps the stream and reports its actual
@@ -1271,13 +688,15 @@ save the file; confirm again in the preview. Exported originals may retain
 metadata and may sync through iCloud Photos if enabled.
 
 In a connected account, **媒体下载** controls foreground automatic downloads.
-Off is the default. Choose Wi-Fi or any available network and a 1–10 MiB
-per-item limit. The app never scans the whole inbox for downloads. In a chat,
-leave an older message on screen briefly to fetch its eligible image preview,
-standard video, voice note or verified sticker. Pending work is withdrawn if
-the row scrolls away before it starts. This does not fetch original photos,
-original videos or files from history. New incoming messages may also fetch
-eligible files and original media with a known size. An unannounced thumbnail
+Wi-Fi is the default for newly arriving eligible media, with a 2 MiB
+per-item limit unless changed. On cellular, downloads are manual; saved
+manual preferences are still honored. The app never scans the whole
+inbox for downloads. In a chat, leave an older row on screen briefly to
+fetch its eligible image preview, video poster or verified sticker.
+Historical video, voice, file and original-photo downloads remain manual.
+Pending work is withdrawn if the row scrolls away before it starts.
+New incoming messages may also fetch eligible files and original media
+with a known size. An unannounced thumbnail
 or CDN voice reserves at most 512 KiB; original photos without a size remain
 manual.
 The system path monitor gates automatic work and cancels it
@@ -1297,30 +716,12 @@ Storage rows report file size, allocated disk blocks, and file count separately.
 An interrupted scan is marked partial. Allocated blocks are not the space that
 would necessarily be freed by deleting the files.
 
-Settings → 本机性能 shows this app's CPU usage, resident memory, physical
-footprint, and elapsed time from app initialization to the first interface.
-It samples live CPU and memory only while the screen is visible in the
-foreground. A separate row shows the latest app-wide logical write report
-and its time window when iOS delivers one. This is neither real-time disk
-I/O nor physical SSD writes; no report appears as unavailable, not zero.
-The app does not save or upload the measurements. It links to the connected
-account's storage details and does not monitor WeChat, other apps, or
-desktop services.
-
 Settings and the affected message show scoped automatic download activity.
 Files, original photos and video show bytes staged when the length is known;
 receiving the full length is labeled as verifying, not as a completed copy.
 Recent failures and items skipped at the connection limit are distinguished.
 A successful manual read clears the matching warning. Activity is temporary
 and is removed when its source is recalled or the connection ends.
-
-In a connected account, open a received voice message and choose **本机转文字**.
-Select Mandarin, Cantonese, or English and start explicitly. The phone reuses
-the verified Rust-decoded audio, retrieving the original from WeChat first if
-needed. The system must support on-device recognition for the chosen language;
-the app does not fall back to remote recognition. The results stay in the open
-panel, not in chat history, and are cleared when the panel closes, the app goes
-into the background, or the source becomes unavailable.
 
 Use the photo button to choose one JPEG, PNG, or HEIF still from the system
 picker. The review sheet shows the destination and a compressed preview
@@ -1579,8 +980,9 @@ unambiguous embedded emoji source when its identity agrees with the card.
 If only a digest is announced, the phone can show a digest-verified bounded
 still over an approved HTTPS address, but cannot save it as an original.
 Already verified originals are cached by account and exact message in
-protected iPhone storage for up to 14 days. Recall blocks access and removes
-the cached copy; Settings can clear the cache. Mac-only sources cannot be
+protected iPhone storage for up to 14 days. A recall keeps available
+local content in the conversation with a recall badge, but blocks new
+downloads and removes the message from search. Settings can clear the cache. Mac-only sources cannot be
 reconstructed without evidence on the phone. Automatic downloads
 budget for all attempted candidates; manual previews can try the available
 routes within their own per-transfer and time limits.
@@ -1643,12 +1045,6 @@ Paid or unsupported packs remain read-only. The app verifies membership
 against a fresh server list and never replays an uncertain update. It does
 not install the desktop profile. Eligible free packs can be explicitly
 downloaded into a protected on-device cache.
-In a matching downloaded free pack, choose Export as GIF and select a
-destination in Files. The ZIP contains numbered GIFs and an `index.json`
-with original ordering, checksums and per-item outcomes. Valid original
-GIFs are byte-for-byte unchanged, and supported stills use the shared Rust
-converter. Export does not contact WeChat or change pack membership.
-
 In Settings → Appearance, choose System, Light or Dark. The preview uses
 the same colors as a chat and contains only sample text. The choice applies
 to this app on this device, across accounts, and follows iOS when set to
@@ -1658,17 +1054,11 @@ The main tabs, iPhone direct setup, QR authorization, message and contact
 lists, local chat search, and common text-chat actions use English on
 English-language iOS and Simplified Chinese by default. Message content,
 names and account IDs are not translated. The media shelf, photo and video
-previews, file downloads, voice recording and playback, on-device voice
-transcription, attachment review, group and friend management, and chat
+previews, file downloads, voice recording and playback, attachment review, group and friend management, and chat
 settings also include English labels. Sticker creation, sticker-pack
-management and export, link previews, and merged forwards are localized as
+management, link previews, and merged forwards are localized as
 well. Incoming and outgoing calls, in-app video controls, group invitations,
-and call results are localized. The iPhone Shortcuts actions
-and settings, keyword forwarding setup and delivery history, and external
-recipient consent include English text. Scheduled summary rules, external
-model consent, history, and the send preview also include English labels.
-The local task list, send receipts, sync journal and recall snapshots are
-localized. Some advanced retry and integration panels still use Chinese.
+and call results are localized. The local task list, send receipts, and sync journal also have English labels.
 
 ## Build
 
@@ -1688,6 +1078,31 @@ xcodebuild -project XiaoeMei.xcodeproj -scheme XiaoeMei \
 cargo test --locked --manifest-path ProtocolBridge/Cargo.toml
 ```
 
+The local `CoreModules` package contains framework-free timeline and
+receive/alert policies (`ChatCore`), SQLite connection and cache index code
+(`ChatStorage`), and the Rust session and specialized operations
+(`WeChatTransport`). Only `NativeWorkspace` installs or replaces the
+account's connection and lease. The reception, notifications, directory,
+calls and media extensions share that owner and use `NativeLink` to map
+App types to typed transport operations; they do not touch the Rust
+session pointer. The App still owns inbox-specific SQL and native
+audio/video presentation. Do not let the core modules depend on App
+views or link another copy of the Rust archive.
+
+The four `TimelineFirstPage` / `TimelineScrollAndMemory` UI checks run only
+in `OfflineUI`, with the separate offline bundle ID. They exercise the
+real conversation and SQLite window code on 120,000 synthetic records.
+The reference disables presentation-window trimming in the same binary;
+it is not a measurement of the installed previous release. Media rows
+use local no-source placeholders; no network access or real chat is needed.
+Compare the five measured iterations per scenario on the same device
+with snapshots and parallel testing disabled.
+
+Run the isolated core checks with `swift test --package-path CoreModules`.
+When compiling App-backed host checks directly with `swiftc`, build the
+local package first and include its module directory and required static
+archives as well as the existing host Rust archive.
+
 For a private authorized device build, keep the integrator-supplied profile
 outside the checkout. Pass its absolute path as the Xcode build setting
 `XM_AUTHORIZED_PROFILE`; for example, append
@@ -1695,8 +1110,7 @@ outside the checkout. Pass its absolute path as the Xcode build setting
 command. The build checks the exact bytes using the same Rust configuration
 parser as iOS before copying the resource into the app for signing. It does
 not connect or sign in. Missing or invalid input to a requested authorized
-build fails the build. Omit the setting for a demo-by-default build with
-on-device preparation; rebuilding in
+build fails the build. Omit the setting for a standard build with on-device preparation; rebuilding in
 the same directory removes a previously bundled profile.
 
 The profile is not a credential file. Never include tokens, QR images,
@@ -1716,7 +1130,7 @@ authorized test iPhone and run the XiaoeMei scheme’s
 `OfflineInboxUITests/testOpensFixtureConversation`. The scheme’s Test action
 uses the dedicated `OfflineUI` configuration. It installs as **小而美（离线验收）**
 under `dev.agentwechat.xiaomei.offline-ui`, without replacing the ordinary
-app or registering its local-chat link scheme. It always uses Rust sample
+app. It always uses Rust sample
 packets and an in-memory inbox, and rejects bundled authorized profiles.
 Run and Archive still build the ordinary app. `build-for-testing` compiles
 this configuration but does not install or run the test.

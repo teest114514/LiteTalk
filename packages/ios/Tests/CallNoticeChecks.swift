@@ -222,6 +222,7 @@ private enum CallNoticeChecks {
         disk.failWrites = true
         precondition(!inbox.setForegroundCallSound(true) && !inbox.foregroundCallSoundEnabled)
         disk.failWrites = false
+        precondition(inbox.setForegroundChatAlerts(false))
         precondition(inbox.setForegroundCallSound(true) && !inbox.foregroundChatAlertsEnabled)
         precondition(inbox.permitsForegroundCallSound(onlyDirect) && inbox.permitsForegroundCallSound(onlyGroup))
         let quiet = ThreadPreferences(thread: room, version: String(repeating: "a", count: 64), pinned: false,

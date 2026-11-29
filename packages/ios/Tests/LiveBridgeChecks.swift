@@ -163,7 +163,45 @@ private enum LiveBridgeChecks {
         precondition(eventDriven.liveHintPending, "a busy or cooldown turn must not lose the live hint")
         eventDriven.completed(true, at: time(3))
         precondition(!eventDriven.liveHintPending && !eventDriven.pending)
-        print("Foreground planner checks passed: heartbeat-gated reads, backoff, and catch-up.")
+        let baseline = try JSONDecoder().decode(ForegroundPushSnapshot.self,
+            from: Data(#"{"state":"listening","messages_pending":false,"contacts_pending":true,"catch_up_pending":true}"#.utf8))
+        var separate = ForegroundInboxPlan()
+        separate.contacts.hinted = false
+        separate.observe(baseline, at: now)
+        precondition(separate.pending && separate.quietCatchUp && !separate.liveHintPending && separate.contacts.hinted)
+        separate.completed(true, at: now)
+        precondition(!separate.pending && !separate.quietCatchUp)
+        separate.contacts.hinted = false
+        separate.observe(.init(state: .listening, messagesPending: true, contactsPending: true), at: time(3))
+        precondition(separate.pending && separate.liveHintPending && separate.contacts.hinted && !separate.quietCatchUp)
+        separate.completed(false, at: time(3))
+        precondition(!separate.shouldRefresh(at: time(4), busy: false), "failed reads normally back off")
+        let returnTime = Date(timeIntervalSince1970: 123)
+        separate.resumeExistingLink(at: returnTime)
+        precondition(separate.shouldRefresh(at: time(4), busy: false), "foreground reuse needs immediate catch-up")
+        precondition(separate.quietCatchUp && !separate.liveHintPending && separate.liveSince == returnTime)
+        precondition(separate.needsPushSnapshot && separate.contacts.hinted && !separate.shouldHeartbeat(at: time(4), busy: false))
+        separate.observe(.init(state: .listening, messagesPending: false, contactsPending: true), at: time(4))
+        separate.completed(true, at: time(4))
+        separate.contacts.hinted = false
+        separate.observe(.init(state: .listening, messagesPending: false, contactsPending: true), at: time(7))
+        precondition(!separate.pending && !separate.liveHintPending && separate.contacts.hinted,
+                     "contact-only notifications never request a message read")
+        let opened = Date(timeIntervalSince1970: 1_700_000_000)
+        var mixed = ForegroundInboxPlan(catchUpOnReturn: true, foregroundStartedAt: opened)
+        mixed.observe(baseline, at: now)
+        precondition(mixed.shouldRefresh(at: now, busy: false) && mixed.quietCatchUp)
+        precondition(!mixed.liveHintPending && mixed.messageNoticeSince == opened,
+                     "a foreground automatic commit may save a fresh row without an explicit message hint")
+        mixed.completed(false, at: now)
+        mixed.liveSince = opened.addingTimeInterval(7) // Late bridge acknowledgement.
+        precondition(mixed.messageNoticeSince == opened)
+        mixed.completed(true, at: time(12))
+        precondition(!mixed.shouldRefresh(at: time(14), busy: false))
+        let reuse = opened.addingTimeInterval(20)
+        mixed.resumeExistingLink(at: reuse)
+        precondition(mixed.messageNoticeSince == reuse && mixed.quietCatchUp && !mixed.liveHintPending)
+        print("Foreground planner checks passed: backup heartbeat, catch-up, real message hints, and contact hints.")
     }
 
     static func checkForegroundWake() async {

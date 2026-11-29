@@ -100,6 +100,51 @@ private enum SendCapacityChecks {
         precondition(busy.occupiedSendSlots == limit - 2 && busy.recallTarget(projected("201").key) != nil)
         precondition(busy.localSendTasks().contains { $0.key == awaiting.key && $0.syncedKey == projected("201").key })
         precondition(busy.localSendTasks().contains { $0.key == queued.key && $0.phase == .cancelled })
-        print("Send capacity checks passed: synced receipts retain recall, near matches keep capacity occupied, and voice parts reserve slots.")
+        let text = receipt(phase: .accepted, serverID: "8100")
+        let sparse = projected("8100", body: "")
+        let (sparseStore, _) = try load([text, sparse])
+        precondition(sparseStore.history(peer).map(\.body) == [text.body])
+
+        let voiceID = "8101"
+        let stamp = receipt(phase: .accepted, serverID: voiceID)
+        let localVoice = ChatMessage(id: stamp.id, threadID: peer, body: "语音", outgoing: true,
+            timestamp: stamp.timestamp, delivery: stamp.delivery,
+            attachedVoice: .init(durationMS: 200, protectedPacket: nil))
+        let echoedVoice = ChatMessage(id: voiceID, threadID: peer, body: "语音", outgoing: true,
+            timestamp: stamp.timestamp, attachedVoice: localVoice.attachedVoice)
+        let (voiceStore, _) = try load([localVoice, echoedVoice])
+        precondition(voiceStore.history(peer).map(\.key) == [echoedVoice.key])
+        let source = voiceStore.sentMediaReference(for: echoedVoice)!
+        precondition(voiceStore.sentMediaReference(for: localVoice) == source && voiceStore.permitsSentMedia(source))
+        let wrong = SentMediaReference(account: "other", key: source.key, operation: source.operation,
+                                       kind: source.kind, filename: source.filename)
+        precondition(!voiceStore.permitsSentMedia(wrong))
+        let cacheRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: cacheRoot) }
+        let cache = AccountMediaCache(root: cacheRoot)
+        let sample = try OutgoingVoice(pcm: Data(repeating: 0, count: OutgoingVoice.minSamples * 2))
+        await SentMediaSource.voice(sample).cache(at: source, in: cache)
+        let wav = await cache.load(source.slot(), format: "voice", maximum: VoiceWave.maxBytes)
+        precondition(wav == sample.wav)
+        let download = AccountMediaCache.Slot(account: account, key: source.key, variant: "downloaded",
+                                              packet: Data([12]))
+        let otherAccount = AccountMediaCache.Slot(account: "other", key: source.key, variant: "downloaded",
+                                                  packet: Data([12]))
+        await cache.save(download, data: sample.wav, format: "voice")
+        await cache.save(otherAccount, data: sample.wav, format: "voice")
+        let cleaned = await cache.clear(account: account, preserving: voiceStore.retainedSentMediaSlots())
+        let kept = await cache.load(source.slot(), format: "voice", maximum: VoiceWave.maxBytes)
+        let dropped = await cache.load(download, format: "voice", maximum: VoiceWave.maxBytes)
+        let otherKept = await cache.load(otherAccount, format: "voice", maximum: VoiceWave.maxBytes)
+        precondition(cleaned && kept == sample.wav && dropped == nil && otherKept == sample.wav)
+        await voiceStore.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [1], hasMore: false, messages: [], deferred: [], recalls: [echoedVoice.key])
+        }
+        precondition(!voiceStore.permitsSentMedia(source))
+
+        precondition(MessageInboxTitle.text(unread: 3, reconnecting: true) == "正在重连")
+        precondition(MessageInboxTitle.text(unread: 0, reconnecting: false) == "消息")
+        precondition(MessageInboxTitle.text(unread: 3, reconnecting: false) == "消息（3）")
+        print("Send capacity and inbox checks passed: exact sent projection, private media cache, recall, and unread title.")
     }
 }

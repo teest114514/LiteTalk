@@ -67,11 +67,12 @@ struct ChannelsLinkCardView: View {
     let store: DemoStore
     let workspace: NativeWorkspace?
     var showAction = false
+    var usesLiveLookup = true
     var permits: () -> Bool = { true }
     @State private var cover: (request: ChannelsCoverRequest, image: UIImage)?
 
     var body: some View {
-        let request = permits() ? workspace?.channelsCoverRequest(key, in: store) : nil
+        let request = permits() ? workspace?.channelsCoverRequest(key, in: store, cachedOnly: !usesLiveLookup) : nil
         LinkCardView(card: card, showAction: showAction, cover: cover?.request == request ? cover?.image : nil)
             .task(id: request) {
                 guard !Task.isCancelled else { return }

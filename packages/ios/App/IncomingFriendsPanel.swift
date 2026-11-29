@@ -228,7 +228,7 @@ struct IncomingFriendDetail: View {
         Section {
             Button(role: .destructive) {
                 guard scene == .active, !working,
-                      let lease = workspace.shortcutDraftScope(store: store),
+                      let lease = workspace.foregroundInboxScope(store: store),
                       let target = store.friendHistoryDeletion(for: head.peer) else { return }
                 historyDeletion = .init(target: target, accountLease: lease, displayPeer: head.peer)
                 confirmDeletion = true
@@ -253,7 +253,7 @@ struct IncomingFriendDetail: View {
         defer { historyDeletion = nil }
         guard scene == .active, !working, let current = historyDeletion,
               current.target == frozen.target, current.accountLease == frozen.accountLease,
-              workspace.shortcutDraftScope(store: store) == frozen.accountLease else { return }
+              workspace.foregroundInboxScope(store: store) == frozen.accountLease else { return }
         let result = store.deleteFriendHistory(frozen.target)
         note = result.failureMessage
         if result == .deleted {

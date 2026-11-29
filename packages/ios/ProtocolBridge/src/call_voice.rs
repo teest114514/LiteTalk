@@ -42,7 +42,7 @@ use wechat_protocol::{
         relay::{RelayEpoch, RelayTarget},
         personal::CallMediaMode,
         signaling::{CallOperation, CommonRequest},
-        video_packet::ReassembledVideoFrame,
+        video_packet::{ReassembledVideoFrame, DEFAULT_RSM_ORIENTATION},
         voice_offer::{VideoOfferOptions, VoiceOffer},
     },
     crypto, protobuf as p, AccountLease, AccountState, NativeClient,
@@ -870,7 +870,7 @@ fn spawn(
     let ringing = match &intent {
         Start::Incoming { decision: Some(decision), .. } => {
             // Warming a ringing call must not renew credentials in the background.
-            ensure!(!needs_call_policy(&state.auth_snapshot, CallHostRoute::AppAuth)?);
+            require_phone_call_policy(&state, CallHostRoute::AppAuth)?;
             Some(decision.clone())
         }
         _ => None,
@@ -1301,11 +1301,10 @@ fn remote_result(action: RemoteTermination) -> Phase {
     }
 }
 
-// The phone vault intentionally drops the entire desktop authentication
-// snapshot. A heartbeat proves liveness, not the policy of the first call RPC.
-fn needs_call_policy(snapshot: &wechat_protocol::AuthSnapshot, route: CallHostRoute) -> Result<bool> {
-    use wechat_protocol::calls::host_policy::{selected_policy, CallHostPolicy};
-    if snapshot.response.is_empty()
+// The phone vault drops the raw auth response; a heartbeat alone does not
+// establish the policy required for the first call RPC.
+pub(crate) fn phone_call_policy_missing(snapshot: &wechat_protocol::AuthSnapshot) -> bool {
+    snapshot.response.is_empty()
         && snapshot.update_mask == 0
         && [
             &snapshot.auth,
@@ -1315,7 +1314,11 @@ fn needs_call_policy(snapshot: &wechat_protocol::AuthSnapshot, route: CallHostRo
         ]
         .iter()
         .all(|section| section.is_empty())
-    {
+}
+
+fn needs_call_policy(snapshot: &wechat_protocol::AuthSnapshot, route: CallHostRoute) -> Result<bool> {
+    use wechat_protocol::calls::host_policy::{selected_policy, CallHostPolicy};
+    if phone_call_policy_missing(snapshot) {
         return Ok(true);
     }
     match selected_policy(snapshot, route.command()) {
@@ -1327,89 +1330,17 @@ fn needs_call_policy(snapshot: &wechat_protocol::AuthSnapshot, route: CallHostRo
     }
 }
 
-fn validate_refreshed_call_policy(
+/// Calls never renew the shared account: any successful renewal invalidates
+/// the current message socket. Use the policy prepared before restoration.
+pub(crate) fn require_phone_call_policy(
+    state: &AccountState,
     route: CallHostRoute,
-    old: &AccountState,
-    fresh: &AccountState,
-    previous_generation: u64,
-    current_generation: u64,
 ) -> Result<()> {
     ensure!(
-        Some(current_generation) == previous_generation.checked_add(1)
-            && crate::session_vault::same_device(old, fresh),
-        DialStage("CALL-POLICY-SCOPE")
-    );
-    ensure!(
-        !needs_call_policy(&fresh.auth_snapshot, route)?,
+        !needs_call_policy(&state.auth_snapshot, route)?,
         DialStage("CALL-POLICY-MISSING")
     );
     Ok(())
-}
-
-/// Preflight only an explicit phone call action. The old permit guards the
-/// renewal handoff; the caller must rebuild and recheck that same scope before
-/// any signaling uses the new lease.
-pub(crate) fn refresh_phone_call_policy(
-    route: CallHostRoute,
-    runtime: &tokio::runtime::Runtime,
-    client: &NativeClient,
-    state: &AccountState,
-    admitted: impl Fn() -> bool + Send + Sync + 'static,
-) -> Result<Option<(AccountState, AccountLease)>> {
-    ensure!(admitted(), DialStage("CALL-POLICY-SCOPE"));
-    if !needs_call_policy(&state.auth_snapshot, route)? {
-        return Ok(None);
-    }
-    let before = client.account_status()?.credential_generation;
-    runtime
-        .block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(20),
-                client.renew_session_guarded("XiaoeMei", move || {
-                    ensure!(admitted(), "Call scope retired before policy refresh");
-                    Ok(())
-                }),
-            )
-            .await?
-        })
-        .context(DialStage("CALL-POLICY-RENEW"))?;
-
-    // Only adopt one verified transition on the same device and account.
-    let lease = client.account_lease()?;
-    let fresh = client.export_account_state()?;
-    validate_refreshed_call_policy(
-        route, state, &fresh, before, client.account_status()?.credential_generation,
-    )?;
-    ensure!(lease.current(), DialStage("CALL-POLICY-SCOPE"));
-    Ok(Some((fresh, lease)))
-}
-
-fn prepare_phone_call(
-    route: CallHostRoute,
-    runtime: &tokio::runtime::Runtime,
-    client: &NativeClient,
-    state: &mut AccountState,
-    owner: Arc<Owner>,
-) -> Result<Arc<Owner>> {
-    let permit = owner.clone();
-    let Some((fresh, lease)) = refresh_phone_call_policy(
-        route, runtime, client, state, move || permit.progressing(),
-    )? else {
-        return Ok(owner);
-    };
-    let next = Arc::new(Owner {
-        account: owner.account.clone(),
-        foreground: owner.foreground.clone(),
-        offer_current: owner.offer_current.clone(),
-        offer_deadline: owner.offer_deadline,
-        clocks: owner.clocks.clone(),
-        shared: owner.shared.clone(),
-        joined: AtomicBool::new(false),
-        lease,
-    });
-    ensure!(next.progressing(), DialStage("CALL-POLICY-SCOPE"));
-    *state = fresh;
-    Ok(next)
 }
 
 fn voice_worker(
@@ -1434,12 +1365,9 @@ fn voice_worker(
         Start::Incoming { cache, .. } | Start::Outgoing { cache, .. } => cache.clone(),
         Start::Conference(_) => unreachable!(),
     };
-    let preparing = matches!(&intent, Start::Incoming { decision: Some(_), .. });
-    let owner = if rules.phone_direct && !preparing {
-        prepare_phone_call(first_route, &runtime, &client, &mut state, owner)?
-    } else {
-        owner
-    };
+    if rules.phone_direct {
+        require_phone_call_policy(&state, first_route)?;
+    }
     let video = match &intent {
         Start::Incoming { offer, .. } => offer.invite.room_type == Some(1),
         Start::Outgoing { video, .. } => *video,
@@ -2213,27 +2141,18 @@ mod tests {
     }
 
     #[test]
-    fn ios_call_policy_refresh_adopts_only_one_matching_credential_generation() {
+    fn ios_call_requires_prepared_policy_without_renewing() {
         use crate::session_vault::tests::accepted;
-        let old = accepted();
-        let mut next = old.clone();
-        next.auth_snapshot.update_mask = 0;
-        next.auth_snapshot.response = message(&[p::bytes(1, &[8, 0]), p::uint(2, 0)]);
-        let validate = |candidate: &AccountState, before, after| {
-            validate_refreshed_call_policy(CallHostRoute::AppAuth, &old, candidate, before, after)
-        };
-        assert!(validate(&next, 7, 8).is_ok());
-        assert!(validate(&next, 7, 7).is_err());
-        assert!(validate(&next, 7, 9).is_err());
-        let mut other = next.clone();
-        other.own_username = "unrelated_account".into();
-        assert!(validate(&other, 7, 8).is_err());
-        let mut other_device = next.clone();
-        other_device.device.device_id.push(1);
-        assert!(validate(&other_device, 7, 8).is_err());
-        let mut no_policy = next.clone();
-        no_policy.auth_snapshot = Default::default();
-        assert!(validate(&no_policy, 7, 8).is_err());
+
+        let mut state = accepted();
+        state.auth_snapshot = Default::default();
+        assert_eq!(
+            dial_diagnostic(&require_phone_call_policy(&state, CallHostRoute::AppAuth).unwrap_err()),
+            "CALL-POLICY-MISSING"
+        );
+        state.auth_snapshot.response = message(&[p::bytes(1, &[8, 0]), p::uint(2, 0)]);
+        assert!(require_phone_call_policy(&state, CallHostRoute::AppAuth).is_ok());
+        assert!(require_phone_call_policy(&state, CallHostRoute::Invite).is_ok());
     }
 
     #[test]
@@ -2531,20 +2450,43 @@ mod tests {
             }
             let mut uplink = false;
             let mut camera_uplink = !video_enabled;
+            let mut upright_metadata = !video_enabled;
             let deadline = Instant::now() + Duration::from_secs(2);
             server
                 .set_read_timeout(Some(Duration::from_millis(100)))
                 .unwrap();
-            while !(uplink && camera_uplink) && Instant::now() < deadline {
+            while !(uplink && camera_uplink && upright_metadata) && Instant::now() < deadline {
                 if let Ok((n, sender)) = server.recv_from(&mut buff) {
                     assert_eq!(sender, src);
                     if let Ok(Some(open)) = remote.open(epoch, &buff[..n]) {
                         uplink |= parse_ordinary95(open.payload()).is_ok();
-                        camera_uplink |= open.packed_kind & 0xF0 == 0x20;
+                        if open.packed_kind & 0xF0 == 0x20 {
+                            use wechat_protocol::calls::video_packet::{
+                                classify_video_channel_payload, parse_rsm_packet_header,
+                                VideoChannelPayload,
+                            };
+                            if let Ok(VideoChannelPayload::RsmVideo(raw)) =
+                                classify_video_channel_payload(open.payload())
+                            {
+                                let header = parse_rsm_packet_header(raw).unwrap();
+                                if header.is_virtual_frame {
+                                    // The outer header carries the virtual-frame discriminator,
+                                    // not the display orientation defined in its metadata.
+                                    assert_eq!(
+                                        header.virtual_frame_orientation,
+                                        Some(DEFAULT_RSM_ORIENTATION)
+                                    );
+                                    upright_metadata = true;
+                                } else {
+                                    assert_eq!(header.orientation, DEFAULT_RSM_ORIENTATION);
+                                    camera_uplink = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
-            uplink && camera_uplink
+            uplink && camera_uplink && upright_metadata
         });
         let media = NegotiatedMedia {
             relay: SelectedRelay {
@@ -2703,6 +2645,9 @@ impl DirectMediaHost for VoiceMedia {
             .as_ref()
             .and_then(|video| video.camera())
             .map_or(0, |camera| camera.generation())
+    }
+    fn outgoing_video_orientation(&self) -> u8 {
+        DEFAULT_RSM_ORIENTATION
     }
     fn on_peer_keyframe_requested(&self) {
         if let Some(video) = self.video.as_ref().filter(|_| self.current()) {

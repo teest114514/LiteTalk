@@ -12,8 +12,14 @@ private final class CaptureResult: @unchecked Sendable {
 @main
 private enum CallCameraChecks {
     static func main() throws {
+        try encodeAndDecode(width: 480, height: 640)
+        try encodeAndDecode(width: 640, height: 480)
+        print("Call camera checks passed: portrait and landscape H.264/HEVC encode → Annex-B → decode.")
+    }
+
+    static func encodeAndDecode(width: Int, height: Int) throws {
         var backing: CVPixelBuffer?
-        precondition(CVPixelBufferCreate(kCFAllocatorDefault, 96, 64,
+        precondition(CVPixelBufferCreate(kCFAllocatorDefault, width, height,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &backing) == kCVReturnSuccess)
         let pixel = backing!
         precondition(CVPixelBufferLockBaseAddress(pixel, []) == kCVReturnSuccess)
@@ -24,16 +30,16 @@ private enum CallCameraChecks {
         }
         CVPixelBufferUnlockBaseAddress(pixel, [])
         for codec in [CallVideoFrame.Codec.h264, .hevc] {
-            let encoder = try CallVideoEncoder(codec: codec, width: 96, height: 64)
+            let encoder = try CallVideoEncoder(codec: codec, width: width, height: height)
             let result = CaptureResult()
             precondition(encoder.encode(pixel, time: .zero, forceIDR: true) { result.set($0) })
             encoder.finish()
             guard let bytes = result.get() else { preconditionFailure("encoder emitted no IDR") }
             var source = CallVideoSamples()
-            let sample = try source.sample(.init(bytes: bytes, codec: codec, timestamp: 1, orientation: 1, flags: 7))
+            let sample = try source.sample(.init(bytes: bytes, codec: codec, timestamp: 1, orientation: 2, flags: 7))
             let format = CMSampleBufferGetFormatDescription(sample)!
-            let mapper = CVPixelBufferGetWidth(pixel)
-            precondition(CMVideoFormatDescriptionGetDimensions(format).width == Int32(mapper))
+            let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+            precondition(dimensions.width == Int32(width) && dimensions.height == Int32(height))
             let output = CaptureResult()
             var decoder: VTDecompressionSession?
             precondition(VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: format,
@@ -42,13 +48,12 @@ private enum CallCameraChecks {
             defer { VTDecompressionSessionInvalidate(decoder!) }
             precondition(VTDecompressionSessionDecodeFrame(decoder!, sampleBuffer: sample, flags: [],
                 infoFlagsOut: nil) { status, _, image, _, _ in
-                    if status == noErr, let image, CVPixelBufferGetWidth(image) == 96, CVPixelBufferGetHeight(image) == 64 {
+                    if status == noErr, let image, CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height {
                         output.set(Data([1]))
                     }
                 } == noErr)
             VTDecompressionSessionWaitForAsynchronousFrames(decoder!)
             precondition(output.get() == Data([1]), "encoded camera unit could not be played")
         }
-        print("Call camera checks passed: native H.264 and HEVC encode → Annex-B → decode.")
     }
 }

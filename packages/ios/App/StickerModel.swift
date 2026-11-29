@@ -95,7 +95,7 @@ struct StickerReadFailure: Error {
 }
 
 /// Only verified raw originals, for this account and the exact message.
-/// Not an archive: iOS can purge cache files, and recall removes the copy.
+/// Not an archive: iOS can purge files. Recall disallows another download.
 struct VerifiedStickerCache: Sendable {
     static let maxFiles = 96
     static let maxBytes = 32 * 1024 * 1024
@@ -324,70 +324,6 @@ struct OutgoingSticker: Identifiable, Sendable {
 
     static func read(_ url: URL) throws -> OutgoingSticker {
         try .init(OutgoingFile.read(url, limit: Self.maxBytes).bytes)
-    }
-}
-
-/// An exact, verified original and a small, independently encoded visual
-/// preview. Only the active grant keeps these in memory.
-struct LocalMCPStickerAsset: Sendable {
-    let digest: String
-    let sha256: String
-    let original: Data
-    let preview: Data
-    let mime: String
-    let frameCount: Int
-
-    var fileExtension: String {
-        switch mime {
-        case "image/gif": "gif"
-        case "image/png": "png"
-        default: "jpg"
-        }
-    }
-
-    init(_ data: Data, expected: String) throws {
-        try Task.checkCancellation()
-        guard (1...StickerFrames.receiveLimit).contains(data.count), AttachedSticker.identity(data) == expected,
-              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let type = CGImageSourceGetType(source) as String?
-        else { throw StickerIssue.unsupported }
-        switch type {
-        case UTType.gif.identifier: mime = "image/gif"
-        case UTType.png.identifier: mime = "image/png"
-        case UTType.jpeg.identifier: mime = "image/jpeg"
-        default: throw StickerIssue.unsupported
-        }
-        let frames = try StickerFrames.decode(data, onlyGIF: false)
-        frameCount = frames.images.count
-        preview = try Self.contactSheet(frames.images)
-        digest = expected
-        sha256 = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        original = data
-    }
-
-    private static func contactSheet(_ images: [CGImage]) throws -> Data {
-        let count = min(4, images.count)
-        for cell in [112, 80, 56] {
-            try Task.checkCancellation()
-            guard count > 0, let context = CGContext(data: nil, width: cell * count, height: cell,
-                     bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw StickerIssue.unsupported }
-            context.interpolationQuality = .medium
-            for tile in 0..<count {
-                let index = count == 1 ? 0 : tile * (images.count - 1) / (count - 1)
-                let image = images[index]
-                let scale = CGFloat(cell - 6) / CGFloat(max(image.width, image.height))
-                let width = CGFloat(image.width) * scale, height = CGFloat(image.height) * scale
-                context.draw(image, in: CGRect(x: CGFloat(tile * cell) + (CGFloat(cell) - width) / 2,
-                                               y: (CGFloat(cell) - height) / 2, width: width, height: height))
-            }
-            let bytes = NSMutableData()
-            guard let sheet = context.makeImage(), let target = CGImageDestinationCreateWithData(bytes,
-                       UTType.png.identifier as CFString, 1, nil) else { throw StickerIssue.unsupported }
-            CGImageDestinationAddImage(target, sheet, nil)
-            if CGImageDestinationFinalize(target), (1...64 * 1024).contains(bytes.length) { return bytes as Data }
-        }
-        throw StickerIssue.unsupported
     }
 }
 

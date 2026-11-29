@@ -22,6 +22,7 @@ private enum ForegroundChatAlertChecks {
             await checkBadge()
             return
         }
+        await checkNoticeDrain()
         let disk = AlertDisk()
         let account = "alerts_fixture"
         let peer = "direct_peer"
@@ -33,13 +34,10 @@ private enum ForegroundChatAlertChecks {
         await store.refreshLive(authorized: { true }) { _ in
             .init(cursor: [1], hasMore: false, messages: [historic], deferred: [])
         }
-        precondition(!store.foregroundChatAlertsEnabled && !store.foregroundChatSoundEnabled)
-        precondition(!store.setForegroundChatSound(true))
-        precondition(store.setForegroundChatAlerts(true))
+        precondition(store.foregroundChatAlertsEnabled && store.foregroundChatSoundEnabled)
         disk.rejectWrites = true
-        precondition(!store.setForegroundChatSound(true) && !store.foregroundChatSoundEnabled)
+        precondition(!store.setForegroundChatSound(false) && store.foregroundChatSoundEnabled)
         disk.rejectWrites = false
-        precondition(store.setForegroundChatSound(true) && store.foregroundChatSoundEnabled)
         precondition(store.newestForegroundChatAlert(excluding: [], since: anchor, now: wall) == nil)
         precondition(store.rememberThreadPreferences(state(peer, muted: false), requested: peer))
         let at = Date.now
@@ -56,11 +54,16 @@ private enum ForegroundChatAlertChecks {
         await store.refreshLive(authorized: { true }) { _ in
             .init(cursor: [2], hasMore: false, messages: [alert, outgoing, unknown], deferred: [])
         }
+        let selected = store.newestForegroundChatAlert(excluding: before, since: anchor, now: at)
+        precondition(selected == alert.key || selected == unknown.key)
+        precondition(store.threadPreferences(for: other) == nil)
+        precondition(store.foregroundChatAlertTarget(unknown.key)?.1 == unknown.key &&
+                     store.permitsForegroundChatSound(unknown.key) && !store.canReviewForegroundReply(unknown.key))
+        precondition(store.permitsForegroundChatSound(alert.key) && !store.permitsForegroundChatSound(outgoing.key))
+        precondition(store.rememberThreadPreferences(state(other, muted: true), requested: other))
         precondition(store.newestForegroundChatAlert(excluding: before, since: anchor, now: at) == alert.key)
-        precondition(store.foregroundChatAlertTarget(unknown.key, now: at) == nil)
-        precondition(store.permitsForegroundChatSound(alert.key, now: at))
-        precondition(!store.permitsForegroundChatSound(unknown.key, now: at) &&
-                     !store.permitsForegroundChatSound(outgoing.key, now: at))
+        precondition(store.foregroundChatAlertTarget(unknown.key) == nil &&
+                     !store.permitsForegroundChatSound(unknown.key))
         let monotonic = ContinuousClock.now
         var pacer = ForegroundChatSoundPacer()
         precondition(pacer.take(alert.key, at: monotonic))
@@ -69,32 +72,83 @@ private enum ForegroundChatAlertChecks {
         precondition(!pacer.take(alert.key, at: monotonic + .seconds(3)))
         precondition(store.newestForegroundChatAlert(excluding: before.union([alert.key]), since: anchor, now: at) == nil)
         let unread = store.unreadCount
-        precondition(store.foregroundChatAlertTarget(alert.key, now: at)?.1 == alert.key && store.unreadCount == unread)
-        precondition(store.foregroundChatAlertTarget(alert.key, now: at.addingTimeInterval(901)) == nil)
+        precondition(store.foregroundChatAlertTarget(alert.key)?.1 == alert.key && store.unreadCount == unread)
+        precondition(store.canReviewForegroundReply(alert.key, now: at))
+        let later = at.addingTimeInterval(16 * 60)
+        precondition(!store.canReviewForegroundReply(alert.key, now: later))
+        let laterMessage = row("123", from: peer, at: later)
+        let earlierCatchUp = row("124", from: peer, at: later.addingTimeInterval(-30))
+        let knownLater = Set(store.snapshot.messages.map(\.key))
+        await store.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [3], hasMore: false, messages: [laterMessage, earlierCatchUp], deferred: [])
+        }
+        precondition(store.newestForegroundChatAlert(excluding: knownLater, since: later, now: later) == laterMessage.key)
+        precondition(store.newestForegroundChatAlert(excluding: knownLater.union([laterMessage.key]), since: later, now: later) == nil)
+        precondition(store.permitsForegroundChatSound(laterMessage.key))
+        precondition(store.setForegroundChatSound(false) && store.foregroundChatAlertTarget(laterMessage.key) != nil &&
+                     !store.permitsForegroundChatSound(laterMessage.key))
+        precondition(!DemoStore(liveAccount: account, disk: disk).foregroundChatSoundEnabled)
+        precondition(store.setForegroundChatSound(true))
         let reader = UUID()
         store.observeNotificationReader(reader, thread: peer)
-        precondition(store.foregroundChatAlertTarget(alert.key, now: at) == nil &&
-                     !store.permitsForegroundChatSound(alert.key, now: at))
+        precondition(store.foregroundChatAlertTarget(alert.key) == nil &&
+                     !store.permitsForegroundChatSound(alert.key))
         store.removeNotificationReader(reader)
-        precondition(store.foregroundChatAlertTarget(alert.key, now: at)?.1 == alert.key)
+        precondition(store.foregroundChatAlertTarget(alert.key)?.1 == alert.key)
         precondition(store.rememberThreadPreferences(state(peer, muted: true), requested: peer))
-        precondition(store.foregroundChatAlertTarget(alert.key, now: .now) == nil &&
+        precondition(store.foregroundChatAlertTarget(alert.key) == nil &&
                      !store.permitsForegroundChatSound(alert.key))
         precondition(store.rememberThreadPreferences(state(peer, muted: false), requested: peer))
         await store.refreshLive(authorized: { true }) { _ in
-            .init(cursor: [3], hasMore: false, messages: [], deferred: [], recalls: [alert.key])
+            .init(cursor: [4], hasMore: false, messages: [], deferred: [], recalls: [alert.key])
         }
-        precondition(store.foregroundChatAlertTarget(alert.key, now: .now) == nil &&
+        precondition(store.foregroundChatAlertTarget(alert.key) == nil &&
                      !store.permitsForegroundChatSound(alert.key))
         let reopened = DemoStore(liveAccount: account, disk: disk)
         precondition(reopened.foregroundChatAlertsEnabled && reopened.foregroundChatSoundEnabled)
         precondition(reopened.setForegroundChatAlerts(false) && reopened.foregroundChatSoundEnabled)
-        precondition(!reopened.permitsForegroundChatSound(alert.key))
+        precondition(reopened.foregroundChatAlertTarget(laterMessage.key) == nil &&
+                     !reopened.permitsForegroundChatSound(laterMessage.key))
+        precondition(!DemoStore(liveAccount: account, disk: disk).foregroundChatAlertsEnabled)
         precondition(reopened.setForegroundChatSound(false) && !reopened.foregroundChatSoundEnabled)
         let wrongAccount = DemoStore(liveAccount: "foreign_fixture", disk: disk)
         precondition(!wrongAccount.foregroundChatAlertsEnabled && !wrongAccount.setForegroundChatAlerts(true) &&
                      !wrongAccount.foregroundChatSoundEnabled && !wrongAccount.setForegroundChatSound(true))
-        print("Foreground chat alert checks passed: account opt-in, committed-only arrivals, mute, focus, recall, and sound pacing.")
+        print("Foreground chat alert checks passed: default banner and sound, persisted opt-out, committed-only arrivals, mute, focus, recall, and sound pacing.")
+    }
+
+    private static func checkNoticeDrain() async {
+        let store = DemoStore(liveAccount: "notice_owner", disk: AlertDisk())
+        let peer = "notice_peer"
+        let now = Date.now
+        let old = row("201", from: peer, at: now.addingTimeInterval(-30))
+        let fresh = row("202", from: peer, at: now)
+        let recalled = row("203", from: peer, at: now)
+        var drain = ForegroundNoticeDrain()
+        precondition(drain.committed(automatically: true, known: nil, hasMore: true) == nil)
+        precondition(drain.committed(automatically: true, known: [old.key], hasMore: false) == nil)
+        precondition(drain.committed(automatically: true, known: [], hasMore: true) == nil)
+        precondition(drain.committed(automatically: false, known: [], hasMore: false) == nil)
+        precondition(drain.committed(automatically: true, known: [old.key], hasMore: false) == [old.key])
+        precondition(drain.committed(automatically: true, known: [], hasMore: true) == nil)
+
+        await store.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [1], hasMore: false, messages: [old, fresh, recalled], deferred: [])
+        }
+        precondition(store.rememberThreadPreferences(state(peer, muted: false), requested: peer))
+        let lookup = ContactChangePage(cursor: Data([1]), more: false,
+                                       events: [.init(kind: .lookup, peer: peer)], deferred: [])
+        precondition(store.applyContactChanges(lookup, since: store.snapshot))
+        await store.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [2], hasMore: false, messages: [], deferred: [], recalls: [recalled.key])
+        }
+        let baseline = drain.committed(automatically: true, known: [old.key, fresh.key, recalled.key], hasMore: false)
+        precondition(baseline == [])
+        precondition(store.newestForegroundChatAlert(excluding: baseline!, since: now, now: now) == fresh.key)
+        precondition(!store.canReviewForegroundReply(fresh.key, now: now))
+        precondition(store.rememberThreadPreferences(state(peer, muted: true), requested: peer))
+        guard case .skip(.muted) = store.foregroundChatAlertDecision(excluding: baseline!, since: now, now: now)
+        else { preconditionFailure("a saved mute still wins over a pending directory lookup") }
     }
 
     private static func checkQuickReply() async {

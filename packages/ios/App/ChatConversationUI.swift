@@ -1,0 +1,3963 @@
+import ChatCore
+import SwiftUI
+import UIKit
+import PhotosUI
+import AVKit
+import AVFoundation
+import ImageIO
+import QuickLook
+import UniformTypeIdentifiers
+import UserNotifications
+
+@MainActor
+/// Lazy construction is not visibility: measure the scroll viewport and
+/// require a brief stay on-screen so a fast fling cannot queue old media.
+private struct VisibleHistoryMedia: ViewModifier {
+    let row: ChatMessage
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    let enabled: Bool
+
+    @State private var reader = UUID()
+    @State private var visible = false
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let workspace, AutomaticMediaItem.supportsVisibleHistory(row) || row.attachedImage?.protectedPacket != nil {
+            let policy = workspace.mediaPolicy
+            let requested = visible && enabled && workspace.phase == .connected ? row : nil
+            content
+                .mediaRowVisibility { showing in
+                    visible = showing
+                    if !showing { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
+                }
+                .task(id: Demand(row: requested, policy: policy)) {
+                    guard !Task.isCancelled else { return }
+                    workspace.withdrawVisibleHistoryMedia(reader: reader, in: store)
+                    guard let requested else { return }
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    await workspace.restoreVisibleCachedMedia(requested.key, in: store)
+                    guard !Task.isCancelled else { return }
+                    workspace.prefetchVisibleHistoryMedia(requested.key, reader: reader, in: store)
+                }
+                .onChange(of: workspace.automaticMediaWaiting < MediaDownloadPolicy.maxQueued) { _, hasRoom in
+                    // A row that remained visible while the queue was full
+                    // doesn't receive another geometry event.
+                    if hasRoom, let requested { workspace.prefetchVisibleHistoryMedia(requested.key, reader: reader, in: store) }
+                }
+                .onDisappear { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
+        } else {
+            content
+        }
+    }
+
+    private struct Demand: Equatable {
+        let row: ChatMessage?
+        let policy: MediaDownloadPolicy
+    }
+}
+
+/// Keep the message ID as the cell identity without allocating an enumerated
+/// copy of every already-loaded page on each scroll layout pass.
+private struct IndexedTimelineRows: RandomAccessCollection {
+    let rows: [ChatMessage]
+    let startIndex: Int
+    var endIndex: Int { rows.count }
+
+    subscript(index: Int) -> (offset: Int, element: ChatMessage) {
+        (index, rows[index])
+    }
+}
+
+private struct TimelineScrollObserver: ViewModifier {
+    let changed: (Bool) -> Void
+    @GestureState private var touching = false
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollPhaseChange { _, phase in
+                changed(phase.isScrolling)
+            }
+        } else {
+            content.simultaneousGesture(
+                DragGesture(minimumDistance: 8).updating($touching) { _, value, _ in value = true }
+            )
+            .onChange(of: touching) { _, active in changed(active) }
+        }
+    }
+}
+
+struct Conversation: View {
+    let chat: Chat
+    let store: DemoStore
+    var native: NativeWorkspace? = nil
+    var initialSearchTarget: MessageKey? = nil
+
+    private struct Route: Hashable {
+        let store: ObjectIdentifier
+        let thread: String
+        let searchTarget: MessageKey?
+    }
+
+    var body: some View {
+        ConversationScreen(chat: chat, store: store, native: native, initialSearchTarget: initialSearchTarget)
+            .id(Route(store: ObjectIdentifier(store), thread: chat.id, searchTarget: initialSearchTarget))
+    }
+}
+
+private struct ConversationScreen: View {
+    @Environment(\.timeZone) private var timeZone
+    let chat: Chat
+    let store: DemoStore
+    var native: NativeWorkspace? = nil
+    var initialSearchTarget: MessageKey? = nil
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openURL) private var openURL
+    @State private var draft = ""
+    @State private var restoredComposerDraft = false
+    @State private var composerDraftRevision: UUID?
+    @State private var composerDraftConflict = false
+    @State private var composerDraftNotSaved = false
+    @State private var confirmReloadComposer = false
+    @State private var confirmReadSync = false
+    @State private var readBoundary: ConversationReadBoundary?
+    @State private var readFeedback: String?
+    @State private var showReadFeedback = false
+    @State private var syncingRead = false
+    @State private var invalid = false
+    @State private var confirmEveryoneSend = false
+    @State private var queuedCancellationError: String?
+    @State private var confirmRecall = false
+    @State private var pendingRecall: RecallPrompt?
+    @State private var recallNotice = false
+    @State private var pending: PendingSend?
+    @State private var highlightedOrigin: String?
+    @State private var dismissedSearchTarget = false
+    @State private var alignedSearchTarget: MessageKey?
+    @State private var timeline = ConversationTimeline()
+    @State private var timelineEdge = ConversationTimelineEdge()
+    @State private var firstVisibleMessage: MessageKey?
+    @State private var timelineJump: TimelineJump?
+    @State private var notificationReader = UUID()
+    @State private var isReadingForNotification = false
+    @State private var quoting: MessageKey?
+    @State private var mentioning: [String] = []
+    @State private var mentioningEveryone = false
+    @State private var chooseMembers = false
+    @State private var showGroupVoicePicker = false
+    @State private var galleryEntry: ConversationMediaEntry?
+    @State private var galleryOrigin: MessageKey?
+    @State private var selectedPhotos: [PhotosPickerItem] = []
+    @State private var chooseOriginalPhoto = false
+    @State private var selectedOriginalPhotos: [PhotosPickerItem] = []
+    @State private var attachmentReview: ConversationAttachmentDraft?
+    @State private var reviewedComposerText: ConversationComposerDraft?
+    @State private var attachmentSendTask: Task<Void, Never>?
+    @State private var attachmentError: String?
+    @State private var photoImportID: UUID?
+    @State private var openingPhoto = false
+    @State private var pictureError: String?
+    @State private var chooseSticker = false
+    @State private var shareLink = false
+    @State private var linkToOpen: ChatWebLink?
+    @State private var forwardedSelection: ForwardedSelection?
+    @State private var linkNotice: String?
+    @State private var stickerPreview: StickerSelection?
+    @State private var quoteMediaPreview: QuotedMediaSelection?
+    @State private var stickerError = false
+    @State private var recordingVoice = false
+    @State private var playingVoice: VoiceSelection?
+    @State private var sentMediaPreview: SentMediaReference?
+    @State private var voiceStatus: String?
+    @State private var voiceSendTask: Task<Void, Never>?
+    @State private var chooseVideo = false
+    @State private var pickVideoOriginal = false
+    @State private var selectedVideos: [PhotosPickerItem] = []
+    @State private var videoImportRequest: UUID?
+    @State private var importingVideo = false
+    @State private var videoError: String?
+    @State private var chooseFile = false
+    @State private var showAttachmentPaste = false
+    @State private var attachmentDropTarget = false
+    @State private var fileImportMode: ConversationFileImport.Mode = .automatic
+    @State private var filePreview: FileSelection?
+    @State private var importingFile = false
+    @State private var fileRequest = UUID()
+    @State private var fileTask: Task<Void, Never>?
+    @State private var fileError: String?
+    @FocusState private var composerFocused: Bool
+
+    private struct TimelineJump: Identifiable {
+        enum Placement { case top, center, latest }
+        let id = UUID()
+        let key: MessageKey
+        let placement: Placement
+        let animated: Bool
+    }
+
+    private enum TimelineMarker: Hashable { case latest }
+
+
+    private struct RecallPrompt {
+        let visibleKey: MessageKey
+        let target: RecallTarget
+    }
+
+
+    private enum PendingSend {
+        case compose(String, MessageKey?, [String], everyone: Bool)
+        case queued(MessageKey)
+    }
+
+    private func mentionsEveryone(_ intent: PendingSend) -> Bool {
+        switch intent {
+        case .compose(_, _, _, let everyone): return everyone
+        case .queued(let key): return store.queuedMentionsEveryone(key)
+        }
+    }
+    private func submitReadSync(_ boundary: ConversationReadBoundary) {
+        guard !syncingRead, scenePhase == .active, canSend, let native, boundary.thread == chat.id else { return }
+        syncingRead = true
+        Task { @MainActor in
+            defer { syncingRead = false }
+            guard canSend, scenePhase == .active else { return }
+            let status = await store.syncConversationRead(boundary, confirmedThread: chat.id, using: native)
+            guard canView, scenePhase == .active else { return }
+            readFeedback = status.message
+            showReadFeedback = true
+        }
+    }
+
+    private var canView: Bool { native.map { $0.messageInboxForDisplay === store } ?? true }
+    private var canSend: Bool {
+        canView && store.canMessageIdentity(chat.id) &&
+            (native.map { $0.connectedInboxLease(store: store) != nil } ?? true)
+    }
+    private func updateNotificationReader() {
+        guard isReadingForNotification, scenePhase == .active, let native,
+              native.phase == .connected, native.inbox === store else {
+            store.removeNotificationReader(notificationReader)
+            return
+        }
+        store.observeNotificationReader(notificationReader, thread: chat.id)
+    }
+
+
+
+    private var composerDraftInput: ConversationComposerDraft {
+        .init(text: draft, quote: quoting, mentions: mentioning, mentionEveryone: mentioningEveryone)
+    }
+
+    private func restoreComposerDraft() {
+        let saved = store.savedComposerDraft(in: chat.id)
+        composerDraftRevision = saved?.revision
+        draft = saved?.input.text ?? ""
+        quoting = saved?.input.quote
+        mentioning = saved?.input.mentions ?? []
+        mentioningEveryone = saved?.input.mentionEveryone ?? false
+        composerDraftConflict = false
+        composerDraftNotSaved = false
+        restoredComposerDraft = true
+    }
+
+    private func saveComposerDraft() {
+        if store.afterReceiveCommit(for: chat.id, { if canView { saveComposerDraft() } }) { return }
+        // An assistant draft carries live source/provenance. It must never
+        // come back as an ordinary editor after that authorization ends.
+        switch store.writeComposerDraft(composerDraftInput, in: chat.id, expectedRevision: composerDraftRevision) {
+        case .saved(let record):
+            composerDraftRevision = record?.revision
+            composerDraftConflict = false
+            composerDraftNotSaved = false
+        case .stale:
+            composerDraftConflict = true
+            composerDraftNotSaved = false
+        case .unavailable:
+            composerDraftNotSaved = true
+        }
+    }
+
+    private func openGallery(_ key: MessageKey) {
+        guard canView, scenePhase == .active,
+              let entry = store.conversationGalleryEntry(for: key, in: chat.id, allowChannels: native != nil)
+        else { return }
+        composerFocused = false
+        galleryEntry = entry
+    }
+
+
+    @State private var history = TimelineWindow<ChatMessage, MessageKey>(id: \.key, ordered: DemoStore.messageBefore)
+    private var historyWindow: [ChatMessage] { history.rows }
+    private var historyOlder: Bool { history.hasOlder }
+    private var historyNewer: Bool { history.hasNewer }
+    @State private var historyLoaded = false
+    @State private var historyReadFailed = false
+    @State private var didMarkIndexedHistoryRead = false
+
+    private struct HistoryDemand: Equatable {
+        let thread: String
+        let revision: UUID
+        let available: Bool
+    }
+
+    private var historyDemand: HistoryDemand {
+        .init(thread: chat.id, revision: store.timelineRevision(for: chat.id),
+              available: store.usesIndexedHistory && canView && scenePhase == .active)
+    }
+
+    private var messages: [ChatMessage] {
+        store.usesIndexedHistory ? historyWindow : store.history(chat.id)
+    }
+
+    @State private var historyTask: Task<Void, Never>?
+    @State private var historyBusy = false
+    @State private var historyRequest: UUID?
+    @State private var scrollingHistory = false
+    @State private var historyNeedsRefresh = false
+
+    private func requestHistory(_ request: SQLiteInbox.WindowRequest,
+                                apply: @escaping (SQLiteInbox.Window) -> Void,
+                                notFound: (() -> Void)? = nil) {
+        historyTask?.cancel()
+        let token = UUID()
+        historyRequest = token
+        historyBusy = true
+        historyTask = Task { @MainActor in
+            defer {
+                if historyRequest == token {
+                    historyBusy = false
+                    historyRequest = nil
+                    if !Task.isCancelled, !scrollingHistory, historyNeedsRefresh { updateHistory() }
+                }
+            }
+            do {
+                let result = try await store.loadTimeline(chat.id, request: request)
+                guard !Task.isCancelled, historyRequest == token, canView else { return }
+                historyReadFailed = false
+                apply(result)
+            } catch InboxError.invalidPayload {
+                guard !Task.isCancelled, historyRequest == token, canView else { return }
+                if let notFound { notFound() }
+                else if !historyLoaded { historyReadFailed = true }
+            } catch is CancellationError {
+                // Token replacement or leaving the screen should be quiet.
+                // An unexpected cancellation on an active first load should
+                // remain actionable.
+                if !Task.isCancelled, historyRequest == token, canView, !historyLoaded {
+                    historyReadFailed = true
+                }
+            } catch {
+                if !Task.isCancelled, historyRequest == token, canView { historyReadFailed = true }
+            }
+        }
+    }
+
+    private func cancelHistoryRead() {
+        historyTask?.cancel()
+        historyTask = nil
+        historyRequest = nil
+        historyBusy = false
+    }
+
+    private func didLoadFirstHistory() {
+        historyLoaded = true
+        guard initialSearchTarget == nil, !didMarkIndexedHistoryRead else { return }
+        didMarkIndexedHistoryRead = true
+        // Don't invalidate the generation of an in-flight first read.
+        store.markRead(chat.id)
+    }
+
+    private func latestHistory(jump: Bool = false) {
+        requestHistory(.latest) { page in
+            history.reset(page.rows, older: page.hasOlder, newer: false)
+            store.retainTimelineCache(historyWindow, in: chat.id)
+            didLoadFirstHistory()
+            if jump, let key = page.rows.last?.key {
+                finishTimelinePosition(at: key, in: page.rows, placement: .latest, animated: true)
+            }
+        }
+    }
+
+    private func updateHistory() {
+        guard historyDemand.available else { return }
+        if historyLoaded && (scrollingHistory || historyBusy) {
+            historyNeedsRefresh = true
+            return
+        }
+        historyNeedsRefresh = false
+        if !historyLoaded {
+            if let target = initialSearchTarget, !store.isRecalled(target) {
+                requestHistory(.around(target)) { window in
+                    history.reset(window.rows, older: window.hasOlder, newer: window.hasNewer)
+                    didLoadFirstHistory()
+                } notFound: { latestHistory() }
+            } else { latestHistory() }
+            return
+        }
+        requestHistory(.refresh(historyWindow, includeLatest: !historyNewer)) { result in
+            if scrollingHistory { historyNeedsRefresh = true; return }
+            if historyNewer && result.rows.isEmpty { latestHistory(jump: true); return }
+            history.refresh(result.rows, latest: result.latest, latestHasOlder: result.hasOlder,
+                            following: timelineEdge.nearLatest)
+            compactHistory()
+        }
+    }
+
+    private var historyWindowOverLimit: Bool {
+        #if OFFLINE_UI_TEST_HOST
+        if ProcessInfo.processInfo.arguments.contains(OfflineTimelineFixture.baselineFlag) { return false }
+        #endif
+        return history.exceedsLimit
+    }
+
+    private func compactHistory() {
+        guard !scrollingHistory, historyWindowOverLimit else { return }
+        let anchor = firstVisibleMessage
+        let removedLeading = history.compact(keeping: anchor)
+        store.retainTimelineCache(historyWindow, in: chat.id)
+        if removedLeading, timelineJump == nil, !timelineEdge.nearLatest, let anchor,
+           historyWindow.contains(where: { $0.key == anchor }) {
+            finishTimelinePosition(at: anchor, in: historyWindow, placement: .top, animated: false)
+        }
+    }
+
+    private func revealStoredOlder() {
+        guard store.usesIndexedHistory, historyOlder, historyLoaded, !historyBusy, !historyWindowOverLimit,
+              canView, scenePhase == .active, timelineJump == nil,
+              let first = historyWindow.first else { return }
+        requestHistory(.older(first)) { page in
+            guard historyWindow.first?.key == first.key else { return }
+            history.extend(page.rows, direction: .older, more: page.hasOlder)
+            guard !page.rows.isEmpty else { return }
+            let currentAnchor = firstVisibleMessage ?? first.key
+            compactHistory()
+            // While the finger is still down, scrollPosition maintains the
+            // visible ID. For an idle/manual page, restore only one anchor.
+            if !scrollingHistory, timelineJump == nil {
+                finishTimelinePosition(at: currentAnchor, in: historyWindow, placement: .top, animated: false)
+            }
+        }
+    }
+
+    private func revealStoredNewer() {
+        guard historyNewer, !historyBusy, !historyWindowOverLimit, canView, scenePhase == .active, let last = historyWindow.last else { return }
+        requestHistory(.newer(last)) { page in
+            guard historyWindow.last?.key == last.key else { return }
+            history.extend(page.rows, direction: .newer, more: page.hasNewer)
+            compactHistory()
+        }
+    }
+
+    private func historyScrollChanged(_ active: Bool) {
+        guard scrollingHistory != active else { return }
+        scrollingHistory = active
+        guard !active else { return }
+        compactHistory()
+        if historyNeedsRefresh { updateHistory() }
+    }
+
+    private var readingSearchTarget: Bool { initialSearchTarget != nil && !dismissedSearchTarget }
+
+    private func positionTimeline(at key: MessageKey, in rows: [ChatMessage],
+                                  placement: TimelineJump.Placement, animated: Bool) {
+        guard key.threadID == chat.id else { return }
+        if store.usesIndexedHistory, !rows.contains(where: { $0.key == key }) {
+            guard !store.isRecalled(key) else { return }
+            requestHistory(.around(key)) { window in
+                history.reset(window.rows, older: window.hasOlder, newer: window.hasNewer)
+                finishTimelinePosition(at: key, in: window.rows, placement: placement, animated: animated)
+            }
+            return
+        }
+        finishTimelinePosition(at: key, in: rows, placement: placement, animated: animated)
+    }
+
+    private func finishTimelinePosition(at key: MessageKey, in rows: [ChatMessage],
+                                        placement: TimelineJump.Placement, animated: Bool) {
+        timeline.include(key, in: rows)
+        timelineEdge.holdForJump()
+        timelineJump = .init(key: key, placement: placement, animated: animated)
+    }
+
+    private func returnToLatest(_ rows: [ChatMessage], endingSearch: Bool) {
+        if endingSearch {
+            dismissedSearchTarget = true
+            store.markRead(chat.id)
+        }
+        highlightedOrigin = nil
+        if store.usesIndexedHistory { latestHistory(jump: true); return }
+        if let key = rows.last?.key { positionTimeline(at: key, in: rows, placement: .latest, animated: true) }
+    }
+
+    private func saveReadingPosition() {
+        guard timeline.initialized, !readingSearchTarget, timelineJump == nil else { return }
+        if timelineEdge.nearLatest {
+            store.rememberConversationReadingAnchor(nil, in: chat.id)
+        } else if let firstVisibleMessage {
+            store.rememberConversationReadingAnchor(firstVisibleMessage, in: chat.id)
+        }
+    }
+
+    private func searchPositionNotice(found: Bool, newest: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Label(found ? String(localized: "搜索定位") : String(localized: "原消息已撤回或不在本机"),
+                  systemImage: found ? "scope" : "exclamationmark.circle")
+                .font(.footnote)
+                .foregroundStyle(found ? Color.teal : Color.secondary)
+            Spacer(minLength: 2)
+            Button(action: newest) {
+                Label(String(localized: "回到最新"), systemImage: "arrow.down")
+                    .font(.footnote.weight(.semibold))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.teal)
+        }
+        .padding(.horizontal, 14)
+        .background(.regularMaterial)
+    }
+
+    var body: some View {
+        Group {
+            if canView {
+                conversation
+            } else {
+                ContentUnavailableView(String(localized: "账户已断开"), systemImage: "lock", description: Text(String(localized: "重新连接后可查看会话。")))
+                    .navigationTitle(String(localized: "会话"))
+            }
+        }
+        // Keep the first request attached to the destination, not to the
+        // scroll view's empty/loading layout.
+        .task(id: historyDemand) {
+            if historyDemand.available { updateHistory() }
+            else { cancelHistoryRead() }
+        }
+    }
+
+    private var conversation: some View {
+        let history = messages
+        let importing = openingPhoto
+        let searchAnchor = readingSearchTarget ? initialSearchTarget.flatMap {
+            store.searchAnchor($0, in: chat.id, history: history)
+        } : nil
+        let timelineStart = store.usesIndexedHistory ? 0 : timeline.start(in: history)
+        let latest = history.last?.key
+        let timelineView = ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    let accountLabel = native == nil ? String(localized: "离线演示 · 内容仅保存在本机")
+                        : canView ? String(localized: "授权账户 · 已连接") : String(localized: "授权账户 · 已断开")
+                    Label(accountLabel, systemImage: "lock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if historyReadFailed {
+                        Button("重试读取本机历史", action: updateHistory)
+                            .frame(minHeight: 44)
+                    } else if store.usesIndexedHistory && !historyLoaded {
+                        ProgressView("正在读取本机聊天记录…")
+                            .padding(.vertical, 24)
+                    } else if history.isEmpty {
+                        if chat.isFileTransfer {
+                            ContentUnavailableView(String(localized: "在设备之间传文件"), systemImage: chat.symbol,
+                                                   description: Text(String(localized: "发送给当前微信账号的文件传输助手。用回形针选取文件，发送前可以核对。")))
+                        } else if store.usesIndexedHistory {
+                            ContentUnavailableView("暂无本机消息", systemImage: "bubble.left")
+                        }
+                    }
+                    if timelineStart > 0 || (store.usesIndexedHistory && historyOlder) {
+                        Button {
+                            if store.usesIndexedHistory { revealStoredOlder(); return }
+                            guard canView, scenePhase == .active, timelineJump == nil,
+                                  let previousFirst = timeline.revealOlder(in: history) else { return }
+                            positionTimeline(at: previousFirst, in: history, placement: .top, animated: false)
+                        } label: {
+                            Label(String(localized: "查看更早的本机消息"), systemImage: "clock.arrow.circlepath")
+                                .font(.footnote.weight(.medium))
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                        }
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                    }
+                    ForEach(IndexedTimelineRows(rows: history, startIndex: timelineStart), id: \.element.key) { index, message in
+                        if index == 0 || !Calendar.current.isDate(message.date, inSameDayAs: history[index - 1].date) {
+                            Text(message.date, format: .dateTime.month().day().weekday())
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.secondary.opacity(0.10), in: Capsule())
+                        }
+                        Group {
+                            if store.isRecalled(message.serviceKey) {
+                                recalledConversationBubble(message)
+                            } else if message.isSystemNotice {
+                                systemNoticeRow(message, highlighted: searchAnchor == message.key || highlightedOrigin == message.id)
+                            } else {
+                                conversationBubble(message, history: history, searchAnchor: searchAnchor)
+                            }
+                        }
+                        .modifier(VisibleHistoryMedia(row: message, store: store, workspace: native,
+                                                       enabled: canView && isReadingForNotification && scenePhase == .active && !scrollingHistory))
+                        .id(message.key)
+                        .onAppear {
+                            if searchAnchor == message.key, alignedSearchTarget != message.key {
+                                alignedSearchTarget = message.key
+                                // Center again once this lazy row has its measured height.
+                                Task { @MainActor in
+                                    await Task.yield()
+                                    if canView, readingSearchTarget,
+                                       store.searchAnchor(message.key, in: chat.id, history: messages) != nil {
+                                        proxy.scrollTo(message.key, anchor: .center)
+                                    }
+                                }
+                            }
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel(message.isSystemNotice ? String(localized: "系统提示") : (message.outgoing ? "我" : chat.title))
+                    }
+                    if historyNewer {
+                        Button("查看较新的本机消息", action: revealStoredNewer)
+                    }
+                    Color.clear.frame(height: 1).id(TimelineMarker.latest).accessibilityHidden(true)
+                }
+                .scrollTargetLayout()
+                .padding()
+                .onGeometryChange(for: ConversationTimelineEdge.Sample?.self) { geometry in
+                    guard let viewport = geometry.bounds(of: .scrollView(axis: .vertical)), viewport.height > 0 else { return nil }
+                    let frame = geometry.frame(in: .scrollView(axis: .vertical))
+                    return .init(latest: latest, near: frame.maxY <= viewport.height + 52)
+                } action: { sample in
+                    if let sample { timelineEdge.record(sample) }
+                }
+            }
+            .background(AppPalette.chatCanvas)
+            .scrollPosition(id: $firstVisibleMessage, anchor: .top)
+            .defaultScrollAnchor(timeline.initialized || readingSearchTarget ? nil : .bottom)
+            .scrollDismissesKeyboard(.interactively)
+            .modifier(TimelineScrollObserver(changed: historyScrollChanged))
+            .onChange(of: firstVisibleMessage) { _, key in
+                if let key, key == historyWindow.first?.key, timeline.initialized && !timelineEdge.nearLatest {
+                    revealStoredOlder()
+                }
+            }
+            .task(id: history.isEmpty) {
+                guard !Task.isCancelled, canView, !timeline.initialized, !history.isEmpty else { return }
+                let saved = readingSearchTarget ? nil : store.conversationReadingAnchor(in: chat.id, history: history)
+                timeline.open(history, focus: searchAnchor ?? saved)
+                if let searchAnchor {
+                    positionTimeline(at: searchAnchor, in: history, placement: .center, animated: false)
+                } else if let saved {
+                    positionTimeline(at: saved, in: history, placement: .top, animated: false)
+                } else if !readingSearchTarget, let latest {
+                    positionTimeline(at: latest, in: history, placement: .latest, animated: false)
+                }
+            }
+            .onChange(of: searchAnchor) { _, key in
+                guard timeline.initialized, readingSearchTarget, let key else { return }
+                positionTimeline(at: key, in: history, placement: .center, animated: false)
+            }
+            .task(id: timelineJump?.id) {
+                guard let request = timelineJump else { return }
+                await Task.yield()
+                guard !Task.isCancelled, timelineJump?.id == request.id else { return }
+                defer { timelineJump = nil; timelineEdge.finishedJump() }
+                let rows = messages
+                guard canView, request.key.threadID == chat.id else { return }
+                let scroll = {
+                    switch request.placement {
+                    case .latest:
+                        if !rows.isEmpty { proxy.scrollTo(TimelineMarker.latest, anchor: .bottom) }
+                    case .top:
+                        if rows.contains(where: { $0.key == request.key }) { proxy.scrollTo(request.key, anchor: .top) }
+                    case .center:
+                        if store.searchAnchor(request.key, in: chat.id, history: rows) != nil {
+                            proxy.scrollTo(request.key, anchor: .center)
+                        }
+                    }
+                }
+                if request.animated && !reduceMotion { withAnimation(.easeOut(duration: 0.22), scroll) }
+                else { scroll() }
+            }
+            .onChange(of: latest) { previous, key in
+                guard !scrollingHistory, timeline.initialized, !readingSearchTarget, timelineJump == nil, let key,
+                      timelineEdge.shouldFollow(from: previous) else { return }
+                positionTimeline(at: key, in: history, placement: .latest, animated: true)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if timeline.initialized && !readingSearchTarget && (historyNewer || !timelineEdge.nearLatest),
+                   timelineJump == nil, latest != nil {
+                    Button {
+                        returnToLatest(history, endingSearch: false)
+                    } label: {
+                        Label(String(localized: "回到最新"), systemImage: "arrow.down")
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 13)
+                            .frame(minHeight: 44)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.teal)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 6)
+                }
+            }
+            .sheet(isPresented: $showGroupVoicePicker) {
+                if let native, native.canStartGroupVoice(chat, in: store) {
+                    GroupVoicePicker(workspace: native, store: store, chat: chat)
+                }
+            }
+            .sheet(isPresented: Binding(get: { galleryEntry != nil }, set: { if !$0 { galleryEntry = nil } }),
+                   onDismiss: {
+                let origin = galleryOrigin
+                galleryOrigin = nil
+                guard let origin, canView, scenePhase == .active,
+                      store.conversationGalleryEntry(for: origin, in: chat.id, allowChannels: native != nil) != nil
+                else { return }
+                highlightedOrigin = origin.serverOrLocalID
+                positionTimeline(at: origin, in: messages, placement: .center, animated: true)
+            }) {
+                ConversationMediaGallery(chat: chat, store: store, workspace: native, entry: $galleryEntry) { key in
+                    galleryOrigin = key
+                    galleryEntry = nil
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if readingSearchTarget {
+                    VStack(spacing: 0) {
+                        searchPositionNotice(found: searchAnchor != nil) {
+                            returnToLatest(messages, endingSearch: true)
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            if !restoredComposerDraft { restoreComposerDraft() }
+            isReadingForNotification = true
+            updateNotificationReader()
+            if initialSearchTarget == nil, !store.usesIndexedHistory { store.markRead(chat.id) }
+        }
+        .task(id: composerDraftInput) {
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            guard !Task.isCancelled, scenePhase == .active, canSend, isReadingForNotification else { return }
+            saveComposerDraft()
+        }
+        .onDisappear {
+            cancelHistoryRead()
+            saveComposerDraft()
+            saveReadingPosition()
+            isReadingForNotification = false
+            store.removeNotificationReader(notificationReader)
+        }
+        .onChange(of: scenePhase) {
+            updateNotificationReader()
+            if scenePhase != .active {
+                if isReadingForNotification { saveComposerDraft() }
+                saveReadingPosition()
+                pending = nil
+                confirmEveryoneSend = false
+                queuedCancellationError = nil
+            }
+        }
+        .navigationTitle(store.currentTitle(chat))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if let native, native.voiceDialSelection(for: chat, in: store) != nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    VoiceDialButton(workspace: native, store: store, chat: chat, iconOnly: true)
+                }
+            }
+            if let native, canView, chat.group, GroupCreationDraft.validRoom(chat.id) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink {
+                        DirectoryDetail(chat: chat, store: store, workspace: native)
+                    } label: { Label(String(localized: "群聊详情"), systemImage: "person.2") }
+                }
+            }
+            if let native, canSend, !chat.group, !chat.isFileTransfer, ThreadPreferences.validThread(chat.id) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink {
+                        ThreadPreferencesPanel(chat: chat, store: store, workspace: native)
+                    } label: { Label(String(localized: "聊天设置"), systemImage: "ellipsis.circle") }
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                if let native, !canSend, !chat.group, !chat.isFileTransfer {
+                    NavigationLink {
+                        ContactRemovalPanel(chat: chat, store: store, workspace: native)
+                    } label: {
+                        Label("核对好友状态", systemImage: "person.crop.circle.badge.questionmark")
+                    }
+                } else {
+                Menu {
+                    if let native, native.canStartGroupVoice(chat, in: store) {
+                        Button {
+                            showGroupVoicePicker = true
+                        } label: {
+                            Label(String(localized: "发起群通话"), systemImage: "phone")
+                        }
+                    }
+                    if store.canReadLocalThread(chat.id) {
+                        NavigationLink {
+                            ConversationMediaShelf(chat: chat, store: store, workspace: native) { thread, key in
+                                Conversation(chat: thread, store: store, native: native, initialSearchTarget: key)
+                            }
+                        } label: {
+                            Label(String(localized: "聊天文件与媒体"), systemImage: "photo.on.rectangle")
+                        }
+                    }
+                    if native != nil, canSend, let boundary = store.cachedConversationReadBoundary(chat.id) {
+                        if let prior = store.lastConversationRead(chat.id), prior.boundary.throughTime >= boundary.throughTime,
+                           prior.status != .notSubmitted {
+                            Button {
+                                readFeedback = prior.status.message
+                                showReadFeedback = true
+                            } label: { Label("查看已读同步结果", systemImage: "info.circle") }
+                            .disabled(syncingRead)
+                        } else {
+                            Button {
+                                composerFocused = false
+                                readBoundary = boundary
+                                confirmReadSync = true
+                            } label: {
+                                Label(syncingRead ? "正在同步已读…" : "同步已读到微信", systemImage: "checkmark.bubble")
+                            }
+                            .disabled(syncingRead)
+                        }
+                    }
+                    Button {
+                        composerFocused = false
+                        shareLink = true
+                    } label: { Label("分享链接", systemImage: "link") }
+                    Button {
+                        composerFocused = false
+                        chooseSticker = true
+                    } label: { Label(String(localized: "表情"), systemImage: "face.smiling") }
+                    Button {
+                        composerFocused = false
+                        recordingVoice = true
+                    } label: { Label("语音消息", systemImage: "mic") }
+                    .disabled(native?.voiceDisplay != nil || voiceSendTask != nil || store.voiceSendProgress != nil)
+                    Button {
+                        composerFocused = false
+                        pickVideoOriginal = false
+                        chooseVideo = true
+                    } label: { Label("添加压缩视频", systemImage: "video") }
+                    .disabled(store.attachmentBatchProgress != nil || attachmentSendTask != nil)
+                    if native != nil {
+                        Button {
+                            composerFocused = false
+                            chooseOriginalPhoto = true
+                        } label: { Label("添加原图", systemImage: "photo.on.rectangle") }
+                        .disabled(openingPhoto || store.attachmentBatchProgress != nil || attachmentSendTask != nil)
+                        Button {
+                            composerFocused = false
+                            pickVideoOriginal = true
+                            chooseVideo = true
+                        } label: { Label("添加原视频", systemImage: "film") }
+                        .disabled(store.attachmentBatchProgress != nil || attachmentSendTask != nil)
+                    }
+                    Button {
+                        composerFocused = false
+                        fileImportMode = .automatic
+                        chooseFile = true
+                    } label: { Label("从「文件」选取附件", systemImage: "doc.on.doc") }
+                    .disabled(store.attachmentBatchProgress != nil || attachmentSendTask != nil)
+                    if native != nil {
+                        Button {
+                            composerFocused = false
+                            fileImportMode = .originalMedia
+                            chooseFile = true
+                        } label: { Label("从「文件」添加原图与原视频", systemImage: "photo.on.rectangle.angled") }
+                        .disabled(store.attachmentBatchProgress != nil || attachmentSendTask != nil)
+                    }
+                    Button {
+                        composerFocused = false
+                        fileImportMode = .originalFiles
+                        chooseFile = true
+                    } label: { Label("从「文件」按原文件添加", systemImage: "doc") }
+                    .disabled(store.attachmentBatchProgress != nil || attachmentSendTask != nil)
+                    Button {
+                        composerFocused = false
+                        showAttachmentPaste = true
+                    } label: { Label("粘贴附件", systemImage: "document.on.clipboard") }
+                    .disabled(store.attachmentBatchProgress != nil || attachmentSendTask != nil)
+                } label: {
+                    if importingFile || importingVideo { ProgressView() }
+                    else { Image(systemName: "paperclip").font(.body.weight(.medium)) }
+                }
+                .disabled(importingFile || importingVideo || !canSend)
+                .accessibilityLabel(native == nil ? "添加附件" : "会话与附件操作")
+                }
+            }
+        }
+        .alert("同步已读到微信？", isPresented: $confirmReadSync, presenting: readBoundary) { boundary in
+            Button("同步此会话") { submitReadSync(boundary) }
+            Button(String(localized: "取消"), role: .cancel) {}
+        } message: { boundary in
+            Text(String(localized: "thread.read.scope", defaultValue: "将「\(store.currentTitle(chat))」同步为已读，截至 \(Date(timeIntervalSince1970: TimeInterval(boundary.throughTime)).formatted(date: .abbreviated, time: .shortened))。不会同步其他会话。"))
+        }
+        .alert("已读同步", isPresented: $showReadFeedback) {
+            Button(String(localized: "好"), role: .cancel) {}
+        } message: {
+            Text(readFeedback ?? "")
+        }
+        .alert(String(localized: "重新载入本机草稿？"), isPresented: $confirmReloadComposer) {
+            Button(String(localized: "载入"), role: .destructive) {
+                guard canSend, scenePhase == .active else { return }
+                restoreComposerDraft()
+            }
+            Button(String(localized: "取消"), role: .cancel) {}
+        } message: {
+            Text(String(localized: "将替换此编辑框中尚未保存的内容，不会发送消息。"))
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { confirmReadSync = false; readBoundary = nil }
+        }
+        let composerView = timelineView.safeAreaInset(edge: .bottom) {
+            if canSend {
+            VStack(alignment: .leading, spacing: 3) {
+                if let draft = store.attachmentDraft(in: chat.id) {
+                    Button {
+                        openAttachmentReview(draft)
+                    } label: {
+                        HStack(spacing: 9) {
+                            Label(String(localized: "media.attachment.draft", defaultValue: "附件草稿 · \(draft.items.count) 项"), systemImage: "paperclip")
+                            Spacer(minLength: 5)
+                            Text("编辑").fontWeight(.semibold)
+                            Image(systemName: "chevron.right").font(.caption)
+                        }
+                        .font(.footnote)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }
+                if let progress = store.attachmentBatchProgress, progress.recipient == chat.id {
+                    HStack(spacing: 12) {
+                        ProgressView(value: Double(progress.confirmed), total: Double(progress.total)) {
+                            Text(String(localized: "media.attachment.progress", defaultValue: "发送已确认 \(progress.confirmed)/\(progress.total) 项")).font(.footnote)
+                        }
+                        Button("停止后续") { attachmentSendTask?.cancel() }
+                            .font(.footnote).frame(minHeight: 44)
+                            .disabled(attachmentSendTask == nil)
+                    }
+                    .padding(.horizontal, 10)
+                    .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }
+                if let progress = store.voiceSendProgress, progress.recipient == chat.id, progress.total > 1 {
+                    HStack(spacing: 12) {
+                        ProgressView(value: Double(progress.confirmed), total: Double(progress.total)) {
+                            Text(String(localized: "media.voice.progress", defaultValue: "语音已确认 \(progress.confirmed)/\(progress.total) 段")).font(.footnote)
+                        }
+                        Button("停止后续") { voiceSendTask?.cancel() }
+                            .font(.footnote).frame(minHeight: 44)
+                    }
+                    .padding(.horizontal, 10)
+                    .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }
+                if let native, let progress = native.diskFileProgress, progress.recipient == chat.id {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            if progress.isDeterminate {
+                                ProgressView(value: Double(progress.bytes), total: Double(progress.total)) {
+                                    Text(progress.title).font(.footnote)
+                                }
+                            } else {
+                                ProgressView { Text(progress.title).font(.footnote) }
+                            }
+                        }
+                        if progress.stage < 5 {
+                            Button(String(localized: "取消")) { native.cancelDiskFileSend(in: chat.id) }
+                                .font(.footnote)
+                                .frame(minHeight: 44)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .background(.teal.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                }
+                if let quoting {
+                    HStack(spacing: 8) {
+                        Image(systemName: "quote.bubble").foregroundStyle(.tint)
+                            .accessibilityHidden(true)
+                        Text(verbatim: WeChatEmojiDisplay.bundled.render(store.quoteOriginal(quoting)?.body ?? String(localized: "原消息已不可引用")))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 6)
+                        Button {
+                            self.quoting = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
+                        .accessibilityLabel(String(localized: "移除引用"))
+                    }
+                    .padding(.leading, 12)
+                    .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                }
+                if mentioningEveryone {
+                    Button { mentioningEveryone = false } label: {
+                        Label("@所有人", systemImage: "xmark.circle")
+                            .font(.footnote.weight(.semibold))
+                            .padding(.horizontal, 10).frame(minHeight: 44)
+                            .background(.orange.opacity(0.15), in: Capsule())
+                    }
+                    .accessibilityHint(String(localized: "移除全体提醒"))
+                } else if !mentioning.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(mentioning, id: \.self) { id in
+                                let member = store.mentionChoices(chat.id).first { $0.id == id }
+                                Button { mentioning.removeAll { $0 == id } } label: {
+                                    Label("@" + (member?.displayName ?? id), systemImage: "xmark.circle")
+                                        .font(.footnote)
+                                        .padding(.horizontal, 8)
+                                        .frame(minHeight: 44)
+                                        .background(.teal.opacity(0.12), in: Capsule())
+                                }
+                                .accessibilityHint(String(localized: "移除此提及"))
+                            }
+                        }
+                    }
+                }
+                if composerDraftConflict {
+                    HStack {
+                        Text(String(localized: "此会话的本机草稿已在别处更新。"))
+                        Spacer(minLength: 4)
+                        Button(String(localized: "重新载入")) { confirmReloadComposer = true }
+                            .frame(minHeight: 44)
+                    }
+                    .font(.footnote)
+                } else if composerDraftNotSaved {
+                    Label(String(localized: "草稿未能保存；关闭前可复制当前文字。"), systemImage: "exclamationmark.circle")
+                        .font(.footnote).foregroundStyle(.orange)
+                }
+                composerInput(importing: importing)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 7)
+            .background(.thinMaterial)
+            .overlay(alignment: .top) {
+                if attachmentDropTarget {
+                    Label("松开以添加到附件草稿", systemImage: "paperclip")
+                        .font(.footnote.weight(.medium))
+                        .padding(9)
+                        .background(.regularMaterial, in: Capsule())
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .onDrop(of: ProviderAttachmentBatch.contentTypes, isTargeted: $attachmentDropTarget, perform: importProviders)
+            } else {
+                Label(chat.group
+                      ? (store.isGroupDeparted(chat.id) ? "已退出群聊，仍可查看本机聊天记录" : "退出结果待核对，暂不发送新消息")
+                      : (store.isContactRemoved(chat.id) ? "已移出通讯录，仍可查看聊天记录" : "删除结果待确认，暂不发送新消息"),
+                      systemImage: "text.bubble")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .padding(.horizontal)
+                    .background(.thinMaterial)
+            }
+        }
+        .task(id: selectedPhotos) { await preparePhotos(selectedPhotos, original: false) }
+        .photosPicker(isPresented: $chooseOriginalPhoto, selection: $selectedOriginalPhotos,
+                      maxSelectionCount: ReviewedPictureBatch.limit, selectionBehavior: .ordered,
+                      matching: .images, preferredItemEncoding: .current)
+        .task(id: selectedOriginalPhotos) { await preparePhotos(selectedOriginalPhotos, original: true) }
+        .photosPicker(isPresented: $chooseVideo, selection: $selectedVideos,
+                      maxSelectionCount: ReviewedVideoBatch.limit, selectionBehavior: .ordered,
+                      matching: .videos, preferredItemEncoding: .current)
+        .task(id: selectedVideos) { await prepareVideos(selectedVideos, original: pickVideoOriginal) }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background {
+                pendingRecall = nil
+                confirmRecall = false
+                selectedPhotos = []
+                selectedOriginalPhotos = []
+                chooseOriginalPhoto = false
+                showAttachmentPaste = false
+                attachmentDropTarget = false
+                attachmentReview = nil
+                reviewedComposerText = nil
+                attachmentSendTask?.cancel()
+                photoImportID = nil
+                openingPhoto = false
+                clearFileSelection()
+                selectedVideos = []
+                chooseVideo = false
+                videoImportRequest = nil
+                importingVideo = false
+                chooseSticker = false
+                shareLink = false
+                linkToOpen = nil
+                forwardedSelection = nil
+                stickerPreview = nil
+                recordingVoice = false
+                voiceSendTask?.cancel()
+                playingVoice = nil
+                galleryEntry = nil
+                galleryOrigin = nil
+                confirmReloadComposer = false
+            }
+        }
+        .onDisappear {
+            fileTask?.cancel(); attachmentSendTask?.cancel(); voiceSendTask?.cancel()
+        }
+        .fileImporter(isPresented: $chooseFile, allowedContentTypes: [.data], allowsMultipleSelection: true) { selection in
+            switch selection {
+            case .success(let urls): readFiles(urls, mode: fileImportMode)
+            case .failure: fileError = String(localized: "无法从「文件」读取附件。")
+            }
+        }
+        .sheet(isPresented: $showAttachmentPaste) {
+            VStack(alignment: .center, spacing: 14) {
+                Text("粘贴附件").font(.headline)
+                Text(String(localized: "media.attachment.paste", defaultValue: "将支持的图片、视频或文件加入「\(store.currentTitle(chat))」的草稿，不会发送。"))
+                    .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                PasteButton(supportedContentTypes: ProviderAttachmentBatch.contentTypes) { providers in
+                    showAttachmentPaste = false
+                    _ = importProviders(providers)
+                }
+                .controlSize(.large)
+                .disabled(!canSend)
+                Button(String(localized: "取消")) { showAttachmentPaste = false }
+            }
+            .padding(24)
+            .presentationDetents([.medium])
+        }
+        .sheet(item: $forwardedSelection) { entry in
+            ForwardedPanel(key: entry.id, store: store, workspace: native)
+        }
+        .sheet(isPresented: $shareLink) {
+            LinkComposePanel(recipient: store.currentTitle(chat), simulated: native == nil) { card in
+                guard shareLink, canSend, scenePhase == .active else { return }
+                shareLink = false
+                Task {
+                    guard canSend, scenePhase == .active else { return }
+                    let driver: any LinkSubmissionDriver
+                    if let native { driver = native } else { driver = FixtureTextDriver() }
+                    if !(await store.sendLink(card, to: chat.id, confirmedRecipient: chat.id, using: driver)) {
+                        linkNotice = String(localized: "无法保存链接卡片的发送状态。请先检查会话，避免重复发送。")
+                    }
+                }
+            }
+        }
+        .sheet(item: $linkToOpen) { selection in
+            if canView, store.isCurrentWebLink(selection) {
+                LinkOpenPanel(link: selection) {
+                    guard linkToOpen == selection, canView, scenePhase == .active,
+                          selection.id.threadID == chat.id, store.isCurrentWebLink(selection) else {
+                        linkToOpen = nil
+                        linkNotice = String(localized: "此链接已不可打开。")
+                        return
+                    }
+                    linkToOpen = nil
+                    openURL(selection.address) { accepted in
+                        if !accepted { linkNotice = String(localized: "系统无法打开此地址。") }
+                    }
+                }
+            } else {
+                ContentUnavailableView("此链接已不可打开", systemImage: "lock")
+            }
+        }
+        .sheet(isPresented: $chooseSticker) {
+            StickerComposePanel(recipient: store.currentTitle(chat), simulated: native == nil, workspace: native) { sticker in
+                guard chooseSticker, canSend else { return }
+                chooseSticker = false
+                Task {
+                    let driver: any StickerSubmissionDriver
+                    if let native { driver = native } else { driver = FixtureTextDriver() }
+                    if !(await store.sendSticker(sticker, to: chat.id, confirmedRecipient: chat.id, using: driver)) {
+                        stickerError = true
+                    }
+                }
+            }
+        }
+        .sheet(item: $stickerPreview) { selection in
+            StickerPreviewPanel(key: selection.key, store: store, workspace: native)
+        }
+        .sheet(item: $quoteMediaPreview) { selection in
+            if let native, canView, selection.key.threadID == chat.id {
+                if selection.image {
+                    PicturePreviewPanel(key: selection.key, store: store, workspace: native, quoted: true,
+                                        permits: { canView && selection.key.threadID == chat.id })
+                } else {
+                    StickerPreviewPanel(key: selection.key, store: store, workspace: native,
+                                        allowsLibraryChanges: false, quoted: true,
+                                        permits: { canView && selection.key.threadID == chat.id })
+                }
+            } else {
+                ContentUnavailableView("引用媒体已不可查看", systemImage: "lock")
+            }
+        }
+        .sheet(isPresented: $recordingVoice) {
+            VoiceComposePanel(recipient: store.currentTitle(chat), simulated: native == nil) { recording in
+                guard recordingVoice, canSend, scenePhase == .active, voiceSendTask == nil else { return }
+                recordingVoice = false
+                voiceSendTask = Task {
+                    defer { voiceSendTask = nil }
+                    let driver: any VoiceSubmissionDriver
+                    if let native { driver = native } else { driver = FixtureTextDriver() }
+                    let result = await store.sendVoiceRecording(recording, to: chat.id,
+                                                                confirmedRecipient: chat.id, using: driver)
+                    switch result {
+                    case .complete: break
+                    case .notStarted:
+                        voiceStatus = "这次录音没有开始发送，请检查会话或连接状态。"
+                    case .stopped(let confirmed, let total, let uncertain):
+                        let summary = "已确认 \(confirmed)/\(total) 段。"
+                        voiceStatus = summary + (uncertain
+                            ? "有一段结果待确认，后续已停止。请先检查会话，不要重发整段录音。"
+                            : "发送已停止，未处理的语音段不会自动重发。")
+                    }
+                }
+            }
+        }
+        .sheet(item: $playingVoice) { selection in
+            VoicePlaybackPanel(key: selection.key, store: store, workspace: native)
+        }
+        .sheet(item: $sentMediaPreview) { ref in
+            SentMediaPreviewPanel(reference: ref, store: store) {
+                canView && (ref.kind != .voice && ref.kind != .video || native?.voiceDisplay == nil)
+            }
+        }
+        .sheet(item: $attachmentReview, onDismiss: { reviewedComposerText = nil }) { media in
+            let text = reviewedComposerText
+            let quotePreview = text?.quote.flatMap { store.quoteOriginal($0)?.body }
+            ConversationAttachmentReview(draft: media, recipient: store.currentTitle(chat), simulated: native == nil,
+                                         text: text, quotePreview: quotePreview,
+                                         textPermitted: text.map(permitsCombinedText) ?? false) { order in
+                guard scenePhase == .active, canSend, attachmentReview?.id == media.id else { return }
+                if !store.editAttachmentDraft(in: chat.id, revision: media.id, order: order) {
+                    attachmentError = String(localized: "附件已更新，请重新核对。")
+                }
+                attachmentReview = nil
+            } submit: { order, includeText in
+                guard attachmentReview?.id == media.id, !includeText || text != nil else { return }
+                beginAttachmentSend(media, order: order, text: includeText ? text : nil)
+            }
+        }
+        .sheet(item: $filePreview) { selection in
+            FileDownloadPanel(key: selection.key, store: store, workspace: native)
+        }
+        .sheet(isPresented: $chooseMembers) {
+            MemberPicker(chat: chat, store: store, workspace: native, chosen: $mentioning, everyone: $mentioningEveryone)
+        }
+        return conversationDialogs(for: composerView)
+    }
+
+    private func composerInput(importing: Bool) -> some View {
+        MessageComposerLayout(prefersStacked: typeSize.isAccessibilitySize) {
+            HStack(spacing: 5) {
+                PhotosPicker(selection: $selectedPhotos, maxSelectionCount: ReviewedPictureBatch.limit,
+                             selectionBehavior: .ordered, matching: .images, preferredItemEncoding: .current) {
+                    Group {
+                        if importing { ProgressView() }
+                        else { Image(systemName: "photo").font(.title3.weight(.semibold)) }
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                }
+                .disabled(openingPhoto || !canSend || store.attachmentBatchProgress != nil || attachmentSendTask != nil)
+                .accessibilityLabel(String(localized: "chat.composer.photos", defaultValue: "从相册选图，最多 \(ReviewedPictureBatch.limit) 张"))
+                if chat.id.hasSuffix("@chatroom") {
+                    Button { chooseMembers = true } label: {
+                        Image(systemName: "at").font(.title3.weight(.semibold))
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel(String(localized: "提及群成员"))
+                    .disabled(!canSend)
+                }
+            }
+            composerEditor
+            composerAction
+        }
+    }
+
+    private var composerEditor: some View {
+        TextField(native == nil ? String(localized: "输入演示消息") : String(localized: "输入消息"), text: $draft, axis: .vertical)
+            .textFieldStyle(.roundedBorder)
+            .lineLimit(typeSize.isAccessibilitySize ? 2...3 : 1...4)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .focused($composerFocused)
+            .disabled(!restoredComposerDraft)
+    }
+
+    @ViewBuilder private var composerAction: some View {
+        let attachments = store.attachmentDraft(in: chat.id)
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : composerDraftInput
+        if attachments == nil, text == nil {
+            Button {
+                composerFocused = false
+                recordingVoice = true
+            } label: {
+                Image(systemName: "mic.circle.fill")
+                    .font(.system(size: 32))
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel(String(localized: "录制或导入语音消息"))
+            .disabled(!canSend || native?.voiceDisplay != nil || voiceSendTask != nil || store.voiceSendProgress != nil)
+        } else {
+            Button {
+                guard store.attachmentDraft(in: chat.id)?.id == attachments?.id else { return }
+                if let attachments {
+                    sendAttachmentsFromComposer(attachments, text: text)
+                } else if let text {
+                    prepare(.compose(text.text, text.quote, text.mentions, everyone: text.mentionEveryone))
+                }
+            } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 32))
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel(attachments?.containsOriginalMedia == true ? String(localized: "核对附件") :
+                                (native == nil ? String(localized: "提交本机演示消息") : String(localized: "发送消息")))
+            .disabled(!canSend || (text.map { !permitsCombinedText($0) } ?? false) ||
+                      (attachments != nil && (attachmentSendTask != nil || store.attachmentBatchProgress != nil ||
+                                              openingPhoto || importingVideo || importingFile)))
+        }
+    }
+
+    private func conversationDialogs<Content: View>(for content: Content) -> some View {
+        content.alert(String(localized: "提醒群内所有人？"),
+                            isPresented: $confirmEveryoneSend) {
+            Button(String(localized: "发送并提醒所有人")) {
+                let intent = pending
+                pending = nil
+                if let intent, mentionsEveryone(intent) { dispatch(intent) }
+            }
+            Button(String(localized: "取消"), role: .cancel) { pending = nil }
+        } message: {
+            Text(String(localized: "chat.send.everyone", defaultValue: "会在「\(store.currentTitle(chat))」提醒全体成员。发送前将重新核验你的群权限。"))
+        }
+        .alert(String(localized: "未取消发送"), isPresented: Binding(get: { queuedCancellationError != nil },
+                                                 set: { if !$0 { queuedCancellationError = nil } })) {
+            Button(String(localized: "好"), role: .cancel) { queuedCancellationError = nil }
+        } message: {
+            if let queuedCancellationError { Text(queuedCancellationError) }
+        }
+        .alert(String(localized: "撤回这条消息？"), isPresented: $confirmRecall) {
+            Button(String(localized: "撤回消息"), role: .destructive) {
+                if let prompt = pendingRecall, let native, canSend, !native.syncing, scenePhase == .active {
+                    Task {
+                        guard canSend, !native.syncing, scenePhase == .active else { return }
+                        let result = await store.requestRecall(prompt.target, from: prompt.visibleKey,
+                                                              confirmedThread: chat.id, using: native)
+                        if result == .notSubmitted && store.displayRecall(prompt.target.key) == nil && canSend {
+                            recallNotice = true
+                        }
+                    }
+                } else { recallNotice = true }
+                pendingRecall = nil
+            }
+            Button(String(localized: "取消"), role: .cancel) { pendingRecall = nil }
+        } message: {
+            Text(String(localized: "chat.recall.scope", defaultValue: "「\(store.currentTitle(chat))」中的消息将尝试撤回。如果超出微信允许的时间，可能无法撤回。"))
+        }
+        .alert("链接卡片", isPresented: Binding(get: { linkNotice != nil }, set: { if !$0 { linkNotice = nil } })) {
+            Button(String(localized: "好"), role: .cancel) { linkNotice = nil }
+        } message: {
+            Text(linkNotice ?? "")
+        }
+        .alert(String(localized: "未能提交撤回"), isPresented: $recallNotice) {
+            Button(String(localized: "好"), role: .cancel) {}
+        } message: {
+            Text(String(localized: "请刷新会话，确认所选消息仍可撤回。"))
+        }
+        .alert("无法保存表情发送状态", isPresented: $stickerError) {
+            Button(String(localized: "好"), role: .cancel) {}
+        } message: {
+            Text("请先检查会话记录，不要重复发送。")
+        }
+        .alert("语音发送", isPresented: Binding(get: { voiceStatus != nil }, set: { if !$0 { voiceStatus = nil } })) {
+            Button(String(localized: "好"), role: .cancel) { voiceStatus = nil }
+        } message: {
+            Text(voiceStatus ?? "")
+        }
+        .alert("附件草稿", isPresented: Binding(get: { attachmentError != nil }, set: { if !$0 { attachmentError = nil } })) {
+            Button(String(localized: "好"), role: .cancel) { attachmentError = nil }
+        } message: {
+            Text(attachmentError ?? "")
+        }
+        .alert("视频", isPresented: Binding(get: { videoError != nil }, set: { if !$0 { videoError = nil } })) {
+            Button(String(localized: "好"), role: .cancel) { videoError = nil }
+        } message: {
+            Text(videoError ?? "")
+        }
+        .alert(String(localized: "文件"), isPresented: Binding(get: { fileError != nil }, set: { if !$0 { fileError = nil } })) {
+            Button(String(localized: "好"), role: .cancel) { fileError = nil }
+        } message: {
+            Text(fileError ?? "")
+        }
+        .alert("图片", isPresented: Binding(get: { pictureError != nil }, set: { if !$0 { pictureError = nil } })) {
+            Button(String(localized: "好"), role: .cancel) { pictureError = nil }
+        } message: {
+            Text(pictureError ?? "")
+        }
+        .alert(String(localized: "无法保存消息"), isPresented: $invalid) {
+            Button(String(localized: "好"), role: .cancel) {}
+        } message: {
+            Text(String(localized: "请检查本机存储和引用状态，或缩短消息后重试。"))
+        }
+    }
+
+    private func systemNoticeRow(_ message: ChatMessage, highlighted: Bool) -> some View {
+        VStack(spacing: 5) {
+            Text(verbatim: WeChatEmojiDisplay.bundled.render(message.body))
+                .font(.footnote)
+                .multilineTextAlignment(.center)
+            messageTimestamp(message.date)
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(highlighted ? Color.teal.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+        .frame(maxWidth: .infinity)
+    }
+
+    private func messageTimestamp(_ date: Date) -> some View {
+        Text(date, format: ConversationTimestamp.style(in: timeZone))
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private func messageActions(_ message: ChatMessage) -> some View {
+        if store.copyableChatText(message) != nil {
+            Button {
+                guard scenePhase == .active, canView, message.threadID == chat.id,
+                      let source = store.currentCopyableChatText(for: message.key) else { return }
+                ChatClipboard.copy(source)
+                UIAccessibility.post(notification: .announcement, argument: String(localized: "已复制原文"))
+            } label: {
+                Label(String(localized: "复制原文"), systemImage: "document.on.document")
+            }
+        }
+        if canSend, store.quoteOriginal(message.key, cachedOnly: true) != nil {
+            Button {
+                guard canView, store.quoteOriginal(message.key) != nil else { return }
+                quoting = message.key
+                composerFocused = true
+            } label: {
+                Label(String(localized: "引用回复"), systemImage: "quote.bubble")
+            }
+        }
+        if native != nil, canSend, let target = store.recallTarget(message.key, cachedOnly: true) {
+            Button(role: .destructive) {
+                composerFocused = false
+                pendingRecall = .init(visibleKey: message.key, target: target)
+                confirmRecall = true
+            } label: {
+                Label(String(localized: "撤回消息"), systemImage: "arrow.uturn.backward")
+            }
+        }
+    }
+
+    private func recalledConversationBubble(_ message: ChatMessage) -> some View {
+        HStack {
+            if message.outgoing { Spacer(minLength: 40) }
+            VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let member = store.verifiedSender(message) {
+                        Text(member.displayName).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    }
+                    if message != message.redacted() {
+                        if message.attachedImage != nil || message.attachedSticker != nil ||
+                            message.attachedVoice != nil || message.attachedVideo != nil || message.attachedFile != nil {
+                            RecalledAttachmentRow(message: message, store: store, workspace: native)
+                        } else {
+                            let content = message.attachedLink?.title ?? message.attachedContact?.headline ??
+                                message.attachedLocation?.headline ?? message.attachedForward?.title ??
+                                store.displayBody(message)
+                            Text(verbatim: WeChatEmojiDisplay.bundled.render(content)).textSelection(.enabled)
+                        }
+                    }
+                    Label("消息已撤回", systemImage: "arrow.uturn.backward")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 10)
+                .background(AppPalette.bubble(outgoing: message.outgoing), in: RoundedRectangle(cornerRadius: 17))
+                messageTimestamp(message.date)
+            }
+            if !message.outgoing { Spacer(minLength: 40) }
+        }
+    }
+
+    private func conversationBubble(_ message: ChatMessage, history: [ChatMessage],
+                                    searchAnchor: MessageKey?) -> some View {
+        HStack {
+            if message.outgoing { Spacer(minLength: 40) }
+            VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 7) {
+                    if let preview = store.preview(for: message, cachedOnly: true) {
+                        QuotedContext(preview: preview) { id in
+                            highlightedOrigin = id
+                            let key = MessageKey(threadID: chat.id, serverOrLocalID: id)
+                            if store.usesIndexedHistory || store.searchAnchor(key, in: chat.id, history: history) != nil {
+                                positionTimeline(at: key, in: history, placement: .center, animated: true)
+                            }
+                        }
+                    }
+                    if native != nil, canView, message.embeddedQuote?.mediaBytes ?? 0 > 0,
+                       let excerpt = store.quotedMedia(for: message.key, cachedOnly: true) {
+                        let image = excerpt.image != nil
+                        Button {
+                            guard scenePhase == .active, canView,
+                                  store.quotedMedia(for: message.key, cachedOnly: true) == excerpt else { return }
+                            quoteMediaPreview = .init(key: message.key, image: image)
+                        } label: {
+                            Label(image ? "查看引用图片" : "查看引用表情",
+                                  systemImage: image ? "photo" : "face.smiling")
+                                .font(.footnote.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    if canView, message.embeddedQuote?.link != nil, let link = store.quotedWebLink(for: message.key, cachedOnly: true) {
+                        Button { showWebLink(link) } label: {
+                            Label("核对引用链接", systemImage: "link")
+                                .font(.footnote.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    if let member = store.verifiedSender(message) {
+                        Text(member.displayName).font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    if store.mentionsThisAccount(message) {
+                        Label("提到了我", systemImage: "at")
+                            .font(.caption.bold())
+                            .foregroundStyle(.teal)
+                    }
+                    if let ref = store.sentMediaReference(for: message, cachedOnly: true) {
+                        SentMediaInline(reference: ref, store: store, allowed: canView) {
+                            guard canView, scenePhase == .active, store.permitsSentMedia(ref),
+                                  (ref.kind != .voice && ref.kind != .video || native?.voiceDisplay == nil) else { return }
+                            sentMediaPreview = ref
+                        } fallback: {
+                            messageContent(message)
+                        }
+                    } else {
+                        messageContent(message)
+                    }
+                }
+                .contextMenu { messageActions(message) }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    AppPalette.bubble(outgoing: message.outgoing),
+                    in: RoundedRectangle(cornerRadius: 17)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 17)
+                        .strokeBorder(.primary.opacity(0.07), lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .overlay {
+                    if highlightedOrigin == message.id || searchAnchor == message.key {
+                        RoundedRectangle(cornerRadius: 17)
+                            .strokeBorder(Color.teal.opacity(0.7), lineWidth: 1.5)
+                            .allowsHitTesting(false)
+                    }
+                }
+                if !message.outgoing, !message.isLocal, !store.isRecalled(message.serviceKey),
+                   let native, message.attachedFile != nil || message.attachedImage != nil ||
+                    message.attachedVideo != nil || message.attachedVoice != nil || message.attachedSticker != nil {
+                    ForEach(native.automaticMediaActivity.rows(for: message.key)) { row in
+                        AutomaticMediaStatusRow(status: row)
+                            .frame(maxWidth: 220, alignment: .leading)
+                    }
+                }
+                if let phase = store.displayRecall(message.serviceKey) {
+                    Label(phase.title, systemImage: phase == .submitting ? "clock" : "exclamationmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(phase == .needsReview ? Color.orange : Color.secondary)
+                        .accessibilityHint(phase == .needsReview ? "下拉刷新同步结果；不会自动重试" : "")
+                } else if !store.isRecalled(message.serviceKey), let phase = store.displayPhase(message) {
+                    if phase == .queued {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Button { prepare(.queued(message.key)) } label: {
+                                Label(native == nil ? "提交本机演示" : String(localized: "发送"), systemImage: "arrow.up.circle")
+                                    .font(.footnote)
+                                    .padding(.vertical, 5)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(!canSend)
+                            Button(role: .destructive) {
+                                cancelQueuedSend(message.key)
+                            } label: {
+                                Label(String(localized: "取消发送"), systemImage: "xmark.circle")
+                                    .font(.footnote)
+                                    .padding(.vertical, 5)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(scenePhase != .active)
+                        }
+                    } else {
+                        Label(phase.title, systemImage: phase.symbol)
+                            .font(.caption)
+                            .foregroundStyle(phase == .needsReview ? Color.orange : Color.secondary)
+                    }
+                }
+                messageTimestamp(message.date)
+            }
+            .font(.body)
+            if !message.outgoing { Spacer(minLength: 40) }
+        }
+    }
+
+    @ViewBuilder
+    private func messageContent(_ message: ChatMessage) -> some View {
+        if message.isUnsupportedApplicationMessage {
+            Label(String(localized: "暂不支持的消息"), systemImage: "questionmark.bubble")
+                .font(.subheadline).foregroundStyle(.secondary)
+                .padding(12)
+                .background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+        } else if let record = message.callHistory {
+            callHistoryBubble(record)
+        } else if let contact = message.attachedContact {
+            MessageCardTile(contact: contact)
+        } else if let pin = message.attachedLocation {
+            MessageCardTile(location: pin) {
+                scenePhase == .active && canView &&
+                    store.staticLocation(for: message.key) == pin
+            }
+        } else if let record = message.attachedForward {
+            Button { forwardedSelection = .init(id: message.key) } label: {
+                ForwardedCardView(record: record)
+            }
+            .buttonStyle(.plain)
+        } else if let card = message.attachedLink {
+            if native != nil, canView, store.channelsCard(for: message.key, cachedOnly: true) != nil {
+                Button {
+                    openGallery(message.key)
+                } label: {
+                    ChannelsLinkCardView(card: card, key: message.key, store: store, workspace: native, showAction: true, usesLiveLookup: false)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("打开播放页面，不会自动下载")
+            } else if card.kind == .channels {
+                ChannelsLinkCardView(card: card, key: message.key, store: store, workspace: native, usesLiveLookup: false)
+        } else if let link = store.webLink(in: message) {
+                Button {
+                showWebLink(link)
+                } label: {
+                    LinkCardView(card: card, showAction: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("先查看实际地址，再选择是否打开")
+            } else {
+                LinkCardView(card: card)
+            }
+        } else if let sticker = message.attachedSticker {
+            if !message.isLocal, sticker.hasRenderableSource {
+                Button {
+                    guard scenePhase == .active, canView, store.sticker(for: message.key) == sticker else { return }
+                    stickerPreview = .init(key: message.key)
+                } label: {
+                    InlineStickerBubble(key: message.key, sticker: sticker, store: store, workspace: native)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(String(localized: "轻点查看"))
+            } else {
+                let issue: StickerDownloadIssue = sticker.hasBlockedAddress == true ? .addressNotApproved : .noSource
+                VStack(alignment: .leading, spacing: 2) {
+                    StickerCard(note: message.isLocal ? nil : issue.title)
+                    if !message.isLocal, canView {
+                        DownloadLogButton(diagnostic: .init(.sticker, .prepare, .init(sticker: issue)))
+                    }
+                }
+            }
+        } else if let voice = message.attachedVoice {
+            if !message.isLocal && voice.protectedPacket != nil {
+                Button { playingVoice = .init(key: message.key) } label: {
+                    VoiceCard(voice: voice, note: native?.hasCachedVoice(message.key, cachedOnly: true) == true
+                              ? String(localized: "已下载 · 轻点播放") : String(localized: "轻点播放"))
+                }
+                .buttonStyle(.plain)
+                .disabled(native?.voiceDisplay != nil)
+            } else {
+                VoiceCard(voice: voice, note: message.isLocal ? nil : String(localized: "暂不可播放"))
+            }
+        } else if let video = message.attachedVideo {
+            if !message.isLocal && !video.copies.isEmpty {
+                Button { openGallery(message.key) } label: {
+                    VideoCard(video: video, note: String(localized: "轻点播放"), enabled: true,
+                              poster: native?.cachedVideoPoster(message.key, in: store, cachedOnly: true))
+                }
+                .buttonStyle(.plain)
+            } else {
+                VideoCard(video: video, note: message.isLocal ? nil : String(localized: "暂不可播放"), enabled: false)
+            }
+        } else if let file = message.attachedFile {
+            if !message.isLocal && file.protectedPacket != nil {
+                Button { filePreview = .init(key: message.key) } label: {
+                    let ready = native?.cachedFile(message.key, cachedOnly: true) != nil
+                    AttachmentCard(file: file, status: ready ? String(localized: "已下载") : String(localized: "查看文件"),
+                                   action: ready ? "checkmark.circle" : "arrow.down.circle")
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("打开文件详情")
+            } else {
+                AttachmentCard(file: file, status: message.isLocal ? nil : String(localized: "暂不支持下载"), action: nil)
+            }
+        } else if let attached = message.attachedImage {
+            if attached.variants.isEmpty {
+                Label("图片暂不可预览", systemImage: "photo")
+                    .foregroundStyle(.secondary)
+            } else {
+                Button {
+                    openGallery(message.key)
+                } label: {
+                    if let picture = native?.cachedConversationPicture(message.key, in: store, cachedOnly: true) {
+                        InlineConversationPicture(picture: picture)
+                    } else {
+                        InlineMediaPlaceholder(title: "图片", symbol: "photo")
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("查看图片")
+            }
+        } else if message.localPicture == true && message.body == "图片" {
+            Label("图片", systemImage: "photo")
+                .font(.subheadline.weight(.semibold))
+                .frame(minHeight: 28)
+        } else if let link = store.webLink(in: message) {
+            Button { showWebLink(link) } label: {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label {
+                        Text(verbatim: link.host).font(.subheadline.weight(.semibold))
+                            .lineLimit(2).truncationMode(.middle)
+                    } icon: { Image(systemName: "link") }
+                    Text(verbatim: link.address.absoluteString)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                }
+                .frame(minHeight: 44, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("先查看实际地址，再选择是否打开")
+        } else {
+            let source = store.displayBody(message)
+            let rendered = WeChatEmojiDisplay.bundled.render(source)
+            if rendered == source {
+                Text(verbatim: source).textSelection(.enabled)
+            } else {
+                Text(verbatim: rendered)
+            }
+        }
+    }
+
+    private func callHistoryBubble(_ record: CallHistorySummary) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "phone").font(.body.weight(.medium)).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(CallHistorySummary.title).font(.subheadline.weight(.semibold))
+                if let detail = record.detail {
+                    Text(verbatim: detail).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func showWebLink(_ link: ChatWebLink) {
+        guard canView, scenePhase == .active, link.id.threadID == chat.id,
+              store.isCurrentWebLink(link) else { return }
+        composerFocused = false
+        linkToOpen = link
+    }
+
+
+    private func clearFileSelection() {
+        fileRequest = UUID()
+        fileTask?.cancel()
+        fileTask = nil
+        importingFile = false
+        filePreview = nil
+    }
+
+    private func readFiles(_ urls: [URL], mode: ConversationFileImport.Mode) {
+        _ = beginAttachmentImport(count: urls.count, mode: mode) { allowDisk in
+            { try await ConversationFileImport.read(urls, mode: mode, allowDisk: allowDisk) }
+        }
+    }
+
+    private func importProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard scenePhase == .active, UIApplication.shared.isProtectedDataAvailable else { return false }
+        return beginAttachmentImport(count: providers.count, mode: .automatic) { allowDisk in
+            let batch = try ProviderAttachmentBatch(providers, allowDisk: allowDisk)
+            return { try await batch.read() }
+        }
+    }
+
+    private func beginAttachmentImport(
+        count: Int, mode: ConversationFileImport.Mode,
+        start: (Bool) throws -> (@Sendable () async throws -> [StagedConversationAttachment])
+    ) -> Bool {
+        guard canSend, !importingFile, !importingVideo, !openingPhoto, scenePhase != .background,
+              count > 0, attachmentReview == nil, store.attachmentBatchProgress == nil, attachmentSendTask == nil else { return false }
+        let scope = native?.attachmentStagingScope(in: store, recipient: chat.id)
+        guard attachmentPickIsCurrent(scope), fitsCurrentDraft(count) else { return false }
+        let allowDisk = native != nil
+        let work: @Sendable () async throws -> [StagedConversationAttachment]
+        do { work = try start(allowDisk) }
+        catch {
+            fileError = "未找到可导入的附件。请尝试从「文件」选取。"
+            return false
+        }
+        importingFile = true
+        fileError = nil
+        let request = UUID()
+        fileRequest = request
+        fileTask = Task {
+            let selected = Task.detached(priority: .userInitiated, operation: work)
+            defer {
+                if fileRequest == request { importingFile = false; fileTask = nil }
+            }
+            do {
+                let items = try await withTaskCancellationHandler {
+                    try await selected.value
+                } onCancel: { selected.cancel() }
+                guard !Task.isCancelled, fileRequest == request, attachmentPickIsCurrent(scope) else { return }
+                appendStagedAttachments(items)
+            } catch {
+                guard !Task.isCancelled, fileRequest == request, attachmentPickIsCurrent(scope) else { return }
+                if case ConversationFileImport.Issue.item(let number, let kind) = error {
+                    let guidance: String
+                    switch kind {
+                    case .picture:
+                        guidance = mode == .originalMedia
+                            ? "请选择 25 MiB 以内、可转换为原尺寸 JPEG 的图片，也可改按原文件添加。"
+                            : "请选择 50 MiB 以内的 JPEG、PNG、HEIC、HEIF、GIF 或 WebP，也可改按原文件添加。"
+                    case .video: guidance = "需要两分钟以内、可压缩的本地视频，也可改按原文件添加。"
+                    case .file: guidance = allowDisk
+                        ? "每批最多 512 MiB，准备后的内存附件共用 64 MiB。"
+                        : "离线演示的普通文件每个最多 16 MiB。"
+                    }
+                    fileError = "无法准备所选第 \(number) 项（\(kind.label)）。" + guidance + " 原草稿未修改。"
+                } else {
+                    fileError = "请检查所选文件，勿重复选择同一文件。未提交任何附件。"
+                }
+            }
+        }
+        return true
+    }
+
+    private func attachmentPickIsCurrent(_ scope: UUID?) -> Bool {
+        guard canSend, scenePhase != .background else { return false }
+        if let native { return scope != nil && native.attachmentStagingScope(in: store, recipient: chat.id) == scope }
+        return true
+    }
+
+    private func fitsCurrentDraft(_ count: Int) -> Bool {
+        let existing = store.attachmentDraft(in: chat.id)?.items.count ?? 0
+        guard count <= ConversationAttachmentDraft.limit - existing else {
+            attachmentError = "每个会话最多 10 项附件；原草稿未修改。"
+            return false
+        }
+        return true
+    }
+
+    private func appendStagedAttachments(_ items: [StagedConversationAttachment]) {
+        guard canSend else { return }
+        if store.stageAttachments(items, in: chat.id) { composerFocused = false }
+        else {
+            attachmentError = "无法加入附件草稿。每个会话最多 10 项；所有草稿共用 64 MiB 内存和 512 MiB 暂存上限。原草稿未修改。"
+        }
+    }
+
+    private func openAttachmentReview(_ media: ConversationAttachmentDraft) {
+        guard scenePhase == .active, canSend, attachmentReview == nil, attachmentSendTask == nil,
+              !openingPhoto, !importingVideo, !importingFile else { return }
+        reviewedComposerText = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : composerDraftInput
+        composerFocused = false
+        attachmentReview = media
+    }
+
+    private func permitsCombinedText(_ text: ConversationComposerDraft) -> Bool {
+        restoredComposerDraft && !composerDraftConflict && composerDraftInput == text &&
+            text.valid(for: chat.id) &&
+            (text.quote.map { store.quoteOriginal($0) != nil } ?? true) &&
+            store.permitsMentions(text.mentions, in: chat.id, everyone: text.mentionEveryone)
+    }
+
+    private func sendAttachmentsFromComposer(_ media: ConversationAttachmentDraft, text: ConversationComposerDraft?) {
+        guard attachmentReview == nil else { return }
+        if media.containsOriginalMedia || text?.mentionEveryone == true {
+            openAttachmentReview(media)
+        } else {
+            beginAttachmentSend(media, order: media.items.map(\.id), text: text)
+        }
+    }
+
+    private func beginAttachmentSend(_ media: ConversationAttachmentDraft, order: [UUID], text: ConversationComposerDraft?) {
+        guard store.attachmentDraft(in: chat.id)?.id == media.id, attachmentSendTask == nil, canSend, scenePhase == .active,
+              !openingPhoto, !importingVideo, !importingFile,
+              !order.isEmpty, store.attachmentBatchProgress == nil else { return }
+        let scope = native?.attachmentBatchScope(in: store, recipient: chat.id)
+        guard native == nil || scope != nil else { return }
+        if let text, !permitsCombinedText(text) {
+            attachmentError = "文字、引用或提及已变化，请重新核对。"
+            return
+        }
+        let reviewed = text.map { AttachmentBatchText(input: $0, composerRevision: composerDraftRevision) }
+        attachmentReview = nil
+        attachmentSendTask = Task {
+            defer { attachmentSendTask = nil }
+            if let text, !permitsCombinedText(text) {
+                attachmentError = "文字、引用或提及已变化，请重新核对。"
+                return
+            }
+            let driver: any PictureSubmissionDriver & VideoSubmissionDriver & FileSubmissionDriver & TextSubmissionDriver
+            if let native { driver = native } else { driver = FixtureTextDriver() }
+            let result = await store.sendAttachmentDraft(in: chat.id, revision: media.id, order: order,
+                                                         confirmedRecipient: chat.id, using: driver, diskDriver: native,
+                                                         text: reviewed, textDriver: driver, didQueueText: {
+                clearSubmittedComposer()
+            }) {
+                guard canSend, scenePhase == .active else { return false }
+                if let native { return native.attachmentBatchScope(in: store, recipient: chat.id) == scope }
+                return true
+            }
+            attachmentError = attachmentBatchNotice(result, noun: text == nil ? "附件" : "文字与附件", unit: "项")
+        }
+    }
+
+    private func attachmentBatchNotice(_ result: AttachmentBatchResult, noun: String, unit: String) -> String? {
+        switch result {
+        case .complete: return nil
+        case .notStarted: return "这批\(noun)未提交。请检查会话或连接状态。"
+        case .stopped(let confirmed, let total, let reason):
+            let summary = "已确认 \(confirmed)/\(total) \(unit)。"
+            switch reason {
+            case .interrupted: return summary + "其余项目没有继续提交。"
+            case .notSubmitted: return summary + "下一项未提交，后续已停止。"
+            case .rejected: return summary + "下一项被拒绝，后续已停止。"
+            case .needsReview: return summary + "有一项结果待确认，后续已停止。请先检查会话，不要整批重发。"
+            }
+        }
+    }
+
+    private func prepareVideos(_ selection: [PhotosPickerItem], original: Bool) async {
+        guard !Task.isCancelled, canSend, videoImportRequest == nil, attachmentSendTask == nil,
+              store.attachmentBatchProgress == nil, (1...ReviewedVideoBatch.limit).contains(selection.count),
+              !original || native != nil else { return }
+        let scope = native?.attachmentStagingScope(in: store, recipient: chat.id)
+        guard attachmentPickIsCurrent(scope), fitsCurrentDraft(selection.count) else {
+            selectedVideos = []
+            return
+        }
+        let request = UUID()
+        videoImportRequest = request
+        importingVideo = true
+        videoError = nil
+        func current() -> Bool {
+            !Task.isCancelled && videoImportRequest == request && attachmentPickIsCurrent(scope) &&
+                selection == selectedVideos && original == pickVideoOriginal
+        }
+        defer {
+            if videoImportRequest == request {
+                videoImportRequest = nil
+                importingVideo = false
+                selectedVideos = []
+            }
+        }
+        var items: [PickedVideo] = []
+        for (index, item) in selection.enumerated() {
+            guard current() else { return }
+            do {
+                let picked: PickedVideo?
+                if original {
+                    picked = try await item.loadTransferable(type: PickedOriginalVideo.self)?.selection
+                } else {
+                    picked = try await item.loadTransferable(type: PickedVideo.self)
+                }
+                guard current() else { return }
+                guard let picked else { throw VideoChoiceError.unsupported }
+                items.append(picked)
+                guard ReviewedVideoBatch(items) != nil else {
+                    videoError = original
+                        ? "原视频合计最多 512 MiB，播放版及封面合计最多 64 MiB。未提交任何视频。"
+                        : "播放版及封面合计最多 64 MiB。未提交任何视频。"
+                    return
+                }
+            } catch {
+                guard current() else { return }
+                let rule = original
+                    ? "请选择两分钟以内、可生成播放版的原视频。"
+                    : "请选择两分钟以内、压缩后不超过 16 MiB 的视频。"
+                videoError = "无法准备第 \(index + 1) 段视频。" + rule + " 未提交任何视频。"
+                return
+            }
+        }
+        if current() { appendStagedAttachments(items.map(StagedConversationAttachment.video)) }
+    }
+
+    private func preparePhotos(_ selection: [PhotosPickerItem], original: Bool) async {
+        guard !Task.isCancelled, canSend, photoImportID == nil, attachmentSendTask == nil,
+              store.attachmentBatchProgress == nil, !selection.isEmpty, selection.count <= ReviewedPictureBatch.limit,
+              !original || native != nil else { return }
+        let scope = native?.attachmentStagingScope(in: store, recipient: chat.id)
+        guard attachmentPickIsCurrent(scope), fitsCurrentDraft(selection.count) else {
+            if original { selectedOriginalPhotos = [] } else { selectedPhotos = [] }
+            return
+        }
+        let request = UUID()
+        photoImportID = request
+        openingPhoto = true
+        pictureError = nil
+        func current() -> Bool {
+            !Task.isCancelled && photoImportID == request && attachmentPickIsCurrent(scope) &&
+                selection == (original ? selectedOriginalPhotos : selectedPhotos)
+        }
+        defer {
+            if photoImportID == request {
+                photoImportID = nil
+                openingPhoto = false
+                if original { selectedOriginalPhotos = [] }
+                else { selectedPhotos = [] }
+            }
+        }
+
+        var photos: [PickedPhoto] = []
+        for (index, item) in selection.enumerated() {
+            guard current() else { return }
+            do {
+                let picked: PickedPhoto?
+                if original { picked = try await item.loadTransferable(type: PickedOriginalPhoto.self)?.photo }
+                else { picked = try await item.loadTransferable(type: PickedPhoto.self) }
+                guard current() else { return }
+                guard let picked else { throw PhotoImportError.unsupported }
+                photos.append(picked)
+            } catch {
+                if current() {
+                    pictureError = original
+                        ? "无法准备第 \(index + 1) 张原图。请选择 25 MB 以内的静态图片，或改用压缩图片。未提交任何照片。"
+                        : "无法读取第 \(index + 1) 张。请选择 50 MB 以内的 JPEG、PNG 或 HEIF 静态照片。未提交任何照片。"
+                }
+                return
+            }
+        }
+        if current() { appendStagedAttachments(photos.map(StagedConversationAttachment.picture)) }
+    }
+
+    private func cancelQueuedSend(_ key: MessageKey) {
+        guard scenePhase == .active, canView, !confirmEveryoneSend else { return }
+        guard let target = store.queuedTextCancellation(key, in: chat.id) else {
+            queuedCancellationError = QueuedTextCancellationResult.noLongerQueued.failureMessage
+            return
+        }
+        queuedCancellationError = store.cancelQueuedText(target, confirmedThread: chat.id).failureMessage
+    }
+
+    private func prepare(_ intent: PendingSend) {
+        guard canSend, scenePhase == .active, !confirmEveryoneSend else { return }
+        if mentionsEveryone(intent) {
+            composerFocused = false
+            pending = intent
+            confirmEveryoneSend = true
+        } else {
+            dispatch(intent)
+        }
+    }
+
+    private func dispatch(_ intent: PendingSend) {
+        guard canSend, scenePhase == .active else { return }
+        let key: MessageKey
+        switch intent {
+        case .compose(let body, let target, let ids, let everyone):
+            guard restoredComposerDraft, !composerDraftConflict, draft == body, quoting == target,
+                  mentioning == ids, mentioningEveryone == everyone else { invalid = true; return }
+            guard let saved = store.enqueueText(body, to: chat.id, quoting: target, mentioning: ids,
+                                                mentionEveryone: everyone,
+                                                consuming: .editor(expectedRevision: composerDraftRevision)) else {
+                if store.savedComposerDraft(in: chat.id)?.revision != composerDraftRevision {
+                    composerDraftConflict = true
+                } else { invalid = true }
+                return
+            }
+            key = saved
+            clearSubmittedComposer()
+        case .queued(let saved):
+            key = saved
+        }
+        if let native {
+            Task { await store.submitText(key, confirmedRecipient: chat.id, using: native) }
+        } else {
+            Task { await store.submitText(key, confirmedRecipient: chat.id, using: FixtureTextDriver()) }
+        }
+    }
+    private func clearSubmittedComposer() {
+        composerDraftRevision = nil
+        composerDraftNotSaved = false
+        draft = ""
+        quoting = nil
+        mentioning = []
+        mentioningEveryone = false
+    }
+}
+
+private struct PhotoBatchThumbnail: View {
+    let jpeg: Data
+    @State private var thumbnail: CGImage?
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 12).fill(.teal.opacity(0.10))
+            if let thumbnail {
+                Image(decorative: thumbnail, scale: 1).resizable().scaledToFit()
+            } else {
+                Image(systemName: "photo").foregroundStyle(.teal)
+            }
+        }
+        .frame(height: 116)
+        .frame(maxWidth: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .accessibilityHidden(true)
+        .task {
+            let preview = await Task.detached(priority: .utility) {
+                PickedPhoto.reviewThumbnail(jpeg)
+            }.value
+            if !Task.isCancelled { thumbnail = preview }
+        }
+    }
+}
+
+@MainActor
+private struct ConversationMediaGallery: View {
+    let chat: Chat
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    @Binding var entry: ConversationMediaEntry?
+    let locate: (MessageKey) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scene
+
+    private var authorized: Bool {
+        scene != .background && (workspace.map { $0.phase == .connected && $0.inbox === store } ?? true)
+    }
+
+    private func permits(_ candidate: ConversationMediaEntry) -> Bool {
+        authorized && entry == candidate &&
+            store.conversationGalleryEntry(for: candidate.key, in: chat.id, allowChannels: workspace != nil) == candidate
+    }
+
+    var body: some View {
+        Group {
+            if let entry, permits(entry) {
+                let items = store.conversationGallery(in: chat.id, allowChannels: workspace != nil)
+                if let index = items.firstIndex(of: entry) {
+                    media(entry, controls: .init(position: index, count: items.count, move: { direction in
+                        guard scene == .active, permits(entry) else { return }
+                        // Resolve the current neighbors again at the moment of action.
+                        let current = store.conversationGallery(in: chat.id, allowChannels: workspace != nil)
+                        guard let from = current.firstIndex(of: entry) else { return }
+                        let target = from + direction.rawValue
+                        guard current.indices.contains(target) else { return }
+                        self.entry = current[target]
+                    }, locate: {
+                        if scene == .active, permits(entry) { locate(entry.key) }
+                    }))
+                    .id(entry.key)
+                } else { unavailable }
+            } else { unavailable }
+        }
+    }
+
+    @ViewBuilder
+    private func media(_ entry: ConversationMediaEntry, controls: ConversationGalleryControls) -> some View {
+        switch entry.kind {
+        case .image:
+            PicturePreviewPanel(key: entry.key, store: store, workspace: workspace,
+                                permits: { permits(entry) }, gallery: controls)
+        case .video:
+            VideoPlaybackPanel(key: entry.key, store: store, workspace: workspace,
+                               permits: { permits(entry) }, gallery: controls)
+        case .channels:
+            if let workspace {
+                ChannelsPlaybackPanel(key: entry.key, store: store, workspace: workspace,
+                                      permits: { permits(entry) }, gallery: controls)
+            } else { unavailable }
+        }
+    }
+
+    private var unavailable: some View {
+        NavigationStack {
+            ContentUnavailableView("媒体已不可查看", systemImage: "lock",
+                                   description: Text("原消息可能已撤回，或账户已断开。"))
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }
+    }
+}
+
+private struct ConversationGalleryControls: View {
+    let position: Int
+    let count: Int
+    let move: (ConversationMediaEntry.Direction) -> Void
+    let locate: () -> Void
+
+    var body: some View {
+        HStack(spacing: 2) {
+            arrow(.previous, enabled: position > 0, title: "上一项", symbol: "chevron.backward")
+            Text("\(position + 1) / \(count)")
+                .font(.subheadline.monospacedDigit().weight(.medium))
+                .foregroundStyle(.secondary)
+                .accessibilityLabel(String(localized: "media.item.position", defaultValue: "第 \(position + 1) 项，共 \(count) 项"))
+            arrow(.next, enabled: position + 1 < count, title: "下一项", symbol: "chevron.forward")
+            Spacer(minLength: 4)
+            Button(action: locate) {
+                Image(systemName: "scope").frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel("定位原消息")
+        }
+        .font(.subheadline.weight(.semibold))
+        .buttonStyle(.plain)
+        .foregroundStyle(.teal)
+        .padding(.horizontal, 10)
+        .background(.bar)
+    }
+
+    private func arrow(_ direction: ConversationMediaEntry.Direction, enabled: Bool,
+                       title: LocalizedStringKey, symbol: String) -> some View {
+        Button { move(direction) } label: {
+            Image(systemName: symbol).frame(minWidth: 44, minHeight: 44)
+        }
+        .accessibilityLabel(Text(title))
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+    }
+}
+
+private struct InlineMediaPlaceholder: View {
+    let title: String
+    let symbol: String
+
+    var body: some View {
+        Label(title, systemImage: symbol)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .frame(width: ConversationMediaTileSize.landscape.width, height: ConversationMediaTileSize.landscape.height)
+            .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+@MainActor
+private struct SentMediaInline<Fallback: View>: View {
+    let reference: SentMediaReference
+    let store: DemoStore
+    let allowed: Bool
+    let open: () -> Void
+    @ViewBuilder let fallback: () -> Fallback
+    @Environment(\.scenePhase) private var scene
+    @State private var content: Content?
+    @State private var loaded: LoadID?
+
+    private enum Content {
+        case image(PicturePresentation), sticker(StickerFrames), asset
+    }
+    private struct LoadID: Equatable {
+        let reference: SentMediaReference
+        let revision: UUID
+    }
+
+    private var request: LoadID? {
+        guard scene == .active, allowed, store.permitsSentMedia(reference, cachedOnly: true) else { return nil }
+        return .init(reference: reference, revision: store.sentMediaRevision)
+    }
+
+    var body: some View {
+        Group {
+            if let request, request == loaded, let content {
+                Button(action: open) {
+                    switch content {
+                    case .image(let frame):
+                        InlineConversationPicture(picture: frame)
+                            .overlay(alignment: .center) {
+                                if reference.kind == .video {
+                                    Image(systemName: "play.circle.fill").font(.largeTitle)
+                                        .foregroundStyle(.white).shadow(radius: 3)
+                                }
+                            }
+                    case .sticker(let frames):
+                        VisibleAnimatedSticker(frames: frames).frame(width: 104, height: 104)
+                    case .asset:
+                        Label(reference.kind == .file ? reference.filename : reference.kind.title,
+                              systemImage: reference.kind == .voice ? "waveform" :
+                                (reference.kind == .video ? "play.rectangle" : "doc"))
+                            .font(.subheadline.weight(.medium))
+                            .frame(minHeight: 30)
+                    }
+                }
+                .buttonStyle(.plain)
+            } else {
+                fallback()
+            }
+        }
+        .task(id: request) {
+            content = nil
+            loaded = nil
+            guard let request else { return }
+            let ref = request.reference
+            let cache = AccountMediaCache.shared
+            guard await cache.hasCopy(ref.slot(), format: ref.kind.rawValue), !Task.isCancelled else { return }
+            let result: Content
+            switch ref.kind {
+            case .picture, .video:
+                let poster = ref.kind == .video
+                let data = await cache.load(ref.slot(poster: poster), format: poster ? "jpeg" : "picture",
+                                            maximum: OutgoingPicture.maxBytes)
+                if let data, let image = await sentPictureThumbnail(data) { result = .image(image) }
+                else { result = .asset }
+            case .sticker:
+                if let bytes = await cache.load(ref.slot(), format: "sticker", maximum: OutgoingSticker.maxBytes),
+                   let frames = await Task.detached(priority: .utility, operation: {
+                       try? StickerFrames.decode(bytes, onlyGIF: true)
+                   }).value {
+                    result = .sticker(frames)
+                } else { result = .asset }
+            case .file, .voice:
+                result = .asset
+            }
+            guard !Task.isCancelled, self.request == request else { return }
+            content = result
+            loaded = request
+        }
+    }
+}
+
+private func sentPictureThumbnail(_ data: Data) async -> PicturePresentation? {
+    await Task.detached(priority: .utility) {
+        guard let source = CGImageSourceCreateWithData(data as CFData,
+                                                       [kCGImageSourceShouldCache: false] as CFDictionary),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 640,
+                kCGImageSourceShouldCacheImmediately: true,
+              ] as CFDictionary) else { return nil }
+        return PicturePresentation(images: [thumbnail], ends: [], cycles: nil, limited: true)
+    }.value
+}
+
+@MainActor
+private struct SentMediaPreviewPanel: View {
+    let reference: SentMediaReference
+    let store: DemoStore
+    let allows: () -> Bool
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scene
+    @State private var stage: AttachmentStaging?
+    @State private var video: AVPlayer?
+    @State private var voice = VoicePlayer()
+    @State private var wave: Data?
+    @State private var failed = false
+
+    private struct LoadID: Equatable {
+        let ref: SentMediaReference
+        let revision: UUID
+    }
+    private var request: LoadID? {
+        guard scene == .active, allows(), store.permitsSentMedia(reference) else { return nil }
+        return .init(ref: reference, revision: store.sentMediaRevision)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if request == nil || failed {
+                    ContentUnavailableView("本机副本不可用", systemImage: "exclamationmark.circle")
+                } else if let video {
+                    VideoPlayer(player: video)
+                } else if let wave {
+                    Button {
+                        guard request != nil else { return }
+                        if voice.playing { voice.pause() }
+                        else if voice.duration > 0 { do { try voice.resume() } catch { failed = true } }
+                        else { do { try voice.start(wave) } catch { failed = true } }
+                    } label: {
+                        Label(voice.playing ? "暂停播放" : "播放语音", systemImage: voice.playing ? "pause.fill" : "play.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else if let stage {
+                    if QLPreviewController.canPreview(stage.url as NSURL) {
+                        SentQuickLook(stage: stage)
+                    } else {
+                        ShareLink(item: stage.url) { Label("共享文件", systemImage: "square.and.arrow.up") }
+                    }
+                } else {
+                    ProgressView()
+                }
+            }
+            .navigationTitle(reference.kind.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { clear(); dismiss() } } }
+        }
+        .task(id: request) {
+            clear()
+            failed = false
+            guard let request else { return }
+            if reference.kind == .voice {
+                let data = await AccountMediaCache.shared.load(reference.slot(), format: "voice", maximum: VoiceWave.maxBytes)
+                guard !Task.isCancelled, self.request == request else { return }
+                if let data, VoiceWave.accepts(data) { wave = data } else { failed = true }
+            } else {
+                let copy = await reference.staged()
+                guard !Task.isCancelled, self.request == request else { return }
+                guard let copy else { failed = true; return }
+                stage = copy
+                if reference.kind == .video {
+                    let player = AVPlayer(url: copy.url)
+                    player.allowsExternalPlayback = false
+                    video = player
+                }
+            }
+        }
+        .task(id: voice.playing) {
+            while voice.playing && !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                if !Task.isCancelled { voice.tick() }
+            }
+        }
+        .onChange(of: request) { _, value in if value == nil { clear() } }
+        .onDisappear { clear() }
+    }
+
+    private func clear() {
+        video?.pause()
+        video = nil
+        voice.stop()
+        wave = nil
+        stage = nil
+    }
+}
+
+private struct SentQuickLook: UIViewControllerRepresentable {
+    let stage: AttachmentStaging
+    final class Coordinator: NSObject, QLPreviewControllerDataSource {
+        let stage: AttachmentStaging
+        init(_ stage: AttachmentStaging) { self.stage = stage }
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> any QLPreviewItem {
+            stage.url as NSURL
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { .init(stage) }
+    func makeUIViewController(context: Context) -> QLPreviewController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        return controller
+    }
+    func updateUIViewController(_ controller: QLPreviewController, context: Context) {}
+}
+
+/// No live download, resending, quoting or link actions for a recalled row.
+private struct RecalledAttachmentRow: View {
+    let message: ChatMessage
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    @Environment(\.scenePhase) private var scene
+    @State private var visible = false
+    @State private var showing = false
+    @State private var preview: NativeWorkspace.RetainedRecallCache?
+
+    private var canOpenCache: Bool {
+        workspace != nil && (message.attachedFile != nil || message.attachedVideo != nil || message.attachedVoice != nil)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch preview {
+            case .picture(let value): InlineConversationPicture(picture: value)
+            case .sticker(let frames): VisibleAnimatedSticker(frames: frames).frame(width: 100, height: 100)
+            default: Text(verbatim: message.attachedFile?.name ?? message.body).font(.subheadline)
+            }
+            if canOpenCache {
+                Button("查看本机缓存") { showing = true }
+                    .font(.footnote)
+            }
+        }
+        .mediaRowVisibility { visible = $0 }
+        .task(id: visible && scene == .active && workspace?.messageInboxForDisplay === store) {
+            preview = nil
+            guard visible, scene == .active, workspace?.messageInboxForDisplay === store else { return }
+            let result = await workspace?.retainedRecallCache(message.key, in: store, previewOnly: true)
+            guard !Task.isCancelled, visible, scene == .active else { return }
+            preview = result
+        }
+        .sheet(isPresented: $showing) {
+            if let workspace {
+                RecalledCachePanel(key: message.key, store: store, workspace: workspace)
+            }
+        }
+    }
+}
+
+private struct RecalledCachePanel: View {
+    let key: MessageKey
+    let store: DemoStore
+    let workspace: NativeWorkspace
+    @Environment(\.scenePhase) private var scene
+    @Environment(\.dismiss) private var dismiss
+    @State private var result: NativeWorkspace.RetainedRecallCache?
+    @State private var loading = true
+    @State private var player: AVPlayer?
+    @State private var audio: AVAudioPlayer?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if scene != .active || workspace.messageInboxForDisplay !== store {
+                    Text("本机缓存暂不可用")
+                } else if loading {
+                    ProgressView()
+                } else {
+                    switch result {
+                    case .video:
+                        if let player { VideoPlayer(player: player) }
+                    case .file(let stage): SentQuickLook(stage: stage)
+                    case .voice:
+                        Button("播放本机语音") {
+                            guard scene == .active, workspace.messageInboxForDisplay === store,
+                                  workspace.voiceDisplay == nil else { return }
+                            audio?.play()
+                        }
+                    default: ContentUnavailableView("本机没有保留可用副本", systemImage: "tray")
+                    }
+                }
+            }
+            .navigationTitle("已撤回 · 本机缓存")
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
+        }
+        .task(id: scene == .active && workspace.messageInboxForDisplay === store) {
+            clear()
+            guard scene == .active, workspace.messageInboxForDisplay === store else { return }
+            loading = true
+            let value = await workspace.retainedRecallCache(key, in: store, previewOnly: false)
+            guard !Task.isCancelled, scene == .active, workspace.messageInboxForDisplay === store else { return }
+            result = value
+            if case .video(let movie) = value, movie.ready { player = AVPlayer(playerItem: AVPlayerItem(asset: movie.asset)) }
+            if case .voice(let bytes) = value { audio = try? AVAudioPlayer(data: bytes) }
+            loading = false
+        }
+        .onChange(of: workspace.voiceDisplay != nil) { _, calling in
+            if calling { audio?.stop(); player?.pause() }
+        }
+        .onDisappear { clear() }
+    }
+
+    private func clear() {
+        player?.pause(); player = nil
+        audio?.stop(); audio = nil
+        result = nil
+    }
+}
+
+private struct InlineConversationPicture: View {
+    let picture: PicturePresentation
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scene
+    @State private var started = Date()
+    @State private var visible = false
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30,
+                                paused: !picture.isAnimated || reduceMotion || scene != .active || !visible)) { context in
+            let elapsed = picture.endTime.map { min($0, context.date.timeIntervalSince(started)) }
+                ?? context.date.timeIntervalSince(started)
+            let index = reduceMotion ? 0 : picture.frameIndex(at: elapsed)
+            let frame = picture.images[index]
+            let tile = ConversationMediaTileSize.fitting(width: picture.images[0].width, height: picture.images[0].height)
+            Image(decorative: frame, scale: 1)
+                .resizable().scaledToFit()
+                .frame(width: tile.width, height: tile.height)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+        }
+        .onGeometryChange(for: Bool.self) { proxy in
+            guard let viewport = proxy.bounds(of: .scrollView(axis: .vertical)) else { return false }
+            return AutomaticMediaItem.visibleEnough(proxy.frame(in: .scrollView(axis: .vertical)), in: viewport.size)
+        } action: { showing in
+            visible = showing
+            if showing { started = .now }
+        }
+        .onDisappear { visible = false }
+        .accessibilityLabel("图片预览")
+    }
+}
+
+private struct VideoCard: View {
+    let video: AttachedVideo
+    let note: String?
+    let enabled: Bool
+    var poster: CGImage? = nil
+
+    var body: some View {
+        if let poster {
+            let tile = ConversationMediaTileSize.fitting(width: poster.width, height: poster.height)
+            Image(decorative: poster, scale: 1)
+                .resizable().scaledToFit()
+                .frame(width: tile.width, height: tile.height)
+                .background(.black.opacity(0.92))
+                .overlay { Image(systemName: "play.circle.fill").font(.largeTitle).foregroundStyle(.white)
+                    .shadow(radius: 3) }
+                .overlay(alignment: .bottomTrailing) {
+                    if let duration = video.durationLabel {
+                        Text(duration).font(.caption.monospacedDigit()).foregroundStyle(.white)
+                            .padding(4).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                            .padding(6)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+                .accessibilityLabel(["视频", video.durationLabel, note].compactMap { $0 }.joined(separator: "，"))
+        } else if enabled {
+            InlineMediaPlaceholder(title: video.durationLabel.map { "视频 · " + $0 } ?? "视频", symbol: "play.rectangle")
+        } else {
+            label
+        }
+    }
+
+    private var label: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "play.rectangle.fill")
+                .font(.title2)
+                .foregroundStyle(.teal)
+                .frame(width: 44, height: 44)
+                .background(.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 11))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("视频").font(.subheadline.weight(.semibold))
+                let detail = [video.durationLabel, note].compactMap { $0 }.joined(separator: " · ")
+                if !detail.isEmpty { Text(detail).font(.caption).foregroundStyle(.secondary) }
+            }
+            if enabled { Image(systemName: "chevron.right").font(.caption).accessibilityHidden(true) }
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+@MainActor
+private final class VideoPlayback {
+    private let clip: AnyObject
+    let player: AVPlayer
+
+    init(clip: AnyObject, asset: AVURLAsset) {
+        self.clip = clip
+        player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
+        player.allowsExternalPlayback = false
+    }
+}
+
+@MainActor
+struct ArchiveAttachmentPreview: View {
+    let claim: LocalArchiveReader.Preview
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    let permits: () -> Bool
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        if permits() {
+            switch claim.kind {
+            case .image:
+                PicturePreviewPanel(key: claim.key, store: store, workspace: workspace, permits: permits)
+            case .file:
+                FileDownloadPanel(key: claim.key, store: store, workspace: workspace, permits: permits)
+            case .video:
+                VideoPlaybackPanel(key: claim.key, store: store, workspace: workspace, enrichMetadata: false, permits: permits)
+            case .voice:
+                VoicePlaybackPanel(key: claim.key, store: store, workspace: workspace, permits: permits)
+            case .sticker:
+                StickerPreviewPanel(key: claim.key, store: store, workspace: workspace,
+                                    allowsLibraryChanges: false, permits: permits)
+            case .channels:
+                if let workspace {
+                    ChannelsPlaybackPanel(key: claim.key, store: store, workspace: workspace, permits: permits)
+                } else { unavailable }
+            }
+        } else { unavailable }
+    }
+
+    private var unavailable: some View {
+        NavigationStack {
+            ContentUnavailableView("附件已不可预览", systemImage: "lock",
+                                   description: Text("原消息可能已撤回，或读取授权已结束。"))
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
+        }
+    }
+}
+
+@MainActor
+private struct VideoPlaybackPanel: View {
+    let key: MessageKey
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    var enrichMetadata = true
+    var permits: () -> Bool = { true }
+    var gallery: ConversationGalleryControls? = nil
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scene
+    @State private var selected: VideoKind?
+    @State private var playback: VideoPlayback?
+    @State private var pending: Task<Void, Never>?
+    @State private var token = UUID()
+    @State private var loading = false
+    @State private var failed = false
+    @State private var failureLog: DownloadDiagnostic?
+    @State private var staging: AttachmentStaging?
+    @State private var verified: StagedVideo?
+    @State private var exportSelection: StagedVideo?
+    @State private var receivedBytes: UInt64 = 0
+    @State private var exported = false
+
+    private var available: AttachedVideo? {
+        guard permits() else { return nil }
+        if let workspace, workspace.phase != .connected || workspace.inbox !== store { return nil }
+        guard let video = store.video(for: key), !video.copies.isEmpty else { return nil }
+        return video
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let video = available,
+                   let copy = video.copies.first(where: { $0.kind == selected }) ?? video.copies.first {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if video.copies.count > 1 {
+                            Picker("视频版本", selection: Binding {
+                                copy.kind
+                            } set: { next in
+                                clear()
+                                selected = next
+                            }) {
+                                ForEach(video.copies, id: \.kind) { entry in Text(entry.kind.title).tag(entry.kind) }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        if let playback {
+                            VideoPlayer(player: playback.player)
+                                .frame(minHeight: 220, maxHeight: 440)
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                        } else {
+                            VStack(spacing: 12) {
+                                Image(systemName: "play.rectangle").font(.largeTitle).foregroundStyle(.teal).accessibilityHidden(true)
+                                Text(failed ? String(localized: "暂时无法下载") : (verified != nil ? String(localized: "已校验，可以保存") : String(localized: "下载后播放"))).font(.headline)
+                                if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                                Text(ByteCountFormatter.string(fromByteCount: Int64(copy.byteCount), countStyle: .file))
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                                if loading {
+                                    ProgressView(value: Double(min(receivedBytes, copy.byteCount)), total: Double(copy.byteCount)) {
+                                        Text(receivedBytes < copy.byteCount ? String(localized: "正在下载…") : String(localized: "正在校验…"))
+                                    }
+                                    .padding(.horizontal, 20)
+                                    Button("取消下载", role: .cancel) { clear() }
+                                } else if verified == nil {
+                                    let cached = workspace?.cachedVideo(key, kind: copy.kind) != nil
+                                    Button(cached ? String(localized: "播放已下载的视频") : (failed ? String(localized: "重试下载") : String(localized: "下载视频"))) { load(copy, from: video) }
+                                        .buttonStyle(.borderedProminent)
+                                        .frame(minHeight: 44)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 260)
+                            .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
+                        }
+                        if let verified {
+                            Button {
+                                if available == video && verified.ready { exportSelection = verified }
+                            } label: {
+                                Label(exported ? String(localized: "已保存 · 再存一份") : String(localized: "保存到「文件」"), systemImage: "square.and.arrow.down")
+                            }
+                            .buttonStyle(.bordered)
+                            if playback != nil, let source = PhotosMediaSource(video: verified) {
+                                PhotosMediaSaveButton(source: source) {
+                                    scene == .active && available == video && self.verified === verified &&
+                                        playback != nil && exportSelection == nil
+                                }
+                                .id(source.id)
+                            }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding()
+                } else {
+                    ContentUnavailableView("视频已不可查看", systemImage: "lock")
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) { gallery }
+            .navigationTitle("视频")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
+        }
+        .task(id: key) {
+            if permits(), enrichMetadata, workspace == nil || workspace?.inbox === store { store.enrichVideo(for: key) }
+        }
+        .task(id: CachedVideoDemand(video: available, kind: selected, active: scene == .active)) {
+            guard !Task.isCancelled, scene == .active, !loading, playback == nil,
+                  let workspace, let video = available,
+                  let copy = video.copies.first(where: { $0.kind == selected }) ?? video.copies.first,
+                  let ready = await workspace.restoreCachedVideo(key, kind: copy.kind, in: store, permits: permits),
+                  !Task.isCancelled, scene == .active, available == video else { return }
+            load(copy, from: video, ready: ready)
+        }
+        .task(id: staging?.id) {
+            guard let target = staging else { return }
+            while staging === target, !Task.isCancelled {
+                receivedBytes = target.currentBytes
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            }
+        }
+        .sheet(item: $exportSelection) { movie in
+            VerifiedAttachmentExporter(file: movie.staging, exportURL: movie.url) { saved in
+                if saved, available != nil, verified === movie { exported = true }
+                exportSelection = nil
+            }
+        }
+        .onChange(of: available) { _, _ in clear() }
+        .onChange(of: scene) { _, next in if next == .background { clear() } }
+        .onDisappear { clear() }
+    }
+
+    private func clear() {
+        token = UUID()
+        pending?.cancel()
+        pending = nil
+        playback?.player.pause()
+        playback?.player.replaceCurrentItem(with: nil)
+        playback = nil
+        staging = nil
+        verified = nil
+        exportSelection = nil
+        receivedBytes = 0
+        exported = false
+        loading = false
+        failed = false
+        failureLog = nil
+    }
+
+    private struct CachedVideoDemand: Equatable {
+        let video: AttachedVideo?
+        let kind: VideoKind?
+        let active: Bool
+    }
+
+    private func load(_ copy: VideoCopy, from video: AttachedVideo, ready: StagedVideo? = nil) {
+        guard !loading, available == video else { return }
+        let cached = ready ?? workspace?.cachedVideo(key, kind: copy.kind)
+        let target = cached == nil ? (try? copy.makeStaging(allowStandardRepresentation: workspace != nil)) : nil
+        guard cached != nil || target != nil else {
+            failed = true
+            failureLog = .init(.video(copy.kind), .storage, .storage)
+            return
+        }
+        let request = UUID()
+        token = request
+        loading = true
+        failed = false
+        failureLog = nil
+        staging = target
+        receivedBytes = 0
+        pending = Task {
+            defer {
+                if token == request { loading = false; pending = nil; staging = nil }
+            }
+            do {
+                let movie: StagedVideo
+                if let cached, cached.ready {
+                    movie = cached
+                } else if let target {
+                    if let workspace {
+                        let receipt = try await workspace.downloadVideo(key, copy: copy.kind, into: target, permits: permits)
+                        movie = try StagedVideo(staging: target, kind: copy.kind, receipt: receipt)
+                    } else {
+                        try target.writeDemo(store.demoVideo(for: key, copy: copy.kind))
+                        movie = try StagedVideo(staging: target, kind: copy.kind, format: .mp4)
+                    }
+                } else {
+                    failed = true
+                    failureLog = .init(.video(copy.kind), .prepare, .unavailable)
+                    return
+                }
+                guard !Task.isCancelled, token == request, available == video else { return }
+                verified = movie
+                let asset = movie.asset
+                guard (try? await asset.load(.isPlayable)) == true,
+                      let tracks = try? await asset.loadTracks(withMediaType: .video), !tracks.isEmpty,
+                      !Task.isCancelled, token == request, available == video else {
+                    if !Task.isCancelled, token == request, available == video {
+                        failed = true
+                        failureLog = .init(.video(copy.kind), .decode, .unsupported)
+                    }
+                    return
+                }
+                playback = VideoPlayback(clip: movie, asset: asset)
+                await workspace?.publishCachedVideo(movie, key: key, kind: copy.kind) {
+                    permits() && token == request && available == video && scene == .active
+                }
+            } catch {
+                if !Task.isCancelled, token == request, available == video {
+                    failed = true
+                    failureLog = .init(.video(copy.kind), error: error)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct ChannelsPlaybackPanel: View {
+    let key: MessageKey
+    let store: DemoStore
+    let workspace: NativeWorkspace
+    var permits: () -> Bool = { true }
+    var gallery: ConversationGalleryControls? = nil
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scene
+    @State private var playback: VideoPlayback?
+    @State private var verified: StagedChannelsVideo?
+    @State private var exportCopy: StagedChannelsVideo?
+    @State private var savedCopy = false
+    @State private var pending: Task<Void, Never>?
+    @State private var token = UUID()
+    @State private var failed = false
+    @State private var failureLog: DownloadDiagnostic?
+    @State private var receivedBytes: UInt64 = 0
+
+    private var available: LinkCard? {
+        guard permits(), scene != .background, workspace.phase == .connected, workspace.inbox === store else { return nil }
+        return store.channelsCard(for: key)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let card = available {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 20) {
+                            ChannelsLinkCardView(card: card, key: key, store: store, workspace: workspace, permits: permits)
+                            if let playback {
+                                VideoPlayer(player: playback.player)
+                                    .frame(minHeight: 240, maxHeight: 440)
+                                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                                if let verified, admitsExport(verified) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Button {
+                                            guard scene == .active, exportCopy == nil, admitsExport(verified) else { return }
+                                            playback.player.pause()
+                                            exportCopy = verified
+                                        } label: {
+                                            Label(savedCopy ? String(localized: "已保存 · 再存一份") : String(localized: "保存视频到「文件」"),
+                                                  systemImage: "square.and.arrow.down")
+                                                .frame(minHeight: 44)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        if let source = PhotosMediaSource(channels: verified) {
+                                            PhotosMediaSaveButton(source: source) {
+                                                scene == .active && exportCopy == nil && admitsExport(verified)
+                                            }
+                                            .id(source.id)
+                                        }
+                                        Text(ByteCountFormatter.string(fromByteCount: Int64(verified.byteCount), countStyle: .file))
+                                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                    }
+                                }
+                            } else {
+                                VStack(spacing: 12) {
+                                    Image(systemName: failed ? "exclamationmark.circle" : "play.rectangle.fill")
+                                        .font(.largeTitle).foregroundStyle(.teal).accessibilityHidden(true)
+                                    Text(failed ? String(localized: "暂时无法下载视频") : String(localized: "下载后播放或保存")).font(.headline)
+                                    Text(failed ? String(localized: "请检查连接和视频是否仍可播放。") :
+                                            "通过当前微信账户加载，支持 32 MiB 以内的单个视频。")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                    if failed, let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                                    if pending != nil {
+                                        ProgressView(receivedBytes > 0
+                                            ? String(localized: "media.received.pending", defaultValue: "已接收 \(ByteCountFormatter.string(fromByteCount: Int64(receivedBytes), countStyle: .file)) · 尚未校验")
+                                            : String(localized: "正在连接视频服务…"))
+                                        Button("取消下载", role: .cancel) { clear() }
+                                            .frame(minHeight: 44)
+                                    } else {
+                                        Button(failed ? String(localized: "重试下载") : String(localized: "下载视频")) { load(card) }
+                                            .buttonStyle(.borderedProminent).frame(minHeight: 44)
+                                    }
+                                }
+                                .padding().frame(maxWidth: .infinity, minHeight: 230)
+                                .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
+                            }
+                        }
+                        .padding()
+                    }
+                } else {
+                    ContentUnavailableView("视频号视频已不可查看", systemImage: "lock")
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) { gallery }
+            .navigationTitle("视频号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
+        }
+        .sheet(item: $exportCopy) { selected in
+            if admitsExport(selected) {
+                VerifiedAttachmentExporter(file: selected.staging, exportURL: selected.url) { saved in
+                    if saved, admitsExport(selected) { savedCopy = true }
+                    if exportCopy?.id == selected.id { exportCopy = nil }
+                }
+            } else {
+                ContentUnavailableView("视频已不可保存", systemImage: "lock")
+            }
+        }
+        .onChange(of: available?.channelsPacket) { _, _ in clear() }
+        .onDisappear { clear() }
+    }
+
+    private func admitsExport(_ copy: StagedChannelsVideo) -> Bool {
+        verified === copy && copy.canExport(account: workspace.account, key: key, card: available)
+    }
+
+    private func clear() {
+        token = UUID()
+        pending?.cancel()
+        pending = nil
+        receivedBytes = 0
+        playback?.player.pause()
+        playback?.player.replaceCurrentItem(with: nil)
+        playback = nil
+        exportCopy = nil
+        verified = nil
+        savedCopy = false
+        failed = false
+        failureLog = nil
+    }
+
+    private func load(_ card: LinkCard) {
+        guard scene == .active, pending == nil, available == card,
+              let source = ChannelsVideoSource(account: workspace.account, key: key, card: card) else { return }
+        let request = UUID()
+        token = request
+        failed = false
+        failureLog = nil
+        receivedBytes = 0
+        pending = Task {
+            defer { if token == request { pending = nil } }
+            do {
+                let movie = try await workspace.downloadChannels(key, onBytes: { bytes in
+                    if token == request { receivedBytes = bytes }
+                }, permits: {
+                    token == request && source.matches(account: workspace.account, key: key, card: available)
+                })
+                guard !Task.isCancelled, token == request,
+                      movie.canExport(account: workspace.account, key: key, card: available) else { return }
+                verified = movie
+                playback = VideoPlayback(clip: movie, asset: movie.asset)
+            } catch {
+                if !Task.isCancelled, token == request,
+                   source.matches(account: workspace.account, key: key, card: available) {
+                    failed = true
+                    failureLog = .init(.channels, error: error)
+                }
+            }
+        }
+    }
+}
+
+private struct FileSelection: Identifiable {
+    let key: MessageKey
+    var id: MessageKey { key }
+}
+
+private struct AttachmentCard: View {
+    let file: AttachedFile
+    let status: String?
+    let action: String?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "doc")
+                .font(.title3.weight(.semibold))
+                .foregroundStyle(.teal)
+                .frame(width: 40, height: 44)
+                .background(.teal.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(file.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                let detail = [file.sizeLabel, status].compactMap { $0 }.joined(separator: " · ")
+                if !detail.isEmpty {
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let action {
+                Spacer(minLength: 4)
+                Image(systemName: action).font(.body).foregroundStyle(.secondary).accessibilityHidden(true)
+            }
+        }
+        .frame(minHeight: 44, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+@MainActor
+private struct ConversationAttachmentReview: View {
+    let draft: ConversationAttachmentDraft
+    let recipient: String
+    let simulated: Bool
+    let text: ConversationComposerDraft?
+    let quotePreview: String?
+    let textPermitted: Bool
+    let saveOrder: ([UUID]) -> Void
+    let submit: ([UUID], Bool) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var items: [StagedConversationAttachment]
+    @State private var includeText: Bool
+
+    init(draft: ConversationAttachmentDraft, recipient: String, simulated: Bool,
+         text: ConversationComposerDraft?, quotePreview: String?, textPermitted: Bool,
+         saveOrder: @escaping ([UUID]) -> Void, submit: @escaping ([UUID], Bool) -> Void) {
+        self.draft = draft
+        self.recipient = recipient
+        self.simulated = simulated
+        self.text = text
+        self.quotePreview = quotePreview
+        self.textPermitted = textPermitted
+        self.saveOrder = saveOrder
+        self.submit = submit
+        _items = State(initialValue: draft.items)
+        _includeText = State(initialValue: text != nil)
+    }
+
+    var body: some View {
+        let order = items.map(\.id)
+        let bytes = items.reduce(UInt64(0)) { $0 + $1.memoryBytes + $1.stagedBytes }
+        NavigationStack {
+            List {
+                Section("发送到") {
+                    Label(recipient, systemImage: "bubble.left")
+                    LabeledContent("附件合计", value: size(bytes))
+                }
+                if let text {
+                    Section("文字消息") {
+                        Toggle("一并发送文字", isOn: $includeText)
+                        if includeText {
+                            if let quotePreview {
+                                Label(quotePreview, systemImage: "quote.bubble")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            if text.mentionEveryone {
+                                Label("将提醒群内所有人", systemImage: "at").foregroundStyle(.orange)
+                            } else if !text.mentions.isEmpty {
+                                Text(String(localized: "media.attachment.mentions", defaultValue: "将提及 \(text.mentions.count) 位群成员"))
+                                    .font(.footnote).foregroundStyle(.secondary)
+                            }
+                            Text(verbatim: text.text.trimmingCharacters(in: .whitespacesAndNewlines))
+                                .textSelection(.enabled)
+                            if !textPermitted {
+                                Text("文字、引用或提及已变化；返回可重新核对。")
+                                    .font(.footnote).foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                }
+                Section {
+                    if items.isEmpty {
+                        ContentUnavailableView("没有待发送的附件", systemImage: "paperclip")
+                    }
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, entry in
+                        HStack(spacing: 12) {
+                            Text("\(index + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            attachmentRow(entry)
+                        }
+                    }
+                    .onMove { items.move(fromOffsets: $0, toOffset: $1) }
+                    .onDelete { items.remove(atOffsets: $0) }
+                } header: {
+                    Text("附件发送顺序")
+                } footer: {
+                    Text(simulated ? String(localized: "仅在本机演示，不会上传。") :
+                         "点「编辑」可排序或移除。原图和原视频可能保留拍摄信息。选了文字时，文字确认后才发送附件。")
+                }
+            }
+            .navigationTitle("核对附件")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("返回") { dismiss() } }
+                ToolbarItem(placement: .topBarTrailing) { EditButton() }
+            }
+            .safeAreaInset(edge: .bottom) {
+                VStack(spacing: 5) {
+                    Button { submit(order, includeText) } label: {
+                        Label(simulated ? String(localized: "本机演示") :
+                              (includeText && text?.mentionEveryone == true ? String(localized: "发送并提醒所有人") : String(localized: "发送")),
+                              systemImage: "arrow.up.circle.fill")
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(items.isEmpty || (includeText && !textPermitted))
+                    Button("保留编辑，不发送") { saveOrder(order) }
+                        .font(.footnote)
+                        .frame(minHeight: 44)
+                }
+                .padding(.horizontal, 16).padding(.vertical, 6)
+                .background(.regularMaterial)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func attachmentRow(_ entry: StagedConversationAttachment) -> some View {
+        switch entry {
+        case .file(let item):
+            AttachmentCard(file: item.summary,
+                           status: item.summary.sourceSHA256 != nil ? String(localized: "分段上传并回读校验") : nil, action: nil)
+        case .picture(let item):
+            PhotoBatchThumbnail(jpeg: item.picture.jpeg)
+                .frame(width: 64, height: 60)
+                .clipped()
+            let title = item.picture.original == nil ? String(localized: "压缩图片") :
+                (item.picture.convertedToJPEG ? String(localized: "原尺寸 JPEG（已转换）") : String(localized: "原图"))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.subheadline.weight(.semibold))
+                if item.firstFrameOnly {
+                    Text("动图仅发送首帧")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Text(size(entry.memoryBytes + entry.stagedBytes)).font(.caption).foregroundStyle(.secondary)
+            }
+        case .video(let item):
+            if let poster = UIImage(data: item.payload.poster) {
+                Image(uiImage: poster).resizable().scaledToFill()
+                    .frame(width: 64, height: 48)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.payload.original == nil ? String(localized: "压缩视频") : String(localized: "原视频及播放版")).font(.subheadline.weight(.semibold))
+                Text(String(localized: "media.video.duration", defaultValue: "\(item.payload.seconds) 秒 · \(size(entry.memoryBytes + entry.stagedBytes))"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func size(_ value: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .file)
+    }
+}
+
+/// Uses the system picker to copy a verified local URL, not a FileWrapper
+/// that might load a large attachment back into memory.
+struct VerifiedAttachmentExporter: UIViewControllerRepresentable {
+    let file: AttachmentStaging
+    var exportURL: URL? = nil
+    let completion: (Bool) -> Void
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let completion: (Bool) -> Void
+
+        init(completion: @escaping (Bool) -> Void) { self.completion = completion }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            completion(!urls.isEmpty)
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { completion(false) }
+    }
+
+    func makeCoordinator() -> Coordinator { .init(completion: completion) }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forExporting: [exportURL ?? file.url], asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ picker: UIDocumentPickerViewController, context: Context) {}
+}
+
+@MainActor
+private struct FileDownloadPanel: View {
+    let key: MessageKey
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    var permits: () -> Bool = { true }
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scene
+    @State private var pending: AttachmentStaging?
+    @State private var verified: AttachmentStaging?
+    @State private var exportSelection: AttachmentStaging?
+    @State private var transfer: Task<Void, Never>?
+    @State private var receivedBytes: UInt64 = 0
+    @State private var failed = false
+    @State private var failureLog: DownloadDiagnostic?
+    @State private var exported = false
+    private var checkedCopy: AttachmentStaging? { verified ?? workspace?.cachedFile(key) }
+
+    private var available: AttachedFile? {
+        guard permits() else { return nil }
+        if let workspace, workspace.phase != .connected || workspace.inbox !== store { return nil }
+        guard let file = store.file(for: key), file.protectedPacket != nil else { return nil }
+        return file
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let file = available {
+                    Form {
+                        Section {
+                            AttachmentCard(file: file, status: exported ? String(localized: "已保存") : (checkedCopy == nil ? nil : String(localized: "已下载")), action: nil)
+                        }
+                        Section {
+                            if let verified = checkedCopy {
+                                Button {
+                                    if available == file && verified.ready { exportSelection = verified }
+                                } label: {
+                                    Label("保存到「文件」", systemImage: "square.and.arrow.down")
+                                }
+                            } else if let pending {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ProgressView(value: Double(receivedBytes), total: Double(pending.expectedBytes)) {
+                                        Text(receivedBytes < pending.expectedBytes ? String(localized: "正在下载…") : String(localized: "正在校验…"))
+                                    }
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(receivedBytes), countStyle: .file)
+                                         + " / " + (file.sizeLabel ?? ""))
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                }
+                                Button("取消下载", role: .destructive) { clear() }
+                            } else {
+                                Button { download(file) } label: {
+                                    Label(failed ? String(localized: "重新下载") : String(localized: "下载文件"), systemImage: "arrow.down.circle")
+                                }
+                            }
+                            if failed {
+                                Text("暂时无法获取已校验的文件。请检查连接和剩余存储空间。")
+                                    .font(.footnote).foregroundStyle(.secondary)
+                                if let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                            }
+                        } footer: {
+                            Text("校验通过后才可保存。文件不会自动打开。")
+                        }
+                    }
+                } else {
+                    ContentUnavailableView("文件已不可查看", systemImage: "lock")
+                }
+            }
+            .navigationTitle("文件")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { dismiss() } } }
+        }
+        .task(id: scene == .active ? available : nil) {
+            guard scene == .active, pending == nil, checkedCopy == nil, let file = available, let workspace,
+                  let cached = await workspace.restoreCachedFile(key, in: store, permits: permits),
+                  !Task.isCancelled, scene == .active, pending == nil, available == file else { return }
+            verified = cached
+        }
+        .task(id: pending?.id) {
+            guard let staging = pending else { return }
+            while pending === staging, !Task.isCancelled {
+                receivedBytes = min(staging.currentBytes, staging.expectedBytes)
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            }
+        }
+        .sheet(item: $exportSelection) { staging in
+            VerifiedAttachmentExporter(file: staging) { saved in
+                if saved, available != nil, checkedCopy === staging { exported = true }
+                exportSelection = nil
+            }
+        }
+        .onChange(of: available) { _, _ in clear() }
+        .onChange(of: scene) { _, next in if next == .background { clear() } }
+        .onDisappear { clear() }
+    }
+
+    private func clear() {
+        transfer?.cancel()
+        transfer = nil
+        pending = nil
+        exportSelection = nil
+        verified = nil
+        receivedBytes = 0
+        failed = false
+        failureLog = nil
+        exported = false
+    }
+
+    private func download(_ file: AttachedFile) {
+        guard pending == nil, available == file else { return }
+        failed = false
+        failureLog = nil
+        let staging: AttachmentStaging
+        do {
+            staging = try AttachmentStaging(file: file)
+        } catch {
+            failed = true
+            failureLog = .init(.file, error: error, stage: .storage)
+            return
+        }
+        pending = staging
+        receivedBytes = 0
+        transfer = Task {
+            defer {
+                if pending === staging { pending = nil; transfer = nil }
+            }
+            do {
+                if let workspace { try await workspace.downloadFile(key, into: staging, permits: permits) }
+                else { try staging.writeDemo(store.demoFile(for: key)) }
+                guard !Task.isCancelled, pending === staging, available == file, staging.ready else { return }
+                verified = staging
+            } catch {
+                if !Task.isCancelled, pending === staging, available == file {
+                    failed = true
+                    failureLog = .init(.file, error: error)
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+private struct PicturePreviewPanel: View {
+    let key: MessageKey
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    var quoted = false
+    var permits: () -> Bool = { true }
+    var gallery: ConversationGalleryControls? = nil
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scene
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var requested: PictureVariant?
+    @State private var picture: PicturePresentation?
+    @State private var playingSince: Date?
+    @State private var pausedAt: TimeInterval = 0
+    @State private var loading = false
+    @State private var failed = false
+    @State private var failureLog: DownloadDiagnostic?
+    @State private var retryCount = 0
+    @State private var zoom: CGFloat = 1
+    @GestureState private var pinch: CGFloat = 1
+    @State private var previewOperation: UUID?
+    @State private var originalOffer: OriginalPictureOffer?
+    @State private var originalPending: AttachmentStaging?
+    @State private var originalTransfer: Task<Void, Never>?
+    @State private var verifiedOriginal: StagedOriginalPicture?
+    @State private var exportingOriginal: StagedOriginalPicture?
+    @State private var downloadedBytes: UInt64 = 0
+    @State private var originalFailed = false
+    @State private var originalFailureLog: DownloadDiagnostic?
+    @State private var originalExported = false
+    private var checkedOriginal: StagedOriginalPicture? { verifiedOriginal ?? (quoted ? nil : workspace?.cachedOriginal(key)) }
+
+    private var offer: AttachedPicture? {
+        guard permits() else { return nil }
+        if let workspace, workspace.phase != .connected || workspace.inbox !== store { return nil }
+        return quoted ? store.quotedMedia(for: key)?.image : store.picture(for: key)
+    }
+    private var previews: [PictureVariant] {
+        (offer?.variants ?? []).filter { kind in
+            kind != .original || (originalOffer?.expectedBytes ?? 0) <= StagedOriginalPicture.maxOriginalPreviewBytes
+        }
+    }
+    private var previewVariant: PictureVariant? {
+        requested.flatMap { previews.contains($0) ? $0 : nil } ?? previews.first
+    }
+    private var requestID: String {
+        (previewVariant?.rawValue ?? "none") + ":" + String(retryCount) + (scene == .active ? ":active" : "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                if offer != nil {
+                    if previews.count > 1 {
+                        Picker("版本", selection: Binding(
+                            get: { previewVariant ?? .standard },
+                            set: { requested = $0 }
+                        )) {
+                            ForEach(previews) { variant in Text(variant.title).tag(variant) }
+                        }
+                        .pickerStyle(.segmented)
+                        .disabled(loading || originalPending != nil)
+                        .padding(.horizontal)
+                    }
+                    if loading {
+                        ProgressView("正在加载图片").frame(maxHeight: .infinity)
+                    } else if let picture = picture ?? (previewVariant == nil && scene == .active && !quoted
+                                ? workspace?.cachedConversationPicture(key, in: store) : nil) {
+                        GeometryReader { proxy in
+                            ScrollView([.vertical, .horizontal]) {
+                                let factor = min(max(zoom * pinch, 1), 4)
+                                pictureCanvas(picture)
+                                    .frame(width: proxy.size.width * factor, height: proxy.size.height * factor)
+                                    .contentShape(Rectangle())
+                                    .accessibilityLabel(picture.isAnimated ? String(localized: "动图预览") : String(localized: "图片预览"))
+                            }
+                            .scrollDisabled(gallery != nil && zoom == 1 && pinch == 1)
+                            .simultaneousGesture(DragGesture(minimumDistance: 30)
+                                .onEnded { drag in
+                                    guard zoom == 1, pinch == 1, scene == .active,
+                                          let gallery, let direction = ConversationMediaEntry.swipe(
+                                            horizontal: Double(drag.translation.width),
+                                            vertical: Double(drag.translation.height)) else { return }
+                                    gallery.move(direction)
+                                }, including: gallery != nil && zoom == 1 && pinch == 1 ? .all : .none)
+                            .simultaneousGesture(MagnificationGesture()
+                                .updating($pinch) { value, state, _ in state = value }
+                                .onEnded { scale in zoom = min(max(zoom * scale, 1), 4) })
+                            .onTapGesture(count: 2) { zoom = zoom == 1 ? 2 : 1 }
+                        }
+                        if picture.isAnimated {
+                            Button {
+                                togglePlayback(picture)
+                            } label: {
+                                Label(playingSince == nil ? String(localized: "播放动图") : String(localized: "暂停动图"),
+                                      systemImage: playingSince == nil ? "play.fill" : "pause.fill")
+                                    .font(.subheadline.weight(.medium))
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 32)
+                            }
+                            .buttonStyle(.bordered)
+                            .buttonBorderShape(.capsule)
+                        } else {
+                            Text(picture.limited
+                                 ? (originalOffer == nil ? String(localized: "动图过大，仅显示首帧。") : String(localized: "动图过大，仅显示首帧；可下载原图。"))
+                                 : String(localized: "预览不会自动保存"))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ContentUnavailableView {
+                            Label(previewVariant == nil && originalOffer != nil ? String(localized: "可下载原图")
+                                  : (failed ? String(localized: "暂时无法加载图片") : String(localized: "准备预览")), systemImage: "photo")
+                        } description: {
+                            Text(previewVariant == nil && originalOffer != nil ? String(localized: "这张图没有可用的小图预览。")
+                                 : (failed ? String(localized: "请检查连接，或尝试其他版本。") : String(localized: "按需获取，不会自动保存。")))
+                        } actions: {
+                            if failed {
+                                Button("重试") { retryCount += 1 }
+                                if let failureLog { DownloadLogButton(diagnostic: failureLog) }
+                            }
+                        }
+                    }
+                } else {
+                    ContentUnavailableView("图片已不可查看", systemImage: "lock",
+                                           description: Text("消息可能已撤回，或账户已断开。"))
+                }
+            }
+            .padding(.vertical, 8)
+            .safeAreaInset(edge: .top, spacing: 0) { gallery }
+            .navigationTitle("图片预览")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if offer != nil, let originalOffer {
+                    originalControls(originalOffer)
+                        .padding(.horizontal, 20).padding(.vertical, 10)
+                        .background(.regularMaterial)
+                }
+            }
+            .task(id: requestID) { await load() }
+            .task(id: originalPending?.id) {
+                guard let staging = originalPending else { return }
+                while originalPending === staging, !Task.isCancelled {
+                    downloadedBytes = min(staging.currentBytes, staging.boundary.limit)
+                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                }
+            }
+            .sheet(item: $exportingOriginal) { original in
+                VerifiedAttachmentExporter(file: original.staging, exportURL: original.url) { saved in
+                    if saved, offer != nil, checkedOriginal?.id == original.id { originalExported = true }
+                    exportingOriginal = nil
+                }
+            }
+            .onChange(of: offer, initial: true) { _, next in
+                clearOriginal()
+                clearPreview()
+                originalOffer = next.flatMap { _ in workspace?.originalPictureOffer(key, quoted: quoted) }
+                retryCount += 1
+            }
+            .onChange(of: scene) { _, phase in
+                if phase != .active { pausePlayback() }
+                if phase == .background { clearPreview(); clearOriginal() }
+            }
+            .onChange(of: reduceMotion) { _, reduced in
+                if reduced { pausePlayback() }
+            }
+            .onDisappear { clearPreview(); clearOriginal() }
+        }
+    }
+
+    @ViewBuilder
+    private func pictureCanvas(_ picture: PicturePresentation) -> some View {
+        if picture.isAnimated {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: playingSince == nil)) { tick in
+                let elapsed = position(at: tick.date)
+                let ended = picture.endTime.map { elapsed >= $0 } ?? false
+                Image(decorative: picture.images[picture.frameIndex(at: elapsed)], scale: 1)
+                    .resizable().scaledToFit()
+                    .onChange(of: ended) { _, finished in
+                        if finished, let end = picture.endTime {
+                            playingSince = nil
+                            pausedAt = end
+                        }
+                    }
+            }
+        } else {
+            Image(decorative: picture.images[0], scale: 1).resizable().scaledToFit()
+        }
+    }
+
+    private func position(at date: Date) -> TimeInterval {
+        pausedAt + (playingSince.map { max(0, date.timeIntervalSince($0)) } ?? 0)
+    }
+
+    private func togglePlayback(_ picture: PicturePresentation) {
+        guard scene == .active else { return }
+        if playingSince != nil {
+            pausePlayback()
+        } else {
+            if let end = picture.endTime, pausedAt >= end { pausedAt = 0 }
+            playingSince = .now
+        }
+    }
+
+    private func pausePlayback() {
+        guard playingSince != nil else { return }
+        pausedAt = position(at: .now)
+        playingSince = nil
+    }
+
+    private func clearPreview() {
+        picture = nil
+        playingSince = nil
+        pausedAt = 0
+    }
+
+    private func originalControls(_ originalOffer: OriginalPictureOffer) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let staging = originalPending {
+                switch staging.boundary {
+                case .exact(let size):
+                    ProgressView(value: Double(downloadedBytes), total: Double(size)) {
+                        Text(downloadedBytes == size ? String(localized: "正在校验原图…") : String(localized: "正在下载原图…"))
+                    }
+                case .atMost:
+                    ProgressView("正在下载并校验原图…")
+                    if downloadedBytes > 0 {
+                        Text(String(localized: "media.received", defaultValue: "已接收 \(pictureSizeLabel(downloadedBytes))"))
+                            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                }
+                Button("取消下载", role: .cancel) { clearOriginal() }
+            } else if let original = checkedOriginal {
+                Button {
+                    guard permits(), scene == .active, workspace?.originalPictureOffer(key, quoted: quoted) == originalOffer,
+                          original.ready else { return }
+                    exportingOriginal = original
+                } label: {
+                    Label(originalExported ? String(localized: "再次保存原图") : String(localized: "保存原图到「文件」"), systemImage: "square.and.arrow.down")
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                }
+                .buttonStyle(.borderedProminent)
+                if let source = PhotosMediaSource(picture: original), let currentOffer = offer {
+                    PhotosMediaSaveButton(source: source) {
+                        scene == .active && offer == currentOffer && checkedOriginal?.id == original.id &&
+                            workspace?.originalPictureOffer(key, quoted: quoted) == originalOffer && exportingOriginal == nil
+                    }
+                    .id(source.id)
+                }
+                Text(pictureSizeLabel(original.byteCount))
+                    .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+                Text(original.format == .wxgf
+                     ? String(localized: "这是微信原始格式（WXGF），系统可能无法直接打开。")
+                     : String(localized: "按原文件保存，可能包含拍摄时间、位置等信息。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Button { downloadOriginal(originalOffer) } label: {
+                    HStack {
+                        Label(originalFailed ? String(localized: "重新下载原图") : String(localized: "下载原图"), systemImage: "arrow.down.circle")
+                        Spacer()
+                        Text(originalOffer.expectedBytes.map(pictureSizeLabel) ?? String(localized: "大小未知"))
+                            .font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    .frame(minHeight: 34)
+                }
+                .buttonStyle(.bordered)
+                .disabled(loading || scene != .active)
+                if originalFailed {
+                    Text("未取得可校验的原图。文件可能已过期，请也检查连接和存储空间。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let originalFailureLog { DownloadLogButton(diagnostic: originalFailureLog) }
+                }
+            }
+        }
+    }
+
+    private func pictureSizeLabel(_ bytes: UInt64) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+    }
+
+    private func clearOriginal() {
+        originalTransfer?.cancel()
+        originalTransfer = nil
+        originalPending = nil
+        exportingOriginal = nil
+        verifiedOriginal = nil
+        downloadedBytes = 0
+        originalFailed = false
+        originalFailureLog = nil
+        originalExported = false
+    }
+
+    private func downloadOriginal(_ originalOffer: OriginalPictureOffer) {
+        guard originalPending == nil, scene == .active, let workspace, let offer,
+              workspace.originalPictureOffer(key, quoted: quoted) == originalOffer else { return }
+        originalFailed = false
+        originalFailureLog = nil
+        let staging: AttachmentStaging
+        do { staging = try StagedOriginalPicture.prepare(originalOffer) }
+        catch {
+            originalFailed = true
+            originalFailureLog = .init(.originalPicture, error: error, stage: .storage)
+            return
+        }
+        originalPending = staging
+        downloadedBytes = 0
+        originalTransfer = Task {
+            defer {
+                if originalPending === staging { originalPending = nil; originalTransfer = nil }
+            }
+            do {
+                let result = try await workspace.downloadOriginalPicture(key, into: staging, quoted: quoted, permits: permits)
+                guard !Task.isCancelled, originalPending === staging, self.offer == offer,
+                      scene == .active, result.ready else { return }
+                verifiedOriginal = result
+            } catch {
+                if !Task.isCancelled, originalPending === staging, self.offer == offer {
+                    originalFailed = true
+                    originalFailureLog = .init(.originalPicture, error: error)
+                }
+            }
+        }
+    }
+
+    private func load() async {
+        guard scene == .active, let offer, let variant = previewVariant else {
+            clearPreview()
+            loading = false
+            return
+        }
+        let operation = UUID()
+        previewOperation = operation
+        clearPreview()
+        zoom = 1
+        failed = false
+        failureLog = nil
+        loading = true
+        defer { if previewOperation == operation { loading = false } }
+        do {
+            let shown: PicturePresentation
+            if let workspace { shown = try await workspace.previewPicture(key, using: variant, quoted: quoted, permits: permits) }
+            else {
+                let demo = try store.demoPicture(for: key, variant: variant)
+                shown = try await PicturePreviewPayload.still(demo, limited: false).presentation()
+            }
+            guard !Task.isCancelled, previewOperation == operation, self.offer == offer,
+                  scene == .active else { return }
+            picture = shown
+            if shown.isAnimated && !reduceMotion { playingSince = .now }
+        } catch {
+            if !Task.isCancelled, previewOperation == operation, self.offer == offer {
+                failed = true
+                failureLog = .init(.picturePreview, error: error)
+            }
+        }
+    }
+}
+
+@MainActor
+private struct MemberPicker: View {
+    let chat: Chat
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    @Binding var chosen: [String]
+    @Binding var everyone: Bool
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scene
+    @State private var query = ""
+    @State private var limit = 50
+    @State private var fetching = false
+    @State private var failed = false
+    @State private var refreshed = false
+
+    private var visible: Bool { scene == .active && (workspace.map { $0.phase == .connected && $0.inbox === store } ?? true) }
+    private var offersEveryone: Bool { refreshed && store.canOfferMentionEveryone(in: chat.id) }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !visible {
+                    ContentUnavailableView("账户已断开", systemImage: "lock")
+                } else {
+                    let members = store.mentionChoices(chat.id)
+                    let matches = store.matchingGroupMembers(members, query: query)
+                    if workspace != nil && GroupCreationDraft.validRoom(chat.id) {
+                        Section {
+                            if offersEveryone {
+                                Button {
+                                    everyone.toggle()
+                                    if everyone { chosen = [] }
+                                } label: {
+                                    HStack {
+                                        Label(String(localized: "group.mention.everyone", defaultValue: "@所有人"), systemImage: "person.3")
+                                        Spacer()
+                                        if everyone { Image(systemName: "checkmark.circle.fill").accessibilityHidden(true) }
+                                    }
+                                }
+                                .accessibilityValue(everyone ? String(localized: "已选") : String(localized: "未选"))
+                            } else if fetching {
+                                ProgressView("正在核验群权限")
+                            } else if failed {
+                                Button("重新核验群权限") { Task { await refresh() } }
+                            } else {
+                                Label("当前无法使用 @所有人", systemImage: "lock").foregroundStyle(.secondary)
+                            }
+                        } footer: {
+                            Text("仅群主或管理员可使用。不能与单个成员一起选择，发送前需再次确认。")
+                        }
+                    }
+                    if members.isEmpty {
+                        ContentUnavailableView("暂无已核实的群成员", systemImage: "person.2",
+                                               description: Text("更新群成员名单后再选择。"))
+                        if workspace != nil {
+                            Button {
+                                Task { await refresh() }
+                            } label: {
+                                if fetching { ProgressView("正在更新群成员") }
+                                else { Label("更新群成员", systemImage: "arrow.clockwise") }
+                            }
+                            .disabled(fetching)
+                            if failed { Text("未能更新，未变更当前选择").foregroundStyle(.secondary) }
+                        }
+                    } else {
+                        if matches.isEmpty {
+                            ContentUnavailableView("没有匹配的群成员", systemImage: "magnifyingglass",
+                                                   description: Text("试试群昵称、好友备注、昵称或账号。"))
+                        }
+                        ForEach(matches.prefix(limit)) { member in
+                            Button {
+                                guard visible, !everyone, store.permitsMentions([member.id], in: chat.id) else { return }
+                                if let index = chosen.firstIndex(of: member.id) { chosen.remove(at: index) }
+                                else if chosen.count < 128 { chosen.append(member.id) }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(member.displayName).foregroundStyle(.primary)
+                                        let details = store.memberSearchDetails(member)
+                                        if !details.isEmpty {
+                                            Text(verbatim: details.joined(separator: " · "))
+                                                .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                                        }
+                                        if member.displayName != member.id { Text(member.id).font(.caption).foregroundStyle(.secondary) }
+                                    }
+                                    Spacer()
+                                    Image(systemName: chosen.contains(member.id) ? "checkmark.circle.fill" : "circle")
+                                        .accessibilityHidden(true)
+                                }.frame(minHeight: 44)
+                            }
+                            .accessibilityValue(chosen.contains(member.id) ? String(localized: "已选") : String(localized: "未选"))
+                            .disabled(everyone)
+                        }
+                        if matches.count > limit { Button("显示更多成员") { limit += 50 } }
+                    }
+                }
+            }
+            .navigationTitle("提及群成员")
+            .navigationBarTitleDisplayMode(.inline)
+            .searchable(text: $query, prompt: "群昵称、备注或账号")
+            .onChange(of: query) { limit = 50 }
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(everyone ? String(localized: "完成（所有人）") : (chosen.isEmpty ? String(localized: "完成") : String(localized: "group.mention.done", defaultValue: "完成（\(chosen.count)）"))) { dismiss() }
+                }
+            }
+        }
+        .task { await refresh() }
+    }
+
+    private func refresh() async {
+        guard visible, let workspace, !fetching, !Task.isCancelled else { return }
+        fetching = true
+        defer { fetching = false }
+        refreshed = await workspace.refreshRoster(chat.id)
+        guard !Task.isCancelled, visible else { return }
+        failed = !refreshed
+        if !offersEveryone { everyone = false }
+    }
+}
+
+private struct QuotedMediaSelection: Identifiable {
+    let key: MessageKey
+    let image: Bool
+    var id: MessageKey { key }
+}
+
+private struct QuotedContext: View {
+    let preview: DemoStore.QuotePreview
+    let reveal: (String) -> Void
+
+    var body: some View {
+        switch preview {
+        case .available(let id, let text):
+            Button { reveal(id) } label: {
+                chip("引用原消息", text: text, symbol: "quote.bubble", link: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("定位到此会话中的原消息")
+        case .embedded(let excerpt, let localID):
+            if let localID {
+                Button { reveal(localID) } label: {
+                    chip("引用片段", text: excerpt.label, symbol: "quote.bubble", link: true)
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("定位到此会话中的原消息")
+            } else {
+                chip("引用片段 · 原消息不在本机", text: excerpt.label, symbol: "quote.bubble", link: false)
+            }
+        case .recalled:
+            chip("引用", text: "原消息已撤回", symbol: "arrow.uturn.backward", link: false)
+        case .unverified:
+            chip("引用", text: "暂无法核实原消息状态", symbol: "quote.bubble", link: false)
+        case .missing:
+            chip("引用", text: "原消息不在本机", symbol: "quote.bubble", link: false)
+        }
+    }
+
+    private func chip(_ title: String, text: String, symbol: String, link: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: symbol)
+                .font(.caption.weight(.semibold))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.caption2.weight(.semibold))
+                Text(verbatim: WeChatEmojiDisplay.bundled.render(text))
+                    .font(.footnote)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            if link {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .accessibilityHidden(true)
+            }
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 9)
+        .frame(minHeight: link ? 44 : 34)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+        .accessibilityElement(children: .combine)
+    }
+}

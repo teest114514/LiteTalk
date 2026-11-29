@@ -1,6 +1,34 @@
 {
   "sourceLanguage": "zh-Hans",
   "strings": {
+    "messages.title.unread": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Messages (%lld)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息（%lld）"
+          }
+        }
+      }
+    },
+    "本机副本不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local copy unavailable"
+          }
+        }
+      }
+    },
     "下行仅统计当前选中的视频": {
       "extractionState": "manual",
       "localizations": {

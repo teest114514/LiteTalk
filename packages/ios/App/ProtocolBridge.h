@@ -33,9 +33,6 @@ XMNativeReply xm_session_refresh_direct_profile(const uint8_t *input, size_t len
 /// Fresh phone QR owner. No account or vault is installed before acceptance.
 XMNativeSession *xm_session_new_for_direct_discovery(const uint8_t *input, size_t len,
     const uint8_t *installation, size_t installation_len);
-XMNativeReply xm_session_set_direct_deepseek(const uint8_t *input, size_t len, uint8_t enabled);
-uint8_t xm_session_is_direct_webhook_url(const uint8_t *input, size_t len);
-XMNativeReply xm_session_set_direct_webhook(const uint8_t *input, size_t len, const uint8_t *target, size_t target_len);
 uint8_t xm_session_is_direct_profile(const uint8_t *input, size_t len);
 // Zero means invalid data. Optional bits mean at least one approved host
 // is pinned for that purpose, not that it is reachable or authenticated.
@@ -113,9 +110,6 @@ XMNativeReply xm_session_download_sticker_pack(const XMNativeSession *session, c
 XMNativeReply xm_make_sticker(const uint8_t *options, size_t options_len,
                                const uint8_t *source, size_t source_len);
 /// Export a cached sticker pack locally. Pass an empty, private read/write descriptor.
-XMNativeReply xm_export_sticker_pack(const uint8_t *options, size_t options_len,
-                                    const uint8_t *source, size_t source_len, int32_t destination,
-                                    const XMFileTransfer *transfer);
 XMNativeReply xm_session_save_prepared_sticker(const XMNativeSession *session, const uint8_t *input, size_t len,
                                                const uint8_t *gif, size_t gif_len);
 void xm_session_reply_free(XMNativeReply reply);
@@ -123,12 +117,16 @@ void xm_session_cancel(const XMNativeSession *session);
 uint64_t xm_session_push_foreground(const XMNativeSession *session, uint8_t active);
 /// Keep an already-live phone socket, without scheduling new background connections.
 uint8_t xm_session_enter_passive_push(const XMNativeSession *session, uint64_t generation);
+/// Resume the same live phone socket. Returns zero if a fresh foreground scope is required.
+uint8_t xm_session_resume_passive_push(const XMNativeSession *session, uint64_t generation);
+/// Accept the current foreground path only: unknown 0, available 1, unavailable 2.
+uint8_t xm_session_set_push_network_path(const XMNativeSession *session, uint64_t generation, uint8_t path);
 /// Local foreground signal only. The callback must not reenter the bridge.
 /// Keep context live until matching removal (null callback) or revocation returns.
 typedef void (*XMForegroundWake)(void *context);
 uint8_t xm_session_set_push_wake(const XMNativeSession *session, uint64_t generation,
     XMForegroundWake callback, void *context);
-/// Zero if unavailable; otherwise 0x80 | state (0-3) | message 0x04 | contact 0x08.
+/// Zero if unavailable; otherwise 0x80 | state (0-3) | message 0x04 | contact 0x08 | catch-up 0x10.
 uint8_t xm_session_take_push_events(const XMNativeSession *session, uint64_t generation);
 /// Publish a committed cursor without consuming queued hints.
 uint8_t xm_session_update_push_cursor(const XMNativeSession *session, uint64_t generation,

@@ -1,13 +1,12 @@
+import ChatCore
 import Compression
 import CryptoKit
 import Darwin
 import Foundation
 import Observation
 
-struct MessageKey: Codable, Hashable, Sendable {
-    let threadID: String
-    let serverOrLocalID: String
-}
+typealias MessageKey = ChatCore.MessageKey
+typealias InboxError = ChatCore.InboxError
 
 private func safeCardText(_ value: String, max: Int) -> Bool {
     value.utf8.count <= max &&
@@ -380,7 +379,7 @@ struct ConversationTimelineEdge {
 /// Small per-account UI preference, separate from the inbox/outbox and
 /// protected by the same file policy. Only committed message IDs are stored.
 struct ConversationReadingPositions: Codable, Equatable {
-    private static let limit = 128
+    static let limit = 128
     private let version: Int
     private let account: String
     private(set) var keys: [MessageKey]
@@ -401,7 +400,7 @@ struct ConversationReadingPositions: Codable, Equatable {
         return value
     }
 
-    private static func valid(_ key: MessageKey) -> Bool {
+    static func valid(_ key: MessageKey) -> Bool {
         (1...512).contains(key.threadID.utf8.count) && !key.threadID.utf8.contains(0) &&
             TextDelivery.validServerID(key.serverOrLocalID)
     }
@@ -999,28 +998,94 @@ struct CallDeclineJournal {
         var terminal: [String: CallTerminalReceipt]?
     }
 
+    private struct Row: Codable {
+        let expires: UInt64
+        let outcome: Result?
+        let terminal: CallTerminalReceipt?
+    }
+
     let account: String
     let disk: any InboxPersistence
+    let database: SQLiteInbox?
 
-    private func load(now: UInt64) throws -> Stored {
-        guard now > 0, now <= UInt64(UInt32.max) else { throw InboxError.invalidPayload }
+    init(account: String, disk: any InboxPersistence, database: SQLiteInbox? = nil) {
+        self.account = account
+        self.disk = disk
+        self.database = database
+    }
+
+    private func readLegacy() throws -> Stored {
         guard let data = try disk.load() else { return Stored(account: account) }
         guard data.count <= 96 * 1024 else { throw InboxError.invalidSnapshot }
-        var stored = try JSONDecoder().decode(Stored.self, from: data)
+        return try JSONDecoder().decode(Stored.self, from: data)
+    }
+
+    private func validate(_ stored: Stored) throws {
         guard stored.version == 1, stored.account == account, stored.consumed.count <= 256,
               stored.consumed.allSatisfy({ Self.valid($0.key) && (1...(UInt64(UInt32.max) + 4200)).contains($0.value) }),
               stored.outcomes?.keys.allSatisfy({ stored.consumed[$0] != nil }) ?? true,
               stored.terminal?.allSatisfy({ stored.outcomes?[$0.key] != nil && $0.value.valid }) ?? true
         else { throw InboxError.invalidSnapshot }
+    }
+
+    private func sqlRows(_ stored: Stored) throws -> [SQLiteInbox.LocalRecord] {
+        try stored.consumed.sorted(by: { $0.key < $1.key }).map { id, expiry in
+            try .init(key: id, record: Row(expires: expiry, outcome: stored.outcomes?[id], terminal: stored.terminal?[id]))
+        }
+    }
+
+    private func load(now: UInt64) throws -> (state: Stored, rows: [SQLiteInbox.LocalRecord]) {
+        guard now > 0, now <= UInt64(UInt32.max) else { throw InboxError.invalidPayload }
+        var stored = Stored(account: account)
+        var rows: [SQLiteInbox.LocalRecord] = []
+        if let database {
+            var saved = try database.localRecords(account, .callActions)
+            if saved == nil {
+                let legacy = try readLegacy()
+                try validate(legacy)
+                try database.importLocalRecords(account, .callActions, rows: sqlRows(legacy))
+                saved = try database.localRecords(account, .callActions)
+            }
+            guard let saved, saved.count <= 256 else { throw InboxError.invalidSnapshot }
+            rows = saved
+            let decoder = JSONDecoder()
+            for entry in rows {
+                let row = try decoder.decode(Row.self, from: entry.value)
+                stored.consumed[entry.key] = row.expires
+                if let outcome = row.outcome {
+                    if stored.outcomes == nil { stored.outcomes = [:] }
+                    stored.outcomes?[entry.key] = outcome
+                }
+                if let terminal = row.terminal {
+                    if stored.terminal == nil { stored.terminal = [:] }
+                    stored.terminal?[entry.key] = terminal
+                }
+            }
+        } else {
+            stored = try readLegacy()
+        }
+        try validate(stored)
         stored.consumed = stored.consumed.filter { $0.value > now }
         stored.outcomes = stored.outcomes?.filter { stored.consumed[$0.key] != nil }
         stored.terminal = stored.terminal?.filter { stored.consumed[$0.key] != nil }
-        return stored
+        return (stored, rows)
+    }
+
+    private func save(_ stored: Stored, from rows: [SQLiteInbox.LocalRecord]) throws {
+        if let database {
+            // Commit the reservation before a call action can reach the bridge.
+            // Compare the original rows in the write transaction; never grant
+            // admission if another writer changed the persisted fence.
+            try database.changeLocalRecords(account, .callActions, from: rows, to: sqlRows(stored))
+        } else {
+            try disk.save(JSONEncoder().encode(stored))
+        }
     }
 
     func reserve(_ id: String, now: UInt64, trackOutcome: Bool = false) throws -> Bool {
         guard Self.valid(id) else { throw InboxError.invalidPayload }
-        var stored = try load(now: now)
+        let (current, rows) = try load(now: now)
+        var stored = current
         guard stored.consumed[id] == nil, stored.consumed.count < 256 else { return false }
         // Keep the fence across interruption for the full maximum call duration.
         stored.consumed[id] = now + (trackOutcome ? 4200 : 300)
@@ -1028,22 +1093,24 @@ struct CallDeclineJournal {
             stored.outcomes = stored.outcomes ?? [:]
             stored.outcomes?[id] = .pending
         }
-        try disk.save(JSONEncoder().encode(stored))
+        try save(stored, from: rows)
         return true
     }
 
     func record(_ result: Result, for id: String, now: UInt64) throws {
         guard Self.valid(id), result != .pending else { throw InboxError.invalidPayload }
-        var stored = try load(now: now)
+        let (current, rows) = try load(now: now)
+        var stored = current
         guard let prior = stored.outcomes?[id], prior == .pending || prior == .unconfirmed else { return }
         stored.outcomes?[id] = result
         if result == .settled || result == .notSubmitted { stored.consumed[id] = now + 300 }
-        try disk.save(JSONEncoder().encode(stored))
+        try save(stored, from: rows)
     }
 
     func recordTerminal(_ receipt: CallTerminalReceipt, for id: String, now: UInt64) throws {
         guard Self.valid(id), receipt.valid else { throw InboxError.invalidPayload }
-        var stored = try load(now: now)
+        let (current, rows) = try load(now: now)
+        var stored = current
         guard stored.outcomes?[id] != nil else { return }
         if let prior = stored.terminal?[id] {
             guard prior != receipt, prior.evidence != .confirmed, prior.evidence != .notSubmitted,
@@ -1054,23 +1121,23 @@ struct CallDeclineJournal {
         }
         stored.terminal = stored.terminal ?? [:]
         stored.terminal?[id] = receipt
-        try disk.save(JSONEncoder().encode(stored))
+        try save(stored, from: rows)
     }
 
     func terminalReceipt(for id: String, now: UInt64) throws -> CallTerminalReceipt? {
         guard Self.valid(id) else { throw InboxError.invalidPayload }
-        return try load(now: now).terminal?[id]
+        return try load(now: now).state.terminal?[id]
     }
 
     func interruptedTerminal(now: UInt64) throws -> CallTerminalReceipt? {
-        let stored = try load(now: now)
+        let stored = try load(now: now).state
         return stored.terminal?.filter { entry in
             stored.outcomes?[entry.key] == .pending || stored.outcomes?[entry.key] == .unconfirmed
         }.max(by: { (stored.consumed[$0.key] ?? 0) < (stored.consumed[$1.key] ?? 0) })?.value
     }
 
     func hasUnconfirmed(now: UInt64) throws -> Bool {
-        try load(now: now).outcomes?.values.contains { $0 == .unconfirmed || $0 == .pending } ?? false
+        try load(now: now).state.outcomes?.values.contains { $0 == .unconfirmed || $0 == .pending } ?? false
     }
 
     static func valid(_ id: String) -> Bool {
@@ -1092,10 +1159,6 @@ struct SyncPage: Decodable {
     var rosterVersions: [String: UInt32]? = nil
     var announcementVersions: [String: UInt32]? = nil
     var stickerLibraryChanged: Bool? = nil
-}
-
-enum InboxError: Error {
-    case invalidPayload, invalidSnapshot, noCursorProgress, overLimit, conflictingReplay
 }
 
 /// Coarse local diagnostics only: no account identifiers, cursor, or content.
@@ -1246,12 +1309,72 @@ struct InboxSyncContinuation: Codable, Equatable {
     }
 }
 
+/// An existing SQLite checkpoint can expose its state without decoding history.
+/// A legacy operation that needs every row may materialize this immutable generation.
+@propertyWrapper
+struct InboxMessageRows: Codable, Equatable {
+    final class Backing: @unchecked Sendable {
+        private let lock = NSLock()
+        private let read: () throws -> [ChatMessage]
+        private var cached: [ChatMessage]?
+        init(read: @escaping () throws -> [ChatMessage]) { self.read = read }
+        func load() throws -> [ChatMessage] {
+            try lock.withLock {
+                if let cached { return cached }
+                let value = try read()
+                cached = value
+                return value
+            }
+        }
+        var wasRead: Bool { lock.withLock { cached != nil } }
+    }
+
+    private var rows: [ChatMessage]
+    private var backing: Backing?
+    var wrappedValue: [ChatMessage] {
+        get { (try? checked()) ?? [] }
+        set { rows = newValue; backing = nil }
+        _modify {
+            if backing != nil {
+                rows = (try? checked()) ?? []
+                backing = nil
+            }
+            yield &rows
+        }
+    }
+    init(wrappedValue: [ChatMessage]) { rows = wrappedValue }
+    init(deferred: @escaping () throws -> [ChatMessage]) { rows = []; backing = .init(read: deferred) }
+    init(from decoder: Decoder) throws { rows = try decoder.singleValueContainer().decode([ChatMessage].self) }
+    func encode(to encoder: Encoder) throws { var container = encoder.singleValueContainer(); try container.encode(checked()) }
+    func checked() throws -> [ChatMessage] { if let backing { return try backing.load() }; return rows }
+    var isDeferred: Bool { backing != nil }
+    var wasRead: Bool { backing?.wasRead ?? true }
+    func shares(_ other: Self) -> Bool {
+        if let backing { return backing === other.backing }
+        return other.backing == nil && LocalMentionIndex.sharesRows(rows, other.rows)
+    }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        if lhs.shares(rhs) { return true }
+        guard let before = try? lhs.checked(), let after = try? rhs.checked() else { return false }
+        return before == after
+    }
+}
+
 struct InboxSnapshot: Codable, Equatable {
     var version = 1
     let account: String
     var cursor: [UInt8] = []
     var syncContinuation: InboxSyncContinuation?
-    var messages: [ChatMessage] = []
+    @InboxMessageRows var messages: [ChatMessage] = []
+
+    mutating func deferMessages(_ load: @escaping () throws -> [ChatMessage]) {
+        _messages = .init(deferred: load)
+    }
+    var hasDeferredMessages: Bool { _messages.isDeferred }
+    var didReadDeferredMessages: Bool { _messages.wasRead }
+    func sharesMessages(with other: Self) -> Bool { _messages.shares(other._messages) }
+    func checkedMessages() throws -> [ChatMessage] { try _messages.checked() }
+    func metadata() -> Self { var value = self; value.messages = []; return value }
     var deferred: [DeferredCommand] = []
     var deferredOverflow: [ArchivedDeferredCommand]?
     var unread: [String: Int] = [:]
@@ -1359,7 +1482,7 @@ struct InboxSnapshot: Codable, Equatable {
         if deferredOverflow?.isEmpty == true { deferredOverflow = nil }
     }
 
-    func validate(for account: String) throws {
+    func validate(for account: String, sqlite: Bool = false, partialRows: Bool = false) throws {
         guard syncContinuation?.isValid(for: cursor) ?? true,
               contactChanges?.valid(own: account) ?? true,
               mediaDownloadPolicy?.isValid ?? true,
@@ -1391,7 +1514,8 @@ struct InboxSnapshot: Codable, Equatable {
         else { throw InboxError.invalidSnapshot }
         if let unreadMessageKeys {
             let incoming = Set(messages.lazy.filter { !$0.outgoing && !$0.isLocal }.map(\.key))
-            guard unreadMessageKeys.isSubset(of: incoming),
+            let keysToCheck = partialRows ? unreadMessageKeys.intersection(messages.lazy.map(\.key)) : unreadMessageKeys
+            guard keysToCheck.isSubset(of: incoming),
                   Dictionary(grouping: unreadMessageKeys, by: \.threadID).mapValues(\.count) == unread
             else { throw InboxError.invalidSnapshot }
         }
@@ -1468,21 +1592,21 @@ struct InboxSnapshot: Codable, Equatable {
               !peers.contains(account.lowercased()), Set(acceptances.map(\.operation)).count == acceptances.count
         else { throw InboxError.invalidSnapshot }
         guard version == 1, self.account == account, cursor.count <= 4096 else { throw InboxError.invalidSnapshot }
-        guard messages.count <= Self.maxMessages,
-              messages.reduce(0, { $0 + $1.protectedAttachmentBytes }) <= Self.maxAttachmentEvidenceBytes,
+        guard sqlite || (messages.count <= Self.maxMessages &&
+              messages.reduce(0, { $0 + $1.protectedAttachmentBytes }) <= Self.maxAttachmentEvidenceBytes &&
               messages.reduce(0, { $0 + ($1.embeddedQuote.map { $0.textBudget + $0.linkBudget } ?? 0) })
-                  <= Self.maxEmbeddedQuoteBytes
+                  <= Self.maxEmbeddedQuoteBytes)
         else { throw InboxError.overLimit }
         guard
               Set(messages.map(\.key)).count == messages.count,
               deferred.count <= DeferredProjectionBudget.items,
-              messages.reduce(0, { $0 + ($1.attachedLink?.channelsCoverPacket?.count ?? 0) }) <= 512 * 1024,
+              sqlite || messages.reduce(0, { $0 + ($1.attachedLink?.channelsCoverPacket?.count ?? 0) }) <= 512 * 1024,
               deferred.reduce(0, { $0 + $1.payload.count }) <= DeferredProjectionBudget.bytes,
               (deferredOverflow?.count ?? 0) <= DeferredProjectionBudget.archiveItems,
               (deferredOverflow?.reduce(0, { $0 + $1.payload.count }) ?? 0) <= DeferredProjectionBudget.archiveBytes,
-              unread.values.allSatisfy({ (1...Self.maxMessages).contains($0) }),
-              (recalled?.count ?? 0) <= Self.maxMessages,
-              (recallAttempts?.count ?? 0) <= Self.maxMessages,
+              unread.values.allSatisfy({ $0 > 0 && (sqlite || $0 <= Self.maxMessages) }),
+              sqlite || (recalled?.count ?? 0) <= Self.maxMessages,
+              sqlite || (recallAttempts?.count ?? 0) <= Self.maxMessages,
               Set((recallAttempts ?? []).map(\.key)).count == (recallAttempts?.count ?? 0),
               recallAttempts?.allSatisfy({ item in
                   !item.key.threadID.isEmpty && item.key.threadID.utf8.count <= 256 &&
@@ -1574,8 +1698,7 @@ struct InboxSnapshot: Codable, Equatable {
                               message.localPicture == nil && message.quoteServerID == nil
                       } ?? true) &&
                       message.validStaticCard && message.validSystemNotice && message.validCallHistory &&
-                      message.validApplicationMessage &&
-                      (!(recalled?.contains(message.serviceKey) ?? false) || message == message.redacted())
+                      message.validApplicationMessage
               }) else { throw InboxError.invalidSnapshot }
         try directory?.validate()
     }
@@ -1746,6 +1869,13 @@ enum InboxStatus: Equatable {
     }
 }
 
+/// One serial executor for each account store's receive preparation and writes.
+private actor InboxReceiveStorageWorker {
+    func run<Value: Sendable>(_ work: @Sendable () throws -> Value) throws -> Value {
+        try work()
+    }
+}
+
 @Observable
 final class DemoStore {
     private let knownChats: [Chat] = [
@@ -1758,23 +1888,83 @@ final class DemoStore {
     private let source: (any SyncPacketSource)?
     private let boundAccount: String
     private let disk: (any InboxPersistence)?
+    private let sqliteInbox: SQLiteInbox?
+    private var inboxGeneration: Int64?
+    private(set) var storageSpaceShortage = false
+    private(set) var storageDatabaseMissing = false
+    @ObservationIgnored private let receiveStorageWorker = InboxReceiveStorageWorker()
+    @ObservationIgnored private var receiveCommitInProgress = false
+    @ObservationIgnored private var deferredDraftWrites: [String: () -> Void] = [:]
+
+    func afterReceiveCommit(for thread: String, _ action: @escaping () -> Void) -> Bool {
+        guard receiveCommitInProgress, deferredDraftWrites.count < 48 || deferredDraftWrites[thread] != nil else { return false }
+        deferredDraftWrites[thread] = action
+        return true
+    }
+
+    @ObservationIgnored private var deferredLocalRead = Set<String>()
+    @ObservationIgnored private var scopedChangedThreads: Set<String>?
+    @ObservationIgnored private var scopedSummaryChanges: SQLiteInbox.Summary?
+    private var fullTimelineRevision = UUID()
+    private var threadTimelineRevisions: [String: UUID] = [:]
+    func timelineRevision(for thread: String) -> UUID {
+        threadTimelineRevisions[thread] ?? fullTimelineRevision
+    }
+    @ObservationIgnored private var metadataOnlyChange = false
+    @ObservationIgnored private var timelineRows: [MessageKey: [ChatMessage]] = [:]
+    @ObservationIgnored private var timelineServices: [MessageKey: [ChatMessage]] = [:]
+    @ObservationIgnored private var timelineReadBoundaries: [String: ConversationReadBoundary] = [:]
+    @ObservationIgnored private var timelineCachedThread: String?
+    private(set) var timelineContentRevision = UUID()
     private let oldPreferences: UserDefaults?
     private let oldKey = "xiaomei.offline-demo.messages.v1"
     private(set) var snapshot: InboxSnapshot {
         didSet {
             inboxSearchRevision = UUID()
-            if mentionIndex != nil && !LocalMentionIndex.sharesRows(oldValue.messages, snapshot.messages) {
-                mentionIndex = nil
+            let rowsChanged = !metadataOnlyChange && !oldValue.sharesMessages(with: snapshot)
+            if rowsChanged { mentionIndex = nil }
+            if rowsChanged || oldValue.recalled != snapshot.recalled {
+                if sqliteInbox != nil {
+                    conversationIndex = nil
+                    let revision = UUID()
+                    if let affected = scopedChangedThreads, threadTimelineRevisions.count + affected.count < 8_192 {
+                        for thread in affected { threadTimelineRevisions[thread] = revision }
+                        if let delta = scopedSummaryChanges, var cached = databaseSummary {
+                            cached.threads.subtract(affected)
+                            cached.threads.formUnion(delta.threads)
+                            for thread in affected { cached.latest[thread] = delta.latest[thread] }
+                            databaseSummary = cached
+                        } else if !affected.isEmpty { databaseSummary = nil }
+                        if let cachedThread = timelineCachedThread, affected.contains(cachedThread) {
+                            timelineRows = [:]; timelineServices = [:]; timelineReadBoundaries = [:]
+                        }
+                    } else {
+                        fullTimelineRevision = revision
+                        threadTimelineRevisions = [:]; databaseSummary = nil
+                        timelineRows = [:]; timelineServices = [:]; timelineReadBoundaries = [:]
+                    }
+                    timelineContentRevision = revision
+                } else { refreshConversationIndex(from: oldValue, rowsChanged: rowsChanged) }
+                conversationHistoryRevision = UUID()
             }
         }
     }
     private(set) var inboxSearchRevision = UUID()
     @ObservationIgnored private var mentionIndex: LocalMentionIndex?
+    private struct ConversationIndex {
+        var rows: [String: [ChatMessage]]
+        var latest: [String: ChatMessage]
+        var ordered: [String: [ChatMessage]] = [:]
+        var used: [String] = []
+    }
+    @ObservationIgnored private var conversationIndex: ConversationIndex?
+    private var conversationHistoryRevision = UUID()
     private(set) var status: InboxStatus = .ready
     private(set) var lastReceiveCode: InboxReceiveCode?
+    private(set) var lastReceivedRows: [ChatMessage] = []
+    @ObservationIgnored private var databaseSummary: SQLiteInbox.Summary?
     private var isOpen = false
     private var activeText: Set<MessageKey> = []
-    private var activeKeywordWebhooks: Set<UUID> = []
     private(set) var voiceSendProgress: VoiceSendProgress?
     private var reservedVoiceKeys: Set<MessageKey> = []
     @ObservationIgnored private var voiceRetryMemory: (batch: UUID, deadline: ContinuousClock.Instant, audio: VoiceRetryAudio)?
@@ -1808,63 +1998,91 @@ final class DemoStore {
         self.source = source
         self.boundAccount = source.account
         self.disk = disk
+        self.sqliteInbox = nil
         self.oldPreferences = oldPreferences
         self.snapshot = .init(account: boundAccount)
-        open { try Self.loadSnapshot(for: source.account, from: disk) }
+        open()
     }
 
     convenience init(liveAccount: String, disk: any InboxPersistence) {
-        self.init(liveAccount: liveAccount, disk: disk) {
-            try Self.loadSnapshot(for: liveAccount, from: disk)
+        self.init(liveAccount: liveAccount, disk: disk, sqlite: nil) {
+            .init(snapshot: try Self.loadSnapshot(for: liveAccount, from: disk))
         }
     }
 
-    private init(liveAccount: String, disk: any InboxPersistence, load: () throws -> InboxSnapshot?) {
+    private init(liveAccount: String, disk: (any InboxPersistence)?, sqlite: SQLiteInbox?,
+                 load: () throws -> SQLiteInbox.Loaded) {
         self.source = nil
         self.boundAccount = liveAccount
         self.disk = disk
+        self.sqliteInbox = sqlite
         self.oldPreferences = nil
         self.snapshot = .init(account: boundAccount)
         open(load)
     }
 
-    /// A validated value-only checkpoint, transferred from the loader. The
-    /// worker never captures a mutable DemoStore and never writes to disk.
+    /// Transfer the validated state off the main thread. Publishing the
+    /// migration itself requires the caller's current authenticated lease.
     struct PreparedLiveInbox: @unchecked Sendable {
         fileprivate let account: String
         fileprivate let disk: DiskInbox
-        fileprivate let loaded: Result<InboxSnapshot?, InboxError>
+        fileprivate let sqlite: SQLiteInbox?
+        fileprivate let loaded: Result<SQLiteInbox.Loaded, InboxError>
     }
 
     @MainActor
-    static func openLiveInbox(account: String, disk: DiskInbox, permitted: () -> Bool) async -> DemoStore? {
+    static func openLiveInbox(account: String, disk: DiskInbox, sqlite: SQLiteInbox? = nil,
+                              permitted: () -> Bool) async -> DemoStore? {
         guard !Task.isCancelled, permitted() else { return nil }
-        let prepared = await prepareLiveInbox(account: account, disk: disk)
-        // Reconciliation may write to disk. Do not run it when the account,
-        // connection lease or foreground permission changed during the read.
+        var prepared = await prepareLiveInbox(account: account, disk: disk, sqlite: sqlite)
         guard !Task.isCancelled, permitted() else { return nil }
+        if let sqlite, let generation = (try? prepared.loaded.get())?.generation {
+            // The account/lease has been rechecked. Upgrade the derived
+            // indexes off main before exposing this existing inbox.
+            let worker = Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                try sqlite.ensureTimeline(account: account, generation: generation)
+            }
+            do {
+                try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+            } catch is CancellationError { return nil }
+              catch {
+                let issue = error as? InboxError ?? .invalidSnapshot
+                prepared = .init(account: account, disk: disk, sqlite: sqlite, loaded: .failure(issue))
+            }
+            guard !Task.isCancelled, permitted() else { return nil }
+        }
         return openPreparedLiveInbox(prepared)
     }
 
-    static func prepareLiveInbox(account: String, disk: DiskInbox) async -> PreparedLiveInbox {
+    static func prepareLiveInbox(account: String, disk: DiskInbox, sqlite: SQLiteInbox? = nil) async -> PreparedLiveInbox {
         let worker = Task.detached(priority: .userInitiated) {
-            let loaded: Result<InboxSnapshot?, InboxError>
+            let loaded: Result<SQLiteInbox.Loaded, InboxError>
             do {
                 try Task.checkCancellation()
-                loaded = .success(try loadSnapshot(for: account, from: disk))
+                if let sqlite {
+                    guard sqlite.legacy.url == disk.url else { throw InboxError.invalidSnapshot }
+                    loaded = .success(try sqlite.load(account: account, light: true))
+                } else {
+                    loaded = .success(.init(snapshot: try loadSnapshot(for: account, from: disk)))
+                }
+            } catch InboxError.noSpace {
+                loaded = .failure(.noSpace)
+            } catch InboxError.missingDatabase {
+                loaded = .failure(.missingDatabase)
             } catch {
                 loaded = .failure(.invalidSnapshot)
             }
-            return PreparedLiveInbox(account: account, disk: disk, loaded: loaded)
+            return PreparedLiveInbox(account: account, disk: disk, sqlite: sqlite, loaded: loaded)
         }
         return await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
     }
 
-    /// The caller must hold the matching authenticated connection; this step
-    /// can persist recovered state and is deliberately separate from the read.
     @MainActor
     static func openPreparedLiveInbox(_ prepared: PreparedLiveInbox) -> DemoStore {
-        DemoStore(liveAccount: prepared.account, disk: prepared.disk) { try prepared.loaded.get() }
+        DemoStore(liveAccount: prepared.account, disk: prepared.disk, sqlite: prepared.sqlite) {
+            try prepared.loaded.get()
+        }
     }
 
     private static func loadSnapshot(for account: String, from disk: (any InboxPersistence)?) throws -> InboxSnapshot? {
@@ -1876,16 +2094,38 @@ final class DemoStore {
     }
 
     private func open() {
-        open { try Self.loadSnapshot(for: boundAccount, from: disk) }
+        open {
+            if let sqliteInbox { return try sqliteInbox.load(account: boundAccount, light: true) }
+            return .init(snapshot: try Self.loadSnapshot(for: boundAccount, from: disk))
+        }
     }
 
-    private func open(_ load: () throws -> InboxSnapshot?) {
+    private func open(_ load: () throws -> SQLiteInbox.Loaded) {
         do {
-            if let loaded = try load() {
+            let checkpoint = try load()
+            var opened = checkpoint.snapshot
+            if let sqliteInbox {
+                let initial = checkpoint.snapshot ?? .init(account: boundAccount)
+                let generation = try checkpoint.generation ?? sqliteInbox.initialize(initial)
+                try sqliteInbox.ensureTimeline(account: boundAccount, generation: generation)
+                try sqliteInbox.finishMigration()
+                inboxGeneration = generation
+                opened = sqliteInbox.deferHistory(initial, generation: generation)
+                storageSpaceShortage = false
+                storageDatabaseMissing = false
+            }
+            if let loaded = opened {
                 snapshot = loaded
                 var recovered = loaded
-                for i in recovered.messages.indices where recovered.messages[i].delivery?.phase == .submitting {
-                    recovered.messages[i].delivery?.phase = .needsReview
+                let recoverSubmissions: Bool
+                if let sqliteInbox, let inboxGeneration {
+                    recoverSubmissions = try sqliteInbox.hasPending(4, account: boundAccount, generation: inboxGeneration)
+                } else { recoverSubmissions = true }
+                if recoverSubmissions {
+                    recovered.messages = try recovered.checkedMessages()
+                    for i in recovered.messages.indices where recovered.messages[i].delivery?.phase == .submitting {
+                        recovered.messages[i].delivery?.phase = .needsReview
+                    }
                 }
                 for i in (recovered.recallAttempts ?? []).indices
                     where recovered.recallAttempts?[i].phase == .submitting {
@@ -1924,6 +2164,12 @@ final class DemoStore {
             status = snapshot.syncContinuation == nil ? .ready : .continuing(0)
             directoryStatus = snapshot.directory?.more == true ? .partial : .ready
             isOpen = true
+        } catch InboxError.noSpace {
+            storageSpaceShortage = true
+            status = .storageLimit
+        } catch InboxError.missingDatabase {
+            storageDatabaseMissing = true
+            status = .failed
         } catch {
             status = .failed
         }
@@ -1932,7 +2178,7 @@ final class DemoStore {
     var chats: [Chat] {
         let seed = source == nil ? [] : knownChats
         let known = Set(seed.map(\.id))
-        let discovered = Set(snapshot.messages.map(\.threadID))
+        let discovered = knownConversationIDs()
             .union(snapshot.directory?.createdRooms ?? []).subtracting(known)
         return seed + discovered.sorted().map(describe)
     }
@@ -2020,7 +2266,10 @@ final class DemoStore {
 
     func isKnownIdentity(_ id: String) -> Bool {
         if id == Chat.fileTransferID { return fileTransferConversation != nil }
-        return snapshot.directory?.identities.contains(id) == true || chats.contains(where: { $0.id == id }) || isContactRemoved(id) || isGroupDeparted(id)
+        if snapshot.directory?.identities.contains(id) == true || snapshot.directory?.createdRooms?.contains(id) == true ||
+            isContactRemoved(id) || isGroupDeparted(id) { return true }
+        if source != nil && knownChats.contains(where: { $0.id == id }) { return true }
+        return knownConversationIDs().contains(id)
     }
 
     func isContactRemoved(_ id: String) -> Bool { snapshot.directory?.removedContacts?.contains(id) == true }
@@ -2092,7 +2341,7 @@ final class DemoStore {
     private func directoryNamePeers(_ directory: DirectoryCache) -> Set<String> {
         // A synced thread can need an exact contact lookup even before its
         // ID arrives in the inventory. Names alone do not add membership.
-        directory.identities.union(snapshot.messages.lazy.map(\.threadID))
+        directory.identities.union(knownConversationIDs())
     }
 
     func pendingDirectoryNames(excluding attempted: Set<String>, prioritizing priority: [String] = [],
@@ -2818,7 +3067,12 @@ final class DemoStore {
         }
     }
 
-    var syncedMessageCount: Int { snapshot.messages.lazy.filter { !$0.isLocal }.count }
+    var syncedMessageCount: Int {
+        if let sqliteInbox, let inboxGeneration {
+            return (try? sqliteInbox.syncedCount(account: boundAccount, generation: inboxGeneration)) ?? 0
+        }
+        return snapshot.messages.lazy.filter { !$0.isLocal }.count
+    }
     var unreadCount: Int { snapshot.unread.values.reduce(0, +) }
     var hasOpenLiveInbox: Bool { source == nil && isOpen }
 
@@ -2851,7 +3105,7 @@ final class DemoStore {
     }
 
     var foregroundChatAlertsEnabled: Bool {
-        hasOpenLiveInbox && snapshot.foregroundChatAlerts == true
+        hasOpenLiveInbox && snapshot.foregroundChatAlerts != false
     }
 
     @discardableResult
@@ -2861,17 +3115,17 @@ final class DemoStore {
     }
 
     var foregroundChatSoundEnabled: Bool {
-        hasOpenLiveInbox && snapshot.foregroundChatSound == true
+        hasOpenLiveInbox && snapshot.foregroundChatSound != false
     }
 
     @discardableResult
     func setForegroundChatSound(_ enabled: Bool) -> Bool {
         guard hasOpenLiveInbox, !enabled || foregroundChatAlertsEnabled else { return false }
-        return edit { $0.foregroundChatSound = enabled ? true : nil }
+        return edit { $0.foregroundChatSound = enabled }
     }
 
-    func permitsForegroundChatSound(_ key: MessageKey, now: Date = .now) -> Bool {
-        foregroundChatSoundEnabled && foregroundChatAlertTarget(key, now: now) != nil
+    func permitsForegroundChatSound(_ key: MessageKey) -> Bool {
+        foregroundChatSoundEnabled && foregroundChatAlertTarget(key) != nil
     }
 
     var foregroundCallSoundEnabled: Bool {
@@ -2909,47 +3163,69 @@ final class DemoStore {
 
     func clearNotificationReaders() { notificationReaders.removeAll() }
 
-    private func canNotify(thread: String, now: Date) -> Bool {
-        guard foregroundChatAlertsEnabled, thread != boundAccount, canMessageIdentity(thread),
-              !notificationReaders.values.contains(thread),
-              snapshot.threadPreferences?[thread]?.muted == false,
-              pendingThreadPreference(thread) == nil,
-              snapshot.contactChanges?.pending.contains(thread) != true,
-              let checked = snapshot.unmutedObservedAt?[thread] else { return false }
-        return (0...900).contains(now.timeIntervalSince(checked))
+    typealias ForegroundChatAlertSkip = MessageAlertSkip
+    typealias ForegroundChatAlertDecision = MessageAlertDecision
+
+    private func notificationBlock(for thread: String) -> ForegroundChatAlertSkip? {
+        if !foregroundChatAlertsEnabled { return .disabled }
+        if thread == boundAccount || !canMessageIdentity(thread) { return .unavailable }
+        if isMuted(thread) { return .muted }
+        if pendingThreadPreference(thread)?.kind == .mute { return .pendingMute }
+        if notificationReaders.values.contains(thread) { return .reading }
+        // A directory lookup is not itself a mute change. Use the current
+        // cached mute preference while unrelated contact fields refresh.
+        return nil
     }
 
-    // Only exact newly committed unread rows within this foreground round.
+    // Evaluate only rows newly committed by the scoped receive. A real
+    // incoming row, not the reason the sync started, drives the reminder.
+    func foregroundChatAlertDecision(excluding known: Set<MessageKey>, since start: Date,
+                                     now: Date = .now) -> ForegroundChatAlertDecision? {
+        let unread = snapshot.unreadMessageKeys ?? []
+        let notBefore = max(start.addingTimeInterval(-2), now.addingTimeInterval(-120))
+        return MessageAlertPolicy.decide(recentNoticeRows(since: notBefore).reversed(), start: start, now: now,
+                                         unread: unread) { row in
+            guard !row.isLocal, !row.isSystemNotice, row.callHistory == nil, !row.outgoing,
+                  !known.contains(row.key), !isRecalled(row.serviceKey) else { return nil }
+            return (row.key, row.date)
+        } blocked: { key in notificationBlock(for: key.threadID) }
+    }
+
     func newestForegroundChatAlert(excluding known: Set<MessageKey>, since start: Date,
                                    now: Date = .now) -> MessageKey? {
-        guard foregroundChatAlertsEnabled, let unread = snapshot.unreadMessageKeys else { return nil }
-        let notBefore = max(start.addingTimeInterval(-2), now.addingTimeInterval(-120))
-        return snapshot.messages.reversed().first { row in
-            !row.isLocal && !row.isSystemNotice && row.callHistory == nil && !row.outgoing && !known.contains(row.key) &&
-                unread.contains(row.key) && !isRecalled(row.serviceKey) &&
-                row.date >= notBefore && row.date <= now.addingTimeInterval(10) &&
-                canNotify(thread: row.threadID, now: now)
-        }?.key
+        guard foregroundChatAlertsEnabled,
+              case .show(let key) = foregroundChatAlertDecision(excluding: known, since: start, now: now) else { return nil }
+        return key
     }
 
-    func foregroundChatAlertTarget(_ key: MessageKey, now: Date = .now) -> (Chat, MessageKey)? {
-        guard canNotify(thread: key.threadID, now: now), snapshot.unreadMessageKeys?.contains(key) == true,
+    func foregroundChatAlertTarget(_ key: MessageKey) -> (Chat, MessageKey)? {
+        guard notificationBlock(for: key.threadID) == nil, snapshot.unreadMessageKeys?.contains(key) == true,
               let row = localReadMessage(key, thread: key.threadID), !row.outgoing, !row.isSystemNotice,
               row.callHistory == nil else { return nil }
         return (describe(key.threadID), key)
     }
 
+    func canReviewForegroundReply(_ key: MessageKey, now: Date = .now) -> Bool {
+        // A banner alone does not extend the stricter gate for submitting a reply.
+        guard TextDelivery.validServerID(key.serverOrLocalID),
+              pendingThreadPreference(key.threadID) == nil,
+              snapshot.contactChanges?.pending.contains(key.threadID) != true,
+              snapshot.threadPreferences?[key.threadID]?.muted == false,
+              let checked = snapshot.unmutedObservedAt?[key.threadID],
+              (0...900).contains(now.timeIntervalSince(checked)) else { return false }
+        return foregroundChatAlertTarget(key) != nil
+    }
+
     func reviewForegroundReply(_ key: MessageKey, now: Date = .now,
                                at instant: ContinuousClock.Instant = .now) -> ForegroundReplyReview? {
-        guard TextDelivery.validServerID(key.serverOrLocalID), foregroundChatAlertTarget(key, now: now) != nil else { return nil }
+        guard canReviewForegroundReply(key, now: now) else { return nil }
         return .init(id: UUID(), account: boundAccount, source: key, deadline: instant + .seconds(120))
     }
 
     func permitsForegroundReply(_ review: ForegroundReplyReview, now: Date = .now,
                                  at instant: ContinuousClock.Instant = .now) -> Bool {
         review.account == boundAccount && instant < review.deadline &&
-            TextDelivery.validServerID(review.source.serverOrLocalID) &&
-            foregroundChatAlertTarget(review.source, now: now) != nil
+            canReviewForegroundReply(review.source, now: now)
     }
 
     func ownsForegroundReply(_ intent: TextSubmission, review: ForegroundReplyReview, now: Date = .now,
@@ -2984,15 +3260,15 @@ final class DemoStore {
         guard edit({ $0.messages.append(row) }) else { return nil }
         guard await deliverPreparedText(row.key, intent: .init(delivery: delivery, body: body, confirmedRecipient: recipient),
                                         using: driver) else { return .needsReview }
-        return snapshot.messages.first { $0.key == row.key }?.delivery?.phase ?? .needsReview
+        return storedRow(row.key)?.delivery?.phase ?? .needsReview
     }
 
-    var mediaDownloadPolicy: MediaDownloadPolicy { snapshot.mediaDownloadPolicy ?? .init() }
+    var mediaDownloadPolicy: MediaDownloadPolicy { (snapshot.mediaDownloadPolicy ?? .init()).wifiOnly }
 
     @discardableResult
     func saveMediaDownloadPolicy(_ policy: MediaDownloadPolicy) -> Bool {
         guard source == nil, policy.isValid else { return false }
-        return edit { $0.mediaDownloadPolicy = policy }
+        return edit { $0.mediaDownloadPolicy = policy.wifiOnly }
     }
 
     private var syncedMessagesByKey: [MessageKey: ChatMessage] {
@@ -3001,14 +3277,29 @@ final class DemoStore {
     }
 
     private var visibleMessages: [ChatMessage] {
-        let synced = syncedMessagesByKey
-        return snapshot.messages.filter { message in
-            guard message.attachedVoice?.isHiddenStream != true else { return false }
+        Self.projectVisible(snapshot.messages, recalled: snapshot.recalled ?? [])
+    }
+
+    static func projectVisible(_ rows: [ChatMessage], recalled: Set<MessageKey>) -> [ChatMessage] {
+        let synced = Dictionary(uniqueKeysWithValues: rows.lazy.filter { !$0.isLocal }.map { ($0.key, $0) })
+        let sparseText = Set(rows.lazy.compactMap { row -> MessageKey? in
+            guard row.isLocal, row.outgoing, row.delivery?.phase == .accepted, TextDelivery.canBeQueued(row),
+                  !row.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let echo = synced[row.serviceKey], echo.outgoing,
+                  echo.isUnsupportedApplicationMessage ||
+                    (recalled.contains(echo.serviceKey) && echo == echo.redacted()) ||
+                    (TextDelivery.canBeQueued(echo) && echo.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            else { return nil }
+            return echo.key
+        })
+        return rows.filter { message in
+            guard message.attachedVoice?.isHiddenStream != true,
+                  message.isLocal || !sparseText.contains(message.key) else { return false }
             guard message.delivery?.phase == .accepted, let canonical = synced[message.serviceKey],
                   canonical.outgoing else {
                 return true
             }
-            if snapshot.recalled?.contains(message.serviceKey) == true { return false }
+            if recalled.contains(message.serviceKey) { return sparseText.contains(canonical.key) }
             return !Self.matchesSendProjection(message, canonical)
         }
     }
@@ -3033,6 +3324,58 @@ final class DemoStore {
         }
         return TextDelivery.canBeQueued(canonical) && canonical.attachedForward == nil &&
             canonical.body == message.body && canonical.quoteServerID == message.quoteServerID
+    }
+
+    private(set) var sentMediaRevision = UUID()
+
+    func invalidateSentMediaPreviews() { sentMediaRevision = UUID() }
+
+    private func sentMediaReference(receipt: ChatMessage) -> SentMediaReference? {
+        guard hasOpenLiveInbox, receipt.isLocal, receipt.outgoing,
+              let delivery = receipt.delivery, delivery.phase == .accepted, delivery.account == boundAccount,
+              delivery.recipient == receipt.threadID, delivery.serverID.map(TextDelivery.validServerID) == true,
+              canReadLocalThread(receipt.threadID), !isRecalled(receipt.serviceKey) else { return nil }
+        let kind: SentMediaReference.Kind
+        let name: String
+        if receipt.localPicture == true { (kind, name) = (.picture, "photo.jpg") }
+        else if receipt.attachedVideo != nil { (kind, name) = (.video, "video.mp4") }
+        else if let file = receipt.attachedFile { (kind, name) = (.file, file.name) }
+        else if receipt.attachedVoice != nil { (kind, name) = (.voice, "voice.wav") }
+        else if receipt.attachedSticker != nil { (kind, name) = (.sticker, "sticker.gif") }
+        else { return nil }
+        return .init(account: boundAccount, key: receipt.serviceKey, operation: delivery.operation, kind: kind, filename: name)
+    }
+
+    func sentMediaReference(for row: ChatMessage, cachedOnly: Bool = false) -> SentMediaReference? {
+        guard row.outgoing, row.localPicture == true || row.attachedImage != nil || row.attachedVideo != nil ||
+            row.attachedFile != nil || row.attachedVoice != nil || row.attachedSticker != nil else { return nil }
+        if row.isLocal { return sentMediaReference(receipt: row) }
+        guard !isRecalled(row.key), let receipt = serviceRows(row.key, cachedOnly: cachedOnly).first(where: {
+            $0.isLocal && $0.delivery?.phase == .accepted && $0.serviceKey == row.key
+        }), Self.matchesSendProjection(receipt, row) else { return nil }
+        return sentMediaReference(receipt: receipt)
+    }
+
+    func retainedSentMediaSlots() -> [AccountMediaCache.Slot] {
+        snapshot.messages.lazy.compactMap { self.sentMediaReference(receipt: $0) }.flatMap { ref in
+            ref.kind == .video ? [ref.slot(), ref.slot(poster: true)] : [ref.slot()]
+        }
+    }
+
+    func permitsSentMedia(_ reference: SentMediaReference, cachedOnly: Bool = false) -> Bool {
+        guard reference.account == boundAccount, let receipt = serviceRows(reference.key, cachedOnly: cachedOnly).first(where: {
+            $0.threadID == reference.key.threadID && $0.delivery?.operation == reference.operation
+        }) else { return false }
+        return sentMediaReference(receipt: receipt) == reference
+    }
+
+    @MainActor
+    private func retainSentMedia(_ source: SentMediaSource?, for key: MessageKey) async {
+        guard let source, let row = storedRow(key),
+              let ref = sentMediaReference(receipt: row) else { return }
+        await source.cache(at: ref)
+        if permitsSentMedia(ref) { invalidateSentMediaPreviews() }
+        else if isRecalled(ref.key) { await AccountMediaCache.shared.remove(account: ref.account, message: ref.key) }
     }
 
     static let sendSlotLimit = 500
@@ -3068,14 +3411,235 @@ final class DemoStore {
 
     private func canReserveSendSlots(_ count: Int = 1) -> Bool {
         guard isOpen, (1...Self.sendSlotLimit).contains(count),
-              count <= InboxSnapshot.maxMessages - snapshot.messages.count else { return false }
+              sqliteInbox != nil || count <= InboxSnapshot.maxMessages - snapshot.messages.count else { return false }
         let localCount = snapshot.messages.lazy.filter(\.isLocal).count
         if localCount <= Self.sendSlotLimit - count { return true }
         return source == nil && occupiedSendSlots <= Self.sendSlotLimit - count
     }
 
+    var usesIndexedHistory: Bool { sqliteInbox != nil && inboxGeneration != nil }
+    var historyStorageRevision: Int64? { inboxGeneration }
+
+    private func overview() -> SQLiteInbox.Summary? {
+        guard let sqliteInbox, let inboxGeneration else { return nil }
+        if let databaseSummary { return databaseSummary }
+        let result = try? sqliteInbox.summaries(account: boundAccount, generation: inboxGeneration)
+        databaseSummary = result
+        return result
+    }
+
+    private func knownConversationIDs() -> Set<String> {
+        if usesIndexedHistory { return overview()?.threads ?? [] }
+        prepareConversationIndex()
+        return Set(conversationIndex?.rows.keys.map { $0 } ?? [])
+    }
+
+    @MainActor
+    func loadTimeline(_ thread: String, request: SQLiteInbox.WindowRequest) async throws -> SQLiteInbox.Window {
+        guard let sqliteInbox else { throw InboxError.invalidSnapshot }
+        let account = boundAccount
+        var accepted: SQLiteInbox.Window?
+        // The read transaction is consistent, but a send/sync can commit
+        // between capture and opening it. Distinguish that from view
+        // cancellation so a first page is never silently abandoned.
+        for attempt in 0..<4 {
+            try Task.checkCancellation()
+            guard isOpen, canReadLocalThread(thread), let generation = inboxGeneration else {
+                throw InboxError.invalidSnapshot
+            }
+            let revision = timelineRevision(for: thread)
+            let worker = Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                return try sqliteInbox.window(thread: thread, request: request, account: account, generation: generation)
+            }
+            do {
+                let result = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+                try Task.checkCancellation()
+                guard isOpen, canReadLocalThread(thread) else { throw InboxError.invalidSnapshot }
+                if revision == timelineRevision(for: thread) {
+                    accepted = result
+                    break
+                }
+            } catch InboxError.conflictingReplay {
+                try Task.checkCancellation()
+                guard inboxGeneration != generation || timelineRevision(for: thread) != revision else {
+                    throw InboxError.conflictingReplay
+                }
+            }
+            if attempt < 3 {
+                try await Task.sleep(for: .milliseconds(20 << attempt))
+            }
+        }
+        guard let data = accepted else { throw InboxError.conflictingReplay }
+        if timelineCachedThread != thread {
+            timelineRows = [:]; timelineServices = [:]
+            timelineReadBoundaries = [:]
+            timelineCachedThread = thread
+        }
+        if timelineRows.count + data.rowsByKey.count > 1_024 {
+            timelineRows.removeAll(keepingCapacity: true)
+            timelineServices.removeAll(keepingCapacity: true)
+        }
+        timelineRows.merge(data.rowsByKey) { _, new in new }
+        timelineServices.merge(data.services) { _, new in new }
+        if data.didReadBoundary { timelineReadBoundaries[thread] = data.readBoundary }
+        return data
+    }
+
+    /// Keep quote and receipt lookups for the current presentation window;
+    /// evicted rows can be looked up again when that page is read.
+    func retainTimelineCache(_ rows: [ChatMessage], in thread: String) {
+        guard timelineCachedThread == thread else { return }
+        var keys = Set<MessageKey>()
+        var serviceKeys = Set<MessageKey>()
+        for row in rows {
+            keys.insert(row.key)
+            if let quote = row.quoteKey { keys.insert(quote) }
+            if row.outgoing { serviceKeys.insert(row.serviceKey) }
+        }
+        timelineRows = timelineRows.filter { keys.contains($0.key) }
+        timelineServices = timelineServices.filter { serviceKeys.contains($0.key) }
+    }
+
+    func cachedConversationReadBoundary(_ thread: String) -> ConversationReadBoundary? {
+        if usesIndexedHistory { return timelineReadBoundaries[thread] }
+        return conversationReadBoundary(thread)
+    }
+
+    func timelinePage(_ thread: String, before: ChatMessage? = nil) throws -> SQLiteInbox.Page {
+        guard isOpen, canReadLocalThread(thread), let sqliteInbox, let inboxGeneration else {
+            throw InboxError.invalidSnapshot
+        }
+        return try sqliteInbox.page(thread: thread, before: before, account: boundAccount, generation: inboxGeneration)
+    }
+
+    func timelineContext(_ key: MessageKey, in thread: String) throws -> (older: Bool, rows: [ChatMessage], newer: Bool) {
+        guard let target = timelineTarget(key, in: thread), let sqliteInbox, let inboxGeneration else {
+            throw InboxError.invalidSnapshot
+        }
+        let older = try sqliteInbox.page(thread: thread, before: target, limit: 29, account: boundAccount, generation: inboxGeneration)
+        let newer = try sqliteInbox.page(thread: thread, after: target, limit: 30, account: boundAccount, generation: inboxGeneration)
+        return (older.hasOlder, older.rows + [target] + newer.rows, newer.hasOlder)
+    }
+
+    func timelineNewer(_ thread: String, after: ChatMessage) throws -> SQLiteInbox.Page {
+        guard canReadLocalThread(thread), let sqliteInbox, let inboxGeneration else { throw InboxError.invalidSnapshot }
+        return try sqliteInbox.page(thread: thread, after: after, account: boundAccount, generation: inboxGeneration)
+    }
+
+    func revalidateTimeline(_ rows: [ChatMessage], in thread: String) throws -> [ChatMessage] {
+        guard canReadLocalThread(thread), rows.allSatisfy({ $0.threadID == thread }),
+              let sqliteInbox, let inboxGeneration else { throw InboxError.invalidSnapshot }
+        return try sqliteInbox.visibleRows(rows.map(\.key), account: boundAccount, generation: inboxGeneration)
+    }
+
+    private func serviceRows(_ key: MessageKey, cachedOnly: Bool = false) -> [ChatMessage] {
+        if let rows = timelineServices[key] { return rows }
+        if let sqliteInbox, let inboxGeneration {
+            if cachedOnly { return [] }
+            return (try? sqliteInbox.serviceRows(key, account: boundAccount, generation: inboxGeneration)) ?? []
+        }
+        return snapshot.messages.filter { $0.serviceKey == key }
+    }
+
+    func timelineTarget(_ key: MessageKey, in thread: String) -> ChatMessage? {
+        guard key.threadID == thread, !isRecalled(key), canReadLocalThread(thread),
+              let sqliteInbox, let inboxGeneration else { return nil }
+        return try? sqliteInbox.visibleRow(key, account: boundAccount, generation: inboxGeneration)
+    }
+
+    private func storedRow(_ key: MessageKey, cachedOnly: Bool = false) -> ChatMessage? {
+        if let rows = timelineRows[key] { return rows.first }
+        if let sqliteInbox, let inboxGeneration {
+            if cachedOnly { return nil }
+            return try? sqliteInbox.selectedRows([key], account: boundAccount, generation: inboxGeneration).first
+        }
+        return snapshot.messages.first { $0.key == key }
+    }
+
+    func recentNoticeRows(since: Date) -> [ChatMessage] {
+        if let sqliteInbox, let inboxGeneration {
+            return (try? sqliteInbox.recent(since: since, account: boundAccount, generation: inboxGeneration)) ?? []
+        }
+        return snapshot.messages
+    }
+
+    func pendingCardRows() -> [ChatMessage] {
+        if let sqliteInbox, let inboxGeneration {
+            return (try? sqliteInbox.pending(2, account: boundAccount, generation: inboxGeneration)) ?? []
+        }
+        return snapshot.messages.filter { $0.pendingCardPacket != nil }
+    }
+
+    /// The inbox list consumes one summary row per thread. Only a chat
+    /// which is actually opened needs a sorted history, and those are bounded.
+    private func prepareConversationIndex() {
+        _ = conversationHistoryRevision
+        guard conversationIndex == nil else { return }
+        let recalled = snapshot.recalled ?? []
+        let rows = Dictionary(grouping: snapshot.messages, by: \.threadID)
+        let latest = rows.compactMapValues {
+            Self.projectVisible($0, recalled: recalled).max(by: Self.messageBefore)
+        }
+        conversationIndex = .init(rows: rows, latest: latest)
+    }
+
+    private func refreshConversationIndex(from old: InboxSnapshot, rowsChanged: Bool) {
+        guard conversationIndex != nil else { return }
+        let recalled = snapshot.recalled ?? []
+        let oldRecalls = old.recalled ?? []
+        var affected = Set<String>()
+        if recalled != oldRecalls {
+            affected.formUnion(oldRecalls.symmetricDifference(recalled).map(\.threadID))
+        }
+        if rowsChanged {
+            let before = old.messages, after = snapshot.messages
+            var prefix = 0
+            while prefix < min(before.count, after.count), before[prefix] == after[prefix] { prefix += 1 }
+            if prefix == before.count {
+                // Fast path for ordinary incoming batches. No regrouping of
+                // other conversations, including their old attachment rows.
+                for row in after.dropFirst(prefix) {
+                    conversationIndex?.rows[row.threadID, default: []].append(row)
+                    affected.insert(row.threadID)
+                }
+            } else {
+                var oldEnd = before.count, newEnd = after.count
+                while oldEnd > prefix, newEnd > prefix, before[oldEnd - 1] == after[newEnd - 1] {
+                    oldEnd -= 1
+                    newEnd -= 1
+                }
+                var replaced = Set(before[prefix..<oldEnd].map(\.threadID))
+                replaced.formUnion(after[prefix..<newEnd].map(\.threadID))
+                let grouped = Dictionary(grouping: after.lazy.filter { replaced.contains($0.threadID) }, by: \.threadID)
+                for thread in replaced { conversationIndex?.rows[thread] = grouped[thread] }
+                affected.formUnion(replaced)
+            }
+        }
+        for thread in affected {
+            let rows = conversationIndex?.rows[thread] ?? []
+            conversationIndex?.latest[thread] = Self.projectVisible(rows, recalled: recalled).max(by: Self.messageBefore)
+            conversationIndex?.ordered.removeValue(forKey: thread)
+        }
+        conversationIndex?.used.removeAll(where: affected.contains)
+    }
+
     func history(_ id: String) -> [ChatMessage] {
-        visibleMessages.filter { $0.threadID == id }.sorted(by: Self.messageBefore)
+        prepareConversationIndex()
+        if let cached = conversationIndex?.ordered[id] {
+            conversationIndex?.used.removeAll(where: { $0 == id })
+            conversationIndex?.used.append(id)
+            return cached
+        }
+        guard let rows = conversationIndex?.rows[id] else { return [] }
+        let sorted = Self.projectVisible(rows, recalled: snapshot.recalled ?? []).sorted(by: Self.messageBefore)
+        if let first = conversationIndex?.used.first, conversationIndex?.used.count == 8 {
+            conversationIndex?.ordered.removeValue(forKey: first)
+            conversationIndex?.used.removeFirst()
+        }
+        conversationIndex?.ordered[id] = sorted
+        conversationIndex?.used.append(id)
+        return sorted
     }
 
     private var readingPositionsDisk: DiskInbox? {
@@ -3083,19 +3647,53 @@ final class DemoStore {
         return .init(url: inbox.url.deletingPathExtension().appendingPathExtension("reading-positions-v1.json"))
     }
 
+    private func indexedReadingPosition(_ thread: String, database: SQLiteInbox, legacy: DiskInbox) throws -> MessageKey? {
+        var saved = try database.localRecords(boundAccount, .reading, key: thread)
+        if saved == nil {
+            let positions = try ConversationReadingPositions.load(account: boundAccount, from: legacy)
+            let rows = try positions.keys.reversed().map {
+                try SQLiteInbox.LocalRecord(key: $0.threadID, record: $0)
+            }
+            try database.importLocalRecords(boundAccount, .reading, rows: rows)
+            saved = try database.localRecords(boundAccount, .reading, key: thread)
+        }
+        guard let row = saved?.first else { return nil }
+        let key = try JSONDecoder().decode(MessageKey.self, from: row.value)
+        guard row.key == thread, key.threadID == thread, ConversationReadingPositions.valid(key)
+        else { throw InboxError.invalidSnapshot }
+        return key
+    }
+
     func conversationReadingAnchor(in thread: String, history: [ChatMessage]) -> MessageKey? {
-        guard isOpen, let disk = readingPositionsDisk,
-              let positions = try? ConversationReadingPositions.load(account: boundAccount, from: disk) else { return nil }
-        return positions.anchor(for: thread, in: history, recalled: snapshot.recalled ?? [])
+        guard isOpen, let disk = readingPositionsDisk else { return nil }
+        let recalled = snapshot.recalled ?? []
+        if let sqliteInbox {
+            guard let key = try? indexedReadingPosition(thread, database: sqliteInbox, legacy: disk),
+                  !recalled.contains(key),
+                  history.contains(where: { $0.key == key && !$0.isLocal && !recalled.contains($0.serviceKey) })
+            else { return nil }
+            return key
+        }
+        return (try? ConversationReadingPositions.load(account: boundAccount, from: disk))?
+            .anchor(for: thread, in: history, recalled: recalled)
     }
 
     func rememberConversationReadingAnchor(_ key: MessageKey?, in thread: String) {
-        guard isOpen, let disk = readingPositionsDisk,
-              var positions = try? ConversationReadingPositions.load(account: boundAccount, from: disk) else { return }
+        guard isOpen, let disk = readingPositionsDisk else { return }
         if let key {
-            guard key.threadID == thread,
-                  snapshot.messages.contains(where: { $0.key == key && isLocalReadRecord($0) }) else { return }
+            guard key.threadID == thread, ConversationReadingPositions.valid(key),
+                  storedRow(key).map(isLocalReadRecord) == true else { return }
         }
+        if let sqliteInbox {
+            do {
+                let previous = try indexedReadingPosition(thread, database: sqliteInbox, legacy: disk)
+                guard previous != key else { return }
+                try sqliteInbox.saveReadingPosition(boundAccount, thread: thread, key: key,
+                                                    limit: ConversationReadingPositions.limit)
+            } catch { return }
+            return
+        }
+        guard var positions = try? ConversationReadingPositions.load(account: boundAccount, from: disk) else { return }
         let previous = positions
         positions.remember(key, for: thread)
         if positions != previous { try? positions.save(to: disk) }
@@ -3112,7 +3710,7 @@ final class DemoStore {
     func conversationGalleryEntry(for key: MessageKey, in thread: String,
                                   allowChannels: Bool) -> ConversationMediaEntry? {
         guard isOpen, key.threadID == thread,
-              let row = snapshot.messages.first(where: { $0.key == key }) else { return nil }
+              let row = storedRow(key) else { return nil }
         return ConversationMediaEntry(row: row, thread: thread, recalled: snapshot.recalled ?? [],
                                       allowChannels: allowChannels)
     }
@@ -3127,16 +3725,6 @@ final class DemoStore {
         return isCachedOrdinaryContact(thread) ? describe(thread) : nil
     }
 
-    func hasReviewedCall(_ key: String) -> Bool {
-        hasOpenLiveInbox && snapshot.reviewedCallKeys?.contains(key) == true
-    }
-
-    func reserveReviewedCall(_ key: String, thread: String) -> Bool {
-        guard localCallChat(thread) != nil, CallDeclineJournal.valid(key), !hasReviewedCall(key),
-              (snapshot.reviewedCallKeys?.count ?? 0) < 512 else { return false }
-        return edit { $0.reviewedCallKeys = ($0.reviewedCallKeys ?? []).union([key]) }
-    }
-
     func localConversationDisplayName(_ thread: String) -> String {
         canReadLocalThread(thread) ? currentTitle(describe(thread)) : thread
     }
@@ -3147,9 +3735,9 @@ final class DemoStore {
         !row.isLocal && !isRecalled(row.serviceKey)
     }
 
-    func localReadMessage(_ key: MessageKey, thread: String) -> ChatMessage? {
+    func localReadMessage(_ key: MessageKey, thread: String, cachedOnly: Bool = false) -> ChatMessage? {
         guard key.threadID == thread, canReadLocalThread(thread) else { return nil }
-        return snapshot.messages.first { $0.key == key && isLocalReadRecord($0) }
+        return storedRow(key, cachedOnly: cachedOnly).flatMap { isLocalReadRecord($0) ? $0 : nil }
     }
 
     func localArchiveThreads() -> [Chat] {
@@ -3247,7 +3835,7 @@ final class DemoStore {
         return row.key
     }
 
-    private static func messageBefore(_ first: ChatMessage, _ second: ChatMessage) -> Bool {
+    static func messageBefore(_ first: ChatMessage, _ second: ChatMessage) -> Bool {
         if first.timestamp != second.timestamp { return first.timestamp < second.timestamp }
         let left = first.attachedVoice?.localPart
         let right = second.attachedVoice?.localPart
@@ -3268,27 +3856,27 @@ final class DemoStore {
         var original: ChatMessage?
     }
 
-    func quoteContext(for message: ChatMessage) -> QuoteContext? {
+    func quoteContext(for message: ChatMessage, cachedOnly: Bool = false) -> QuoteContext? {
         guard let target = message.quoteKey, canReadLocalThread(message.threadID),
               !isRecalled(message.serviceKey) else { return nil }
         if isRecalled(target) { return .init(state: .recalled) }
         if snapshot.quoteBlockedThreads?.contains(target.threadID) == true { return .init(state: .unverified) }
-        let original = localReadMessage(target, thread: message.threadID)
+        let original = localReadMessage(target, thread: message.threadID, cachedOnly: cachedOnly)
         if let excerpt = message.embeddedQuote, excerpt.isValid {
             return .init(state: .embedded, excerpt: excerpt, original: original)
         }
         return .init(state: original == nil ? .missing : .retained, original: original)
     }
 
-    func quotedMedia(for parent: MessageKey) -> EmbeddedQuoteExcerpt? {
-        guard let row = localReadMessage(parent, thread: parent.threadID),
-              let context = quoteContext(for: row), context.state == .embedded,
+    func quotedMedia(for parent: MessageKey, cachedOnly: Bool = false) -> EmbeddedQuoteExcerpt? {
+        guard let row = localReadMessage(parent, thread: parent.threadID, cachedOnly: cachedOnly),
+              let context = quoteContext(for: row, cachedOnly: cachedOnly), context.state == .embedded,
               let excerpt = context.excerpt, excerpt.mediaBytes > 0 else { return nil }
         return excerpt
     }
 
-    func preview(for message: ChatMessage) -> QuotePreview? {
-        guard let context = quoteContext(for: message) else { return nil }
+    func preview(for message: ChatMessage, cachedOnly: Bool = false) -> QuotePreview? {
+        guard let context = quoteContext(for: message, cachedOnly: cachedOnly) else { return nil }
         switch context.state {
         case .recalled: return .recalled
         case .unverified: return .unverified
@@ -3310,6 +3898,10 @@ final class DemoStore {
     }
 
     func displayBody(_ message: ChatMessage) -> String {
+        Self.baseDisplayBody(message, verifiedSenderID: verifiedSender(message)?.id)
+    }
+
+    static func baseDisplayBody(_ message: ChatMessage, verifiedSenderID: String? = nil) -> String {
         if let record = message.callHistory { return record.searchableText }
         if message.localMentionEveryone == true, message.body.hasPrefix(MentionScope.everyonePrefix) {
             return "@所有人\u{2005}" + String(message.body.dropFirst(MentionScope.everyonePrefix.count))
@@ -3321,15 +3913,15 @@ final class DemoStore {
         }
         if let card = message.attachedContact { return "联系人名片 · " + card.headline }
         if let pin = message.attachedLocation { return "位置 · " + pin.headline }
-        if let sender = verifiedSender(message) {
-            let envelope = sender.id + ":\n"
+        if let verifiedSenderID {
+            let envelope = verifiedSenderID + ":\n"
             if message.body.hasPrefix(envelope) { return String(message.body.dropFirst(envelope.count)) }
         }
         return message.body
     }
 
     func staticLocation(for key: MessageKey) -> StaticLocationCard? {
-        guard isOpen, let row = snapshot.messages.first(where: { $0.key == key && !$0.isLocal }),
+        guard isOpen, let row = storedRow(key).flatMap({ $0.isLocal ? nil : $0 }),
               !isRecalled(row.key), !isRecalled(row.serviceKey),
               let card = row.attachedLocation, card.isValid else { return nil }
         return card
@@ -3352,7 +3944,7 @@ final class DemoStore {
     }
 
     func currentCopyableChatText(for key: MessageKey) -> String? {
-        guard let row = snapshot.messages.first(where: { $0.key == key }) else { return nil }
+        guard let row = storedRow(key) else { return nil }
         return copyableChatText(row)
     }
 
@@ -3411,11 +4003,11 @@ final class DemoStore {
 
     /// Only cached, authenticated text originals may be sent as quotes. An
     /// incoming group sender must be verified in this room's membership.
-    func quoteOriginal(_ key: MessageKey) -> QuoteOriginal? {
+    func quoteOriginal(_ key: MessageKey, cachedOnly: Bool = false) -> QuoteOriginal? {
         guard snapshot.recalled?.contains(key) != true,
               snapshot.quoteBlockedThreads?.contains(key.threadID) != true,
               TextDelivery.validServerID(key.serverOrLocalID),
-              let message = snapshot.messages.first(where: { !$0.isLocal && $0.key == key }),
+              let message = storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 }),
               !message.isSystemNotice, message.callHistory == nil, message.applicationMessage == nil,
               message.quoteServerID == nil, message.attachedImage == nil, message.attachedFile == nil, message.attachedVideo == nil, message.attachedVoice == nil,
               message.attachedSticker == nil, message.attachedLink == nil, message.attachedForward == nil,
@@ -3433,18 +4025,18 @@ final class DemoStore {
 
     /// The selected image must still exist in this account snapshot and
     /// must not be recalled. Never accept arbitrary URLs or a pasted packet.
-    func picture(for key: MessageKey) -> AttachedPicture? {
+    func picture(for key: MessageKey, cachedOnly: Bool = false) -> AttachedPicture? {
         guard snapshot.recalled?.contains(key) != true else { return nil }
-        return snapshot.messages.first(where: { $0.key == key && !$0.isLocal })?.attachedImage
+        return storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 })?.attachedImage
     }
 
-    func file(for key: MessageKey) -> AttachedFile? {
+    func file(for key: MessageKey, cachedOnly: Bool = false) -> AttachedFile? {
         guard snapshot.recalled?.contains(key) != true else { return nil }
-        return snapshot.messages.first(where: { $0.key == key && !$0.isLocal })?.attachedFile
+        return storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 })?.attachedFile
     }
 
     func forwarded(for key: MessageKey) -> ForwardedRecord? {
-        guard let row = snapshot.messages.first(where: { !$0.isLocal && $0.key == key }),
+        guard let row = storedRow(key).flatMap({ $0.isLocal ? nil : $0 }),
               !isRecalled(row.serviceKey) else { return nil }
         return row.attachedForward
     }
@@ -3482,8 +4074,8 @@ final class DemoStore {
         }
     }
 
-    func link(for key: MessageKey) -> LinkCard? {
-        guard let row = snapshot.messages.first(where: { $0.key == key }),
+    func link(for key: MessageKey, cachedOnly: Bool = false) -> LinkCard? {
+        guard let row = storedRow(key, cachedOnly: cachedOnly),
               !isRecalled(row.serviceKey) else { return nil }
         return row.attachedLink
     }
@@ -3499,12 +4091,12 @@ final class DemoStore {
     }
 
     func webLink(for key: MessageKey) -> ChatWebLink? {
-        snapshot.messages.first(where: { $0.key == key }).flatMap(webLink(in:))
+        storedRow(key).flatMap(webLink(in:))
     }
 
-    func quotedWebLink(for key: MessageKey) -> ChatWebLink? {
-        guard let row = localReadMessage(key, thread: key.threadID), let target = row.quoteKey,
-              let context = quoteContext(for: row), context.state == .embedded,
+    func quotedWebLink(for key: MessageKey, cachedOnly: Bool = false) -> ChatWebLink? {
+        guard let row = localReadMessage(key, thread: key.threadID, cachedOnly: cachedOnly), let target = row.quoteKey,
+              let context = quoteContext(for: row, cachedOnly: cachedOnly), context.state == .embedded,
               let card = context.excerpt?.link, let address = card.destination else { return nil }
         return .init(id: key, source: .quotedCard(card, target: target), address: address)
     }
@@ -3514,21 +4106,21 @@ final class DemoStore {
         return current == link
     }
 
-    func channelsCard(for key: MessageKey) -> LinkCard? {
-        guard !key.serverOrLocalID.hasPrefix("local-"), let card = link(for: key),
+    func channelsCard(for key: MessageKey, cachedOnly: Bool = false) -> LinkCard? {
+        guard !key.serverOrLocalID.hasPrefix("local-"), let card = link(for: key, cachedOnly: cachedOnly),
               card.kind == .channels, card.channelsPacket != nil, card.isValid else { return nil }
         return card
     }
 
-    func channelsCoverEvidence(for key: MessageKey) -> Data? {
+    func channelsCoverEvidence(for key: MessageKey, cachedOnly: Bool = false) -> Data? {
         guard TextDelivery.validServerID(key.serverOrLocalID), canReadLocalThread(key.threadID),
-              let card = link(for: key), card.isValid else { return nil }
+              let card = link(for: key, cachedOnly: cachedOnly), card.isValid else { return nil }
         return card.coverEvidence
     }
 
-    func sticker(for key: MessageKey) -> AttachedSticker? {
+    func sticker(for key: MessageKey, cachedOnly: Bool = false) -> AttachedSticker? {
         guard snapshot.recalled?.contains(key) != true else { return nil }
-        return snapshot.messages.first(where: { $0.key == key && !$0.isLocal })?.attachedSticker
+        return storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 })?.attachedSticker
     }
 
     func demoSticker(for key: MessageKey) throws -> Data {
@@ -3541,9 +4133,9 @@ final class DemoStore {
         return builtIn.original
     }
 
-    func voice(for key: MessageKey) -> AttachedVoice? {
+    func voice(for key: MessageKey, cachedOnly: Bool = false) -> AttachedVoice? {
         guard snapshot.recalled?.contains(key) != true else { return nil }
-        return snapshot.messages.first(where: { $0.key == key && !$0.isLocal })?.attachedVoice
+        return storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 })?.attachedVoice
     }
 
     func demoVoice(for key: MessageKey) throws -> Data {
@@ -3556,9 +4148,9 @@ final class DemoStore {
         return wav
     }
 
-    func video(for key: MessageKey) -> AttachedVideo? {
+    func video(for key: MessageKey, cachedOnly: Bool = false) -> AttachedVideo? {
         guard snapshot.recalled?.contains(key) != true else { return nil }
-        return snapshot.messages.first(where: { $0.key == key && !$0.isLocal })?.attachedVideo
+        return storedRow(key, cachedOnly: cachedOnly).flatMap({ $0.isLocal ? nil : $0 })?.attachedVideo
     }
 
     func demoVideo(for key: MessageKey, copy: VideoKind) throws -> Data {
@@ -3578,7 +4170,7 @@ final class DemoStore {
                                                  account: boundAccount),
               page.messages.count == 1, let row = page.messages.first,
               row.key == key, let enriched = row.attachedVideo, enriched.enriches(old),
-              let prior = snapshot.messages.first(where: { $0.key == key }) else { return }
+              let prior = storedRow(key) else { return }
         var expected = prior
         expected.attachedVideo = enriched
         guard expected == row else { return }
@@ -3635,10 +4227,12 @@ final class DemoStore {
         let open: Bool
     }
 
-    private init(searchCapture: InboxSearchCapture) {
+    private init(searchCapture: InboxSearchCapture, database: SQLiteInbox? = nil, generation: Int64? = nil) {
         source = searchCapture.demo ? FixturePacketSource() : nil
         boundAccount = searchCapture.committed.account
         disk = nil
+        sqliteInbox = database
+        inboxGeneration = generation
         oldPreferences = nil
         snapshot = searchCapture.committed
         isOpen = searchCapture.open
@@ -3647,10 +4241,106 @@ final class DemoStore {
     @MainActor
     func searchInboxInBackground(_ request: InboxSearchRequest, revision: UUID,
                                  permitted: () -> Bool) async -> InboxSearchResults? {
-        await readInboxInBackground(revision: revision, permitted: permitted) { reader in
-            reader.inboxSearch(request.term, scope: request.scope, messageCategories: request.categories,
-                               messageLimit: request.messageLimit)
+        guard !Task.isCancelled, permitted(), inboxSearchRevision == revision else { return nil }
+        guard let sqliteInbox, inboxGeneration != nil else {
+            return await readInboxInBackground(revision: revision, permitted: permitted) { reader in
+                reader.inboxSearch(request.term, scope: request.scope, messageCategories: request.categories,
+                                   messageLimit: request.messageLimit)
+            }
         }
+        var useFTS = false
+        if request.scope.includes(.messages) {
+            let account = boundAccount
+            do {
+                while !useFTS {
+                    try Task.checkCancellation()
+                    guard permitted(), inboxSearchRevision == revision else { return nil }
+                    // This is a derived index, not a new inbox generation.
+                    // Let the account's receive writer run between batches.
+                    useFTS = try await receiveStorageWorker.run {
+                        try sqliteInbox.buildSearchBatch(account: account)
+                    }
+                    if !useFTS { await Task.yield() }
+                }
+            } catch is CancellationError { return nil }
+              catch {
+                // A missing runtime module or no space for the derived
+                // index must not hide existing messages or require reload.
+                useFTS = false
+            }
+        }
+        guard !Task.isCancelled, permitted(), inboxSearchRevision == revision, let generation = inboxGeneration else {
+            return nil
+        }
+        let capture = InboxSearchCapture(committed: snapshot.metadata(), demo: false, open: isOpen)
+        let hitsUseFTS = useFTS
+        let worker = Task.detached(priority: .userInitiated) {
+            try DemoStore(searchCapture: capture, database: sqliteInbox, generation: generation)
+                .indexedSearch(request, database: sqliteInbox, generation: generation, useFTS: hitsUseFTS)
+        }
+        let result = try? await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+        guard !Task.isCancelled, permitted(), inboxSearchRevision == revision else { return nil }
+        return result
+    }
+
+    private struct SearchRank: Comparable {
+        let stamp: Double
+        let tie: String
+        let part: Int
+        let key: MessageKey
+        init(_ row: ChatMessage) {
+            let voice = row.attachedVoice?.localPart
+            self.stamp = row.timestamp
+            self.tie = voice?.sequence.uuidString ?? row.id
+            self.part = Int(voice?.index ?? 0)
+            self.key = row.key
+        }
+
+        static func < (lhs: Self, rhs: Self) -> Bool {
+            let a = (lhs.stamp, lhs.tie, lhs.part, lhs.key.serverOrLocalID)
+            let b = (rhs.stamp, rhs.tie, rhs.part, rhs.key.serverOrLocalID)
+            if a != b { return a > b }
+            return lhs.key.threadID < rhs.key.threadID
+        }
+    }
+
+    private func indexedSearch(_ request: InboxSearchRequest, database: SQLiteInbox,
+                               generation: Int64, useFTS: Bool) throws -> InboxSearchResults {
+        var result = inboxSearch(request.term, scope: request.scope, messageCategories: request.categories,
+                                 messageLimit: request.messageLimit, includeMessages: false)
+        guard request.scope.includes(.messages) else { return result }
+        let includes: (String) -> Bool = { thread in
+            let business = self.snapshot.directory?.contacts[thread]?.businessKind
+            return request.categories.isEmpty ||
+                ConversationCategory.classify(thread, business: business).map(request.categories.contains) == true
+        }
+        var ranked: [(rank: SearchRank, hit: ConversationSearchHit)] = []
+        let visit: (ChatMessage) -> Void = { row in
+            guard let (text, range) = self.messageSearchMatch(row, term: request.term) else { return }
+            result.messageCount += 1
+            let rank = SearchRank(row)
+            if ranked.count == request.messageLimit, let last = ranked.last, !(rank < last.rank) { return }
+            let chat = self.describe(row.threadID)
+            let hit = ConversationSearchHit(id: row.key, chat: chat, title: self.currentTitle(chat),
+                                            timestamp: row.date, snippet: .init(text, range: range))
+            // FTS postings are not in timeline order. Keep only a bounded
+            // newest-first window and never hold full candidate messages.
+            var low = 0, high = ranked.count
+            while low < high {
+                let mid = (low + high) / 2
+                if ranked[mid].rank < rank { low = mid + 1 } else { high = mid }
+            }
+            ranked.insert((rank, hit), at: low)
+            if ranked.count > request.messageLimit { ranked.removeLast() }
+        }
+        if useFTS {
+            try database.scanSearchMatches(request.term, account: boundAccount, generation: generation,
+                                           includes: includes, visit: visit)
+        } else {
+            try database.scanVisible(account: boundAccount, generation: generation, includes: includes, visit: visit)
+        }
+        result.messages = ranked.map(\.hit)
+        return result
     }
 
     @MainActor
@@ -3669,10 +4359,10 @@ final class DemoStore {
     /// Search only this inbox. A directory hit is not proof of a sendable
     /// identity; opening a result goes through the ordinary write guards.
     func inboxSearch(_ input: String, scope: InboxSearchScope, messageCategories: Set<ConversationCategory>,
-                     messageLimit: Int) -> InboxSearchResults {
+                     messageLimit: Int, includeMessages: Bool = true) -> InboxSearchResults {
         guard !Task.isCancelled, let term = InboxSearchScope.term(input) else { return .init() }
         var results = InboxSearchResults()
-        if scope.includes(.messages) {
+        if includeMessages, scope.includes(.messages) {
             let listing = conversationListing(term, categories: messageCategories, messageLimit: max(1, messageLimit))
             results.messages = listing.messageHits
             results.messageCount = listing.messageMatchCount
@@ -3727,8 +4417,8 @@ final class DemoStore {
                              messageLimit: Int = 0) -> ConversationListing {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let peerQuery = PeerSearchQuery(term)
-        let lookup = Dictionary(grouping: visibleMessages, by: \.threadID)
-        let latest = lookup.compactMapValues { $0.max(by: Self.messageBefore) }
+        if !usesIndexedHistory || !term.isEmpty { prepareConversationIndex() }
+        let latest = usesIndexedHistory ? (overview()?.latest ?? [:]) : (conversationIndex?.latest ?? [:])
         var counts: [ConversationCategory: Int] = [:]
         var totalUnread = 0
         var unclassified = 0
@@ -3751,7 +4441,8 @@ final class DemoStore {
             let title = currentTitle(chat)
             var found = matchesIdentity(chat, query: peerQuery)
             if limit == 0 && found { return true }
-            for row in lookup[chat.id, default: []] {
+            let rows = conversationIndex?.rows[chat.id] ?? []
+            for row in Self.projectVisible(rows, recalled: snapshot.recalled ?? []) {
                 if Task.isCancelled { break }
                 guard let result = messageSearchMatch(row, term: term) else { continue }
                 found = true
@@ -3781,19 +4472,23 @@ final class DemoStore {
 
     private func messageSearchMatch(_ row: ChatMessage, term: String) -> (String, Range<String.Index>)? {
         guard !isRecalled(row.serviceKey) else { return nil }
-        let card = row.attachedLink
-        let bundle = row.attachedForward
-        let contact = row.attachedContact
-        let place = row.attachedLocation
-        let fields: [String?] = [
-            displayBody(row), card?.title, card?.summary, card?.url, card?.source,
-            bundle?.title, bundle?.summary, bundle?.transcript, contact?.nickname,
-            contact?.username, place?.name, place?.address, row.attachedFile?.name,
-        ]
+        let fields = Self.messageSearchFields(row, display: displayBody(row))
         for case let text? in fields {
             if let range = text.localizedStandardRange(of: term), !range.isEmpty { return (text, range) }
         }
         return nil
+    }
+
+    static func messageSearchFields(_ row: ChatMessage, display: String) -> [String?] {
+        let card = row.attachedLink
+        let bundle = row.attachedForward
+        let contact = row.attachedContact
+        let place = row.attachedLocation
+        return [
+            display, card?.title, card?.summary, card?.url, card?.source,
+            bundle?.title, bundle?.summary, bundle?.transcript, contact?.nickname,
+            contact?.username, place?.name, place?.address, row.attachedFile?.name,
+        ]
     }
 
     func refresh() {
@@ -3814,58 +4509,101 @@ final class DemoStore {
 
     @MainActor
     func refreshLive(authorized: () -> Bool, didCommit: () -> Void = {}, fetch: ([UInt8]) async throws -> SyncPage) async {
-        guard source == nil, !Task.isCancelled, authorized() else { return }
+        guard source == nil, !receiveCommitInProgress, !Task.isCancelled, authorized() else { return }
         lastReceiveCode = nil
         if !isOpen {
             if let disk = disk as? DiskInbox {
-                let prepared = await Self.prepareLiveInbox(account: boundAccount, disk: disk)
+                let prepared = await Self.prepareLiveInbox(account: boundAccount, disk: disk, sqlite: sqliteInbox)
                 guard !Task.isCancelled, authorized() else { return }
                 if !isOpen { open { try prepared.loaded.get() } }
             } else { open() }
         }
-        guard isOpen else { lastReceiveCode = .localData; return }
+        guard isOpen else { lastReceiveCode = storageSpaceShortage ? .storage : .localData; return }
+        lastReceivedRows = []
         let baseline = snapshot
-        var staged = baseline
+        let baselineGeneration = inboxGeneration
         var continuation = baseline.syncContinuation ?? .init()
-        if baseline.syncContinuation == nil, !baseline.cursor.isEmpty {
-            _ = continuation.advance(to: baseline.cursor)
-        }
-        // Each page validates independently. Rebind the continuation only
-        // once the entire burst and its unread/recall changes are ready.
-        staged.syncContinuation = nil
-        var known = Self.index(staged)
-        var incoming = false, newIncoming = false
+        var cursor = baseline.cursor
+        if baseline.syncContinuation == nil, !cursor.isEmpty { _ = continuation.advance(to: cursor) }
         do {
-            for index in 1...InboxSyncContinuation.pagesPerBurst {
-                let page = try await fetch(staged.cursor)
+            var pages: [SyncPage] = []
+            for _ in 1...InboxSyncContinuation.pagesPerBurst {
+                let page = try await fetch(cursor)
                 try Task.checkCancellation()
                 guard authorized() else { return }
-                if page.hasMore || page.cursor != staged.cursor {
+                if page.hasMore || page.cursor != cursor {
                     guard continuation.advance(to: page.cursor) else { throw InboxError.noCursorProgress }
                 }
-                for message in page.messages where !message.outgoing && !message.isSystemNotice {
-                    incoming = true
-                    if known[message.key] == nil { newIncoming = true }
-                }
-                try apply(page, to: &staged, known: &known, countUnread: true)
-                if !page.hasMore || index == InboxSyncContinuation.pagesPerBurst {
-                    // If a send receipt, pin, or read state changed during a
-                    // network wait, do not overwrite the newer disk snapshot.
-                    guard snapshot == baseline else { throw InboxError.conflictingReplay }
-                    let added = staged.messages.count - baseline.messages.count
-                    staged.syncContinuation = page.hasMore ? continuation : nil
-                    if staged != baseline {
-                        Self.recordMessageSync(from: baseline, in: &staged)
-                        do { try commitRecallProjection(staged) }
-                        catch InboxError.overLimit { throw InboxError.overLimit }
-                        catch { throw InboxReceiveCode.storage }
-                    }
-                    lastReceiveCode = page.hasMore ? .more : newIncoming ? .saved : incoming ? .replay : .empty
-                    status = page.hasMore ? .continuing(added) : (added > 0 ? .updated(added) : .caughtUp)
-                    didCommit()
-                    return
-                }
+                pages.append(page)
+                cursor = page.cursor
+                if !page.hasMore { break }
             }
+            guard snapshot.sharesMessages(with: baseline), snapshot == baseline,
+                  inboxGeneration == baselineGeneration, let last = pages.last else { throw InboxError.conflictingReplay }
+            let input = ReceiveBatch(baseline: baseline, pages: pages, continuation: last.hasMore ? continuation : nil)
+            if let sqliteInbox, let baselineGeneration {
+                let prepared = try await receiveStorageWorker.run {
+                    try Self.prepareReceive(input, database: sqliteInbox, generation: baselineGeneration)
+                }
+                try Task.checkCancellation()
+                guard authorized() else { return }
+                guard !receiveCommitInProgress, inboxGeneration == baselineGeneration,
+                      snapshot.sharesMessages(with: baseline), snapshot == baseline else { throw InboxError.conflictingReplay }
+                if prepared.hasWrite {
+                    receiveCommitInProgress = true
+                    do {
+                        let commitResult = try await receiveStorageWorker.run {
+                            try Task.checkCancellation()
+                            let generation: Int64
+                            if let rows = prepared.changed {
+                                generation = try sqliteInbox.saveChanges(prepared.staged, rows: rows, generation: baselineGeneration,
+                                    newlyRecalled: (prepared.staged.recalled ?? []).subtracting(prepared.working.recalled ?? []),
+                                    cancellable: true)
+                            } else {
+                                generation = try sqliteInbox.save(prepared.staged, replacing: prepared.working,
+                                                                  generation: baselineGeneration, cancellable: true)
+                            }
+                            // Once the file commits, publish the same generation
+                            // even if the view or connection was cancelled.
+                            let summaries = prepared.affected.flatMap { scope in
+                                scope.isEmpty ? nil : try? sqliteInbox.changedSummaries(threads: scope,
+                                    account: prepared.staged.account, generation: generation)
+                            }
+                            return ReceiveCommit(generation: generation, summaries: summaries)
+                        }
+                        publishSQLiteCommit(prepared.staged, database: sqliteInbox,
+                                            generation: commitResult.generation, affected: prepared.affected,
+                                            summaries: commitResult.summaries)
+                        finishReceiveCommit(permitLocalEdits: !Task.isCancelled && authorized())
+                    } catch {
+                        finishReceiveCommit(permitLocalEdits: !Task.isCancelled && authorized())
+                        switch error {
+                        case InboxError.noSpace, InboxError.overLimit, InboxError.conflictingReplay, is CancellationError:
+                            throw error
+                        default: throw InboxReceiveCode.storage
+                        }
+                    }
+                }
+                guard !Task.isCancelled, authorized() else { return }
+                lastReceivedRows = prepared.received
+                lastReceiveCode = last.hasMore ? .more : prepared.newIncoming ? .saved : prepared.incoming ? .replay : .empty
+                status = last.hasMore ? .continuing(prepared.added) : (prepared.added > 0 ? .updated(prepared.added) : .caughtUp)
+            } else {
+                let prepared = try Self.prepareReceive(input, database: nil, generation: nil)
+                if prepared.hasWrite {
+                    do { try commitRecallProjection(prepared.staged) }
+                    catch InboxError.overLimit { throw InboxError.overLimit }
+                    catch { throw InboxReceiveCode.storage }
+                }
+                lastReceivedRows = prepared.received
+                lastReceiveCode = last.hasMore ? .more : prepared.newIncoming ? .saved : prepared.incoming ? .replay : .empty
+                status = last.hasMore ? .continuing(prepared.added) : (prepared.added > 0 ? .updated(prepared.added) : .caughtUp)
+            }
+            didCommit()
+        } catch is CancellationError {
+            return
+        } catch InboxError.noSpace {
+            if authorized() { storageSpaceShortage = true; lastReceiveCode = .storage; status = .storageLimit }
         } catch InboxError.overLimit {
             if authorized() { lastReceiveCode = .storage; status = .storageLimit }
         } catch {
@@ -3879,6 +4617,105 @@ final class DemoStore {
                 status = .failed
             }
         }
+    }
+
+    private struct ReceiveBatch: @unchecked Sendable {
+        let baseline: InboxSnapshot
+        let pages: [SyncPage]
+        let continuation: InboxSyncContinuation?
+    }
+
+    private struct PreparedReceive: @unchecked Sendable {
+        let working: InboxSnapshot
+        let staged: InboxSnapshot
+        let changed: [ChatMessage]?
+        let affected: Set<String>?
+        let added: Int
+        let incoming: Bool
+        let newIncoming: Bool
+        let received: [ChatMessage]
+        let hasWrite: Bool
+    }
+
+    private struct ReceiveCommit: @unchecked Sendable {
+        let generation: Int64
+        let summaries: SQLiteInbox.Summary?
+    }
+
+    private static func prepareReceive(_ batch: ReceiveBatch, database: SQLiteInbox?, generation: Int64?) throws -> PreparedReceive {
+        let baseline = batch.baseline
+        let narrow = database != nil && generation != nil && (baseline.unreadMessageKeys != nil || baseline.unread.isEmpty)
+        var working = baseline
+        var knownThreads = Set<String>()
+        if narrow, let database, let generation {
+            var keys = Set(batch.pages.flatMap { $0.messages.map(\.key) })
+            let recalls = Set(batch.pages.flatMap { $0.recalls ?? [] })
+            let readThreads = Set(batch.pages.flatMap { ($0.readCutoffs ?? [:]).keys })
+            var threads = readThreads
+            for page in batch.pages {
+                threads.formUnion((page.rosterVersions ?? [:]).keys)
+                threads.formUnion((page.announcementVersions ?? [:]).keys)
+            }
+            keys.formUnion((baseline.unreadMessageKeys ?? []).lazy.filter { readThreads.contains($0.threadID) })
+            let selection = try database.syncSelection(keys: keys, recalls: recalls, threads: threads,
+                                                       account: baseline.account, generation: generation)
+            working.messages = selection.rows
+            knownThreads = selection.knownThreads
+        } else {
+            working.messages = try baseline.checkedMessages()
+        }
+        var staged = working
+        staged.syncContinuation = nil
+        var known = index(working)
+        var incoming = false, newIncoming = false
+        for page in batch.pages {
+            try Task.checkCancellation()
+            for row in page.messages where !row.outgoing && !row.isSystemNotice {
+                incoming = true
+                if known[row.key] == nil { newIncoming = true }
+            }
+            try apply(page, to: &staged, known: &known, countUnread: true, sqlite: database != nil,
+                      partialRows: narrow, knownThreads: knownThreads)
+        }
+        staged.syncContinuation = batch.continuation
+        let hasWrite = staged != working
+        if hasWrite { recordMessageSync(from: working, in: &staged) }
+        let prior = index(working)
+        let received = staged.messages.filter { row in
+            prior[row.key] == nil || (prior[row.key]?.attachedVoice?.streamState == .pending &&
+                                     row.attachedVoice?.streamState != .pending)
+        }
+        let changed = narrow ? staged.messages.filter { $0 != prior[$0.key] } : nil
+        let affected = changed.map {
+            Set($0.map(\.threadID)).union((staged.recalled ?? []).subtracting(working.recalled ?? []).map(\.threadID))
+        }
+        return .init(working: working, staged: staged, changed: changed, affected: affected,
+                     added: staged.messages.count - working.messages.count, incoming: incoming,
+                     newIncoming: newIncoming, received: received, hasWrite: hasWrite)
+    }
+
+    private func publishSQLiteCommit(_ state: InboxSnapshot, database: SQLiteInbox, generation: Int64,
+                                     affected: Set<String>?, summaries: SQLiteInbox.Summary?) {
+        inboxGeneration = generation
+        storageSpaceShortage = false
+        metadataOnlyChange = affected?.isEmpty == true
+        scopedChangedThreads = affected
+        scopedSummaryChanges = summaries
+        snapshot = database.deferHistory(state, generation: generation)
+        scopedChangedThreads = nil
+        scopedSummaryChanges = nil
+        metadataOnlyChange = false
+    }
+
+    private func finishReceiveCommit(permitLocalEdits: Bool) {
+        receiveCommitInProgress = false
+        let reads = deferredLocalRead
+        deferredLocalRead.removeAll()
+        let drafts = deferredDraftWrites
+        deferredDraftWrites.removeAll()
+        guard permitLocalEdits else { return }
+        for thread in reads { markRead(thread) }
+        for action in drafts.values { action() }
     }
 
     private static func index(_ snapshot: InboxSnapshot) -> [MessageKey: ChatMessage] {
@@ -3921,7 +4758,7 @@ final class DemoStore {
         for _ in 0..<8 {
             let packet = try source.packet(since: staged.cursor)
             let page = try RustSync.decode(packet, cursor: staged.cursor, account: staged.account)
-            try apply(page, to: &staged, known: &known, countUnread: countUnread)
+            try Self.apply(page, to: &staged, known: &known, countUnread: countUnread, sqlite: sqliteInbox != nil)
             if !page.hasMore { return staged }
         }
         throw InboxError.overLimit
@@ -3945,10 +4782,10 @@ final class DemoStore {
         // Preserve the exact order and contents of untouched records.
         // Old contact controls never supersede the live relationship.
         staged.removeProjectedDeferred(Set(commands).subtracting(retained))
-        try apply(.init(cursor: original.cursor, hasMore: false, messages: page.messages,
+        try Self.apply(.init(cursor: original.cursor, hasMore: false, messages: page.messages,
                         deferred: [], recalls: page.recalls, quoteBlockedThreads: page.quoteBlockedThreads,
                         friendRequests: page.friendRequests, readCutoffs: page.readCutoffs),
-                  to: &staged, known: &known, countUnread: false)
+                  to: &staged, known: &known, countUnread: false, sqlite: sqliteInbox != nil)
         return staged
     }
 
@@ -3990,7 +4827,7 @@ final class DemoStore {
         Self.recordMessageSync(from: before, in: &after)
         do { try commitRecallProjection(after) }
         catch {
-            // Never leave newly recognized recalled plaintext visible if
+            // Keep newly recognized recall markers visible if
             // the disk rejects the repaired projection. Retain the original
             // commands so the account can try to save the repair later.
             let newlyRecalled = (after.recalled ?? []).subtracting(before.recalled ?? [])
@@ -3999,7 +4836,7 @@ final class DemoStore {
                 var known = Self.index(before)
                 let redactions = SyncPage(cursor: before.cursor, hasMore: false, messages: [],
                                           deferred: [], recalls: Array(newlyRecalled))
-                if (try? apply(redactions, to: &safe, known: &known, countUnread: false, keepRecallCopies: false)) != nil {
+                if (try? Self.apply(redactions, to: &safe, known: &known, countUnread: false, sqlite: sqliteInbox != nil)) != nil {
                     snapshot = safe
                 }
             }
@@ -4012,8 +4849,14 @@ final class DemoStore {
     @discardableResult
     func settlePendingVoices(at now: TimeInterval = Date.now.timeIntervalSince1970) -> Int {
         guard source == nil, isOpen else { return 0 }
+        if let sqliteInbox, let inboxGeneration {
+            guard let pending = try? sqliteInbox.pending(1, account: boundAccount, generation: inboxGeneration),
+                  pending.contains(where: { ($0.attachedVoice?.settleAt ?? 0) <= now }) else { return 0 }
+        }
         let due = snapshot.messages.indices.filter {
-            let voice = snapshot.messages[$0].attachedVoice
+            let row = snapshot.messages[$0]
+            guard !isRecalled(row.serviceKey) else { return false }
+            let voice = row.attachedVoice
             return voice?.streamState == .pending && (voice?.settleAt ?? 0) <= now
         }
         guard !due.isEmpty else { return 0 }
@@ -4080,10 +4923,12 @@ final class DemoStore {
         }
     }
 
-    private func apply(
+    private static func apply(
         _ page: SyncPage, to staged: inout InboxSnapshot,
-        known: inout [MessageKey: ChatMessage], countUnread: Bool, keepRecallCopies: Bool = true
+        known: inout [MessageKey: ChatMessage], countUnread: Bool,
+        sqlite: Bool, partialRows: Bool = false, knownThreads: Set<String> = []
     ) throws {
+        let boundAccount = staged.account
         var unreadKeys = Self.exactUnread(in: staged)
         if let removed = page.contactRemovals, !removed.isEmpty {
             guard removed.count <= 256, removed.allSatisfy({
@@ -4093,7 +4938,7 @@ final class DemoStore {
         }
         if page.stickerLibraryChanged == true { staged.stickerRefreshRevision = UUID() }
         try Self.applyGroupHints(page.rosterVersions, page.announcementVersions, to: &staged,
-                                 threads: known.keys.map(\.threadID) + page.messages.map(\.threadID))
+                                 threads: Array(knownThreads) + known.keys.map(\.threadID) + page.messages.map(\.threadID))
         if let events = page.friendRequests, !events.isEmpty {
             try Self.mergeFriendRequests(events, into: &staged)
         }
@@ -4103,9 +4948,10 @@ final class DemoStore {
             staged.quoteBlockedThreads = markers
         }
         if let recalls = page.recalls, !recalls.isEmpty {
-            Self.markRecalled(Set(recalls), in: &staged, keepCopies: keepRecallCopies)
-            for row in staged.messages where staged.recalled?.contains(row.serviceKey) == true ||
-                (row.quoteKey.map(recalls.contains) == true) {
+            let keys = Set(recalls)
+            Self.markRecalled(keys, in: &staged)
+            unreadKeys.subtract(keys)
+            for row in staged.messages where row.quoteKey.map(keys.contains) == true {
                 known[row.key] = row
             }
         }
@@ -4117,6 +4963,13 @@ final class DemoStore {
                   raw.expandedFromBigXML == nil
             else { throw InboxError.invalidPayload }
             let redacted = staged.recalled?.contains(raw.serviceKey) ?? false
+            // A recall locks the already committed row. Replayed packets
+            // cannot overwrite it or reconstruct a previously erased body.
+            if redacted, let previous = known[raw.key] {
+                guard previous.timestamp == raw.timestamp, previous.outgoing == raw.outgoing
+                else { throw InboxError.conflictingReplay }
+                continue
+            }
             var message = redacted ? raw.redacted() : raw
             if message.quoteKey.map({ staged.recalled?.contains($0) == true }) == true {
                 message.embeddedQuote = nil
@@ -4241,7 +5094,7 @@ final class DemoStore {
             guard readCutoffs.count <= 256,
                   readCutoffs.allSatisfy({ ConversationReadBoundary.validThread($0.key) && $0.key != boundAccount && $0.value > 0 })
             else { throw InboxError.invalidPayload }
-            let visibleThreads = Set(staged.messages.map(\.threadID)).union(staged.directory?.createdRooms ?? [])
+            let visibleThreads = Set(staged.messages.map(\.threadID)).union(knownThreads).union(staged.directory?.createdRooms ?? [])
             var merged = staged.readCutoffs ?? [:]
             for (thread, time) in readCutoffs where visibleThreads.contains(thread) {
                 if merged[thread] != nil || merged.count < 8_000 {
@@ -4257,41 +5110,45 @@ final class DemoStore {
         Self.storeUnread(unreadKeys, in: &staged)
         try staged.retainDeferred(page.deferred)
         guard !(page.hasMore && page.cursor == staged.cursor) else { throw InboxError.noCursorProgress }
-        var coverBudget = 512 * 1024
-        for index in staged.messages.indices.reversed() {
-            guard let count = staged.messages[index].attachedLink?.channelsCoverPacket?.count else { continue }
-            if count <= coverBudget { coverBudget -= count }
-            else {
-                staged.messages[index].attachedLink?.channelsCoverPacket = nil
-                known[staged.messages[index].key] = staged.messages[index]
-            }
-        }
-        var quoteBudget = InboxSnapshot.maxEmbeddedQuoteBytes
-        let directEvidence = staged.messages.reduce(0) { $0 + $1.nonQuoteAttachmentBytes }
-        var quoteMediaBudget = min(512 * 1024, max(0, InboxSnapshot.maxAttachmentEvidenceBytes - directEvidence))
-        for index in staged.messages.indices.reversed() {
-            guard let excerpt = staged.messages[index].embeddedQuote else { continue }
-            let cost = excerpt.textBudget
-            if cost <= quoteBudget {
-                quoteBudget -= cost
-                if excerpt.linkBudget <= quoteBudget { quoteBudget -= excerpt.linkBudget }
+        // Temporary preview budgets belonged to the legacy checkpoint.
+        // The database retains bounded per-message evidence without discarding old previews.
+        if !sqlite {
+            var coverBudget = 512 * 1024
+            for index in staged.messages.indices.reversed() {
+                guard let count = staged.messages[index].attachedLink?.channelsCoverPacket?.count else { continue }
+                if count <= coverBudget { coverBudget -= count }
                 else {
-                    staged.messages[index].embeddedQuote?.link = nil
-                    known[staged.messages[index].key] = staged.messages[index]
-                }
-                if excerpt.mediaBytes <= quoteMediaBudget { quoteMediaBudget -= excerpt.mediaBytes }
-                else {
-                    staged.messages[index].embeddedQuote?.removeMedia()
+                    staged.messages[index].attachedLink?.channelsCoverPacket = nil
                     known[staged.messages[index].key] = staged.messages[index]
                 }
             }
-            else {
-                staged.messages[index].embeddedQuote = nil
-                known[staged.messages[index].key] = staged.messages[index]
+            var quoteBudget = InboxSnapshot.maxEmbeddedQuoteBytes
+            let directEvidence = staged.messages.reduce(0) { $0 + $1.nonQuoteAttachmentBytes }
+            var quoteMediaBudget = min(512 * 1024, max(0, InboxSnapshot.maxAttachmentEvidenceBytes - directEvidence))
+            for index in staged.messages.indices.reversed() {
+                guard let excerpt = staged.messages[index].embeddedQuote else { continue }
+                let cost = excerpt.textBudget
+                if cost <= quoteBudget {
+                    quoteBudget -= cost
+                    if excerpt.linkBudget <= quoteBudget { quoteBudget -= excerpt.linkBudget }
+                    else {
+                        staged.messages[index].embeddedQuote?.link = nil
+                        known[staged.messages[index].key] = staged.messages[index]
+                    }
+                    if excerpt.mediaBytes <= quoteMediaBudget { quoteMediaBudget -= excerpt.mediaBytes }
+                    else {
+                        staged.messages[index].embeddedQuote?.removeMedia()
+                        known[staged.messages[index].key] = staged.messages[index]
+                    }
+                }
+                else {
+                    staged.messages[index].embeddedQuote = nil
+                    known[staged.messages[index].key] = staged.messages[index]
+                }
             }
         }
         staged.cursor = page.cursor
-        try staged.validate(for: boundAccount)
+        try staged.validate(for: boundAccount, sqlite: sqlite, partialRows: partialRows)
     }
 
     private static func mergeFriendRequests(_ events: [IncomingFriendEvent], into state: inout InboxSnapshot) throws {
@@ -4436,19 +5293,13 @@ final class DemoStore {
         return written ? settled : .needsReview
     }
 
-    private static func markRecalled(_ keys: Set<MessageKey>, in state: inout InboxSnapshot, keepCopies: Bool = true) {
+    private static func markRecalled(_ keys: Set<MessageKey>, in state: inout InboxSnapshot) {
         var markers = state.recalled ?? []
-        if keepCopies, var log = state.localRecallHistory {
-            log.record(state.messages, keys: keys.subtracting(markers))
-            state.localRecallHistory = log
-        }
         markers.formUnion(keys)
         state.recalled = markers
         state.recallAttempts?.removeAll { keys.contains($0.key) }
         for i in state.messages.indices {
-            if keys.contains(state.messages[i].serviceKey) {
-                state.messages[i] = state.messages[i].redacted()
-            } else if state.messages[i].quoteKey.map(keys.contains) == true {
+            if state.messages[i].quoteKey.map(keys.contains) == true {
                 state.messages[i].embeddedQuote = nil
             }
         }
@@ -4456,53 +5307,34 @@ final class DemoStore {
 
     func isRecalled(_ key: MessageKey) -> Bool { snapshot.recalled?.contains(key) == true }
 
-    var localRecallHistoryEnabled: Bool { hasOpenLiveInbox && snapshot.localRecallHistory != nil }
-    var localRecallSnapshotCount: Int { hasOpenLiveInbox ? snapshot.localRecallHistory?.entries.count ?? 0 : 0 }
-
-    func localRecallSnapshots() -> [LocalRecallSnapshot] {
-        guard localRecallHistoryEnabled, let entries = snapshot.localRecallHistory?.entries else { return [] }
-        let readable = Set(Set(entries.map { $0.id.threadID }).filter(canReadLocalThread))
-        return entries.reversed().filter { readable.contains($0.id.threadID) }
-    }
-
-    func localRecallSnapshot(_ key: MessageKey) -> LocalRecallSnapshot? {
-        guard localRecallHistoryEnabled, canReadLocalThread(key.threadID) else { return nil }
-        return snapshot.localRecallHistory?.entries.first { $0.id == key }
-    }
-
-    @discardableResult
-    func setLocalRecallHistory(enabled: Bool) -> Bool {
-        guard hasOpenLiveInbox else { return false }
-        guard enabled != localRecallHistoryEnabled else { return true }
-        return edit { $0.localRecallHistory = enabled ? .init() : nil }
-    }
-
-    @discardableResult
-    func clearLocalRecallHistory() -> Bool {
-        guard localRecallHistoryEnabled else { return false }
-        return edit { $0.localRecallHistory = .init() }
+    /// This lookup is for the read-only conversation presentation, not for
+    /// creating another quote, a retry, or a download request.
+    func retainedRecalledMessage(_ key: MessageKey) -> ChatMessage? {
+        guard canReadLocalThread(key.threadID), let row = storedRow(key),
+              row.key == key, isRecalled(row.serviceKey) else { return nil }
+        return row
     }
 
     /// A canonical sync row may replace the bubble, but only an accepted
     /// local send supplies the source identity expected by the recall command.
-    func recallTarget(_ key: MessageKey) -> RecallTarget? {
+    func recallTarget(_ key: MessageKey, cachedOnly: Bool = false) -> RecallTarget? {
         guard source == nil, isOpen,
-              let row = snapshot.messages.first(where: { $0.key == key }), row.outgoing, row.callHistory == nil,
+              let row = storedRow(key, cachedOnly: cachedOnly), row.outgoing, row.callHistory == nil,
               !isRecalled(row.serviceKey),
               !((snapshot.recallAttempts ?? []).contains { $0.key == row.serviceKey }),
-              let delivery = recallSource(row.serviceKey) else { return nil }
+              let delivery = recallSource(row.serviceKey, cachedOnly: cachedOnly) else { return nil }
         return .init(key: row.serviceKey, source: delivery)
     }
 
-    private func recallSource(_ key: MessageKey) -> TextDelivery? {
+    private func recallSource(_ key: MessageKey, cachedOnly: Bool = false) -> TextDelivery? {
         guard TextDelivery.validServerID(key.serverOrLocalID),
               !key.threadID.isEmpty, key.threadID.utf8.count <= 256,
               !key.threadID.unicodeScalars.contains(where: {
                   CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)
               }),
-              !snapshot.messages.contains(where: { !$0.isLocal && $0.key == key && !$0.outgoing })
+              !(storedRow(key, cachedOnly: cachedOnly).map { !$0.isLocal && !$0.outgoing } ?? false)
         else { return nil }
-        let matches = snapshot.messages.lazy.filter { $0.isLocal && $0.outgoing && $0.serviceKey == key }
+        let matches = serviceRows(key, cachedOnly: cachedOnly).lazy.filter { $0.isLocal && $0.outgoing && $0.serviceKey == key }
             .compactMap(\.delivery).filter {
                 $0.phase == .accepted && $0.account == self.boundAccount &&
                 $0.recipient == key.threadID && $0.createdAt > 0 &&
@@ -4522,26 +5354,6 @@ final class DemoStore {
         case unavailable
     }
 
-    /// Locate the same immutable local receipt through a synced message or
-    /// through a just-accepted request. Never use a client-provided server ID.
-    func mcpRecallAccess(_ key: MessageKey) -> MCPRecallAccess {
-        guard hasOpenLiveInbox, canReadLocalThread(key.threadID),
-              let row = snapshot.messages.first(where: { $0.key == key }), row.outgoing,
-              row.callHistory == nil, let receipt = recallSource(row.serviceKey) else { return .unavailable }
-        if isRecalled(row.serviceKey) { return .recorded(.accepted) }
-        if let phase = displayRecall(row.serviceKey) {
-            switch phase {
-            case .submitting, .needsReview: return .recorded(.needsReview)
-            case .rejected: return .recorded(.rejected)
-            case .notSubmitted: return .recorded(.notSubmitted)
-            }
-        }
-        let receiptKey = MessageKey(threadID: key.threadID, serverOrLocalID: "local-" + receipt.operation)
-        guard let target = recallTarget(receiptKey), target.key == row.serviceKey, target.source == receipt
-        else { return .unavailable }
-        return .eligible(receiptKey, target)
-    }
-
     func ownsPendingRecall(_ target: RecallTarget) -> Bool {
         source == nil && !isRecalled(target.key) &&
             recallSource(target.key) == target.source && activeRecalls.contains(target.key) &&
@@ -4555,7 +5367,7 @@ final class DemoStore {
                        using driver: any RecallDriver) async -> RecallOutcome {
         guard !Task.isCancelled, driver.account == boundAccount, key.threadID == confirmedThread,
               frozen.key.threadID == confirmedThread, recallTarget(key) == frozen, activeRecalls.isEmpty,
-              (snapshot.recalled?.count ?? 0) < InboxSnapshot.maxMessages else { return .notSubmitted }
+              sqliteInbox != nil || (snapshot.recalled?.count ?? 0) < InboxSnapshot.maxMessages else { return .notSubmitted }
         let attempt = RecallAttempt(key: frozen.key, sourceOperation: frozen.source.operation, phase: .submitting)
         guard edit({ state in
             var attempts = state.recallAttempts ?? []
@@ -4567,6 +5379,24 @@ final class DemoStore {
         let outcome = await driver.recall(frozen, confirmedThread: confirmedThread)
         if isRecalled(frozen.key) { return .accepted }
         guard let i = snapshot.recallAttempts?.firstIndex(of: attempt) else { return .needsReview }
+        if outcome == .accepted, let sqliteInbox, let inboxGeneration, !receiveCommitInProgress {
+            do {
+                var next = snapshot.metadata()
+                let affected: Set<String> = [frozen.key.threadID]
+                next.messages = try sqliteInbox.syncSelection(keys: [], recalls: [frozen.key], threads: [],
+                                                               account: boundAccount, generation: inboxGeneration).rows
+                Self.markRecalled([frozen.key], in: &next)
+                try next.validate(for: boundAccount, sqlite: true, partialRows: true)
+                let written = try sqliteInbox.saveChanges(next, rows: next.messages, generation: inboxGeneration,
+                                                           newlyRecalled: [frozen.key])
+                let delta = try? sqliteInbox.changedSummaries(threads: affected, account: boundAccount, generation: written)
+                publishSQLiteCommit(next, database: sqliteInbox, generation: written, affected: affected, summaries: delta)
+                return .accepted
+            } catch {
+                // Preserve the existing emergency in-memory recall path when the
+                // disk cannot record an already accepted recall.
+            }
+        }
         var next = snapshot
         switch outcome {
         case .accepted:
@@ -4581,7 +5411,7 @@ final class DemoStore {
         do { try commitRecallProjection(next); return outcome }
         catch {
             status = .failed
-            // Once authenticated, redact on screen even if the disk is full.
+            // Show the authenticated status even if the disk is full.
             // The on-disk pending claim still prevents sending again.
             if outcome == .accepted {
                 next.localRecallHistory = snapshot.localRecallHistory
@@ -4593,9 +5423,36 @@ final class DemoStore {
     }
 
     private func commit(_ next: InboxSnapshot) throws {
-        guard let disk else { throw InboxError.invalidSnapshot }
-        try next.validate(for: boundAccount)
-        try disk.save(JSONEncoder().encode(next))
+        guard !receiveCommitInProgress else { throw InboxError.conflictingReplay }
+        if let sqliteInbox {
+            if next.sharesMessages(with: snapshot) {
+                try next.metadata().validate(for: boundAccount, sqlite: true, partialRows: true)
+            } else {
+                _ = try snapshot.checkedMessages()
+                try next.validate(for: boundAccount, sqlite: true)
+            }
+            guard let generation = inboxGeneration else { throw InboxError.invalidSnapshot }
+            do {
+                let committed = try sqliteInbox.save(next, replacing: snapshot, generation: generation)
+                inboxGeneration = committed
+                if storageSpaceShortage && status == .storageLimit {
+                    status = next.syncContinuation == nil ? .ready : .continuing(0)
+                }
+                storageSpaceShortage = false
+                metadataOnlyChange = next.sharesMessages(with: snapshot)
+                snapshot = sqliteInbox.deferHistory(next, generation: committed)
+                metadataOnlyChange = false
+                return
+            } catch InboxError.noSpace {
+                storageSpaceShortage = true
+                status = .storageLimit
+                throw InboxError.noSpace
+            }
+        } else {
+            try next.validate(for: boundAccount)
+            guard let disk else { throw InboxError.invalidSnapshot }
+            try disk.save(JSONEncoder().encode(next))
+        }
         snapshot = next
     }
 
@@ -4613,11 +5470,13 @@ final class DemoStore {
 
     @discardableResult
     private func edit(_ update: (inout InboxSnapshot) -> Void) -> Bool {
-        guard isOpen else { return false }
+        guard isOpen, !receiveCommitInProgress else { return false }
         var next = snapshot
         update(&next)
         guard next != snapshot else { return true }
-        do { try commit(next); return true } catch { status = .failed; return false }
+        do { try commit(next); return true }
+        catch InboxError.noSpace { return false }
+        catch { status = .failed; return false }
     }
 
     private static func exactUnread(in state: InboxSnapshot) -> Set<MessageKey> {
@@ -4644,6 +5503,7 @@ final class DemoStore {
 
     func markRead(_ id: String) {
         guard unread(in: id) > 0 else { return }
+        if receiveCommitInProgress { deferredLocalRead.insert(id); return }
         edit { state in
             Self.storeUnread(Self.exactUnread(in: state).filter { $0.threadID != id }, in: &state)
         }
@@ -4651,6 +5511,9 @@ final class DemoStore {
 
     func conversationReadBoundary(_ id: String) -> ConversationReadBoundary? {
         guard source == nil, id != Chat.fileTransferID, canMessageIdentity(id), ConversationReadBoundary.validThread(id) else { return nil }
+        if let sqliteInbox, let inboxGeneration {
+            return try? sqliteInbox.readBoundary(thread: id, account: boundAccount, generation: inboxGeneration)
+        }
         var newest: ConversationReadBoundary?
         for row in snapshot.messages where row.threadID == id && !row.isLocal && !row.isSystemNotice {
             guard let seconds = UInt32(exactly: row.timestamp) else { continue }
@@ -4685,6 +5548,18 @@ final class DemoStore {
         let operation = previous.flatMap { $0.boundary == boundary ? $0.operation : nil }
             ?? UUID().uuidString.lowercased()
         let attempt = ConversationReadAttempt(operation: operation, boundary: boundary, status: .submitting)
+        let unreadKeys = Self.exactUnread(in: snapshot)
+        let covered: Set<MessageKey>
+        if let sqliteInbox, let inboxGeneration {
+            guard let scoped = try? sqliteInbox.coveredUnread(unreadKeys, thread: id, through: boundary.throughTime,
+                                                               account: boundAccount, generation: inboxGeneration)
+            else { return .notSubmitted }
+            covered = scoped
+        } else {
+            covered = Set(snapshot.messages.lazy.filter {
+                $0.threadID == id && $0.timestamp <= TimeInterval(boundary.throughTime)
+            }.map(\.key))
+        }
         guard edit({ state in
             var reads = state.readAttempts ?? [:]
             reads[id] = attempt
@@ -4694,11 +5569,7 @@ final class DemoStore {
                 cutoffs[id] = max(cutoffs[id] ?? 0, boundary.throughTime)
                 state.readCutoffs = cutoffs
             }
-            let keys = Self.exactUnread(in: state)
-            let covered = state.messages.lazy.filter {
-                $0.threadID == id && $0.timestamp <= TimeInterval(boundary.throughTime)
-            }.map(\.key)
-            Self.storeUnread(keys.subtracting(covered), in: &state)
+            Self.storeUnread(unreadKeys.subtracting(covered), in: &state)
         }) else { return .notSubmitted }
         activeConversationRead = attempt
         defer { activeConversationRead = nil }
@@ -4796,300 +5667,11 @@ final class DemoStore {
         return phase == .submitting && !activeText.contains(message.key) ? .needsReview : phase
     }
 
-    @MainActor
-    func setKeywordForwardRule(_ rule: KeywordForwardRule) -> Bool {
-        guard hasOpenLiveInbox, rule.valid(account: boundAccount),
-              rule.enabledAt == nil || (rule.targets + rule.sources).allSatisfy(canReadLocalThread) else { return false }
-        return edit { $0.keywordForwardRule = rule }
-    }
-
-    var keywordTestRecipients: [String] {
-        guard hasOpenLiveInbox, let rule = snapshot.keywordForwardRule else { return [] }
-        return rule.targets.filter(canReadLocalThread)
-    }
-
-    func reviewKeywordTest(to recipient: String, now: Date = .now) -> KeywordForwardTest? {
-        guard let rule = snapshot.keywordForwardRule, keywordTestRecipients.contains(recipient) else { return nil }
-        return .init(id: UUID(), account: boundAccount, recipient: recipient, revision: rule.revision, reviewedAt: now)
-    }
-
-    private func permitsKeywordTest(_ review: KeywordForwardTest, now: Date) -> Bool {
-        review.account == boundAccount && snapshot.keywordForwardRule?.revision == review.revision &&
-            keywordTestRecipients.contains(review.recipient) && (0...90).contains(now.timeIntervalSince(review.reviewedAt))
-    }
-
-    func ownsKeywordTest(_ intent: TextSubmission, review: KeywordForwardTest, now: Date = .now) -> Bool {
-        let key = MessageKey(threadID: review.recipient, serverOrLocalID: "local-" + review.operation)
-        return permitsKeywordTest(review, now: now) && intent.delivery.operation == review.operation &&
-            intent.delivery.account == review.account && intent.delivery.recipient == review.recipient &&
-            intent.confirmedRecipient == review.recipient && intent.delivery.phase == .submitting &&
-            intent.delivery.keywordTestRevision == review.revision && intent.body == KeywordForwardTest.body &&
-            intent.quote == nil && intent.mentions.isEmpty && !intent.mentionEveryone && activeText.contains(key) &&
-            snapshot.messages.contains { $0.key == key && $0.delivery == intent.delivery && $0.body == KeywordForwardTest.body }
-    }
-
-    /// No queued state: a reviewed test is reserved exactly once before the
-    /// driver starts. A later test needs a new explicit local confirmation.
-    @MainActor
-    func submitKeywordTest(_ review: KeywordForwardTest, using driver: any TextSubmissionDriver,
-                           permitted: () -> Bool, now: Date = .now) async -> DeliveryPhase? {
-        let time = now.timeIntervalSince1970.rounded(.down)
-        let clientID = TextDelivery.protocolID(for: review.operation)
-        guard !Task.isCancelled, permitted(), permitsKeywordTest(review, now: now), driver.account == boundAccount,
-              (1...Double(UInt32.max)).contains(time), canReserveSendSlots(), clientID != 0,
-              !snapshot.messages.contains(where: {
-                  $0.delivery?.clientID == clientID || ($0.delivery?.keywordTestRevision != nil && $0.timestamp > time - 10)
-              }) else { return nil }
-        let delivery = TextDelivery(operation: review.operation, clientID: clientID, createdAt: UInt32(time),
-                                    account: boundAccount, recipient: review.recipient, phase: .submitting,
-                                    keywordTestRevision: review.revision)
-        let row = ChatMessage(id: "local-" + review.operation, threadID: review.recipient, body: KeywordForwardTest.body,
-                              outgoing: true, timestamp: time, delivery: delivery)
-        guard edit({ $0.messages.append(row) }) else { return nil }
-        guard await deliverPreparedText(row.key, intent: .init(delivery: delivery, body: row.body,
-                                                confirmedRecipient: review.recipient), using: driver)
-        else { return .needsReview }
-        return snapshot.messages.first { $0.key == row.key }?.delivery?.phase ?? .needsReview
-    }
-
-    func keywordForwardCandidates(excluding known: Set<MessageKey>, liveSince: Date,
-                                  now: Date = .now) -> [KeywordForwardCandidate] {
-        guard hasOpenLiveInbox, let rule = snapshot.keywordForwardRule, rule.enabledAt != nil else { return [] }
-        var candidates: [KeywordForwardCandidate] = []
-        for row in snapshot.messages.reversed() where !known.contains(row.key) {
-            guard isLocalReadRecord(row), canReadLocalThread(row.threadID),
-                  let reason = rule.matchReason(row, text: displayBody(row), liveSince: liveSince, now: now) else { continue }
-            for recipient in rule.targets where recipient.caseInsensitiveCompare(row.threadID) != .orderedSame {
-                let marker = KeywordForwardSource(key: row.key, revision: rule.revision, matched: reason)
-                let item = KeywordForwardCandidate(source: marker, recipient: recipient, liveSince: liveSince)
-                guard canReadLocalThread(recipient), !hasKeywordForward(of: row.key, to: recipient) else { continue }
-                candidates.append(item)
-                if candidates.count == 4 { return candidates }
-            }
-        }
-        return candidates
-    }
-
-    func keywordWebhookCandidates(excluding known: Set<MessageKey>, liveSince: Date,
-                                  approvedURLs: [String], approval: String? = nil,
-                                  now: Date = .now) -> [KeywordWebhookCandidate] {
-        guard hasOpenLiveInbox, let rule = snapshot.keywordForwardRule, let url = rule.webhookURL,
-              rule.enabledAt != nil, rule.permitsWebhook(url, approvedURLs: approvedURLs, approval: approval) else { return [] }
-        let claimed = Set((snapshot.keywordWebhookReceipts ?? []).filter { $0.url == url }.map(\.source))
-        var candidates: [KeywordWebhookCandidate] = []
-        for row in snapshot.messages.reversed() where !known.contains(row.key) && !claimed.contains(row.key) {
-            let item = KeywordWebhookCandidate(source: .init(key: row.key, revision: rule.revision), url: url, liveSince: liveSince)
-            guard keywordWebhookMessage(item, now: now) != nil else { continue }
-            candidates.append(item)
-            if candidates.count == 2 { break }
-        }
-        return candidates
-    }
-
-    private func keywordWebhookMessage(_ item: KeywordWebhookCandidate, now: Date) -> KeywordWebhookMessage? {
-        let key = item.source.key
-        guard hasOpenLiveInbox, let rule = snapshot.keywordForwardRule, rule.revision == item.source.revision,
-              rule.webhookURL == item.url, key.threadID.utf8.count <= 256,
-              key.threadID.caseInsensitiveCompare(boundAccount) != .orderedSame,
-              let row = localReadMessage(key, thread: key.threadID),
-              (1...Double(UInt32.max)).contains(row.timestamp) else { return nil }
-        var text = displayBody(row)
-        if let marker = row.groupSenderID.map({ $0 + ":\n" }), text.hasPrefix(marker) {
-            text = String(text.dropFirst(marker.count))
-        }
-        guard let reason = rule.matchReason(row, text: text, liveSince: item.liveSince, now: now) else { return nil }
-        let excerpt = String(text.unicodeScalars.prefix(240).filter {
-            $0.properties.generalCategory != .control && $0.properties.generalCategory != .format
-        }.map(String.init).joined())
-        let sender = describe(key.threadID).group ? verifiedSender(row)?.id : key.threadID
-        return .init(key: key, sender: sender, matched: reason, excerpt: excerpt, createdAt: UInt32(row.timestamp))
-    }
-
-    private func keywordDeliveryRecord(_ row: ChatMessage) -> KeywordDeliveryRecord? {
-        guard let delivery = row.delivery, delivery.keywordForward != nil || delivery.keywordTestRevision != nil,
-              let phase = displayPhase(row), let status = KeywordDeliveryRecord.State(rawValue: phase.rawValue)
-        else { return nil }
-        return .init(id: .wechat(row.key), channel: .wechat, state: status, attemptedAt: row.date,
-                     origin: delivery.keywordForward?.key, target: delivery.recipient,
-                     isTest: delivery.keywordTestRevision != nil, matched: delivery.keywordForward?.matched)
-    }
-
-    private func keywordDeliveryRecord(_ receipt: KeywordWebhookReceipt) -> KeywordDeliveryRecord? {
-        guard let status = KeywordDeliveryRecord.State(rawValue: keywordWebhookStatus(receipt).rawValue) else { return nil }
-        return .init(id: .webhook(receipt.id), channel: .webhook, state: status, attemptedAt: receipt.created,
-                     origin: receipt.source, target: receipt.url, isTest: false, matched: receipt.matched)
-    }
-
-    func keywordDeliveryRecord(_ id: KeywordDeliveryRecord.Key) -> KeywordDeliveryRecord? {
-        guard hasOpenLiveInbox else { return nil }
-        switch id {
-        case .wechat(let key):
-            return snapshot.messages.first { $0.key == key }.flatMap(keywordDeliveryRecord)
-        case .webhook(let key):
-            return snapshot.keywordWebhookReceipts?.first { $0.id == key }.flatMap(keywordDeliveryRecord)
-        }
-    }
-
-    func keywordDeliveryHistory(channel: KeywordDeliveryRecord.Channel? = nil,
-                                state: KeywordDeliveryRecord.State? = nil,
-                                query: String = "", limit: Int = 200) -> [KeywordDeliveryRecord] {
-        guard hasOpenLiveInbox, (1...200).contains(limit) else { return [] }
-        var rows: [KeywordDeliveryRecord] = []
-        if channel != .webhook { rows += snapshot.messages.compactMap(keywordDeliveryRecord) }
-        if channel != .wechat { rows += (snapshot.keywordWebhookReceipts ?? []).compactMap(keywordDeliveryRecord) }
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard term.isEmpty || InboxSearchScope.term(term) != nil else { return [] }
-        let matches = rows.filter { item in
-            guard state == nil || item.state == state else { return false }
-            guard !term.isEmpty else { return true }
-            let source = item.origin.map { localConversationDisplayName($0.threadID) } ?? ""
-            let target = item.channel == .wechat ? localConversationDisplayName(item.target) : item.target
-            return [source, item.origin?.threadID ?? "", target, item.target, item.matched ?? ""]
-                .contains { $0.localizedStandardContains(term) }
-        }
-        return Array(matches.sorted {
-            if $0.attemptedAt != $1.attemptedAt { return $0.attemptedAt > $1.attemptedAt }
-            return $0.sortKey > $1.sortKey
-        }.prefix(limit))
-    }
-
-    func keywordDeliverySourcePreview(_ key: MessageKey) -> String? {
-        guard hasOpenLiveInbox, let row = localReadMessage(key, thread: key.threadID) else { return nil }
-        let scalars = displayBody(row).unicodeScalars.prefix(240).filter {
-            $0.properties.generalCategory != .control && $0.properties.generalCategory != .format
-        }
-        let text = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
-    }
-
-    func keywordWebhookStatus(_ receipt: KeywordWebhookReceipt) -> KeywordWebhookPhase {
-        receipt.phase == .submitting && !activeKeywordWebhooks.contains(receipt.id) ? .needsReview : receipt.phase
-    }
-
-    /// Claim the exact source and destination durably; payload text is never
-    /// written into the log. Revoked, ambiguous or interrupted claims never replay.
-    @MainActor
-    func submitKeywordWebhook(_ item: KeywordWebhookCandidate, approvedURLs: [String], approval: String? = nil,
-                              permitted: @escaping () -> Bool,
-                              now: @escaping () -> Date = { .now },
-                              send: (KeywordWebhookReceipt, KeywordWebhookMessage, () -> Bool) async -> KeywordWebhookPhase)
-        async -> KeywordWebhookPhase? {
-        let time = now()
-        let old = snapshot.keywordWebhookReceipts ?? []
-        guard !Task.isCancelled, permitted(),
-              snapshot.keywordForwardRule?.permitsWebhook(item.url, approvedURLs: approvedURLs, approval: approval) == true,
-              let message = keywordWebhookMessage(item, now: time),
-              !old.contains(where: { $0.source == message.key && $0.url == item.url }),
-              old.lazy.filter({ $0.created > time.addingTimeInterval(-60) }).count < 8
-        else { return nil }
-        let claim = KeywordWebhookReceipt(id: UUID(), source: message.key, url: item.url, created: time,
-                                          phase: .submitting, matched: message.matched)
-        // An in-flight or fresh claim must never be evicted to make room.
-        var retained = old
-        if retained.count >= 200 {
-            guard let index = retained.lastIndex(where: {
-                !activeKeywordWebhooks.contains($0.id) && $0.created < time.addingTimeInterval(-180)
-            }) else { return nil }
-            retained.remove(at: index)
-        }
-        guard edit({ $0.keywordWebhookReceipts = [claim] + retained }) else { return nil }
-        activeKeywordWebhooks.insert(claim.id)
-        defer { activeKeywordWebhooks.remove(claim.id) }
-        let allowed = {
-            !Task.isCancelled && permitted() && self.activeKeywordWebhooks.contains(claim.id) &&
-                self.snapshot.keywordWebhookReceipts?.contains(claim) == true &&
-                self.keywordWebhookMessage(item, now: now()) == message
-        }
-        let returned = await send(claim, message, allowed)
-        let final: KeywordWebhookPhase = returned == .submitting ? .needsReview : returned
-        return edit { value in
-            if let index = value.keywordWebhookReceipts?.firstIndex(of: claim) {
-                value.keywordWebhookReceipts?[index].phase = final
-            }
-        } ? final : .needsReview
-    }
-
-    private func hasKeywordForward(of key: MessageKey, to recipient: String) -> Bool {
-        snapshot.messages.contains {
-            $0.delivery?.keywordForward?.key == key && $0.delivery?.recipient == recipient
-        }
-    }
-
-    private func keywordForwardText(_ item: KeywordForwardCandidate, now: Date) -> String? {
-        guard hasOpenLiveInbox, let rule = snapshot.keywordForwardRule, rule.revision == item.source.revision,
-              rule.targets.contains(item.recipient), item.source.valid(recipient: item.recipient),
-              canReadLocalThread(item.recipient),
-              let row = localReadMessage(item.source.key, thread: item.source.key.threadID) else { return nil }
-        let text = displayBody(row)
-        guard let reason = rule.matchReason(row, text: text, liveSince: item.liveSince, now: now),
-              item.source.matched.map({ $0 == reason }) ?? true else { return nil }
-        func excerpt(_ text: String, limit: Int) -> String {
-            String(text.unicodeScalars.prefix(limit).filter { scalar in
-                scalar.properties.generalCategory != .control && scalar.properties.generalCategory != .format
-            }.map(String.init).joined().prefix(limit))
-        }
-        let title = excerpt(currentTitle(describe(row.threadID)), limit: 96)
-        let value = excerpt(text, limit: 240)
-        return "\(KeywordForwardRule.prefix)\n来源：\(title)\n内容：\(value)"
-    }
-
-    func ownsKeywordForward(_ intent: TextSubmission, for item: KeywordForwardCandidate, now: Date = .now) -> Bool {
-        let key = MessageKey(threadID: item.recipient, serverOrLocalID: "local-" + intent.delivery.operation)
-        return intent.delivery.keywordForward == item.source && intent.delivery.account == boundAccount &&
-            intent.delivery.phase == .submitting && intent.confirmedRecipient == item.recipient &&
-            activeText.contains(key) && keywordForwardText(item, now: now) == intent.body &&
-            snapshot.messages.contains { $0.key == key && $0.delivery == intent.delivery && $0.body == intent.body }
-    }
-
-    /// Record the source and destination together before yielding to Rust.
-    /// A crash or an uncertain result cannot retry this source/destination pair.
-    @MainActor
-    func submitKeywordForward(_ item: KeywordForwardCandidate, using driver: any TextSubmissionDriver,
-                              now: Date = .now) async -> DeliveryPhase? {
-        let time = now.timeIntervalSince1970.rounded(.down)
-        guard !Task.isCancelled, driver.account == boundAccount, time.isFinite,
-              (1...Double(UInt32.max)).contains(time), let body = keywordForwardText(item, now: now),
-              !hasKeywordForward(of: item.source.key, to: item.recipient),
-              canReserveSendSlots(),
-              snapshot.messages.lazy.filter({ $0.delivery?.keywordForward != nil && $0.timestamp > time - 60 }).count < 8
-        else { return nil }
-        let operation = UUID().uuidString.lowercased()
-        let clientID = TextDelivery.protocolID(for: operation)
-        guard clientID != 0, !snapshot.messages.contains(where: { $0.delivery?.clientID == clientID }) else { return nil }
-        let delivery = TextDelivery(operation: operation, clientID: clientID, createdAt: UInt32(time),
-                                    account: boundAccount, recipient: item.recipient, phase: .submitting,
-                                    keywordForward: item.source)
-        let row = ChatMessage(id: "local-" + operation, threadID: item.recipient, body: body,
-                              outgoing: true, timestamp: time, delivery: delivery)
-        guard edit({ $0.messages.append(row) }) else { return nil }
-        guard await deliverPreparedText(row.key, intent: .init(delivery: delivery, body: body,
-                                                confirmedRecipient: item.recipient), using: driver) else { return .needsReview }
-        return snapshot.messages.first(where: { $0.key == row.key })?.delivery?.phase
-    }
-
-    func ownsSummaryDelivery(_ intent: TextSubmission, job: UUID, batch: UUID?, to recipient: String, body: String) -> Bool {
-        let key = MessageKey(threadID: recipient, serverOrLocalID: "local-" + intent.delivery.operation)
-        return hasOpenLiveInbox && intent.delivery.scheduledSummary == job && intent.delivery.manualSummaryBatch == batch &&
-            intent.delivery.account == boundAccount && intent.delivery.recipient == recipient &&
-            intent.delivery.phase == .submitting && intent.confirmedRecipient == recipient &&
-            intent.body == body && canReadLocalThread(recipient) && activeText.contains(key) &&
-            snapshot.messages.contains { $0.key == key && $0.delivery == intent.delivery && $0.body == body }
-    }
-
-    func scheduledSummaryReceipt(_ job: UUID, batch: UUID? = nil, to recipient: String) -> DeliveryPhase? {
-        guard hasOpenLiveInbox,
-              let row = snapshot.messages.first(where: {
-                  $0.delivery?.scheduledSummary == job && $0.delivery?.manualSummaryBatch == batch &&
-                      $0.delivery?.recipient == recipient
-              }) else { return nil }
-        return displayPhase(row)
-    }
-
-    func mcpTextContext(to recipient: String, quote: MessageKey?, memberIDs: [String], everyone: Bool) -> MCPTextContext? {
+    func reviewedTextContext(to recipient: String, quote: MessageKey?, memberIDs: [String], everyone: Bool) -> ReviewedTextContext? {
         guard hasOpenLiveInbox, canReadLocalThread(recipient), memberIDs.count <= 128,
               Set(memberIDs).count == memberIDs.count, !everyone || (memberIDs.isEmpty && canOfferMentionEveryone(in: recipient))
         else { return nil }
-        var context = MCPTextContext(everyone: everyone)
+        var context = ReviewedTextContext(everyone: everyone)
         if let quote {
             guard quote.threadID == recipient, let original = quoteOriginal(quote) else { return nil }
             context.quote = original
@@ -5104,89 +5686,14 @@ final class DemoStore {
         return context
     }
 
-    func permitsMCPTextContext(_ context: MCPTextContext, to recipient: String) -> Bool {
-        mcpTextContext(to: recipient, quote: context.quote?.key, memberIDs: context.ids, everyone: context.everyone) == context
-    }
-
-    func ownsMCPText(_ intent: TextSubmission, operation: String, to recipient: String, body: String,
-                     context: MCPTextContext = .init()) -> Bool {
-        let key = MessageKey(threadID: recipient, serverOrLocalID: "local-" + operation)
-        return activeText.contains(key) && permitsMCPTextContext(context, to: recipient) &&
-            intent.delivery.mcpApproved == true && intent.delivery.operation == operation &&
-            intent.delivery.account == boundAccount && intent.delivery.phase == .submitting &&
-            intent.delivery.recipient == recipient && intent.confirmedRecipient == recipient &&
-            intent.body == context.render(body) && intent.quote == context.quote && intent.mentions == context.ids &&
-            intent.mentionEveryone == context.everyone &&
-            snapshot.messages.contains { $0.key == key && $0.delivery == intent.delivery && context.matches($0, body: body) }
-    }
-
-    /// No queued row: only phone-approved, immediately claimed submissions
-    /// can reach a driver. The operation ID is stable across grants.
-    @MainActor
-    func submitMCPText(operation: String, to recipient: String, body: String, context: MCPTextContext = .init(), permitted: () -> Bool,
-                       using driver: any TextSubmissionDriver, now: Date = .now) async -> DeliveryPhase? {
-        let time = now.timeIntervalSince1970.rounded(.down)
-        let rendered = context.render(body)
-        guard !Task.isCancelled, permitted(), hasOpenLiveInbox, driver.account == boundAccount,
-              canReadLocalThread(recipient), !body.isEmpty, rendered.utf8.count <= 4096,
-              !rendered.utf8.contains(0), body.trimmingCharacters(in: .whitespacesAndNewlines) == body,
-              time.isFinite, (1...Double(UInt32.max)).contains(time) else { return nil }
-        if let prior = snapshot.messages.first(where: { $0.delivery?.operation == operation }) {
-            guard prior.delivery?.mcpApproved == true, prior.threadID == recipient, context.matches(prior, body: body) else { return nil }
-            switch displayPhase(prior) {
-            case .accepted: return .accepted
-            case .submitting, .needsReview: return .needsReview
-            case .rejected: return .rejected
-            default: return .notSubmitted
-            }
-        }
-        guard permitsMCPTextContext(context, to: recipient), canReserveSendSlots() else { return nil }
-        let clientID = TextDelivery.protocolID(for: operation)
-        guard clientID != 0, !snapshot.messages.contains(where: { $0.delivery?.clientID == clientID }) else { return nil }
-        let delivery = TextDelivery(operation: operation, clientID: clientID, createdAt: UInt32(time),
-                                    account: boundAccount, recipient: recipient, phase: .submitting, mcpApproved: true)
-        let row = ChatMessage(id: "local-" + operation, threadID: recipient, body: rendered,
-                              outgoing: true, timestamp: time, delivery: delivery,
-                              quoteServerID: context.quote?.key.serverOrLocalID,
-                              mentionIDs: context.ids.isEmpty ? nil : context.ids,
-                              localMentionEveryone: context.everyone ? true : nil)
-        guard edit({ $0.messages.append(row) }) else { return nil }
-        guard await deliverPreparedText(row.key, intent: .init(delivery: delivery, body: rendered,
-              confirmedRecipient: recipient, quote: context.quote, mentions: context.ids,
-              mentionEveryone: context.everyone), using: driver)
-        else { return .needsReview }
-        return snapshot.messages.first(where: { $0.key == row.key }).flatMap(displayPhase) ?? .needsReview
-    }
-
-    @MainActor
-    func submitSummaryDelivery(_ job: UUID, batch: UUID?, to recipient: String, body: String, permitted: () -> Bool,
-                               using driver: any TextSubmissionDriver, now: Date = .now) async -> DeliveryPhase? {
-        let time = now.timeIntervalSince1970.rounded(.down)
-        guard !Task.isCancelled, permitted(), hasOpenLiveInbox, driver.account == boundAccount,
-              time.isFinite, (1...Double(UInt32.max)).contains(time),
-              canReadLocalThread(recipient), scheduledSummaryReceipt(job, batch: batch, to: recipient) == nil,
-              (1...4096).contains(body.utf8.count), !body.utf8.contains(0),
-              canReserveSendSlots(),
-              snapshot.messages.lazy.filter({ $0.delivery?.scheduledSummary != nil && $0.timestamp > time - 60 }).count < 8
-        else { return nil }
-        let operation = UUID().uuidString.lowercased()
-        let clientID = TextDelivery.protocolID(for: operation)
-        guard clientID != 0, !snapshot.messages.contains(where: { $0.delivery?.clientID == clientID }) else { return nil }
-        let delivery = TextDelivery(operation: operation, clientID: clientID, createdAt: UInt32(time),
-                                    account: boundAccount, recipient: recipient, phase: .submitting,
-                                    scheduledSummary: job, manualSummaryBatch: batch)
-        let row = ChatMessage(id: "local-" + operation, threadID: recipient, body: body,
-                              outgoing: true, timestamp: time, delivery: delivery)
-        guard edit({ $0.messages.append(row) }) else { return nil }
-        guard await deliverPreparedText(row.key, intent: .init(delivery: delivery, body: body,
-                                                confirmedRecipient: recipient), using: driver) else { return .needsReview }
-        return scheduledSummaryReceipt(job, batch: batch, to: recipient)
+    func permitsReviewedTextContext(_ context: ReviewedTextContext, to recipient: String) -> Bool {
+        reviewedTextContext(to: recipient, quote: context.quote?.key, memberIDs: context.ids, everyone: context.everyone) == context
     }
 
     @MainActor
     func queuedTextCancellation(_ key: MessageKey, in thread: String) -> QueuedTextCancellation? {
         guard isOpen, key.threadID == thread, !activeText.contains(key),
-              let row = snapshot.messages.first(where: { $0.key == key }),
+              let row = storedRow(key),
               let delivery = row.delivery, delivery.phase == .queued,
               delivery.validates(message: row, in: boundAccount), TextDelivery.canBeQueued(row) else { return nil }
         return .init(key: key, delivery: delivery)
@@ -5212,10 +5719,10 @@ final class DemoStore {
 
     func failedTextRetry(_ key: MessageKey) -> FailedTextRetry? {
         guard hasOpenLiveInbox, canReadLocalThread(key.threadID), !activeText.contains(key), !isRecalled(key),
-              let row = snapshot.messages.first(where: { $0.key == key }),
+              let row = storedRow(key),
               let delivery = row.delivery, delivery.retryOperation == nil,
               delivery.validates(message: row, in: boundAccount), delivery.isDefinitivelyFailedUserText(row),
-              let context = mcpTextContext(to: key.threadID, quote: row.quoteKey, memberIDs: row.mentionIDs ?? [],
+              let context = reviewedTextContext(to: key.threadID, quote: row.quoteKey, memberIDs: row.mentionIDs ?? [],
                                            everyone: row.localMentionEveryone == true),
               row.body.hasPrefix(context.render("")) else { return nil }
         // The existing @ prefix must still agree with the verified roster.
@@ -5225,7 +5732,7 @@ final class DemoStore {
 
     func failedFileRetry(_ key: MessageKey) -> FailedFileRetry? {
         guard hasOpenLiveInbox, canReadLocalThread(key.threadID), !activeText.contains(key), !isRecalled(key),
-              let row = snapshot.messages.first(where: { $0.key == key }), let file = row.attachedFile,
+              let row = storedRow(key), let file = row.attachedFile,
               let delivery = row.delivery, delivery.retryOperation == nil,
               delivery.validates(message: row, in: boundAccount),
               let sha = delivery.failedManualFileDigest(row) else { return nil }
@@ -5234,7 +5741,7 @@ final class DemoStore {
 
     func failedPictureRetry(_ key: MessageKey) -> FailedPictureRetry? {
         guard hasOpenLiveInbox, canReadLocalThread(key.threadID), !activeText.contains(key), !isRecalled(key),
-              let row = snapshot.messages.first(where: { $0.key == key }), let delivery = row.delivery,
+              let row = storedRow(key), let delivery = row.delivery,
               delivery.retryOperation == nil, delivery.validates(message: row, in: boundAccount),
               let digest = delivery.failedManualPictureFingerprint(row) else { return nil }
         return .init(key: key, original: delivery, fingerprint: digest, originalSource: row.originalPhotoSource)
@@ -5242,7 +5749,7 @@ final class DemoStore {
 
     func failedVideoRetry(_ key: MessageKey) -> FailedVideoRetry? {
         guard hasOpenLiveInbox, canReadLocalThread(key.threadID), !activeText.contains(key), !isRecalled(key),
-              let row = snapshot.messages.first(where: { $0.key == key }), let delivery = row.delivery,
+              let row = storedRow(key), let delivery = row.delivery,
               delivery.retryOperation == nil, delivery.validates(message: row, in: boundAccount),
               let video = row.attachedVideo, let digest = delivery.failedManualVideoFingerprint(row) else { return nil }
         return .init(key: key, original: delivery, video: video, fingerprint: digest)
@@ -5286,9 +5793,6 @@ final class DemoStore {
         claimed.finish(outcome)
         let saved = edit { state in
             state.messages[current].delivery = claimed
-            if state.recalled?.contains(state.messages[current].serviceKey) == true {
-                state.messages[current] = state.messages[current].redacted()
-            }
         }
         return .attempt(reviewed.key, saved ? claimed.phase : .needsReview)
     }
@@ -5314,7 +5818,7 @@ final class DemoStore {
               reviewed.matches(selected) else { return .noLongerEligible }
         guard canReserveSendSlots() else { return .noCapacity }
         let result = await performMediaSend(to: confirmedRecipient, confirmed: confirmedRecipient, account: driver.account,
-            media: .file(selected.summary, manualDigest: selected.sha256), now: now, retrying: .file(reviewed)) { record in
+            media: .file(selected.summary, manualDigest: selected.sha256), now: now, retrying: .file(reviewed), preview: .file(selected)) { record in
             guard !Task.isCancelled, permitted(), self.ownsFileRetry(record, file: selected, reviewed: reviewed)
             else { return .notSubmitted }
             switch selected {
@@ -5350,7 +5854,7 @@ final class DemoStore {
         guard canReserveSendSlots() else { return .noCapacity }
         let result = await performMediaSend(to: confirmedRecipient, confirmed: confirmedRecipient, account: driver.account,
             media: .picture(selected.originalSource, fingerprint: reviewed.fingerprint), now: now,
-            retrying: .picture(reviewed)) { record in
+            retrying: .picture(reviewed), preview: .picture(selected)) { record in
             let intent = PictureSubmission(delivery: record, picture: selected, confirmedRecipient: confirmedRecipient)
             guard !Task.isCancelled, permitted(), self.ownsPictureRetry(intent, reviewed: reviewed) else { return .notSubmitted }
             return await driver.submitPicture(intent)
@@ -5379,7 +5883,7 @@ final class DemoStore {
               reviewed.matches(selected) else { return .noLongerEligible }
         guard canReserveSendSlots() else { return .noCapacity }
         let result = await performMediaSend(to: confirmedRecipient, confirmed: confirmedRecipient, account: driver.account,
-            media: .video(selected.summary, fingerprint: reviewed.fingerprint), now: now, retrying: .video(reviewed)) { record in
+            media: .video(selected.summary, fingerprint: reviewed.fingerprint), now: now, retrying: .video(reviewed), preview: .video(selected)) { record in
             let intent = VideoSubmission(delivery: record, video: selected, confirmedRecipient: confirmedRecipient)
             guard !Task.isCancelled, permitted(), self.ownsVideoRetry(intent, reviewed: reviewed) else { return .notSubmitted }
             return await driver.submitVideo(intent)
@@ -5406,7 +5910,7 @@ final class DemoStore {
             intent.delivery.phase == .submitting && intent.confirmedRecipient == key.threadID &&
             intent.body == reviewed.body && intent.quote == reviewed.context.quote &&
             intent.mentions == reviewed.context.ids && intent.mentionEveryone == reviewed.context.everyone &&
-            permitsMCPTextContext(reviewed.context, to: key.threadID) && !isRecalled(reviewed.key) &&
+            permitsReviewedTextContext(reviewed.context, to: key.threadID) && !isRecalled(reviewed.key) &&
             snapshot.messages.contains { $0.key == reviewed.key && $0.delivery == parent && $0.body == reviewed.body } &&
             snapshot.messages.contains { $0.key == key && $0.delivery == intent.delivery && $0.body == reviewed.body }
     }
@@ -5470,7 +5974,7 @@ final class DemoStore {
 
     func localSendReceipt(_ key: MessageKey) -> LocalSendReceipt? {
         guard isOpen, canReadLocalThread(key.threadID),
-              let row = snapshot.messages.first(where: { $0.key == key }),
+              let row = storedRow(key),
               let delivery = row.delivery, delivery.validates(message: row, in: boundAccount),
               LocalSendLookup.operationID(delivery.operation) != nil,
               let task = localSendTask(row, synced: syncedMessagesByKey) else { return nil }
@@ -5531,7 +6035,7 @@ final class DemoStore {
     func submitText(_ key: MessageKey, confirmedRecipient: String, using driver: any TextSubmissionDriver) async -> Bool {
         guard !Task.isCancelled, driver.account == snapshot.account, key.threadID == confirmedRecipient,
               canMessageIdentity(confirmedRecipient),
-              let row = snapshot.messages.first(where: { $0.key == key }),
+              let row = storedRow(key),
               TextDelivery.canBeQueued(row), var intent = row.delivery, intent.phase == .queued else { return false }
         let mentions = row.mentionIDs ?? []
         let mentionEveryone = row.localMentionEveryone == true
@@ -5577,9 +6081,6 @@ final class DemoStore {
             if let index = state.messages.firstIndex(where: { $0.key == key }),
                state.messages[index].delivery?.phase == .submitting {
                 state.messages[index].delivery?.finish(result)
-                if state.recalled?.contains(state.messages[index].serviceKey) == true {
-                    state.messages[index] = state.messages[index].redacted()
-                }
             }
         }
     }
@@ -5596,7 +6097,7 @@ final class DemoStore {
         else { return false }
         return await sendMedia(to: recipient, confirmed: confirmedRecipient, account: driver.account,
                                media: .picture(picture.originalSource, fingerprint: source == nil ? picture.retryFingerprint : nil),
-                               now: now) { delivery in
+                               now: now, preview: .picture(picture)) { delivery in
             await driver.submitPicture(.init(delivery: delivery, picture: picture, confirmedRecipient: confirmedRecipient))
         }
     }
@@ -5730,14 +6231,20 @@ final class DemoStore {
             guard case .media(let item) = step else { return await leadingText?() ?? .notStarted }
             guard item.ready else { return .notStarted }
             let media: LocalMedia
+            let preview: SentMediaSource
             switch item {
             case .picture(let payload):
                 media = .picture(payload.picture.originalSource, fingerprint: source == nil ? payload.picture.retryFingerprint : nil)
-            case .video(let payload): media = .video(payload.payload.summary, fingerprint: payload.payload.retryFingerprint)
-            case .file(let payload): media = .file(payload.summary, manualDigest: payload.sha256)
+                preview = .picture(payload.picture)
+            case .video(let payload):
+                media = .video(payload.payload.summary, fingerprint: payload.payload.retryFingerprint)
+                preview = .video(payload.payload)
+            case .file(let payload):
+                media = .file(payload.summary, manualDigest: payload.sha256)
+                preview = .file(payload)
             }
             return await performMediaSend(to: recipient, confirmed: confirmed, account: account,
-                                          media: media, now: .now) { delivery in
+                                          media: media, now: .now, preview: preview) { delivery in
                 guard permits(), !Task.isCancelled else { return .notSubmitted }
                 switch item {
                 case .picture(let payload):
@@ -5807,7 +6314,7 @@ final class DemoStore {
     func sendFile(_ file: OutgoingFile, to recipient: String, confirmedRecipient: String,
                   using driver: any FileSubmissionDriver, now: Date = Date()) async -> Bool {
         await sendMedia(to: recipient, confirmed: confirmedRecipient, account: driver.account,
-                        media: .file(file.summary, manualDigest: file.sha256), now: now) { delivery in
+                        media: .file(file.summary, manualDigest: file.sha256), now: now, preview: .file(.ordinary(file))) { delivery in
             await driver.submitFile(.init(delivery: delivery, file: file, confirmedRecipient: confirmedRecipient))
         }
     }
@@ -5818,7 +6325,7 @@ final class DemoStore {
                       using driver: any DiskFileSubmissionDriver, now: Date = Date()) async -> Bool {
         guard source == nil, file.staging.ready, file.summary.isValid, file.summary.sourceSHA256 != nil else { return false }
         return await sendMedia(to: recipient, confirmed: confirmedRecipient, account: driver.account,
-                               media: .file(file.summary), now: now) { delivery in
+                               media: .file(file.summary), now: now, preview: .file(.disk(file))) { delivery in
             await driver.submitDiskFile(.init(delivery: delivery, file: file, confirmedRecipient: confirmedRecipient))
         }
     }
@@ -5838,7 +6345,7 @@ final class DemoStore {
         guard video.summary.isValid, video.original == nil || (source == nil && video.original?.staging.ready == true)
         else { return false }
         return await sendMedia(to: recipient, confirmed: confirmedRecipient, account: driver.account,
-                        media: .video(video.summary, fingerprint: video.retryFingerprint), now: now) { delivery in
+                        media: .video(video.summary, fingerprint: video.retryFingerprint), now: now, preview: .video(video)) { delivery in
             await driver.submitVideo(.init(delivery: delivery, video: video, confirmedRecipient: confirmedRecipient))
         }
     }
@@ -5865,7 +6372,7 @@ final class DemoStore {
     func sendVoice(_ note: OutgoingVoice, to recipient: String, confirmedRecipient: String,
                    using driver: any VoiceSubmissionDriver, now: Date = Date()) async -> Bool {
         await sendMedia(to: recipient, confirmed: confirmedRecipient, account: driver.account,
-                        media: .voice(note.durationMS), now: now) { delivery in
+                        media: .voice(note.durationMS), now: now, preview: .voice(note)) { delivery in
             await driver.submitVoice(.init(delivery: delivery, voice: note, confirmedRecipient: confirmedRecipient))
         }
     }
@@ -5885,7 +6392,7 @@ final class DemoStore {
 
     func failedVoiceRetry(_ key: MessageKey) -> FailedVoiceRetry? {
         guard hasOpenLiveInbox, voiceSendProgress == nil, canReadLocalThread(key.threadID),
-              let first = snapshot.messages.first(where: { $0.key == key }),
+              let first = storedRow(key),
               let firstDelivery = first.delivery, firstDelivery.retryOperation == nil,
               let group = firstDelivery.failedManualVoicePart(first) else { return nil }
         let rows = snapshot.messages.filter {
@@ -5985,44 +6492,6 @@ final class DemoStore {
         let rejected: Bool
     }
 
-    enum MCPVoiceReceipt {
-        case absent, conflict, recorded(MCPVoiceReport)
-    }
-
-    func mcpVoiceReceipt(operation: String, to recipient: String, identity: MCPFileIdentity) -> MCPVoiceReceipt {
-        guard hasOpenLiveInbox, canReadLocalThread(recipient), let batch = UUID(uuidString: operation) else { return .conflict }
-        let rows = snapshot.messages.filter { $0.delivery?.mcpVoicePart?.batch == batch }
-        guard let first = rows.first?.delivery?.mcpVoicePart else { return .absent }
-        let parts = rows.compactMap { $0.delivery?.mcpVoicePart }
-        let fingerprint = MCPPreparedVoice.fingerprint(identity)
-        guard rows.count == first.total, Set(parts.map(\.index)).count == first.total,
-              parts.allSatisfy({ $0.fingerprint == fingerprint && $0.total == first.total }),
-              rows.allSatisfy({ $0.threadID == recipient && $0.delivery?.account == boundAccount }) else { return .conflict }
-        let phases = rows.compactMap(displayPhase)
-        return .recorded(.init(confirmed: phases.filter { $0 == .accepted }.count, total: first.total,
-                               uncertain: phases.contains(.submitting) || phases.contains(.needsReview),
-                               rejected: phases.contains(.rejected)))
-    }
-
-    @MainActor
-    func submitMCPVoice(_ prepared: MCPPreparedVoice, operation: String, to recipient: String, permitted: () -> Bool,
-                        using driver: any VoiceSubmissionDriver, now: Date = .now) async -> VoiceRecordingResult {
-        guard let batch = UUID(uuidString: operation), case .absent = mcpVoiceReceipt(
-            operation: operation, to: recipient, identity: prepared.identity) else { return .notStarted }
-        return await performVoiceRecording(prepared.recording, to: recipient, confirmedRecipient: recipient,
-                                          using: driver, now: now, permitted: permitted,
-                                          reviewed: (batch, MCPPreparedVoice.fingerprint(prepared.identity)))
-    }
-
-    func ownsMCPVoice(_ intent: VoiceSubmission, operation: String, to recipient: String, prepared: MCPPreparedVoice) -> Bool {
-        guard hasOpenLiveInbox, canReadLocalThread(recipient), ownsPendingVoice(intent),
-              intent.confirmedRecipient == recipient, let part = intent.delivery.mcpVoicePart, part.isValid,
-              part.batch == UUID(uuidString: operation), part.fingerprint == MCPPreparedVoice.fingerprint(prepared.identity),
-              part.total == prepared.noteDigests.count
-        else { return false }
-        return MCPFileIdentity.digest(intent.voice.pcm) == prepared.noteDigests[part.index - 1]
-    }
-
     /// Reserve the whole reviewed plan before the first network operation.
     /// Only the live call that created these rows can mark an untouched part
     /// as submitting. Stops and restarts never replay a voice recording.
@@ -6108,10 +6577,8 @@ final class DemoStore {
             guard let index = snapshot.messages.firstIndex(where: { $0.key == key && $0.delivery == delivery }),
                   edit({ state in
                       state.messages[index].delivery?.finish(result)
-                      if state.recalled?.contains(state.messages[index].serviceKey) == true {
-                          state.messages[index] = state.messages[index].redacted()
-                      }
                   }) else { return .stopped(confirmed: confirmed, total: total, uncertain: true) }
+            if case .accepted = result { await retainSentMedia(.voice(note), for: key) }
             switch result {
             case .accepted, .simulated:
                 confirmed += 1
@@ -6128,7 +6595,7 @@ final class DemoStore {
     func sendSticker(_ sticker: OutgoingSticker, to recipient: String, confirmedRecipient: String,
                      using driver: any StickerSubmissionDriver, now: Date = Date()) async -> Bool {
         await sendMedia(to: recipient, confirmed: confirmedRecipient, account: driver.account,
-                        media: .sticker(sticker.id), now: now) { delivery in
+                        media: .sticker(sticker.id), now: now, preview: .sticker(sticker)) { delivery in
             await driver.submitSticker(.init(delivery: delivery, sticker: sticker, confirmedRecipient: confirmedRecipient))
         }
     }
@@ -6143,217 +6610,12 @@ final class DemoStore {
         }
     }
 
-    enum MCPMediaReceipt: Equatable {
-        case absent, conflict
-        case recorded(DeliveryPhase)
-    }
-
-    func mcpShareReceipt(operation: String, to recipient: String, card: LinkCard) -> MCPMediaReceipt {
-        guard hasOpenLiveInbox, canReadLocalThread(recipient), let digest = card.reviewFingerprint else { return .conflict }
-        guard let existing = snapshot.messages.first(where: { $0.delivery?.operation == operation }) else { return .absent }
-        guard existing.threadID == recipient, existing.delivery?.account == boundAccount,
-              existing.delivery?.mcpShareFingerprint == digest, let phase = displayPhase(existing)
-        else { return .conflict }
-        return .recorded(phase)
-    }
-
     @MainActor
-    func submitMCPShare(operation: String, to recipient: String, card: LinkCard, permitted: () -> Bool,
-                        using driver: any LinkSubmissionDriver, now: Date = .now) async -> DeliveryPhase? {
-        guard !Task.isCancelled, permitted(), driver.account == boundAccount,
-              let digest = card.reviewFingerprint else { return nil }
-        switch mcpShareReceipt(operation: operation, to: recipient, card: card) {
-        case .conflict: return nil
-        case .recorded(let phase): return phase
-        case .absent: break
-        }
-        let result = await performMediaSend(to: recipient, confirmed: recipient, account: driver.account,
-                                            media: .link(card), now: now, reviewed: .link(operation, digest)) { record in
-            guard permitted(), !Task.isCancelled else { return .notSubmitted }
-            return await driver.submitLink(.init(delivery: record, card: card, confirmedRecipient: recipient))
-        }
-        switch result {
-        case .notStarted: return nil
-        case .receiptNotSaved: return .needsReview
-        case .recorded(let phase): return phase
-        }
-    }
-
-    func mcpStickerSendReceipt(operation: String, to recipient: String, digest: String) -> MCPMediaReceipt {
-        guard hasOpenLiveInbox, canReadLocalThread(recipient), AttachedSticker.validDigest(digest) else { return .conflict }
-        guard let row = snapshot.messages.first(where: { $0.delivery?.operation == operation }) else { return .absent }
-        guard row.threadID == recipient, row.delivery?.account == boundAccount,
-              row.delivery?.mcpStickerDigest == digest, let phase = displayPhase(row)
-        else { return .conflict }
-        return .recorded(phase)
-    }
-
-    @MainActor
-    func submitMCPSticker(_ sticker: OutgoingSticker, operation: String, to recipient: String, permitted: () -> Bool,
-                          using driver: any StickerSubmissionDriver, now: Date = .now) async -> DeliveryPhase? {
-        guard !Task.isCancelled, permitted(), driver.account == boundAccount else { return nil }
-        switch mcpStickerSendReceipt(operation: operation, to: recipient, digest: sticker.id) {
-        case .conflict: return nil
-        case .recorded(let phase): return phase
-        case .absent: break
-        }
-        let result = await performMediaSend(to: recipient, confirmed: recipient, account: driver.account,
-                                            media: .sticker(sticker.id), now: now, reviewed: .sticker(operation, sticker.id)) { record in
-            guard permitted(), !Task.isCancelled else { return .notSubmitted }
-            return await driver.submitSticker(.init(delivery: record, sticker: sticker, confirmedRecipient: recipient))
-        }
-        switch result {
-        case .notStarted: return nil
-        case .receiptNotSaved: return .needsReview
-        case .recorded(let phase): return phase
-        }
-    }
-
-    func ownsMCPSticker(_ intent: StickerSubmission, operation: String, to recipient: String, digest: String) -> Bool {
-        let key = MessageKey(threadID: recipient, serverOrLocalID: "local-" + operation)
-        return hasOpenLiveInbox && canReadLocalThread(recipient) && activeText.contains(key) &&
-            intent.delivery.account == boundAccount && intent.delivery.operation == operation &&
-            intent.delivery.phase == .submitting && intent.delivery.recipient == recipient &&
-            intent.confirmedRecipient == recipient && intent.sticker.id == digest && intent.delivery.mcpStickerDigest == digest &&
-            snapshot.messages.contains { $0.key == key && $0.delivery == intent.delivery &&
-                $0.attachedSticker == .init(digest: digest, protectedPacket: nil) }
-    }
-
     func ownsPendingLink(_ intent: LinkSubmission) -> Bool {
         let key = MessageKey(threadID: intent.confirmedRecipient, serverOrLocalID: "local-" + intent.delivery.operation)
         return intent.delivery.account == boundAccount && intent.delivery.recipient == intent.confirmedRecipient &&
             intent.delivery.phase == .submitting && activeText.contains(key) &&
             snapshot.messages.contains { $0.key == key && $0.delivery == intent.delivery && $0.attachedLink == intent.card }
-    }
-
-    func mcpFileReceipt(operation: String, to recipient: String, identity: MCPFileIdentity) -> MCPMediaReceipt {
-        guard hasOpenLiveInbox, canReadLocalThread(recipient) else { return .conflict }
-        guard let row = snapshot.messages.first(where: { $0.delivery?.operation == operation }) else { return .absent }
-        guard row.threadID == recipient, row.delivery?.account == boundAccount,
-              row.delivery?.mcpFileFingerprint == identity.fingerprint, let phase = displayPhase(row)
-        else { return .conflict }
-        return .recorded(phase)
-    }
-
-    @MainActor
-    func submitMCPFile(_ file: OutgoingFile, identity: MCPFileIdentity, operation: String, to recipient: String,
-                       permitted: () -> Bool, using driver: any FileSubmissionDriver, now: Date = .now) async -> DeliveryPhase? {
-        guard !Task.isCancelled, permitted(), driver.account == boundAccount, identity.matches(file) else { return nil }
-        switch mcpFileReceipt(operation: operation, to: recipient, identity: identity) {
-        case .conflict: return nil
-        case .recorded(let phase): return phase
-        case .absent: break
-        }
-        let result = await performMediaSend(to: recipient, confirmed: recipient, account: driver.account,
-                                            media: .file(file.summary), now: now, reviewed: .file(operation, identity.fingerprint)) { record in
-            guard permitted(), !Task.isCancelled else { return .notSubmitted }
-            return await driver.submitFile(.init(delivery: record, file: file, confirmedRecipient: recipient))
-        }
-        switch result {
-        case .notStarted: return nil
-        case .receiptNotSaved: return .needsReview
-        case .recorded(let phase): return phase
-        }
-    }
-
-    func ownsMCPFile(_ intent: FileSubmission, operation: String, to recipient: String, identity: MCPFileIdentity) -> Bool {
-        let key = MessageKey(threadID: recipient, serverOrLocalID: "local-" + operation)
-        return hasOpenLiveInbox && canReadLocalThread(recipient) && activeText.contains(key) &&
-            intent.delivery.account == boundAccount && intent.delivery.operation == operation &&
-            intent.delivery.phase == .submitting && intent.delivery.recipient == recipient &&
-            intent.confirmedRecipient == recipient && intent.delivery.mcpFileFingerprint == identity.fingerprint &&
-            identity.matches(intent.file) &&
-            snapshot.messages.contains { $0.key == key && $0.delivery == intent.delivery && $0.attachedFile == intent.file.summary }
-    }
-
-    func mcpPictureReceipt(operation: String, to recipient: String, identity: MCPFileIdentity,
-                           quality: MCPPictureQuality) -> MCPMediaReceipt {
-        guard hasOpenLiveInbox, canReadLocalThread(recipient) else { return .conflict }
-        guard let row = snapshot.messages.first(where: { $0.delivery?.operation == operation }) else { return .absent }
-        guard row.threadID == recipient, row.delivery?.account == boundAccount,
-              row.delivery?.mcpPictureFingerprint == quality.fingerprint(identity), let phase = displayPhase(row)
-        else { return .conflict }
-        return .recorded(phase)
-    }
-
-    @MainActor
-    func submitMCPPicture(_ prepared: MCPPreparedPicture, operation: String, to recipient: String, permitted: () -> Bool,
-                          using driver: any PictureSubmissionDriver, now: Date = .now) async -> DeliveryPhase? {
-        let picture = prepared.photo.picture
-        guard !Task.isCancelled, permitted(), driver.account == boundAccount,
-              prepared.quality == .standard ? picture.original == nil : picture.original?.staging.ready == true
-        else { return nil }
-        switch mcpPictureReceipt(operation: operation, to: recipient, identity: prepared.identity, quality: prepared.quality) {
-        case .conflict: return nil
-        case .recorded(let phase): return phase
-        case .absent: break
-        }
-        let fingerprint = prepared.quality.fingerprint(prepared.identity)
-        let result = await performMediaSend(to: recipient, confirmed: recipient, account: driver.account,
-                                            media: .picture(picture.originalSource), now: now,
-                                            reviewed: .picture(operation, fingerprint)) { record in
-            guard permitted(), !Task.isCancelled else { return .notSubmitted }
-            return await driver.submitPicture(.init(delivery: record, picture: picture, confirmedRecipient: recipient))
-        }
-        switch result {
-        case .notStarted: return nil
-        case .receiptNotSaved: return .needsReview
-        case .recorded(let phase): return phase
-        }
-    }
-
-    func ownsMCPPicture(_ intent: PictureSubmission, operation: String, to recipient: String,
-                        prepared: MCPPreparedPicture) -> Bool {
-        let expected = prepared.photo.picture
-        return hasOpenLiveInbox && canReadLocalThread(recipient) && ownsPendingPicture(intent) &&
-            intent.delivery.operation == operation && intent.confirmedRecipient == recipient &&
-            intent.delivery.mcpPictureFingerprint == prepared.quality.fingerprint(prepared.identity) &&
-            intent.picture.jpeg == expected.jpeg && intent.picture.originalSource == expected.originalSource &&
-            intent.picture.original?.staging.id == expected.original?.staging.id
-    }
-
-    func mcpVideoReceipt(operation: String, to recipient: String, identity: MCPFileIdentity,
-                         quality: VideoKind) -> MCPMediaReceipt {
-        guard hasOpenLiveInbox, canReadLocalThread(recipient) else { return .conflict }
-        guard let row = snapshot.messages.first(where: { $0.delivery?.operation == operation }) else { return .absent }
-        guard row.threadID == recipient, row.delivery?.account == boundAccount,
-              row.delivery?.mcpVideoFingerprint == quality.mcpFingerprint(identity), let phase = displayPhase(row)
-        else { return .conflict }
-        return .recorded(phase)
-    }
-
-    @MainActor
-    func submitMCPVideo(_ prepared: MCPPreparedVideo, operation: String, to recipient: String, permitted: () -> Bool,
-                        using driver: any VideoSubmissionDriver, now: Date = .now) async -> DeliveryPhase? {
-        let video = prepared.video
-        guard !Task.isCancelled, permitted(), driver.account == boundAccount, video.summary.isValid,
-              prepared.quality == .standard ? video.original == nil : video.original?.staging.ready == true
-        else { return nil }
-        switch mcpVideoReceipt(operation: operation, to: recipient, identity: prepared.identity, quality: prepared.quality) {
-        case .conflict: return nil
-        case .recorded(let phase): return phase
-        case .absent: break
-        }
-        let fingerprint = prepared.quality.mcpFingerprint(prepared.identity)
-        let result = await performMediaSend(to: recipient, confirmed: recipient, account: driver.account,
-                                            media: .video(video.summary), now: now, reviewed: .video(operation, fingerprint)) { record in
-            guard permitted(), !Task.isCancelled else { return .notSubmitted }
-            return await driver.submitVideo(.init(delivery: record, video: video, confirmedRecipient: recipient))
-        }
-        switch result {
-        case .notStarted: return nil
-        case .receiptNotSaved: return .needsReview
-        case .recorded(let phase): return phase
-        }
-    }
-
-    func ownsMCPVideo(_ intent: VideoSubmission, operation: String, to recipient: String, prepared: MCPPreparedVideo) -> Bool {
-        hasOpenLiveInbox && canReadLocalThread(recipient) && ownsPendingVideo(intent) &&
-            intent.delivery.operation == operation && intent.confirmedRecipient == recipient &&
-            intent.delivery.mcpVideoFingerprint == prepared.quality.mcpFingerprint(prepared.identity) &&
-            intent.video.movie == prepared.video.movie && intent.video.poster == prepared.video.poster &&
-            intent.video.summary == prepared.video.summary &&
-            intent.video.original?.staging.id == prepared.video.original?.staging.id
     }
 
     private enum LocalMedia {
@@ -6390,10 +6652,10 @@ final class DemoStore {
 
     @MainActor
     private func sendMedia(to recipient: String, confirmed: String, account: String,
-                           media: LocalMedia, now: Date,
+                           media: LocalMedia, now: Date, preview: SentMediaSource? = nil,
                            submit: (TextDelivery) async -> TextSubmissionOutcome) async -> Bool {
         if case .recorded = await performMediaSend(to: recipient, confirmed: confirmed, account: account,
-                                                  media: media, now: now, submit: submit) { return true }
+                                                  media: media, now: now, preview: preview, submit: submit) { return true }
         return false
     }
 
@@ -6401,7 +6663,7 @@ final class DemoStore {
     private func performMediaSend(to recipient: String, confirmed: String, account: String,
                                   media: LocalMedia, now: Date,
                                   reviewed: ReviewedMediaSend? = nil,
-                                  retrying: ManualMediaRetry? = nil,
+                                  retrying: ManualMediaRetry? = nil, preview: SentMediaSource? = nil,
                                   submit: (TextDelivery) async -> TextSubmissionOutcome) async -> MediaSendResult {
         let time = now.timeIntervalSince1970.rounded(.down)
         guard !Task.isCancelled, recipient == confirmed, canMessageIdentity(recipient),
@@ -6484,10 +6746,8 @@ final class DemoStore {
         settled.finish(outcome)
         let saved = edit { state in
             state.messages[index].delivery = settled
-            if state.recalled?.contains(state.messages[index].serviceKey) == true {
-                state.messages[index] = state.messages[index].redacted()
-            }
         }
+        if saved, settled.phase == .accepted { await retainSentMedia(preview, for: key) }
         return saved ? .recorded(settled.phase) : .receiptNotSaved
     }
 

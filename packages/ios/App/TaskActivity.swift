@@ -533,7 +533,7 @@ private struct VoiceRetryDriver: VoiceSubmissionDriver {
     var account: String { workspace.account }
 
     func submitVoice(_ intent: VoiceSubmission) async -> TextSubmissionOutcome {
-        guard permitted(), workspace.shortcutDraftScope(store: store) == lease,
+        guard permitted(), workspace.foregroundInboxScope(store: store) == lease,
               store.ownsPendingVoice(intent) else { return .notSubmitted }
         return await workspace.submitVoice(intent)
     }
@@ -706,7 +706,7 @@ private struct ReviewedFileRetryDriver: FileSubmissionDriver, DiskFileSubmission
     var account: String { workspace.account }
 
     private func admitted(_ delivery: TextDelivery, file: PickedOutgoingFile, recipient: String) -> Bool {
-        permitted() && workspace.shortcutDraftScope(store: store) == scope && recipient == review.key.threadID &&
+        permitted() && workspace.foregroundInboxScope(store: store) == scope && recipient == review.key.threadID &&
             store.ownsFileRetry(delivery, file: file, reviewed: review)
     }
 
@@ -813,14 +813,14 @@ private struct ReviewedVisualRetryDriver: PictureSubmissionDriver, VideoSubmissi
 
     func submitPicture(_ intent: PictureSubmission) async -> TextSubmissionOutcome {
         guard case .picture(let review) = target, permitted(),
-              workspace.shortcutDraftScope(store: store) == lease,
+              workspace.foregroundInboxScope(store: store) == lease,
               store.ownsPictureRetry(intent, reviewed: review) else { return .notSubmitted }
         return await workspace.submitPicture(intent)
     }
 
     func submitVideo(_ intent: VideoSubmission) async -> TextSubmissionOutcome {
         guard case .video(let review) = target, permitted(),
-              workspace.shortcutDraftScope(store: store) == lease,
+              workspace.foregroundInboxScope(store: store) == lease,
               store.ownsVideoRetry(intent, reviewed: review) else { return .notSubmitted }
         return await workspace.submitVideo(intent)
     }
@@ -855,7 +855,7 @@ private struct LocalVisualRetryPanel: View {
         scene != .background && UIApplication.shared.isProtectedDataAvailable &&
             workspace.connectedInboxLease(store: store) == review.lease
     }
-    private var canAct: Bool { scene == .active && currentAccount && workspace.shortcutDraftScope(store: store) == review.lease }
+    private var canAct: Bool { scene == .active && currentAccount && workspace.foregroundInboxScope(store: store) == review.lease }
     private var eligible: Bool { target.retained(in: store) }
 
     var body: some View {
@@ -1032,7 +1032,7 @@ private struct LocalFileRetryPanel: View {
         scene != .background && UIApplication.shared.isProtectedDataAvailable &&
             workspace.connectedInboxLease(store: store) == review.lease
     }
-    private var canAct: Bool { scene == .active && currentAccount && workspace.shortcutDraftScope(store: store) == review.lease }
+    private var canAct: Bool { scene == .active && currentAccount && workspace.foregroundInboxScope(store: store) == review.lease }
     private var stillEligible: Bool { store.failedFileRetry(review.target.key) == review.target }
 
     var body: some View {
@@ -1199,7 +1199,7 @@ private struct ReviewedTextRetryDriver: TextSubmissionDriver {
     var account: String { workspace.account }
 
     func submit(_ intent: TextSubmission) async -> TextSubmissionOutcome {
-        await workspace.submitShortcutDraft(intent, scope: scope, store: store) {
+        await workspace.submitInteractiveTaskText(intent, scope: scope, store: store) {
             permitted() && store.ownsTextRetry(intent, reviewed: reviewed)
         }
     }
@@ -1224,7 +1224,7 @@ private struct LocalTextRetryPanel: View {
 
     private var allowed: Bool {
         scene == .active && UIApplication.shared.isProtectedDataAvailable &&
-            workspace.shortcutDraftScope(store: store) == review.lease
+            workspace.foregroundInboxScope(store: store) == review.lease
     }
 
     var body: some View {
@@ -1787,7 +1787,7 @@ struct LocalTaskCenter<Destination: View>: View {
     }
 
     private func prepareRetry(_ row: LocalSendTask) {
-        guard visible, let workspace, let scope = workspace.shortcutDraftScope(store: store) else { return }
+        guard visible, let workspace, let scope = workspace.foregroundInboxScope(store: store) else { return }
         let title = store.localConversationDisplayName(row.key.threadID)
         if let review = store.failedVoiceRetry(row.key) {
             sendRetryReview = .voice(.init(anchor: row.key, review: review, lease: scope))

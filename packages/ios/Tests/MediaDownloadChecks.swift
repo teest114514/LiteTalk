@@ -16,7 +16,8 @@ private enum MediaDownloadChecks {
     static func main() async throws {
         if CommandLine.arguments.contains("--account-storage-only") {
             try await checkAccountCache()
-            print("Account media cache checks passed, including storage isolation.")
+            try await checkCacheRecency()
+            print("Account media cache SQLite, integrity, recency, and storage isolation checks passed.")
             return
         }
         let unit = MediaDownloadPolicy.mib
@@ -26,7 +27,7 @@ private enum MediaDownloadChecks {
         let cellular = MediaDownloadNetwork(available: true, cellular: true, expensive: true)
         let hotspot = MediaDownloadNetwork(available: true, wifi: true, expensive: true)
         let lowData = MediaDownloadNetwork(available: true, wifi: true, constrained: true)
-        precondition(!MediaDownloadPolicy().allows(home, foreground: true))
+        precondition(MediaDownloadPolicy().allows(home, foreground: true) && MediaDownloadPolicy().mode == .wifi)
         precondition(MediaDownloadPolicy().visiblePolicy.allows(home, foreground: true))
         precondition(!MediaDownloadPolicy().visiblePolicy.allows(cellular, foreground: true))
         precondition(!MediaDownloadPolicy(mode: .off, loadVisiblePreviews: false).visiblePolicy.allows(home, foreground: true))
@@ -34,19 +35,23 @@ private enum MediaDownloadChecks {
         precondition(ConversationMediaTileSize.fitting(width: 1080, height: 1920) == CGSize(width: 145, height: 200))
         precondition(wifi.allows(home, foreground: true) && !wifi.allows(home, foreground: false))
         precondition(!wifi.allows(cellular, foreground: true) && !wifi.allows(hotspot, foreground: true))
-        precondition(all.allows(cellular, foreground: true) && !all.allows(lowData, foreground: true))
+        precondition(!all.allows(cellular, foreground: true) && !all.allows(lowData, foreground: true) && all.wifiOnly == wifi)
         precondition(!all.allows(.init(), foreground: true))
         precondition(!wifi.admits(nil) && !wifi.admits(0) && wifi.admits(unit) && !wifi.admits(unit + 1))
 
         let disk = SettingsDisk()
         let store = DemoStore(liveAccount: "account", disk: disk)
-        precondition(store.mediaDownloadPolicy.mode == .off && store.saveMediaDownloadPolicy(wifi))
+        precondition(store.mediaDownloadPolicy.mode == .wifi && store.saveMediaDownloadPolicy(wifi))
         disk.rejectsWrites = true
-        precondition(!store.saveMediaDownloadPolicy(all) && store.mediaDownloadPolicy == wifi)
+        precondition(!store.saveMediaDownloadPolicy(.init(mode: .off)) && store.mediaDownloadPolicy == wifi)
         disk.rejectsWrites = false
         precondition(DemoStore(liveAccount: "account", disk: disk).mediaDownloadPolicy == wifi)
-        precondition(DemoStore(liveAccount: "other", disk: disk).mediaDownloadPolicy.mode == .off)
+        precondition(DemoStore(liveAccount: "other", disk: disk).mediaDownloadPolicy.mode == .wifi)
         precondition(!store.saveMediaDownloadPolicy(.init(mode: .any, limitBytes: UInt64.max)))
+        precondition(store.saveMediaDownloadPolicy(.init(mode: .off)))
+        precondition(DemoStore(liveAccount: "account", disk: disk).mediaDownloadPolicy.mode == .off)
+        precondition(store.saveMediaDownloadPolicy(all))
+        precondition(DemoStore(liveAccount: "account", disk: disk).mediaDownloadPolicy == wifi)
 
         let packet = Data([0x55])
         let photo = AttachedPicture(variants: [.original], protectedPacket: packet)
@@ -186,7 +191,9 @@ private enum MediaDownloadChecks {
         // A same-size overwrite must not pass just because the receipt is intact.
         let directories = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         let entries = try FileManager.default.contentsOfDirectory(at: directories[0], includingPropertiesForKeys: nil)
-        for entry in entries { try Data([4, 3, 2, 1]).write(to: entry.appendingPathComponent("payload")) }
+        for entry in entries where MediaCacheIndex.validSlot(entry.lastPathComponent) {
+            try Data([4, 3, 2, 1]).write(to: entry.appendingPathComponent("payload"))
+        }
         let corrupted = try AttachmentStaging(name: "fixture.txt", boundary: .exact(4), readable: false)
         let invalid = await reopened.restore(file, to: corrupted, formats: ["file"])
         precondition(invalid == nil && corrupted.currentBytes == 0)
@@ -214,13 +221,19 @@ private enum MediaDownloadChecks {
                   variant: "voice", packet: Data([1]))
         }
         func modified(_ path: URL) throws -> Date {
-            try path.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate!
+            try manager.attributesOfItem(atPath: path.path)[.modificationDate] as! Date
         }
         let initial = AccountMediaCache(root: root, entryLimit: 2)
         await initial.save(slot(1), data: Data([1]), format: "voice")
         await initial.save(slot(2), data: Data([2]), format: "voice")
         let account = try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil).first!
         let items = try manager.contentsOfDirectory(at: account, includingPropertiesForKeys: nil)
+            .filter { MediaCacheIndex.validSlot($0.lastPathComponent) }
+        let indexDirectory = account.appendingPathComponent(MediaCacheIndex.directoryName, isDirectory: true)
+        let initialIndex = try MediaCacheIndex(directory: indexDirectory).entries()
+        precondition(initialIndex.count == 2 && initialIndex.allSatisfy { $0.bytes == 1 })
+        // Simulate the cache from a version that had filesystem markers only.
+        try manager.removeItem(at: indexDirectory)
         let oldest = try items.first { try Data(contentsOf: $0.appendingPathComponent("payload")) == Data([1]) }!
         let newer = try items.first { try Data(contentsOf: $0.appendingPathComponent("payload")) == Data([2]) }!
         let receipt = oldest.appendingPathComponent("receipt")
@@ -229,19 +242,25 @@ private enum MediaDownloadChecks {
         try manager.setAttributes([.modificationDate: Date().addingTimeInterval(-172800)], ofItemAtPath: receipt.path)
         try manager.setAttributes([.modificationDate: Date().addingTimeInterval(-86400)],
                                   ofItemAtPath: newer.appendingPathComponent("receipt").path)
+        try Data().write(to: marker)
+        try manager.setAttributes([.modificationDate: Date().addingTimeInterval(-3600)], ofItemAtPath: marker.path)
+        let oldMarker = try modified(marker)
         let originalReceipt = try modified(receipt)
         let originalPayload = try modified(payload)
         let restored = AccountMediaCache(root: root, entryLimit: 2)
         let hit = await restored.load(slot(1), format: "voice", maximum: 8)
-        precondition(hit == Data([1]) && manager.fileExists(atPath: marker.path))
-        let unchanged = try modified(receipt) == originalReceipt && modified(payload) == originalPayload
-        precondition(unchanged, "cache hits never modify the media or authenticated receipt")
+        let records = try MediaCacheIndex(directory: indexDirectory).entries()
+        let recent = records.first { $0.slot == oldest.lastPathComponent }!
+        let keptMarker = try modified(marker)
+        precondition(hit == Data([1]) && keptMarker == oldMarker && recent.accessed > oldMarker)
+        let receiptAfter = try modified(receipt)
+        let payloadAfter = try modified(payload)
+        precondition(receiptAfter == originalReceipt && payloadAfter == originalPayload,
+                     "cache hits never modify the media or authenticated receipt")
 
-        try manager.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: marker.path)
-        let beforeFailedRead = try modified(marker)
         let wrongFormat = await restored.load(slot(1), format: "wrong", maximum: 8)
-        let afterFailedRead = try modified(marker)
-        precondition(wrongFormat == nil && beforeFailedRead == afterFailedRead)
+        let afterFailedRead = try MediaCacheIndex(directory: indexDirectory).entries()
+        precondition(wrongFormat == nil && afterFailedRead.first { $0.slot == recent.slot }?.accessed == recent.accessed)
 
         let another = AccountMediaCache(root: root, entryLimit: 2)
         await another.save(slot(3), data: Data([3]), format: "voice")
@@ -253,6 +272,21 @@ private enum MediaDownloadChecks {
         precondition(expired == nil, "access recency cannot extend the verification age")
         await another.save(slot(4), data: Data([4]), format: "voice")
         precondition(!manager.fileExists(atPath: oldest.path))
+        let corruptIndex = indexDirectory.appendingPathComponent("media.sqlite3")
+        try Data(repeating: 0x77, count: 4096).write(to: corruptIndex, options: .atomic)
+        let afterCorruption = await another.load(slot(4), format: "voice", maximum: 8)
+        let rebuilt = try MediaCacheIndex(directory: indexDirectory).entries()
+        precondition(afterCorruption == Data([4]) && rebuilt.count == 2)
+        let current = try manager.contentsOfDirectory(at: account, includingPropertiesForKeys: nil)
+            .filter { MediaCacheIndex.validSlot($0.lastPathComponent) }
+        let missing = current.first { (try? Data(contentsOf: $0.appendingPathComponent("payload"))) == Data([4]) }!
+        try manager.removeItem(at: missing.appendingPathComponent("payload"))
+        let ghost = await another.hasCopy(slot(4), format: "voice")
+        precondition(!ghost)
+        await another.save(slot(5), data: Data([5]), format: "voice")
+        let finalIndex = try MediaCacheIndex(directory: indexDirectory).entries()
+        precondition(!finalIndex.contains { $0.slot == missing.lastPathComponent } && finalIndex.count == 2)
+        precondition(!manager.fileExists(atPath: missing.path))
     }
 
     private static func checkVisibleHistory(policy: MediaDownloadPolicy, packet: Data, photo: ChatMessage,
@@ -274,17 +308,17 @@ private enum MediaDownloadChecks {
                 return kind == "standard" ? policy.limitBytes + 1 : 72
             })
         }
-        precondition(history(photo, with: policy).map(\.slot.kind) == [.preview(.thumbnail), .preview(.original)])
+        precondition(history(photo, with: policy).map(\.slot.kind) == [.preview(.thumbnail)])
         precondition(history(photo, with: policy).first == preview)
-        precondition(history(originalPhoto, with: policy).map(\.slot.kind) == [.preview(.original)])
-        precondition(history(photo.redacted(), with: policy).isEmpty && history(photo, with: .init()).isEmpty)
+        precondition(history(originalPhoto, with: policy).isEmpty)
+        precondition(history(photo.redacted(), with: policy).isEmpty && history(photo, with: .init(mode: .off)).isEmpty)
         let sent = ChatMessage(id: photo.id, threadID: photo.threadID, body: photo.body, outgoing: true,
                                timestamp: photo.timestamp, attachedImage: photo.attachedImage)
         precondition(history(sent, with: policy).first == preview)
         precondition(AutomaticMediaItem.plans(sent, policy: policy, originalBytes: { 10 }).isEmpty)
-        guard let movie = video.attachedVideo, let standard = movie.copies.first(where: { $0.kind == .standard })
+        guard let movie = video.attachedVideo
         else { preconditionFailure("fixture") }
-        precondition(history(video, with: policy).map(\.offer) == [.movie(movie, standard)])
+        precondition(history(video, with: policy).isEmpty)
         precondition(history(video, with: policy, poster: true, previewsOnly: true).map(\.offer) ==
                      [.moviePoster(movie, bytes: 72)])
         precondition(history(video, with: policy, previewsOnly: true).isEmpty)
@@ -297,8 +331,8 @@ private enum MediaDownloadChecks {
         let file = ChatMessage(id: arrival.key.serverOrLocalID, threadID: arrival.key.threadID, body: "文件", outgoing: false,
                                timestamp: 1, attachedFile: .init(name: "file.txt", byteCount: 8, protectedPacket: packet))
         precondition(!AutomaticMediaItem.supportsVisibleHistory(file) && history(file, with: policy).isEmpty)
-        guard case .voice = history(voice, with: policy).first?.offer,
-              case .sticker = history(sticker, with: policy).first?.offer else { preconditionFailure("playable media") }
+        precondition(history(voice, with: policy).isEmpty)
+        guard case .sticker = history(sticker, with: policy).first?.offer else { preconditionFailure("playable media") }
 
         let first = UUID(), second = UUID()
         var queue = AutomaticMediaQueue()

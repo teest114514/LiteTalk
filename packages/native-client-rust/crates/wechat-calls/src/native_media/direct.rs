@@ -181,7 +181,8 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
     } else {
         VideoStreamReceiver::new(connected_ms)
     };
-    let mut video_tx = VideoTxPacer::new(selected.own_member, 1);
+    let mut video_tx =
+        VideoTxPacer::new(selected.own_member, 1, host.outgoing_video_orientation());
     // Outgoing video packets kept briefly so the peer's NACKs can be answered.
     let mut video_arq_cache = (host.video_generation(), VideoArqSendCache::new());
     let mut trace_arq_tx = 0u64;

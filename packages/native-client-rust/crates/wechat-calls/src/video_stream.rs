@@ -302,13 +302,10 @@ pub(crate) struct VideoTxPacer {
 }
 
 impl VideoTxPacer {
-    /// Construct a pacer bound to `own_member` and `stream_id` with default `+90° CW` orientation.
-    pub(crate) fn new(own_member: u16, stream_id: u8) -> Self {
-        // Outgoing wire frames are pre-rotated 90° CCW to match mobile/conference WeChat
-        // receivers, which apply +90° CW display rotation; orientation = 1 signals +90° CW
-        // for desktop/native peers.
+    /// Use the host's orientation for both video packets and virtual-frame metadata.
+    pub(crate) fn new(own_member: u16, stream_id: u8, orientation: u8) -> Self {
         Self {
-            packetizer: RsmVideoPacketizer::new(own_member, stream_id).with_orientation(1),
+            packetizer: RsmVideoPacketizer::new(own_member, stream_id).with_orientation(orientation),
             queue: TxVideoQueue::new(),
             pending_packets: VecDeque::new(),
             exhausted: false,
@@ -507,7 +504,7 @@ mod tests {
     #[test]
     fn video_tx_pacer_paces_bursts_emits_orientation_vf_and_handles_exhaustion() {
         let (tx, rx) = mpsc::channel();
-        let mut pacer = VideoTxPacer::new(3, 1);
+        let mut pacer = VideoTxPacer::new(3, 1, 1);
 
         // Build a large keyframe that splits into >= 6 packets so burst=4 spans two ticks.
         let mut big_idr = vec![0, 0, 0, 1, 0x65, 0x88];

@@ -470,20 +470,6 @@ struct KeywordDeliveryRecord: Identifiable {
     }
 }
 
-struct KeywordWebhookCandidate: Equatable {
-    let source: KeywordForwardSource
-    let url: String
-    let liveSince: Date
-}
-
-struct KeywordWebhookMessage: Equatable {
-    let key: MessageKey
-    let sender: String?
-    let matched: String
-    let excerpt: String
-    let createdAt: UInt32
-}
-
 struct KeywordForwardTest: Identifiable, Equatable {
     static let body = KeywordForwardRule.prefix + "\n通道测试：这是一条手动确认的测试消息，不含聊天摘要。"
     let id: UUID
@@ -518,7 +504,7 @@ struct FailedTextRetry: Equatable, Identifiable {
     let key: MessageKey
     let original: TextDelivery
     let body: String
-    let context: MCPTextContext
+    let context: ReviewedTextContext
 }
 
 enum FailedSendRetryResult: Equatable {
@@ -557,7 +543,7 @@ struct QuoteOriginal: Equatable {
 
 /// A phone review binds the original, exact roster identities and names.
 /// Never rebuild an approved mention prefix from a changed roster.
-struct MCPTextContext: Equatable {
+struct ReviewedTextContext: Equatable {
     struct Member: Equatable {
         let id: String
         let displayName: String

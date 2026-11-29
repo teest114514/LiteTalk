@@ -135,14 +135,37 @@ final class StickerLibraryJournal {
 
     private let account: String
     private let disk: any InboxPersistence
+    private let database: SQLiteInbox?
+    private var persistedRows: [SQLiteInbox.LocalRecord] = []
     private(set) var records: [Record] = []
     private var reviewed: [String: Reviewed] = [:]
 
-    init(account: String, disk: any InboxPersistence) throws {
+    init(account: String, disk: any InboxPersistence, database: SQLiteInbox? = nil) throws {
         self.account = account
         self.disk = disk
-        if let bytes = try disk.load() {
-            let saved = try JSONDecoder().decode(Document.self, from: bytes)
+        self.database = database
+        let rows = try database?.localRecords(account, .stickerActions)
+        let document: Document?
+        if let rows {
+            var pending: [Record] = []
+            var reviews: [String: Reviewed] = [:]
+            let decoder = JSONDecoder()
+            for row in rows {
+                if row.key.hasPrefix("pending:") {
+                    let record = try decoder.decode(Record.self, from: row.value)
+                    guard "pending:" + record.operation == row.key else { throw StickerIssue.unsupported }
+                    pending.append(record)
+                } else if row.key.hasPrefix("review:") {
+                    reviews[String(row.key.dropFirst(7))] = try decoder.decode(Reviewed.self, from: row.value)
+                } else {
+                    throw StickerIssue.unsupported
+                }
+            }
+            document = .init(account: account, records: pending, reviewed: reviews)
+        } else {
+            document = try disk.load().map { try JSONDecoder().decode(Document.self, from: $0) }
+        }
+        if let saved = document {
             let receipts = saved.reviewed ?? [:]
             guard saved.account == account, saved.records.count <= 128, receipts.count <= 512,
                   Set(saved.records.map(\.edit.key)).count == saved.records.count,
@@ -163,6 +186,16 @@ final class StickerLibraryJournal {
             else { throw StickerIssue.unsupported }
             records = saved.records
             reviewed = receipts
+        }
+        if let database {
+            if let rows {
+                persistedRows = rows
+            } else {
+                let imported = try Self.sqlRows(records, reviewed: reviewed)
+                guard try database.importLocalRecords(account, .stickerActions, rows: imported)
+                else { throw InboxError.conflictingReplay }
+                persistedRows = imported
+            }
         }
     }
 
@@ -219,9 +252,23 @@ final class StickerLibraryJournal {
         return entry
     }
 
+    private static func sqlRows(_ records: [Record], reviewed: [String: Reviewed]) throws -> [SQLiteInbox.LocalRecord] {
+        let pending = try records.map { try SQLiteInbox.LocalRecord(key: "pending:" + $0.operation, record: $0) }
+        let reviews = try reviewed.sorted(by: { $0.key < $1.key }).map {
+            try SQLiteInbox.LocalRecord(key: "review:" + $0.key, record: $0.value)
+        }
+        return pending + reviews
+    }
+
     private func commit(_ new: [Record], reviewed next: [String: Reviewed]) throws {
-        let bytes = try JSONEncoder().encode(Document(account: account, records: new, reviewed: next.isEmpty ? nil : next))
-        try disk.save(bytes)
+        if let database {
+            let rows = try Self.sqlRows(new, reviewed: next)
+            try database.changeLocalRecords(account, .stickerActions, from: persistedRows, to: rows)
+            persistedRows = rows
+        } else {
+            let bytes = try JSONEncoder().encode(Document(account: account, records: new, reviewed: next.isEmpty ? nil : next))
+            try disk.save(bytes)
+        }
         records = new
         reviewed = next
     }

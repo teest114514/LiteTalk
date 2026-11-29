@@ -14,7 +14,8 @@ private enum ConversationTimelineChecks {
         checkTimeline(rows)
         try checkPreferences(rows, thread: thread)
         try await checkInboxIntegration(rows, thread: thread)
-        print("Conversation timeline checks passed: local paging, live edge following, exact resume, account isolation and recall.")
+        await checkHistoryCache(thread: thread)
+        print("Conversation timeline checks passed: 60-message paging, sorted cache reuse and invalidation, exact resume, account isolation and recall.")
     }
 
     private static func checkTimeline(_ rows: [ChatMessage]) {
@@ -106,6 +107,42 @@ private enum ConversationTimelineChecks {
         precondition(reopened.conversationReadingAnchor(in: thread, history: reopened.history(thread)) == otherAnchor)
         reopened.rememberConversationReadingAnchor(nil, in: thread)
         precondition(reopened.conversationReadingAnchor(in: thread, history: reopened.history(thread)) == nil)
+    }
+
+    private static func checkHistoryCache(thread: String) async {
+        let store = DemoStore(liveAccount: "fixture_account", disk: TimelineDisk())
+        let older = message(1, thread: thread)
+        let latest = message(3, thread: thread)
+        let other = message(3, thread: "other_fixture_chat")
+        await store.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [1], hasMore: false, messages: [latest, other, older], deferred: [])
+        }
+        let cached = store.history(thread)
+        let otherCached = store.history(other.threadID)
+        precondition(cached == [older, latest] && otherCached == [other])
+        precondition(store.conversationListing("", categories: []).latest[thread] == latest)
+        precondition(LocalMentionIndex.sharesRows(cached, store.history(thread)))
+        store.markRead(thread)
+        precondition(LocalMentionIndex.sharesRows(cached, store.history(thread)))
+        await store.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [2], hasMore: false, messages: [], deferred: [])
+        }
+        precondition(LocalMentionIndex.sharesRows(cached, store.history(thread)))
+        let middle = message(2, thread: thread)
+        let newer = message(4, thread: thread)
+        await store.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [3], hasMore: false, messages: [newer, middle], deferred: [])
+        }
+        precondition(store.history(thread) == [older, middle, latest, newer])
+        precondition(LocalMentionIndex.sharesRows(otherCached, store.history(other.threadID)))
+        precondition(store.conversationListing("", categories: []).latest[thread]?.date == newer.date)
+        await store.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [4], hasMore: false, messages: [], deferred: [], recalls: [latest.key])
+        }
+        precondition(store.isRecalled(latest.key))
+        precondition(store.history(thread).first(where: { $0.key == latest.key })?.body != latest.body)
+        precondition(LocalMentionIndex.sharesRows(otherCached, store.history(other.threadID)))
+        precondition(store.history(other.threadID) == [other]) // The same service ID in another thread is unaffected.
     }
 
     private static func message(_ i: Int, thread: String) -> ChatMessage {

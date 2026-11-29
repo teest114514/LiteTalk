@@ -2162,8 +2162,8 @@ dependencies = [
  "image",
  "md-5",
  "reqwest",
- "rustls",
  "roxmltree",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -2172,7 +2172,6 @@ dependencies = [
  "wechat-media",
  "wechat-protocol",
  "zeroize",
- "zip",
 ]
 
 [[package]]

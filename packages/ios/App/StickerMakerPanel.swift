@@ -4,8 +4,7 @@ import UniformTypeIdentifiers
 
 @MainActor
 struct StickerMakerPanel: View {
-    /// Nil when preparing an explicitly shared MCP asset, not a send draft.
-    let recipient: String?
+    let recipient: String
     let workspace: NativeWorkspace?
     let use: (OutgoingSticker) -> Void
 
@@ -180,20 +179,11 @@ struct StickerMakerPanel: View {
                 .accessibilityLabel("生成的表情预览")
             Text(String(localized: "stickers.pack.frames", defaultValue: "\(item.frames.images.count) 帧 · \((item.original.count + 1023) / 1024) KiB"))
                 .font(.caption).foregroundStyle(.secondary)
-            if let recipient {
-                Button { use(item) } label: {
-                    Label("用于当前会话", systemImage: "bubble.left").frame(minHeight: 44)
-                }
-                Text(String(localized: "stickers.chat.review", defaultValue: "接下来可在「\(recipient)」的表情面板确认发送。"))
-                    .font(.footnote).foregroundStyle(.secondary)
-            } else {
-                Button { use(item) } label: {
-                    Label("向本次 MCP 接入共享 GIF", systemImage: "square.and.arrow.up").frame(minHeight: 44)
-                }
-                .buttonStyle(.borderedProminent)
-                Text("只共享生成后的 GIF 和预览，不共享原始素材，不收藏，也不发送。")
-                    .font(.footnote).foregroundStyle(.secondary)
+            Button { use(item) } label: {
+                Label("用于当前会话", systemImage: "bubble.left").frame(minHeight: 44)
             }
+            Text(String(localized: "stickers.chat.review", defaultValue: "接下来可在「\(recipient)」的表情面板确认发送。"))
+                .font(.footnote).foregroundStyle(.secondary)
             if workspace?.phase == .connected {
                 Button { confirmSaved = true } label: {
                     Label(saved == .accepted ? String(localized: "已收藏") : String(localized: "收藏到微信"), systemImage: "heart")

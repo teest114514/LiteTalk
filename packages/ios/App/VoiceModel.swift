@@ -254,35 +254,6 @@ struct ImportedVoice: Sendable {
     }
 }
 
-struct MCPPreparedVoice: Sendable {
-    let identity: MCPFileIdentity
-    let recording: VoiceRecording
-    let noteDigests: [String]
-
-    private init(identity: MCPFileIdentity, recording: VoiceRecording, noteDigests: [String]) {
-        self.identity = identity
-        self.recording = recording
-        self.noteDigests = noteDigests
-    }
-
-    static func fingerprint(_ identity: MCPFileIdentity) -> String {
-        MCPFileIdentity.digest(Data(("xiaomei.mcp-voice.v1\u{0}" + identity.fingerprint).utf8))
-    }
-
-    static func prepare(_ file: OutgoingFile, identity: MCPFileIdentity) throws -> Self {
-        try Task.checkCancellation()
-        guard identity.matches(file) else { throw VoiceImportIssue.unsupported }
-        let name = ImportedVoice.stagingName((file.name as NSString).pathExtension)
-        let staging = try AttachmentStaging(name: name, boundary: .exact(UInt64(identity.count)), readable: true)
-        try staging.writeVerifiedPayload(file.bytes, maximum: MCPFileIdentity.maximumBytes)
-        let imported = try ImportedVoice.decodeStaged(.init(staging: staging, sha256: identity.sha256), name: file.name)
-        let notes = try imported.recording.notes()
-        try Task.checkCancellation()
-        return .init(identity: identity, recording: imported.recording,
-                     noteDigests: notes.map { MCPFileIdentity.digest($0.pcm) })
-    }
-}
-
 struct MCPVoicePart: Codable, Equatable {
     let batch: UUID
     let fingerprint: String

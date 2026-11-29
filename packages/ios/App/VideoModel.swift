@@ -8,19 +8,6 @@ enum VideoKind: String, CaseIterable, Codable, Hashable, Identifiable, Sendable 
     case standard, original
     var id: Self { self }
     var title: String { self == .standard ? String(localized: "标准") : String(localized: "原始版本") }
-    var mcpQuality: String { self == .standard ? "normal" : "original" }
-
-    init?(mcpQuality: String) {
-        switch mcpQuality {
-        case "normal": self = .standard
-        case "original": self = .original
-        default: return nil
-        }
-    }
-
-    func mcpFingerprint(_ identity: MCPFileIdentity) -> String {
-        MCPFileIdentity.digest(Data(("xiaomei.mcp-video.v1\u{0}" + mcpQuality + "\u{0}" + identity.fingerprint).utf8))
-    }
 }
 
 struct VideoCopy: Codable, Equatable {
@@ -172,46 +159,6 @@ struct VideoSubmission {
     let delivery: TextDelivery
     let video: OutgoingVideo
     let confirmedRecipient: String
-}
-
-struct MCPPreparedVideo: Sendable {
-    let identity: MCPFileIdentity
-    let quality: VideoKind
-    let video: OutgoingVideo
-    let playback: PrivateClip
-
-    private init(identity: MCPFileIdentity, quality: VideoKind, video: OutgoingVideo, playback: PrivateClip) {
-        self.identity = identity
-        self.quality = quality
-        self.video = video
-        self.playback = playback
-    }
-
-    static func prepare(_ file: OutgoingFile, identity: MCPFileIdentity, quality: VideoKind) async throws -> Self {
-        try Task.checkCancellation()
-        let ext = (file.name as NSString).pathExtension.lowercased()
-        guard ["mp4", "mov", "m4v", "3gp", "3g2"].contains(ext), file.bytes.count > 12,
-              file.bytes.dropFirst(4).starts(with: [0x66, 0x74, 0x79, 0x70]), identity.matches(file)
-        else { throw VideoChoiceError.unsupported }
-        let staging = try AttachmentStaging(name: "original." + ext, boundary: .exact(UInt64(identity.count)), readable: true)
-        try staging.writeVerifiedPayload(file.bytes, maximum: MCPFileIdentity.maximumBytes)
-        let asset = PrivateClip.localAsset(staging.url)
-        let tracks = try await asset.loadTracks(withMediaType: .video)
-        guard tracks.count == 1, let track = tracks.first,
-              try await asset.load(.isPlayable) else { throw VideoChoiceError.unsupported }
-        let size = try await track.load(.naturalSize)
-        guard (1...4096).contains(size.width), (1...4096).contains(size.height),
-              size.width * size.height <= 4096 * 2160 else { throw VideoChoiceError.unsupported }
-        try Task.checkCancellation()
-        let verified = DiskOutgoingFile(staging: staging, sha256: identity.sha256)
-        // The existing picker enforces duration/output bounds and uses a
-        // local AVURLAsset that forbids any external media references.
-        let picked = try await PickedVideo.importStagedMovie(verified, original: quality == .original)
-        try Task.checkCancellation()
-        let playback = try PrivateClip()
-        try playback.write(picked.payload.movie)
-        return .init(identity: identity, quality: quality, video: picked.payload, playback: playback)
-    }
 }
 
 @MainActor

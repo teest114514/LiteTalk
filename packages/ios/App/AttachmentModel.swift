@@ -1012,7 +1012,7 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
             switch self {
             case .off: String(localized: "仅手动下载")
             case .wifi: String(localized: "Wi-Fi 时自动下载")
-            case .any: String(localized: "任何可用网络")
+            case .any: String(localized: "Wi-Fi 时自动下载")
             }
         }
     }
@@ -1023,20 +1023,28 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
     static let maxCacheBytes = 32 * mib
     static let maxCacheItems = 12
 
-    var mode: Mode = .off
+    var mode: Mode = .wifi
     var loadVisiblePreviews: Bool? = nil
     var limitBytes: UInt64 = 2 * Self.mib
     var isValid: Bool { Self.limits.contains(limitBytes) }
     var visiblePreviewsEnabled: Bool { loadVisiblePreviews != false }
 
+    // Legacy .any preferences still decode, but automatic transfers are
+    // now Wi-Fi only. Explicit manual preferences remain unchanged.
+    var wifiOnly: Self {
+        var result = self
+        if result.mode == .any { result.mode = .wifi }
+        return result
+    }
+
     var visiblePolicy: Self {
         if mode == .off && visiblePreviewsEnabled { return .init(mode: .wifi, limitBytes: Self.mib) }
-        return self
+        return wifiOnly
     }
 
     func allows(_ network: MediaDownloadNetwork, foreground: Bool) -> Bool {
-        guard foreground, isValid, mode != .off, network.available, !network.constrained else { return false }
-        return mode == .any || (network.wifi && !network.expensive && !network.cellular)
+        foreground && isValid && mode != .off && network.available && !network.constrained &&
+            network.wifi && !network.expensive && !network.cellular
     }
 
     func admits(_ size: UInt64?) -> Bool {
@@ -1161,13 +1169,14 @@ struct AutomaticMediaItem: Equatable {
                       previewsOnly: Bool = false, originalBytes: () -> UInt64?, reservation: (String, Data) -> UInt64? = { _, _ in nil }) -> [Self] {
         guard !row.isLocal, !row.outgoing || trigger == .visibleHistory, TextDelivery.validServerID(row.id),
               policy.mode != .off, policy.isValid, ConversationReadBoundary.validThread(row.threadID) else { return [] }
+        let previewsOnly = previewsOnly || trigger == .visibleHistory
         func selected(_ offer: AutomaticMediaOffer) -> Self { .init(key: row.key, offer: offer) }
         if let file = row.attachedFile, file.isValid, file.protectedPacket != nil, policy.admits(file.byteCount) {
             return trigger == .arrival ? [selected(.file(file))] : []
         }
         if let picture = row.attachedImage, picture.isValid, let packet = picture.protectedPacket {
             var results: [Self] = []
-            let previews: [PictureVariant] = trigger == .visibleHistory ? [.thumbnail, .standard, .original] : [.standard, .thumbnail]
+            let previews: [PictureVariant] = trigger == .visibleHistory ? [.thumbnail, .standard] : [.standard, .thumbnail]
             for variant in previews where picture.variants.contains(variant) {
                 if let bytes = reservation(variant.rawValue, packet), policy.admits(bytes) {
                     results.append(selected(.preview(picture, variant, bytes: bytes)))
@@ -1414,7 +1423,66 @@ struct AutomaticMediaCache {
     }
 }
 
-/// A disposable, per-account copy of verified receive-side media. A slot
+/// A local preview requires an exact accepted send in this account and thread.
+struct SentMediaReference: Equatable, Hashable, Identifiable, Sendable {
+    enum Kind: String, Sendable {
+        case picture, video, file, voice, sticker
+        var title: String {
+            switch self {
+            case .picture: String(localized: "图片")
+            case .video: String(localized: "视频")
+            case .file: String(localized: "文件")
+            case .voice: String(localized: "语音")
+            case .sticker: String(localized: "表情")
+            }
+        }
+    }
+    let account: String
+    let key: MessageKey
+    let operation: String
+    let kind: Kind
+    let filename: String
+    var id: Self { self }
+
+    func slot(poster: Bool = false) -> AccountMediaCache.Slot {
+        .init(account: account, key: key,
+              variant: "sent-" + kind.rawValue + (poster ? "-poster" : ""), packet: Data(operation.utf8))
+    }
+
+    func staged(in cache: AccountMediaCache = .shared) async -> AttachmentStaging? {
+        guard let stage = try? AttachmentStaging(name: filename, boundary: .atMost(AttachedFile.maxDownloadBytes),
+                                                  readable: false),
+              await cache.restore(slot(), to: stage, formats: [kind.rawValue]) != nil else { return nil }
+        return stage
+    }
+}
+
+enum SentMediaSource: Sendable {
+    case picture(OutgoingPicture), video(OutgoingVideo), file(PickedOutgoingFile), voice(OutgoingVoice), sticker(OutgoingSticker)
+
+    func cache(at reference: SentMediaReference, in cache: AccountMediaCache = .shared) async {
+        let data: Data
+        switch (self, reference.kind) {
+        case (.picture(let picture), .picture): data = picture.jpeg
+        case (.video(let video), .video):
+            // The prepared playback copy has already been validated for sending.
+            await cache.save(reference.slot(poster: true), data: video.poster, format: "jpeg")
+            data = video.movie
+        case (.file(.ordinary(let file)), .file): data = file.bytes
+        case (.file(.disk(let file)), .file):
+            await cache.save(reference.slot(), staging: file.staging, url: file.staging.url,
+                             receipt: .init(byteCount: file.staging.expectedBytes, sha256: file.sha256),
+                             format: reference.kind.rawValue)
+            return
+        case (.voice(let voice), .voice): data = voice.wav
+        case (.sticker(let sticker), .sticker): data = sticker.original
+        default: return
+        }
+        await cache.save(reference.slot(), data: data, format: reference.kind.rawValue)
+    }
+}
+
+/// A disposable, per-account copy of verified media. A slot
 /// includes the exact message, offered variant and authenticated packet digest.
 /// Staging/verification still own the bytes used for presentation or export.
 actor AccountMediaCache {
@@ -1424,6 +1492,7 @@ actor AccountMediaCache {
     static let maxAge: TimeInterval = 14 * 24 * 3600
     private let testRoot: URL?
     private let entryLimit: Int
+    private var indexedRoots: [URL: Date] = [:]
 
     init(root: URL? = nil, entryLimit: Int = AccountMediaCache.maxEntries) {
         testRoot = root
@@ -1499,36 +1568,76 @@ actor AccountMediaCache {
         Date(timeIntervalSince1970: TimeInterval(time.tv_sec) + TimeInterval(time.tv_nsec) / 1_000_000_000)
     }
 
-    /// A zero-byte, per-entry access marker. Its timestamp is not a receipt or
-    /// authorization; failures only affect eviction priority. Open relative
-    /// to the verified directory, without following marker symlinks.
-    @discardableResult
-    private func access(in directory: URL, touch: Bool = false) -> Date? {
+    /// Read old access markers only while rebuilding the index. They never
+    /// affect the verification lifetime or authorize use of a payload.
+    private func legacyAccess(in directory: URL) -> Date? {
         let parent = directory.withUnsafeFileSystemRepresentation { path in
             path.map { Darwin.open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } ?? -1
         }
         guard parent >= 0 else { return nil }
         defer { Darwin.close(parent) }
-        let mode = (touch ? O_WRONLY | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
-        let descriptor = Darwin.openat(parent, "access", mode, 0o600)
+        let descriptor = Darwin.openat(parent, "access", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard descriptor >= 0 else { return nil }
         defer { Darwin.close(descriptor) }
         var info = stat()
         guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
               info.st_nlink == 1, info.st_size == 0 else { return nil }
-        if touch {
-            guard Darwin.futimens(descriptor, nil) == 0, fstat(descriptor, &info) == 0 else { return nil }
-        }
         return Self.date(info.st_mtimespec)
     }
 
-    private func entry(_ slot: Slot, formats: Set<String>, cap: UInt64) -> (URL, Receipt)? {
-        guard !Task.isCancelled, let dir = try? folder(slot.account).appendingPathComponent(slot.name),
-              let info = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-              info.isDirectory == true, info.isSymbolicLink == false,
-              let (receipt, _) = receipt(in: dir, at: Date()),
-              receipt.bytes <= cap, formats.contains(receipt.format) else { return nil }
-        return (dir.appendingPathComponent("payload"), receipt)
+    private func entry(_ slot: Slot, formats: Set<String>, cap: UInt64) -> (URL, Receipt, Date)? {
+        guard !Task.isCancelled, let root = try? folder(slot.account) else { return nil }
+        let dir = root.appendingPathComponent(slot.name)
+        guard let info = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+              info.isDirectory == true, info.isSymbolicLink == false else { return nil }
+        guard let (receipt, written) = receipt(in: dir, at: Date()) else {
+            indexedRoots.removeValue(forKey: root)
+            return nil
+        }
+        guard receipt.bytes <= cap, formats.contains(receipt.format) else { return nil }
+        return (dir.appendingPathComponent("payload"), receipt, written)
+    }
+
+    private func rootStamp(_ directory: URL) -> Date? {
+        // Fetch attributes directly; URL resource values can retain a cached stamp.
+        (try? FileManager.default.attributesOfItem(atPath: directory.path)[.modificationDate]) as? Date
+    }
+
+    private func index(_ directory: URL) throws -> MediaCacheIndex {
+        let manager = FileManager.default
+        let attributes = try manager.attributesOfItem(atPath: directory.path)
+        guard attributes[.type] as? FileAttributeType == .typeDirectory else { throw InboxError.invalidSnapshot }
+        let indexDirectory = directory.appendingPathComponent(MediaCacheIndex.directoryName, isDirectory: true)
+        var exists = manager.fileExists(atPath: indexDirectory.appendingPathComponent("media.sqlite3").path)
+        try manager.createDirectory(at: indexDirectory, withIntermediateDirectories: true, attributes: self.attributes)
+        let index: MediaCacheIndex
+        do { index = try MediaCacheIndex(directory: indexDirectory) }
+        catch {
+            guard MediaCacheIndex.isCorrupt(directory: indexDirectory) else { throw error }
+            try manager.removeItem(at: indexDirectory)
+            try manager.createDirectory(at: indexDirectory, withIntermediateDirectories: false, attributes: self.attributes)
+            index = try MediaCacheIndex(directory: indexDirectory)
+            exists = false
+        }
+        if !exists || indexedRoots[directory] == nil || indexedRoots[directory] != rootStamp(directory) {
+            let old = Dictionary(uniqueKeysWithValues: try index.entries().map { ($0.slot, $0) })
+            let rows = try scan(directory, excluding: nil, lastUsed: old)
+            try index.replace(with: rows)
+            if indexedRoots.count >= 24, indexedRoots[directory] == nil { indexedRoots.removeAll(keepingCapacity: true) }
+            indexedRoots[directory] = rootStamp(directory)
+        }
+        return index
+    }
+
+    private func noteUse(_ slot: Slot, bytes: UInt64, verified: Date) {
+        guard let root = try? folder(slot.account) else { return }
+        do {
+            try index(root).put(.init(slot: slot.name, bytes: bytes,
+                                      verified: verified, accessed: max(verified, Date())))
+        } catch {
+            // Loss of the index never invalidates a successfully verified read.
+            indexedRoots.removeValue(forKey: root)
+        }
     }
 
     private func transfer(_ input: FileHandle, count: UInt64, to output: FileHandle) throws -> String {
@@ -1547,19 +1656,25 @@ actor AccountMediaCache {
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
+    func hasCopy(_ slot: Slot, format: String) -> Bool {
+        guard let (path, receipt, _) = entry(slot, formats: [format], cap: AttachedFile.maxDownloadBytes)
+        else { return false }
+        return open(path, count: receipt.bytes) != nil
+    }
+
     func load(_ slot: Slot, format: String, maximum: Int) -> Data? {
         guard maximum > 0, maximum <= 32 * 1024 * 1024,
-              let (path, info) = entry(slot, formats: [format], cap: UInt64(maximum)),
+              let (path, info, written) = entry(slot, formats: [format], cap: UInt64(maximum)),
               let handle = open(path, count: info.bytes),
               let data = try? handle.read(upToCount: Int(info.bytes) + 1), data.count == Int(info.bytes),
               MCPFileIdentity.digest(data) == info.sha256, !Task.isCancelled else { return nil }
-        access(in: path.deletingLastPathComponent(), touch: true)
+        noteUse(slot, bytes: info.bytes, verified: written)
         return data
     }
 
     func restore(_ slot: Slot, to staging: AttachmentStaging, formats: Set<String>) -> Receipt? {
         guard staging.currentBytes == 0,
-              let (path, info) = entry(slot, formats: formats, cap: staging.boundary.limit),
+              let (path, info, written) = entry(slot, formats: formats, cap: staging.boundary.limit),
               staging.expectedBytes == 0 || info.bytes == staging.expectedBytes,
               let handle = open(path, count: info.bytes) else { return nil }
         let output = FileHandle(fileDescriptor: staging.descriptor, closeOnDealloc: false)
@@ -1573,7 +1688,7 @@ actor AccountMediaCache {
         guard (try? transfer(handle, count: info.bytes, to: output)) == info.sha256,
               !Task.isCancelled, staging.ready(at: staging.url, confirmedBytes: info.bytes) else { return nil }
         ok = true
-        access(in: path.deletingLastPathComponent(), touch: true)
+        noteUse(slot, bytes: info.bytes, verified: written)
         return info
     }
 
@@ -1602,6 +1717,12 @@ actor AccountMediaCache {
         guard (1...AttachedFile.maxDownloadBytes).contains(bytes) else { return }
         let directory = try folder(slot.account), manager = FileManager.default
         try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: attributes)
+        let index: MediaCacheIndex?
+        do { index = try self.index(directory) }
+        catch {
+            indexedRoots.removeValue(forKey: directory)
+            index = nil
+        }
         let temporary = directory.appendingPathComponent(".pending-" + UUID().uuidString, isDirectory: true)
         try manager.createDirectory(at: temporary, withIntermediateDirectories: false, attributes: attributes)
         defer { try? manager.removeItem(at: temporary) }
@@ -1626,36 +1747,82 @@ actor AccountMediaCache {
         try Task.checkCancellation()
         let target = directory.appendingPathComponent(slot.name)
         if manager.fileExists(atPath: target.path) { try manager.removeItem(at: target) }
-        try prune(directory, reserving: bytes, excluding: temporary)
+        if let index {
+            do {
+                try index.remove([slot.name])
+                try pruneIndexed(index, root: directory, reserving: bytes)
+            } catch {
+                indexedRoots.removeValue(forKey: directory)
+                _ = try prune(try scan(directory, excluding: temporary), root: directory, reserving: bytes)
+            }
+        } else {
+            _ = try prune(try scan(directory, excluding: temporary), root: directory, reserving: bytes)
+        }
         try manager.moveItem(at: temporary, to: target)
+        if let index, indexedRoots[directory] != nil, let (_, written) = self.receipt(in: target, at: Date()) {
+            do {
+                try index.put(.init(slot: slot.name, bytes: bytes, verified: written, accessed: written))
+                indexedRoots[directory] = rootStamp(directory)
+            } catch {
+                indexedRoots.removeValue(forKey: directory)
+            }
+        }
     }
 
-    private func prune(_ directory: URL, reserving bytes: UInt64, excluding temporary: URL) throws {
+    private func scan(_ directory: URL, excluding temporary: URL?,
+                      lastUsed: [String: MediaCacheIndex.Entry] = [:]) throws -> [MediaCacheIndex.Entry] {
         let manager = FileManager.default
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         let entries = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
         let now = Date()
-        var valid: [(URL, Date, UInt64)] = []
-        for item in entries where item.lastPathComponent != temporary.lastPathComponent {
+        var valid: [MediaCacheIndex.Entry] = []
+        for item in entries where item.lastPathComponent != temporary?.lastPathComponent {
             let name = item.lastPathComponent
-            guard name.hasPrefix(".pending-") || name.utf8.count == 129 else { continue }
-            if !name.hasPrefix(".pending-"),
+            guard name.hasPrefix(".pending-") || MediaCacheIndex.validSlot(name) else { continue }
+            if MediaCacheIndex.validSlot(name),
                let values = try? item.resourceValues(forKeys: keys),
                values.isDirectory == true, values.isSymbolicLink == false,
                let (receipt, written) = receipt(in: item, at: now),
                open(item.appendingPathComponent("payload"), count: receipt.bytes) != nil {
-                let lastUsed = access(in: item).flatMap { (written...now).contains($0) ? $0 : nil } ?? written
-                valid.append((item, lastUsed, receipt.bytes))
+                let last = lastUsed[name].flatMap { $0.verified == written && $0.bytes == receipt.bytes ? $0.accessed : nil }
+                let accessed = (last ?? legacyAccess(in: item)).flatMap { (written...now).contains($0) ? $0 : nil } ?? written
+                valid.append(.init(slot: name, bytes: receipt.bytes, verified: written, accessed: accessed))
             } else { try? manager.removeItem(at: item) }
         }
-        valid.sort { ($0.1, $0.0.lastPathComponent) < ($1.1, $1.0.lastPathComponent) }
-        var total = valid.reduce(bytes) { $0 + $1.2 }
-        var count = valid.count + 1
-        for (path, _, size) in valid where count > entryLimit || total > Self.maxBytes {
-            try manager.removeItem(at: path)
-            total -= size
+        return valid.sorted { ($0.accessed, $0.slot) < ($1.accessed, $1.slot) }
+    }
+
+    private func pruneIndexed(_ index: MediaCacheIndex, root: URL, reserving bytes: UInt64) throws {
+        let rows = try index.entries()
+        let now = Date()
+        let pressure = rows.count + 1 > entryLimit || rows.reduce(bytes) { $0 + $1.bytes } > Self.maxBytes
+        var invalid: [String] = []
+        let valid = rows.filter { row in
+            let folder = root.appendingPathComponent(row.slot)
+            if !(0...Self.maxAge).contains(now.timeIntervalSince(row.verified)) ||
+                (pressure && open(folder.appendingPathComponent("payload"), count: row.bytes) == nil) {
+                try? FileManager.default.removeItem(at: folder)
+                invalid.append(row.slot)
+                return false
+            }
+            return true
+        }
+        let removed = try prune(valid, root: root, reserving: bytes)
+        try index.remove(invalid + removed)
+    }
+
+    private func prune(_ rows: [MediaCacheIndex.Entry], root: URL, reserving bytes: UInt64) throws -> [String] {
+        let manager = FileManager.default
+        var total = rows.reduce(bytes) { $0 + $1.bytes }
+        var count = rows.count + 1
+        var removed: [String] = []
+        for row in rows where count > entryLimit || total > Self.maxBytes {
+            try manager.removeItem(at: root.appendingPathComponent(row.slot))
+            removed.append(row.slot)
+            total -= row.bytes
             count -= 1
         }
+        return removed
     }
 
     func remove(account: String, message: MessageKey) {
@@ -1663,7 +1830,9 @@ actor AccountMediaCache {
               let entries = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         else { return }
         let prefix = Slot.prefix(message)
-        for item in entries where item.lastPathComponent.hasPrefix(prefix) { try? FileManager.default.removeItem(at: item) }
+        let matching = entries.filter { MediaCacheIndex.validSlot($0.lastPathComponent) && $0.lastPathComponent.hasPrefix(prefix) }
+        for item in matching { try? FileManager.default.removeItem(at: item) }
+        indexedRoots.removeValue(forKey: directory)
     }
 
     func storageDirectory(account: String) -> URL? {
@@ -1674,12 +1843,35 @@ actor AccountMediaCache {
         storageDirectory(account: account).flatMap { LocalStorageFootprint.read(at: $0) }
     }
 
-    func clear(account: String) -> Bool {
+    func clear(account: String, preserving slots: [Slot] = []) -> Bool {
+        let accountKey = Slot.hash(Data(account.utf8))
+        let retained = Set(slots.lazy.filter { $0.account == accountKey }.map(\.name))
         do {
-            try FileManager.default.removeItem(at: folder(Slot.hash(Data(account.utf8))))
+            let root = try folder(accountKey)
+            let manager = FileManager.default
+            indexedRoots.removeValue(forKey: root)
+            if retained.isEmpty {
+                try manager.removeItem(at: root)
+                return true
+            }
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+            let values = try root.resourceValues(forKeys: keys)
+            guard values.isDirectory == true, values.isSymbolicLink == false else { return false }
+            var complete = true
+            for item in try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                where item.lastPathComponent != MediaCacheIndex.directoryName && !retained.contains(item.lastPathComponent) {
+                do { try manager.removeItem(at: item) }
+                catch let error as CocoaError where error.code == .fileNoSuchFile { continue }
+                catch { complete = false }
+            }
+            // Reconcile retained media and remove stale rows on the same clear.
+            if manager.fileExists(atPath: root.appendingPathComponent(MediaCacheIndex.directoryName).path) {
+                _ = try? index(root)
+            }
+            return complete
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
             return true
-        } catch let error as CocoaError where error.code == .fileNoSuchFile { return true }
-        catch { return false }
+        } catch { return false }
     }
 }
 

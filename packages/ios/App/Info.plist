@@ -2,24 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>NSSpeechRecognitionUsageDescription</key>
-    <string>经你选择，将指定语音消息在本机转成文字。小而美不会把音频交给云端识别。</string>
     <key>UIBackgroundModes</key>
     <array>
         <string>audio</string>
-    </array>
-    <key>CFBundleURLTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleTypeRole</key>
-            <string>Viewer</string>
-            <key>CFBundleURLName</key>
-            <string>$(PRODUCT_BUNDLE_IDENTIFIER).local-chat-link</string>
-            <key>CFBundleURLSchemes</key>
-            <array>
-                <string>$(XM_LOCAL_CHAT_URL_SCHEME)</string>
-            </array>
-        </dict>
     </array>
 </dict>
 </plist>

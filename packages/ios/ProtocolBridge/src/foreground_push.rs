@@ -37,11 +37,18 @@ pub(crate) enum PushError {
     Unavailable,
 }
 
+const MESSAGE_EVENT: u8 = 0x04;
+const CONTACT_EVENT: u8 = 0x08;
+const CATCH_UP_EVENT: u8 = 0x10;
+const STATE_MASK: u8 = 0x03;
+const ALL_EVENTS: u8 = MESSAGE_EVENT | CONTACT_EVENT | CATCH_UP_EVENT;
+
 #[derive(Serialize)]
 pub(crate) struct Snapshot {
     state: PushState,
     messages_pending: bool,
     contacts_pending: bool,
+    catch_up_pending: bool,
 }
 
 #[derive(Serialize)]
@@ -63,8 +70,9 @@ impl From<wire::Heartbeat> for FallbackHeartbeat {
 impl Snapshot {
     pub(crate) fn event_bits(self) -> u8 {
         0x80 | (self.state as u8)
-            | (u8::from(self.messages_pending) << 2)
-            | (u8::from(self.contacts_pending) << 3)
+            | if self.messages_pending { MESSAGE_EVENT } else { 0 }
+            | if self.contacts_pending { CONTACT_EVENT } else { 0 }
+            | if self.catch_up_pending { CATCH_UP_EVENT } else { 0 }
     }
 }
 
@@ -110,9 +118,7 @@ impl Wake {
 
 struct Feed {
     cursor: Mutex<Vec<u8>>,
-    kind: AtomicU8,
-    pending: AtomicBool,
-    contacts_pending: AtomicBool,
+    events: AtomicU8,
     wake: Arc<Wake>,
 }
 
@@ -120,24 +126,29 @@ impl Feed {
     fn new(cursor: Vec<u8>, wake: Arc<Wake>) -> Self {
         Self {
             cursor: Mutex::new(cursor),
-            kind: AtomicU8::new(PushState::Starting as u8),
-            pending: AtomicBool::new(false),
-            contacts_pending: AtomicBool::new(false),
+            events: AtomicU8::new(PushState::Starting as u8),
             wake,
         }
     }
 
-    fn update(&self, state: PushState) {
-        if self.kind.swap(state as u8, Ordering::AcqRel) != state as u8 {
+    fn publish(&self, state: PushState, events: u8) {
+        let previous = self.events.fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
+            Some((previous & !STATE_MASK) | state as u8 | events)
+        }).expect("push state update always succeeds");
+        if previous & STATE_MASK != state as u8 || previous & events != events {
             self.wake.signal();
         }
     }
 
+    fn update(&self, state: PushState) { self.publish(state, 0); }
+
     fn listening(&self) {
-        // Every new socket must catch up, even if no server hint arrives.
-        self.pending.store(true, Ordering::Release);
-        self.contacts_pending.store(true, Ordering::Release);
-        self.update(PushState::Listening);
+        // A new socket needs a baseline read, not a live-message notification.
+        self.publish(PushState::Listening, CATCH_UP_EVENT | CONTACT_EVENT);
+    }
+
+    fn is_listening(&self) -> bool {
+        self.events.load(Ordering::Acquire) & STATE_MASK == PushState::Listening as u8
     }
 
     fn set_cursor(&self, cursor: Vec<u8>) -> Result<(), PushError> {
@@ -145,9 +156,11 @@ impl Feed {
         Ok(())
     }
 
-    fn snapshot(&self, cursor: Option<Vec<u8>>) -> Result<Snapshot, PushError> {
+    fn snapshot(&self, cursor: Option<Vec<u8>>, passive: bool) -> Result<Snapshot, PushError> {
         if let Some(cursor) = cursor { self.set_cursor(cursor)?; }
-        let state = match self.kind.load(Ordering::Acquire) {
+        let mask = if passive { MESSAGE_EVENT } else { ALL_EVENTS };
+        let previous = self.events.fetch_and(!mask, Ordering::AcqRel);
+        let state = match previous & STATE_MASK {
             kind if kind == PushState::Listening as u8 => PushState::Listening,
             kind if kind == PushState::Reconnecting as u8 => PushState::Reconnecting,
             kind if kind == PushState::Polling as u8 => PushState::Polling,
@@ -155,16 +168,17 @@ impl Feed {
         };
         Ok(Snapshot {
             state,
-            messages_pending: self.pending.swap(false, Ordering::AcqRel),
-            contacts_pending: self.contacts_pending.swap(false, Ordering::AcqRel),
+            messages_pending: previous & mask & MESSAGE_EVENT != 0,
+            contacts_pending: previous & mask & CONTACT_EVENT != 0,
+            catch_up_pending: previous & mask & CATCH_UP_EVENT != 0,
         })
     }
 
-    fn hint(&self) {
-        if !self.pending.swap(true, Ordering::AcqRel) {
-            self.wake.signal();
-        }
+    fn event(&self, bit: u8) {
+        if self.events.fetch_or(bit, Ordering::AcqRel) & bit == 0 { self.wake.signal(); }
     }
+
+    fn hint(&self) { self.event(MESSAGE_EVENT); }
 
     fn observe(&self, notice: Notification) {
         if notice.command == 24 && notice.selector & 7 != 0 {
@@ -172,9 +186,7 @@ impl Feed {
         } else if notice.command == 356
             && u64::from(notice.selector) & wechat_protocol::contact_sync::CONTACT_SELECTOR != 0
         {
-            if !self.contacts_pending.swap(true, Ordering::AcqRel) {
-                self.wake.signal();
-            }
+            self.event(CONTACT_EVENT);
         }
     }
 
@@ -187,12 +199,31 @@ impl Feed {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NetworkPath {
+    Unknown,
+    Available,
+    Unavailable,
+}
+
+impl NetworkPath {
+    pub(crate) fn from_ffi(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::Available),
+            2 => Some(Self::Unavailable),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Scope {
     generation: u64,
     allowed: Arc<AtomicBool>,
     passive: Arc<AtomicBool>,
     call_allowed: Arc<AtomicBool>,
+    network: watch::Sender<NetworkPath>,
     stop: watch::Sender<bool>,
     wake: Arc<Wake>,
     started_at: Option<u64>,
@@ -256,6 +287,7 @@ impl Foreground {
             if was_picture_in_picture {
                 scope.allowed = Arc::new(AtomicBool::new(true));
                 scope.passive = Arc::new(AtomicBool::new(false));
+                scope.network = watch::channel(NetworkPath::Unknown).0;
                 scope.stop = watch::channel(false).0;
                 scope.wake = Arc::new(Wake::default());
                 scope.started_at = crate::call_notifications::unix_seconds();
@@ -270,6 +302,7 @@ impl Foreground {
             allowed: Arc::new(AtomicBool::new(true)),
             passive: Arc::new(AtomicBool::new(false)),
             call_allowed: Arc::new(AtomicBool::new(true)),
+            network: watch::channel(NetworkPath::Unknown).0,
             stop,
             wake: Arc::new(Wake::default()),
             started_at: crate::call_notifications::unix_seconds(),
@@ -306,7 +339,8 @@ impl Foreground {
     pub(crate) fn launch_call_permit(&self, generation: u64) -> Option<Arc<AtomicBool>> {
         let gate = self.0.lock().ok()?;
         let scope = gate.scope.as_ref().filter(|scope| scope.generation == generation)?;
-        (gate.picture_in_picture.is_none() && scope.allowed.load(Ordering::Acquire))
+        (gate.picture_in_picture.is_none() && scope.allowed.load(Ordering::Acquire)
+            && !scope.passive.load(Ordering::Acquire) && scope.call_allowed.load(Ordering::Acquire))
             .then(|| scope.call_allowed.clone())
     }
 
@@ -346,7 +380,7 @@ impl Foreground {
         let listening = gate.worker.as_ref().is_some_and(|worker| {
             Arc::ptr_eq(&worker.allowed, &scope.allowed)
                 && !worker.thread.is_finished()
-                && worker.feed.kind.load(Ordering::Acquire) == PushState::Listening as u8
+                && worker.feed.is_listening()
         });
         Some((scope.allowed.clone(), scope.stop.subscribe(), listening))
     }
@@ -359,12 +393,35 @@ impl Foreground {
                 s.generation == generation && s.allowed.load(Ordering::Acquire)
             }) else { return false; };
             if !gate.worker.as_ref().is_some_and(|w| Arc::ptr_eq(&w.allowed, &scope.allowed)
-                && !w.thread.is_finished() && w.feed.kind.load(Ordering::Acquire) == PushState::Listening as u8) {
+                && !w.thread.is_finished() && w.feed.is_listening()) {
                 return false;
             }
+            scope.call_allowed.store(false, Ordering::Release);
             scope.passive.store(true, Ordering::Release);
+            scope.network.send_replace(NetworkPath::Unknown);
             true
         })
+    }
+
+    /// Resume exactly the worker admitted into passive mode, if still usable.
+    /// No I/O here: a guarded catch-up proves the socket on return to foreground.
+    pub(crate) fn resume_passive(&self, generation: u64) -> bool {
+        let Ok(mut gate) = self.0.lock() else { return false; };
+        let Some(scope) = gate.scope.as_ref().filter(|s| {
+            s.generation == generation && s.allowed.load(Ordering::Acquire)
+                && s.passive.load(Ordering::Acquire) && gate.picture_in_picture.is_none()
+        }) else { return false; };
+        if !gate.worker.as_ref().is_some_and(|w| {
+            w.generation == generation && Arc::ptr_eq(&w.allowed, &scope.allowed)
+                && !w.thread.is_finished() && w.feed.is_listening()
+        }) {
+            return false;
+        }
+        let Some(scope) = gate.scope.as_mut() else { return false; };
+        scope.started_at = crate::call_notifications::unix_seconds();
+        scope.call_allowed = Arc::new(AtomicBool::new(true));
+        scope.passive.store(false, Ordering::Release);
+        true
     }
 
     pub(crate) fn passive_permit(&self, generation: u64) -> Option<Arc<AtomicBool>> {
@@ -383,6 +440,24 @@ impl Foreground {
         let scope = gate.scope.as_ref().filter(|s| s.generation == generation && s.allowed.load(Ordering::Acquire)
             && !s.passive.load(Ordering::Acquire))?;
         Some((scope.allowed.clone(), scope.started_at))
+    }
+
+    pub(crate) fn set_network_path(&self, generation: u64, path: NetworkPath) -> bool {
+        self.0.lock().is_ok_and(|gate| {
+            gate.scope.as_ref().is_some_and(|scope| {
+                if scope.generation != generation || !scope.allowed.load(Ordering::Acquire)
+                    || scope.passive.load(Ordering::Acquire)
+                {
+                    return false;
+                }
+                scope.network.send_if_modified(|current| {
+                    if *current == path { return false; }
+                    *current = path;
+                    true
+                });
+                true
+            })
+        })
     }
 
     pub(crate) fn set_wake(
@@ -431,6 +506,7 @@ impl Foreground {
         let (pages, mut requests) = mpsc::channel(1);
         let (stickers, mut sticker_requests) = mpsc::channel(1);
         let mut stopped = scope.stop.subscribe();
+        let mut network = scope.network.subscribe();
         let permission = scope.allowed.clone();
         let thread = thread::Builder::new()
             .name("xiaomei-foreground-push".into())
@@ -452,7 +528,7 @@ impl Foreground {
                     tokio::select! {
                         biased;
                         _ = stopped.changed() => {}
-                        () = run(&client, &target, current, &scope.passive, &mut requests, &mut sticker_requests) => {}
+                        () = run(&client, &target, current, &scope.passive, &mut network, &mut requests, &mut sticker_requests) => {}
                     }
                 });
             })
@@ -478,7 +554,7 @@ impl Foreground {
             let scope = gate.scope.as_ref().filter(|s| s.generation == generation && s.allowed.load(Ordering::Acquire))?;
             let worker = gate.worker.as_ref().filter(|w| w.generation == generation
                 && Arc::ptr_eq(&w.allowed, &scope.allowed)
-                && w.feed.kind.load(Ordering::Acquire) == PushState::Listening as u8)?;
+                && w.feed.is_listening())?;
             worker.pages.try_send(PageRequest { cursor: cursor.to_vec(), reply }).ok()?;
         }
         tokio::time::timeout(Duration::from_secs(15), result).await.ok()?.ok()
@@ -496,7 +572,7 @@ impl Foreground {
                 .filter(|scope| scope.allowed.load(Ordering::Acquire) && !scope.passive.load(Ordering::Acquire))?;
             let worker = gate.worker.as_ref().filter(|worker| {
                 worker.generation == scope.generation && Arc::ptr_eq(&worker.allowed, &scope.allowed) &&
-                    worker.feed.kind.load(Ordering::Acquire) == PushState::Listening as u8
+                    worker.feed.is_listening()
             })?;
             worker.stickers.try_send(StickerRequest {
                 recipient: recipient.into(), client_id: client_id.into(), gif: gif.to_vec(), reply,
@@ -530,7 +606,7 @@ impl Foreground {
             .as_ref()
             .filter(|w| w.generation == generation && Arc::ptr_eq(&w.allowed, &scope.allowed))
             .ok_or(PushError::Inactive)?;
-        let mut result = worker.feed.snapshot(cursor)?;
+        let mut result = worker.feed.snapshot(cursor, scope.passive.load(Ordering::Acquire))?;
         if worker.thread.is_finished() {
             result.state = PushState::Polling;
         }
@@ -562,15 +638,76 @@ impl Drop for Foreground {
     }
 }
 
-async fn run(client: &NativeClient, feed: &Feed, current: impl Fn() -> bool, passive: &AtomicBool,
-             requests: &mut mpsc::Receiver<PageRequest>,
-             sticker_requests: &mut mpsc::Receiver<StickerRequest>) {
-    let mut delay = Duration::from_secs(5);
+struct ReconnectPlan {
+    next_seconds: u64,
+    fast_spent: bool,
+}
+
+impl Default for ReconnectPlan {
+    fn default() -> Self { Self { next_seconds: 5, fast_spent: false } }
+}
+
+impl ReconnectPlan {
+    fn fast_delay(
+        &mut self,
+        verified_for: Option<Duration>,
+        path: NetworkPath,
+        entropy: u16,
+    ) -> Option<Duration> {
+        if verified_for.is_some_and(|elapsed| elapsed >= Duration::from_secs(30)) {
+            *self = Self::default();
+        }
+        if verified_for.is_none() || path != NetworkPath::Available || self.fast_spent {
+            return None;
+        }
+        self.fast_spent = true;
+        self.next_seconds = 5;
+        Some(Duration::from_millis(1_000 + u64::from(entropy) % 1_001))
+    }
+
+    fn next_normal(&mut self, entropy: u16) -> Duration {
+        let seconds = self.next_seconds;
+        self.next_seconds = (seconds * 2).min(60);
+        // Retain jitter even at the cap without exceeding 60 seconds.
+        let floor = if seconds == 60 { 59_500 } else { seconds * 1_000 };
+        Duration::from_millis(floor + u64::from(entropy) % 501)
+    }
+}
+
+fn reconnect_entropy() -> u16 {
+    wechat_protocol::crypto::random::<2>().map(u16::from_ne_bytes).unwrap_or(250)
+}
+
+async fn wait_fast_reconnect(network: &mut watch::Receiver<NetworkPath>, delay: Duration) -> bool {
+    let timer_expired = tokio::select! {
+        biased;
+        _ = network.wait_for(|path| *path != NetworkPath::Available) => false,
+        _ = tokio::time::sleep(delay) => true,
+    };
+    timer_expired && *network.borrow() == NetworkPath::Available
+}
+
+async fn run(
+    client: &NativeClient,
+    feed: &Feed,
+    current: impl Fn() -> bool,
+    passive: &AtomicBool,
+    network: &mut watch::Receiver<NetworkPath>,
+    requests: &mut mpsc::Receiver<PageRequest>,
+    sticker_requests: &mut mpsc::Receiver<StickerRequest>,
+) {
+    let mut reconnect = ReconnectPlan::default();
     let permit = || {
         anyhow::ensure!(current(), "Foreground notification scope ended");
         Ok(())
     };
     while current() && !passive.load(Ordering::Acquire) {
+        if *network.borrow() == NetworkPath::Unavailable {
+            if network.wait_for(|path| *path != NetworkPath::Unavailable).await.is_err() {
+                return;
+            }
+            continue;
+        }
         let mut connected_at = None;
         let result = async {
             permit()?;
@@ -637,11 +774,15 @@ async fn run(client: &NativeClient, feed: &Feed, current: impl Fn() -> bool, pas
             return;
         }
         feed.update(PushState::Reconnecting);
-        if connected_at.is_some_and(|since| since.elapsed() >= Duration::from_secs(30)) {
-            delay = Duration::from_secs(5);
+        let path = *network.borrow();
+        if let Some(delay) =
+            reconnect.fast_delay(connected_at.map(|since| since.elapsed()), path, reconnect_entropy())
+        {
+            if wait_fast_reconnect(network, delay).await {
+                continue;
+            }
         }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(Duration::from_secs(60));
+        tokio::time::sleep(reconnect.next_normal(reconnect_entropy())).await;
     }
 }
 
@@ -925,17 +1066,97 @@ mod tests {
             let (stickers, _sticker_requests) = tokio::sync::mpsc::channel(1);
             inner.worker = Some(Worker { generation, allowed: scope.allowed, feed, pages, stickers, thread });
         }
+        let old_call = gate.launch_call_permit(generation).unwrap();
         assert!(!gate.enter_passive(generation + 1));
         assert!(gate.enter_passive(generation));
+        assert!(!old_call.load(Ordering::Acquire));
         let allowed = gate.passive_permit(generation).unwrap();
         assert!(gate.heartbeat_scope(generation).is_none());
         assert!(gate.sync_permit(generation).is_none());
-        assert!(gate.take_events(generation).unwrap().messages_pending);
+        assert!(gate.launch_call_permit(generation).is_none());
+        let passive = gate.take_events(generation).unwrap();
+        assert!(!passive.messages_pending && !passive.contacts_pending && !passive.catch_up_pending);
+        let original_feed = gate.0.lock().unwrap().worker.as_ref().unwrap().feed.clone();
+        original_feed.hint();
+        let live = gate.take_events(generation).unwrap();
+        assert!(live.messages_pending && !live.contacts_pending && !live.catch_up_pending);
+        assert!(!gate.resume_passive(generation + 1));
+        assert!(gate.resume_passive(generation));
+        assert!(!gate.resume_passive(generation));
+        assert!(Arc::ptr_eq(&gate.sync_permit(generation).unwrap().0, &allowed));
+        assert!(!old_call.load(Ordering::Acquire));
+        assert!(gate.launch_call_permit(generation).unwrap().load(Ordering::Acquire));
+        assert!(Arc::ptr_eq(&gate.0.lock().unwrap().worker.as_ref().unwrap().feed, &original_feed));
+        let resumed = gate.take_events(generation).unwrap();
+        assert!(!resumed.messages_pending && resumed.contacts_pending && resumed.catch_up_pending);
+        assert!(gate.enter_passive(generation));
+        {
+            let inner = gate.0.lock().unwrap();
+            inner.worker.as_ref().unwrap().feed.update(PushState::Polling);
+        }
+        assert!(!gate.resume_passive(generation));
         drop(finish);
         gate.disable();
         assert!(!allowed.load(Ordering::Acquire));
         assert!(gate.passive_permit(generation).is_none());
         gate.await_stopped();
+    }
+
+    #[test]
+    fn foreground_reconnect_allows_one_fast_attempt_after_verified_drop() {
+        let verified = Some(Duration::from_secs(1));
+        let mut plan = ReconnectPlan::default();
+        assert_eq!(plan.fast_delay(None, NetworkPath::Available, 0), None);
+        assert_eq!(plan.fast_delay(verified, NetworkPath::Unknown, 0), None);
+        assert_eq!(plan.fast_delay(verified, NetworkPath::Unavailable, 0), None);
+        assert_eq!(plan.next_normal(0), Duration::from_secs(5));
+        assert_eq!(plan.next_normal(0), Duration::from_secs(10));
+        assert_eq!(plan.fast_delay(verified, NetworkPath::Available, 1_000), Some(Duration::from_secs(2)));
+        assert_eq!(plan.fast_delay(None, NetworkPath::Available, 0), None);
+        assert_eq!(plan.fast_delay(verified, NetworkPath::Available, 0), None, "a flapping connection cannot keep rearming");
+        for base in [5, 10, 20, 40] {
+            assert_eq!(plan.next_normal(250), Duration::from_millis(base * 1_000 + 250));
+        }
+        assert_eq!(plan.next_normal(0), Duration::from_millis(59_500));
+        assert_eq!(plan.next_normal(500), Duration::from_secs(60));
+        assert_eq!(plan.fast_delay(Some(Duration::from_secs(30)), NetworkPath::Available, 0), Some(Duration::from_secs(1)));
+        assert_eq!(plan.next_normal(0), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn foreground_fast_retry_abandons_the_fast_timer_when_path_becomes_unavailable() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        runtime.block_on(async {
+            let (path, mut network) = watch::channel(NetworkPath::Available);
+            assert!(wait_fast_reconnect(&mut network, Duration::ZERO).await);
+            path.send_replace(NetworkPath::Unknown);
+            assert!(!wait_fast_reconnect(&mut network, Duration::ZERO).await);
+            path.send_replace(NetworkPath::Available);
+            let (ready, ()) = tokio::join!(
+                wait_fast_reconnect(&mut network, Duration::from_secs(2)),
+                async {
+                    tokio::task::yield_now().await;
+                    path.send_replace(NetworkPath::Unavailable);
+                },
+            );
+            assert!(!ready);
+        });
+    }
+
+    #[test]
+    fn foreground_network_path_is_scoped_to_the_current_generation() {
+        let gate = Foreground::default();
+        let first = gate.enable().unwrap();
+        assert!(gate.set_network_path(first, NetworkPath::Available));
+        assert!(!gate.set_network_path(first + 1, NetworkPath::Unavailable));
+        assert_eq!(*gate.0.lock().unwrap().scope.as_ref().unwrap().network.borrow(), NetworkPath::Available);
+        gate.disable();
+        assert!(!gate.set_network_path(first, NetworkPath::Unavailable));
+        let next = gate.enable().unwrap();
+        assert!(!gate.set_network_path(first, NetworkPath::Available));
+        assert_eq!(*gate.0.lock().unwrap().scope.as_ref().unwrap().network.borrow(), NetworkPath::Unknown);
+        assert!(gate.set_network_path(next, NetworkPath::Unavailable));
+        assert!(NetworkPath::from_ffi(3).is_none());
     }
 
     #[test]
@@ -971,18 +1192,18 @@ mod tests {
         feed.listening();
         feed.hint();
         feed.update(PushState::Listening);
-        assert_eq!(first.load(Ordering::Relaxed), 1);
+        assert_eq!(first.load(Ordering::Relaxed), 2);
         feed.set_cursor(vec![9, 5]).unwrap();
         assert_eq!(feed.cursor().unwrap(), vec![9, 5]);
-        let snapshot = feed.snapshot(None).unwrap();
-        assert_eq!(snapshot.event_bits(), 0x8d);
+        let snapshot = feed.snapshot(None, false).unwrap();
+        assert_eq!(snapshot.event_bits(), 0x9d);
         assert_eq!(feed.cursor().unwrap(), vec![9, 5], "taking events does not replace the committed cursor");
         feed.hint();
         feed.hint();
-        assert_eq!(first.load(Ordering::Relaxed), 2);
+        assert_eq!(first.load(Ordering::Relaxed), 3);
         assert!(gate.suspend_for_picture_in_picture(generation, "call_fixture"));
         feed.update(PushState::Reconnecting);
-        assert_eq!(first.load(Ordering::Relaxed), 2);
+        assert_eq!(first.load(Ordering::Relaxed), 3);
 
         assert_eq!(gate.enable(), Some(generation));
         assert!(gate.set_wake(generation, Some(count), second_ptr));
@@ -1011,7 +1232,7 @@ mod tests {
             command: 24,
             selector: 16,
         });
-        let contact_hint = feed.snapshot(None).unwrap();
+        let contact_hint = feed.snapshot(None, false).unwrap();
         assert!(!contact_hint.messages_pending && contact_hint.contacts_pending);
         feed.observe(Notification {
             command: 24,
@@ -1022,15 +1243,15 @@ mod tests {
             selector: 5,
         });
         let durable_cursor = vec![1, 4]; // Feed stores bytes; callers validate the real cursor.
-        let record = feed.snapshot(Some(durable_cursor.clone())).unwrap();
+        let record = feed.snapshot(Some(durable_cursor.clone()), false).unwrap();
         assert_eq!(
             serde_json::to_value(record).unwrap(),
             serde_json::json!({
-                "state":"starting", "messages_pending":true, "contacts_pending":false
+                "state":"starting", "messages_pending":true, "contacts_pending":false, "catch_up_pending":false
             })
         );
         assert_eq!(feed.cursor().unwrap(), durable_cursor);
-        assert!(!feed.snapshot(None).unwrap().messages_pending);
+        assert!(!feed.snapshot(None, false).unwrap().messages_pending);
         assert_eq!(
             heartbeat_interval(wire::Heartbeat {
                 next_interval: 0,
