@@ -948,7 +948,6 @@ struct Signaling<'a> {
     owner: Arc<Owner>,
     step: Cell<u8>,
     outgoing: bool,
-    auth_for_teardown: Cell<bool>,
     video: bool,
     av: Cell<Option<DirectAv>>,
 }
@@ -983,14 +982,13 @@ fn admit_route(
     // The boolean denotes teardown: allow a single verified cancel/exit after
     // a local stop, but never after account revocation.
     Ok(match (outgoing, step, route) {
-        (false, 0, CallHostRoute::AppAuth)
-        | (true, 0, CallHostRoute::Invite)
-        | (true, 1, CallHostRoute::AppAuth)
+        (_, 0, CallHostRoute::AppAuth)
+        | (true, 1, CallHostRoute::Invite)
         | (false, 1, CallHostRoute::RingingAck) => Some(false),
         (false, 2, CallHostRoute::Transfer)
             if is_join(route, request)? || is_reject_request(route, request)? => Some(false),
         (true, 2, CallHostRoute::LiveSync) | (false, 3, CallHostRoute::LiveSync) => Some(false),
-        (true, 1 | 2, CallHostRoute::Cancel) => Some(true),
+        (true, 2, CallHostRoute::Cancel) => Some(true),
         (true, 2, CallHostRoute::Transfer) | (false, 3, CallHostRoute::Transfer)
             if is_teardown_request(route, request)? =>
         {
@@ -1021,10 +1019,6 @@ impl PersonalTransport for Signaling<'_> {
         } else {
             admit_route(self.outgoing, step, route, request)?
                 .ok_or_else(|| anyhow::anyhow!("Unexpected iOS call action"))?
-                || (self.outgoing
-                    && step == 1
-                    && route == CallHostRoute::AppAuth
-                    && self.auth_for_teardown.get())
         };
         if !(if teardown {
             self.owner.current()
@@ -1035,7 +1029,7 @@ impl PersonalTransport for Signaling<'_> {
         }
         if route != CallHostRoute::LiveSync && switch.is_none() {
             self.step
-                .set(if teardown && route != CallHostRoute::AppAuth {
+                .set(if teardown {
                     SIGNALING_CLOSED
                 } else {
                     step + 1
@@ -1351,7 +1345,7 @@ fn voice_worker(
     generation: u64,
     rules: RelayRules,
 ) -> Result<Phase> {
-    let (intent, first_route) = match intent {
+    let (intent, call_route) = match intent {
         incoming @ Start::Incoming { .. } => (incoming, CallHostRoute::AppAuth),
         outgoing @ Start::Outgoing { .. } => (outgoing, CallHostRoute::Invite),
         Start::Conference(entry) => {
@@ -1366,7 +1360,7 @@ fn voice_worker(
         Start::Conference(_) => unreachable!(),
     };
     if rules.phone_direct {
-        require_phone_call_policy(&state, first_route)?;
+        require_phone_call_policy(&state, call_route)?;
     }
     let video = match &intent {
         Start::Incoming { offer, .. } => offer.invite.room_type == Some(1),
@@ -1379,7 +1373,6 @@ fn voice_worker(
         owner: owner.clone(),
         step: Cell::new(0),
         outgoing: matches!(&intent, Start::Outgoing { .. }),
-        auth_for_teardown: Cell::new(false),
         video,
         av: Cell::new(None),
     };
@@ -1417,9 +1410,7 @@ fn voice_worker(
                     &host, &mut state, authority, tasks.next()?.host, crypto::random::<32>()?,
                     parameters, &offer.invite, &caller,
                 ).context(DialStage("CALL-APP-AUTH"))?;
-                if let Some(app) = incoming.app_session() {
-                    cache.put(app.clone(), owner.lease.clone());
-                }
+                cache.put(incoming.app_session().clone(), owner.lease.clone());
                 incoming
             };
             if let Err(error) =
@@ -1499,12 +1490,21 @@ fn voice_worker(
                 return Err(anyhow::anyhow!("No exact ordinary contact evidence")
                     .context(DialStage("CALL-CONTACT-RELATION")));
             }
-            // The host Invite is account-authenticated; only subsequent app
-            // operations need AppAuth. Do not block the invite on AppAuth.
-            let cached = cache.get(authority);
-            let mut session = match cached {
-                Some(app) => NativePersonalSession::from_authenticated(&state, authority, app, parameters)?,
-                None => NativePersonalSession::new_unauthenticated(&state, authority, parameters)?,
+            // A cold dial must have an AppSession before ringing the peer.
+            // Reuse only a session already verified for this account and lease.
+            let mut session = if let Some(app) = cache.get(authority) {
+                host.step.set(1);
+                NativePersonalSession::from_authenticated(&state, authority, app, parameters)?
+            } else {
+                if rules.phone_direct {
+                    require_phone_call_policy(&state, CallHostRoute::AppAuth)?;
+                }
+                let session = NativePersonalSession::authenticate(
+                    &host, &mut state, authority, tasks.next()?.host, crypto::random::<32>()?,
+                    parameters,
+                ).context(DialStage("CALL-APP-AUTH"))?;
+                cache.put(session.app_session().clone(), owner.lease.clone());
+                session
             };
             let invite_id = u64::try_from(
                 std::time::SystemTime::now()
@@ -1538,7 +1538,7 @@ fn voice_worker(
             let phase = session.phase();
             initial_termination = initial_peer_termination(phase, session.peer_member_status());
             if let Some(cause) = initial_termination {
-                // Publish peer evidence even if the following cleanup AppAuth fails.
+                // Publish peer evidence before the common teardown path.
                 owner.shared.observe_peer_termination(cause);
             }
             if phase == PersonalPhase::Ringing {
@@ -1548,41 +1548,10 @@ fn voice_worker(
                     ..Default::default()
                 });
                 owner.shared.publish(Phase::Ringing);
-                // An Invite receipt may contain a relay strategy even before AppAuth.
-                // Check in while the peer is ringing, never transmit call media yet.
+                // Warm the admitted relay while the peer is ringing without sending call media.
                 preconnected = start_outgoing_relay(&session, &state, authority, &rules, &owner, generation);
             }
-            let mut failed = invitation.is_err();
-            let needs_teardown_context = matches!(
-                phase,
-                PersonalPhase::Joined | PersonalPhase::TerminalPending
-            );
-            if session.app_session().is_some() {
-                // Invite is still sent first; only the verified cached auth step is skipped.
-                host.step.set(2);
-            } else if needs_teardown_context
-                || (phase == PersonalPhase::Ringing && !failed && owner.progressing())
-            {
-                // If Invite already proved joined membership, allow AppAuth
-                // after a local stop solely so the owner can tear it down.
-                // Account and foreground authority are still required.
-                let task = tasks.next()?.host;
-                let device = crypto::random::<32>()?;
-                host.auth_for_teardown.set(needs_teardown_context);
-                let auth = session.ensure_authenticated(&host, &mut state, authority, task, device);
-                host.auth_for_teardown.set(false);
-                if let Err(error) = auth {
-                    if phase != PersonalPhase::Ringing {
-                        return Err(error);
-                    }
-                    // No live sync and no new invite; the common teardown
-                    // path cancels this verified ringing invitation once.
-                    failed = !owner.shared.stop.load(Ordering::Acquire);
-                } else if let Some(app) = session.app_session() {
-                    cache.put(app.clone(), owner.lease.clone());
-                }
-            }
-            (Control::Outgoing(session), failed)
+            (Control::Outgoing(session), invitation.is_err())
         }
     };
 
@@ -2163,16 +2132,16 @@ mod tests {
     }
 
     #[test]
-    fn ios_outgoing_invite_precedes_app_auth_and_ringing_can_cancel_either_side_of_auth() {
+    fn ios_outgoing_requires_app_auth_before_invite_and_cancel_only_after_invite() {
         use CallHostRoute::{AppAuth, Cancel, Invite, LiveSync, RingingAck};
         for (step, route, admitted) in [
-            (0, Invite, Some(false)),
-            (0, AppAuth, None),
+            (0, AppAuth, Some(false)),
+            (0, Invite, None),
             (0, Cancel, None),
-            (1, Invite, None),
-            (1, AppAuth, Some(false)),
+            (1, AppAuth, None),
+            (1, Invite, Some(false)),
             (1, LiveSync, None),
-            (1, Cancel, Some(true)),
+            (1, Cancel, None),
             (2, Invite, None),
             (2, AppAuth, None),
             (2, LiveSync, Some(false)),

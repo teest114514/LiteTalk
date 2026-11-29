@@ -20,6 +20,7 @@ use std::{
 
 const MAX_PARTITIONS: usize = 512;
 const MAX_NAL_UNITS: usize = 2048;
+const MAX_DECODED_PIXELS: u64 = 16_777_216;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct WxgfPartition {
@@ -112,7 +113,7 @@ fn partition(bytes: &[u8]) -> Result<WxgfPartition> {
             && height > 0
             && width <= 4096
             && height <= 4096
-            && u64::from(width) * u64::from(height) <= 16_777_216,
+            && u64::from(width) * u64::from(height) <= MAX_DECODED_PIXELS,
         "image_decode_limit"
     );
     let mut position = header + 4;
