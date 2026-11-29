@@ -4508,7 +4508,8 @@ final class DemoStore {
     var moreMessagesPending: Bool { snapshot.syncContinuation != nil }
 
     @MainActor
-    func refreshLive(authorized: () -> Bool, didCommit: () -> Void = {}, fetch: ([UInt8]) async throws -> SyncPage) async {
+    func refreshLive(authorized: () -> Bool, queueReceivedMedia: Bool = false,
+                     didCommit: () -> Void = {}, fetch: ([UInt8]) async throws -> SyncPage) async {
         guard source == nil, !receiveCommitInProgress, !Task.isCancelled, authorized() else { return }
         lastReceiveCode = nil
         if !isOpen {
@@ -4554,14 +4555,17 @@ final class DemoStore {
                     do {
                         let commitResult = try await receiveStorageWorker.run {
                             try Task.checkCancellation()
+                            let mediaArrivals = queueReceivedMedia
+                                ? prepared.received.filter(AutomaticMediaItem.supportsDurableArrival).map(\.key) : []
                             let generation: Int64
                             if let rows = prepared.changed {
                                 generation = try sqliteInbox.saveChanges(prepared.staged, rows: rows, generation: baselineGeneration,
                                     newlyRecalled: (prepared.staged.recalled ?? []).subtracting(prepared.working.recalled ?? []),
-                                    cancellable: true)
+                                    mediaArrivals: mediaArrivals, cancellable: true)
                             } else {
                                 generation = try sqliteInbox.save(prepared.staged, replacing: prepared.working,
-                                                                  generation: baselineGeneration, cancellable: true)
+                                                                  generation: baselineGeneration,
+                                                                  mediaArrivals: mediaArrivals, cancellable: true)
                             }
                             // Once the file commits, publish the same generation
                             // even if the view or connection was cancelled.
@@ -4617,6 +4621,24 @@ final class DemoStore {
                 status = .failed
             }
         }
+    }
+
+    func nextMediaArrival() async throws -> SQLiteInbox.MediaArrival? {
+        guard let database = sqliteInbox else { return nil }
+        let account = boundAccount
+        return try await receiveStorageWorker.run { try database.nextMediaArrival(account: account) }
+    }
+
+    func updateMediaArrival(_ arrival: SQLiteInbox.MediaArrival, bit: Int64?, retry: Bool = false) async throws {
+        guard let database = sqliteInbox else { return }
+        let account = boundAccount
+        try await receiveStorageWorker.run { try database.updateMediaArrival(arrival, account: account, bit: bit, retry: retry) }
+    }
+
+    func clearMediaArrivals() async throws {
+        guard let database = sqliteInbox else { return }
+        let account = boundAccount
+        try await receiveStorageWorker.run { try database.clearMediaArrivals(account: account) }
     }
 
     private struct ReceiveBatch: @unchecked Sendable {

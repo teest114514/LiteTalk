@@ -350,6 +350,7 @@ impl fmt::Debug for VoiceCdnDescriptor {
 }
 enum DownloadRoute<'a> {
     Standard,
+    VerifiedJpeg,
     Storage(&'a str),
     Voice,
 }
@@ -1381,6 +1382,23 @@ impl CdnClient {
         )
         .await
     }
+    /// Download only an explicitly substituted JPEG whose CDN digest verifies.
+    /// This is a derivative, never a receipt for the original. On error the
+    /// caller must discard all bytes written to the private sink.
+    pub async fn download_verified_jpeg_to_async(
+        &self,
+        descriptor: &MediaDescriptor,
+        http: &dyn HttpTransport,
+        clock: &dyn Clock,
+        progress: impl FnMut(u64, Option<u64>) -> Result<()>,
+        sink: &mut (impl AsyncDownloadSink + ?Sized),
+    ) -> Result<DownloadReceipt> {
+        let mut session = self.async_session(http, clock);
+        self.download_on_route_async(
+            descriptor, DownloadRoute::VerifiedJpeg, clock, progress, &mut session, sink,
+        ).await
+    }
+
     /// Download a storage object, as the official client does for sticker pack
     /// archives: `POST /downloadstorage` with the storage request fields
     /// (`apptype` 10, `isstorevideo` 0, `nocheckaeskey` 1, `enablehit` 1,
@@ -1795,6 +1813,8 @@ struct DownloadState<'a> {
     substituted_filetype: Option<u32>,
     picture_format: Option<u32>,
     server_md5: Option<String>,
+    verified_jpeg: bool,
+    jpeg_response_bytes: Option<u64>,
     observe_video: bool,
     video_reply: VideoReplyMetadata,
     video_selected_response: Option<bool>,
@@ -1813,6 +1833,11 @@ impl<'a> DownloadState<'a> {
             _ => None,
         };
         let voice = matches!(route, DownloadRoute::Voice);
+        let verified_jpeg = matches!(route, DownloadRoute::VerifiedJpeg);
+        ensure!(
+            !verified_jpeg || (descriptor.quality == MediaQuality::Original && !descriptor.strict_size),
+            "Invalid JPEG derivative descriptor"
+        );
         if let Some(key) = storage_key {
             ensure!(
                 descriptor.quality == MediaQuality::File
@@ -1904,6 +1929,8 @@ impl<'a> DownloadState<'a> {
             substituted_filetype: None,
             picture_format: None,
             server_md5: None,
+            verified_jpeg,
+            jpeg_response_bytes: None,
             observe_video: descriptor.quality == MediaQuality::Video && !strict_transfer,
             video_reply: VideoReplyMetadata::default(),
             video_selected_response: None,
@@ -2026,6 +2053,26 @@ impl<'a> DownloadState<'a> {
                     || matches!(integer(reply, "substituteftype")?, 0 | 4 | 9),
                 "Unsupported server_selected-video representation"
             );
+        }
+        if self.verified_jpeg {
+            if reply.contains_key("rawfilemd5") {
+                let digest = response_digest.as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid JPEG derivative digest"))?;
+                ensure!(
+                    self.server_md5.as_ref().is_none_or(|previous| previous == digest),
+                    "CDN JPEG digest changed during transfer"
+                );
+                self.server_md5 = Some(digest.clone());
+            }
+            if reply.contains_key("rawfilesize") {
+                let size = u64::try_from(integer(reply, "rawfilesize")?)?;
+                ensure!(
+                    (1..=self.plaintext_limit as u64).contains(&size)
+                        && self.jpeg_response_bytes.is_none_or(|previous| previous == size),
+                    "Invalid JPEG derivative size"
+                );
+                self.jpeg_response_bytes = Some(size);
+            }
         }
         if self.descriptor.quality == MediaQuality::Video {
             ensure!(
@@ -2206,6 +2253,13 @@ impl<'a> DownloadState<'a> {
             ensure!(
                 transcoded_original_jpeg || digest_matches != Some(false),
                 "Advertised media checksum mismatch"
+            );
+        }
+        if self.verified_jpeg {
+            ensure!(
+                transcoded_original_jpeg && self.server_md5.is_some()
+                    && self.jpeg_response_bytes.is_none_or(|size| size == self.plaintext_bytes as u64),
+                "Unverified JPEG derivative"
             );
         }
         if let Some(expected) = self.server_md5 {
@@ -4610,6 +4664,50 @@ mod tests {
             .is_none());
         assert_eq!(error.to_string(), "Advertised media size mismatch");
     }
+    #[test]
+    fn verified_jpeg_derivative_requires_its_own_digest_and_matching_representation() {
+        let key = [0x42; 16];
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 0xff, 0xd9];
+        let cipher = ecb_encrypt(&jpeg, &key).unwrap();
+        let descriptor = MediaDescriptor {
+            file_id: "fixture-original".into(),
+            aes_key: key.to_vec(),
+            quality: MediaQuality::Original,
+            expected_bytes: Some(100),
+            expected_md5: Some("0".repeat(32)),
+            strict_size: false,
+            expires_at: None,
+        };
+        let correct = hex::encode(md5(&jpeg));
+        let wrong = "1".repeat(32);
+        for (digest, size, marked, passes) in [
+            (Some(correct.as_str()), 10, true, true),
+            (None, 10, true, false),
+            (Some(wrong.as_str()), 10, true, false),
+            (Some(correct.as_str()), 9, true, false),
+            (Some(correct.as_str()), 10, false, false),
+        ] {
+            let result = (|| -> Result<DownloadReceipt> {
+                let mut state = DownloadState::new(&descriptor, DownloadRoute::VerifiedJpeg, None)?;
+                let (_, fields) = state.build_request(&client().config, 1);
+                let mut reply = download_reply(&fields, &descriptor, &cipher);
+                if marked {
+                    put(&mut reply, "rsppicformat", 1);
+                    put(&mut reply, "substituteftype", 1);
+                }
+                put(&mut reply, "rawfilesize", size);
+                if let Some(digest) = digest {
+                    reply.insert("rawfilemd5".into(), digest.as_bytes().to_vec());
+                }
+                assert!(state.accept_reply_plaintext(1, &reply)?.1);
+                state.finalize_plaintext()?;
+                state.into_receipt()
+            })();
+            assert_eq!(result.is_ok(), passes, "{result:?}");
+            if passes { assert_eq!(result.unwrap().md5, correct); }
+        }
+    }
+
     #[test]
     fn transcoded_original_image_without_raw_metadata_succeeds_when_not_strict() {
         let key = [0x42u8; 16];

@@ -343,6 +343,15 @@ pub(crate) fn verifies_original(receipt: &DownloadReceipt, plan: &DownloadPlan) 
         && crate::file_send::digest_shape(&receipt.sha256)
 }
 
+// Used only for receipts returned by the digest-required CDN derivative route.
+pub(crate) fn verifies_transcoded(receipt: &DownloadReceipt) -> bool {
+    receipt.requested_quality == MediaQuality::Original
+        && receipt.picture_format == Some(1)
+        && receipt.substituted_filetype == Some(1)
+        && (1..=MAX_CDN_TRANSFER_BYTES as u64).contains(&receipt.byte_length)
+        && crate::file_send::digest_shape(&receipt.sha256)
+}
+
 pub(crate) fn saved_format(bytes: &[u8]) -> anyhow::Result<&'static str> {
     if bytes.starts_with(b"wxgf") {
         wechat_media::validate_wxgf_container(bytes)?;

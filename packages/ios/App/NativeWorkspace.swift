@@ -19,6 +19,7 @@ struct NativeReply: Decodable {
     let verifiedFile: AttachmentReceipt?
     let verifiedVideo: VideoFileReceipt?
     let verifiedPicture: OriginalPictureReceipt?
+    let verifiedTranscodedPicture: OriginalPictureReceipt?
     let kind: String
     let error: String?
     let syncTransport: String?
@@ -72,7 +73,7 @@ struct NativeReply: Decodable {
     let voiceCall: VoiceCallReceipt?
 
     private enum CodingKeys: String, CodingKey {
-        case verifiedFile, verifiedVideo, verifiedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, directory, directoryNames, contact, roster, avatar, channelsCover, conversationContacts,
+        case verifiedFile, verifiedVideo, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, directory, directoryNames, contact, roster, avatar, channelsCover, conversationContacts,
              imagePreview, previewLimited, pictureMotion, library, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
              qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, pairingSeconds, lanState,
              privacyOutcome, contactRemoval, removalOutcome, groupCreation, groupManagement, groupAnnouncement,
@@ -533,6 +534,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var mediaMonitor: NWPathMonitor?
     @ObservationIgnored var mediaMonitorToken = UUID()
     @ObservationIgnored var automaticMediaTask: Task<Void, Never>?
+    @ObservationIgnored var mediaResumeWake: (at: ContinuousClock.Instant, task: Task<Void, Never>)?
+    @ObservationIgnored var mediaClearingPending = false
     @ObservationIgnored var automaticMediaToken = UUID()
     @ObservationIgnored var automaticMediaQueue = AutomaticMediaQueue()
     @ObservationIgnored var nextAutomaticMediaAfter: ContinuousClock.Instant?

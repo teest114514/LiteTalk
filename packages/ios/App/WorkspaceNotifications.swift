@@ -105,6 +105,22 @@ extension NativeWorkspace {
         if let deadline = callNotices.nextDeadline {
             let generation = receptionGeneration
             callNoticeExpiry = Task { @MainActor [weak self] in
+                // Only read the local state of the exact presented offer.
+                // The Rust call owner, not the UI, polls authenticated signaling.
+                while let self, self.appInForeground, self.receptionGeneration == generation,
+                      let notice = self.incomingCallNotice, let owner = self.link, .now < deadline {
+                    let request = self.lease
+                    let reply = try? await owner.call(["action": "voice_call_state",
+                                                      "generation": generation, "id": notice.id])
+                    guard !Task.isCancelled, self.receiving(owner, request, generation),
+                          self.incomingCallNotice?.id == notice.id else { return }
+                    if reply?.kind == "ringing_ended" {
+                        self.hideIncomingCallNotice(notice.id)
+                        return
+                    }
+                    let next = min(deadline, .now.advanced(by: .milliseconds(500)))
+                    do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
+                }
                 do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
                 guard let self, !Task.isCancelled, self.receptionGeneration == generation else { return }
                 self.callNoticeExpiry = nil

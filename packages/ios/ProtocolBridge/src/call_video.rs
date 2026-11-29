@@ -126,6 +126,7 @@ pub(crate) struct CameraIntent {
     pub revision: u32,
     pub enabled: bool,
     pub wire_enabled: bool,
+    pub startup_off: bool,
     pub mic: bool,
 }
 
@@ -136,6 +137,7 @@ struct CameraState {
     mic: bool,
     consumed: u32,
     startup: Option<Instant>,
+    startup_off: Option<u32>,
     open: u32,
     failed: bool,
     needs_idr: bool,
@@ -182,12 +184,14 @@ impl Camera {
             if progress == 2 || start.elapsed() >= grace {
                 state.startup = None;
                 state.revision = state.revision.saturating_add(1);
+                if !state.wanted { state.startup_off = Some(state.revision); }
             }
         }
         let pending = (state.revision != state.consumed).then_some(CameraIntent {
             revision: state.revision,
             enabled: state.wanted,
             wire_enabled: state.wanted || state.startup.is_some(),
+            startup_off: state.startup_off == Some(state.revision) && !state.wanted,
             mic: state.mic,
         });
         (pending, state.open != 0)
@@ -227,6 +231,7 @@ impl Camera {
             return;
         }
         state.consumed = intent.revision;
+        state.startup_off = None;
         if !accepted {
             state.failed = true;
             state.wanted = false;
@@ -269,6 +274,7 @@ impl Camera {
             return false;
         };
         state.revision = next;
+        state.startup_off = None;
         state.wanted = enabled;
         state.mic = mic;
         state.failed = false;
@@ -777,7 +783,7 @@ mod tests {
             camera.arm_direct_startup();
             assert!(camera.request(false, true, true)); // mic changed during grace
             let mic_only = camera.next().expect("send microphone state during startup");
-            assert!(mic_only.wire_enabled && mic_only.mic && !mic_only.enabled);
+            assert!(mic_only.wire_enabled && mic_only.mic && !mic_only.enabled && !mic_only.startup_off);
             camera.complete(mic_only, true);
             assert_eq!(camera.generation(), 0);
             camera.state.lock().unwrap().startup = Some(Instant::now() - Duration::from_secs(age));
@@ -786,12 +792,12 @@ mod tests {
             let pending = camera.next();
             assert_eq!(pending.is_some(), due);
             if let Some(initial_off) = pending {
-                assert!(!initial_off.enabled && !initial_off.wire_enabled && initial_off.mic);
+                assert!(!initial_off.enabled && !initial_off.wire_enabled && initial_off.mic && initial_off.startup_off);
             }
             assert_eq!(camera.generation(), 0);
             assert!(camera.request(true, true, false));
             let user_on = camera.next().unwrap();
-            assert!(user_on.enabled);
+            assert!(user_on.enabled && !user_on.startup_off);
             if let Some(old) = pending { camera.complete(old, true); }
             assert_eq!(camera.generation(), 0);
             camera.complete(user_on, true);

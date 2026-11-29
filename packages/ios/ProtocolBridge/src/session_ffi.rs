@@ -354,6 +354,16 @@ struct FileLookupInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OriginalPictureDownloadInput {
+    thread: String,
+    server_id: String,
+    packet: String,
+    #[serde(default)]
+    transcoded: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OriginalPictureLookup {
     account: String,
     image: FileLookupInput,
@@ -1354,7 +1364,7 @@ impl XMNativeSession {
 
     fn fetch_original_picture_into(
         &self,
-        input: FileLookupInput,
+        input: OriginalPictureDownloadInput,
         file: std::fs::File,
         allowed: Arc<AtomicBool>,
     ) -> Value {
@@ -1364,6 +1374,8 @@ impl XMNativeSession {
         {
             return problem("cancelled");
         }
+        let transcoded = input.transcoded;
+        let input = FileLookupInput { thread: input.thread, server_id: input.server_id, packet: input.packet };
         let Some(packet) = picture_packet(&input) else {
             return problem("invalid_request");
         };
@@ -1373,14 +1385,14 @@ impl XMNativeSession {
         let SessionState::Active(session) = &*state else {
             return problem("invalid_state");
         };
-        let outcome = self
-            .runtime
-            .block_on(session.download_original_picture_into(
-                (&input.thread, &input.server_id, &packet),
-                file,
-                self.allowed.clone(),
-                allowed.clone(),
-            ));
+        let locator = (input.thread.as_str(), input.server_id.as_str(), packet.as_slice());
+        let outcome = self.runtime.block_on(async {
+            if transcoded {
+                session.download_transcoded_picture_into(locator, file, self.allowed.clone(), allowed.clone()).await
+            } else {
+                session.download_original_picture_into(locator, file, self.allowed.clone(), allowed.clone()).await
+            }
+        });
         if !self.is_allowed() || !allowed.load(Ordering::Acquire) {
             return problem("cancelled");
         }
@@ -1391,7 +1403,7 @@ impl XMNativeSession {
                     "format": format
                 })
             }),
-            "verifiedPicture",
+            if transcoded { "verifiedTranscodedPicture" } else { "verifiedPicture" },
         )
     }
 
@@ -2224,7 +2236,9 @@ impl XMNativeSession {
                     return problem("invalid_state");
                 };
                 let Some(call) = session.voice_call(&id, generation) else {
-                    return problem("invalid_state");
+                    return if session.prepared_offer_ended(&id, generation) {
+                        json!({"kind":"ringing_ended"})
+                    } else { problem("invalid_state") };
                 };
                 json!({"kind":"voice_call","voiceCall":{"id":id,"phase":call.phase(),"diagnostic":call.diagnostic(),
                     "invitationSummary":call.invitation_summary(), "inviteResult":call.invite_result(),
@@ -3928,7 +3942,7 @@ pub unsafe extern "C" fn xm_session_fetch_original_picture_into(
         return envelope(problem("invalid_request"));
     };
     let Some(input) = (unsafe { checked_bytes(control, len, MAX_REQUEST) })
-        .and_then(|bytes| serde_json::from_slice::<FileLookupInput>(bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<OriginalPictureDownloadInput>(bytes).ok())
     else {
         return envelope(problem("invalid_request"));
     };

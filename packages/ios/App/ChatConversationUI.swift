@@ -3443,6 +3443,7 @@ private struct PicturePreviewPanel: View {
     @State private var originalPending: AttachmentStaging?
     @State private var originalTransfer: Task<Void, Never>?
     @State private var verifiedOriginal: StagedOriginalPicture?
+    @State private var transcodedPreview: PicturePresentation?
     @State private var exportingOriginal: StagedOriginalPicture?
     @State private var downloadedBytes: UInt64 = 0
     @State private var originalFailed = false
@@ -3484,7 +3485,7 @@ private struct PicturePreviewPanel: View {
                     }
                     if loading {
                         ProgressView("正在加载图片").frame(maxHeight: .infinity)
-                    } else if let picture = picture ?? (previewVariant == nil && scene == .active && !quoted
+                    } else if let picture = transcodedPreview ?? picture ?? (previewVariant == nil && scene == .active && !quoted
                                 ? workspace?.cachedConversationPicture(key, in: store) : nil) {
                         GeometryReader { proxy in
                             ScrollView([.vertical, .horizontal]) {
@@ -3508,7 +3509,10 @@ private struct PicturePreviewPanel: View {
                                 .onEnded { scale in zoom = min(max(zoom * scale, 1), 4) })
                             .onTapGesture(count: 2) { zoom = zoom == 1 ? 2 : 1 }
                         }
-                        if picture.isAnimated {
+                        if transcodedPreview != nil {
+                            Text("转码副本 · 非原图")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else if picture.isAnimated {
                             Button {
                                 togglePlayback(picture)
                             } label: {
@@ -3559,7 +3563,18 @@ private struct PicturePreviewPanel: View {
                         .background(.regularMaterial)
                 }
             }
-            .task(id: requestID) { await load() }
+            .task(id: requestID) {
+                await load()
+                // A previously verified derivative is local-only on revisit.
+                if !Task.isCancelled, scene == .active, offer != nil, let workspace, checkedOriginal == nil,
+                   picture == nil || previewVariant == .original,
+                   originalPending == nil, let stage = try? StagedOriginalPicture.prepare(.unannounced),
+                   let copy = try? await workspace.transcodedPicture(key, into: stage, quoted: quoted,
+                       cachedOnly: true, permits: permits), let bytes = await copy.displayStill(),
+                   !Task.isCancelled, originalPending == nil, scene == .active {
+                    transcodedPreview = try? await PicturePreviewPayload.still(bytes, limited: false).presentation()
+                }
+            }
             .task(id: originalPending?.id) {
                 guard let staging = originalPending else { return }
                 while originalPending === staging, !Task.isCancelled {
@@ -3579,6 +3594,7 @@ private struct PicturePreviewPanel: View {
                 originalOffer = next.flatMap { _ in workspace?.originalPictureOffer(key, quoted: quoted) }
                 retryCount += 1
             }
+            .onChange(of: requested) { _, _ in transcodedPreview = nil }
             .onChange(of: scene) { _, phase in
                 if phase != .active { pausePlayback() }
                 if phase == .background { clearPreview(); clearOriginal() }
@@ -3687,7 +3703,10 @@ private struct PicturePreviewPanel: View {
                 }
                 .buttonStyle(.bordered)
                 .disabled(loading || scene != .active)
-                if originalFailed {
+                if transcodedPreview != nil {
+                    Text("没有取得原图，正在显示已校验的转码副本。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if originalFailed {
                     Text("未取得可校验的原图。文件可能已过期，请也检查连接和存储空间。")
                         .font(.caption).foregroundStyle(.secondary)
                     if let originalFailureLog { DownloadLogButton(diagnostic: originalFailureLog) }
@@ -3706,6 +3725,7 @@ private struct PicturePreviewPanel: View {
         originalPending = nil
         exportingOriginal = nil
         verifiedOriginal = nil
+        transcodedPreview = nil
         downloadedBytes = 0
         originalFailed = false
         originalFailureLog = nil
@@ -3727,18 +3747,36 @@ private struct PicturePreviewPanel: View {
         originalPending = staging
         downloadedBytes = 0
         originalTransfer = Task {
+            var activeStage = staging
             defer {
-                if originalPending === staging { originalPending = nil; originalTransfer = nil }
+                if originalPending === activeStage { originalPending = nil; originalTransfer = nil }
             }
             do {
                 let result = try await workspace.downloadOriginalPicture(key, into: staging, quoted: quoted, permits: permits)
                 guard !Task.isCancelled, originalPending === staging, self.offer == offer,
                       scene == .active, result.ready else { return }
                 verifiedOriginal = result
+                transcodedPreview = nil
             } catch {
-                if !Task.isCancelled, originalPending === staging, self.offer == offer {
+                guard !Task.isCancelled, originalPending === activeStage, self.offer == offer else { return }
+                let originalError = DownloadDiagnostic(.originalPicture, error: error)
+                if let failure = error as? DownloadDiagnostic.Failure,
+                   [.unavailable, .integrity, .unsupported].contains(failure.code),
+                   let derivativeStage = try? StagedOriginalPicture.prepare(.unannounced) {
+                    activeStage = derivativeStage
+                    originalPending = derivativeStage
+                    if let copy = try? await workspace.transcodedPicture(key, into: derivativeStage,
+                        quoted: quoted, cachedOnly: false, permits: permits),
+                       let bytes = await copy.displayStill(),
+                       let preview = try? await PicturePreviewPayload.still(bytes, limited: false).presentation(),
+                       !Task.isCancelled, originalPending === activeStage, scene == .active, self.offer == offer {
+                        transcodedPreview = preview
+                        return
+                    }
+                }
+                if !Task.isCancelled, originalPending === activeStage, self.offer == offer {
                     originalFailed = true
-                    originalFailureLog = .init(.originalPicture, error: error)
+                    originalFailureLog = originalError
                 }
             }
         }

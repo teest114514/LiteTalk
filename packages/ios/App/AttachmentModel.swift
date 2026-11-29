@@ -1103,6 +1103,23 @@ struct AutomaticMediaItem: Equatable {
         enum Kind: Hashable {
             case file, original, movie(VideoKind), moviePoster, preview(PictureVariant), voice, sticker, stickerThumbnail
 
+            // Stable bits for the per-message arrival queue; do not renumber.
+            var arrivalBit: Int64 {
+                switch self {
+                case .file: 1 << 0
+                case .original: 1 << 1
+                case .movie(.standard): 1 << 2
+                case .movie(.original): 1 << 3
+                case .moviePoster: 1 << 4
+                case .preview(.thumbnail): 1 << 5
+                case .preview(.standard): 1 << 6
+                case .preview(.original): 1 << 7
+                case .voice: 1 << 8
+                case .sticker: 1 << 9
+                case .stickerThumbnail: 1 << 10
+                }
+            }
+
             var title: String {
                 switch self {
                 case .file: String(localized: "文件")
@@ -1154,6 +1171,12 @@ struct AutomaticMediaItem: Equatable {
         guard frame.height > 0, viewport.height > 0 else { return false }
         let clipped = frame.intersection(CGRect(origin: .zero, size: viewport))
         return !clipped.isEmpty && clipped.height >= min(frame.height, viewport.height) * 0.35
+    }
+
+    static func supportsDurableArrival(_ row: ChatMessage) -> Bool {
+        guard !row.isLocal, !row.outgoing, TextDelivery.validServerID(row.id),
+              ConversationReadBoundary.validThread(row.threadID) else { return false }
+        return supportsVisibleHistory(row) || row.attachedFile?.protectedPacket != nil
     }
 
     static func supportsVisibleHistory(_ row: ChatMessage) -> Bool {

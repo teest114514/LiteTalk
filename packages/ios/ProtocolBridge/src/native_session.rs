@@ -676,6 +676,7 @@ enum ReceivedMedia {
     File,
     Video { representation_cap: Option<u64> },
     OriginalPicture,
+    TranscodedPicture,
 }
 
 impl wechat_protocol::media::AsyncDownloadSink for DiscardFileBytes {
@@ -1009,6 +1010,12 @@ impl NativeSession {
             .filter(|call| call.id == id && call.generation == generation)
     }
 
+    pub(crate) fn prepared_offer_ended(&self, id: &str, generation: u64) -> bool {
+        self.ringing_call.as_ref().is_some_and(|call| {
+            call.id == id && call.generation == generation && call.prepared_offer_ended()
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn join_conference(
         &mut self,
@@ -1060,6 +1067,7 @@ impl NativeSession {
         ) else {
             return Phase::NotSubmitted;
         };
+        self.incoming_auth.clear();
         self.voice_call = Some(call);
         Phase::Connecting
     }
@@ -1156,6 +1164,7 @@ impl NativeSession {
         ) else {
             return Phase::NotSubmitted;
         };
+        self.incoming_auth.clear();
         self.voice_call = Some(call);
         Phase::Connecting
     }
@@ -1803,6 +1812,27 @@ impl NativeSession {
         Ok((receipt, kind.ok_or(SessionError::MediaUnavailable)?))
     }
 
+    pub(crate) async fn download_transcoded_picture_into(
+        &self,
+        locator: (&str, &str, &[u8]),
+        file: std::fs::File,
+        authorized: Arc<AtomicBool>,
+        transfer_allowed: Arc<AtomicBool>,
+    ) -> Result<(wechat_protocol::media::DownloadReceipt, &'static str), SessionError> {
+        self.ensure_identity()?;
+        let (thread, id, packet) = locator;
+        let mut plan = pictures::original_plan(packet, &self.expected_account, thread, id)
+            .ok_or(SessionError::InvalidPage)?;
+        let attachments::DownloadPlan::Cdn(ref mut descriptor) = plan else {
+            return Err(SessionError::MediaUnavailable);
+        };
+        descriptor.strict_size = false;
+        let (receipt, kind) = self.receive_media_into(
+            &plan, file, authorized, transfer_allowed, ReceivedMedia::TranscodedPicture,
+        ).await?;
+        Ok((receipt, kind.ok_or(SessionError::MediaUnavailable)?))
+    }
+
     async fn receive_media_into(
         &self,
         plan: &attachments::DownloadPlan,
@@ -1826,6 +1856,7 @@ impl NativeSession {
         let expected = plan.expected_bytes();
         let limit = match (expected, media) {
             (_, ReceivedMedia::Video { representation_cap: Some(cap) }) => cap,
+            (_, ReceivedMedia::TranscodedPicture) => MAX_CDN_TRANSFER_BYTES as u64,
             (Some(n), _) => n,
             (None, ReceivedMedia::OriginalPicture) => MAX_CDN_TRANSFER_BYTES as u64,
             (None, _) => return Err(SessionError::InvalidPage),
@@ -1889,6 +1920,10 @@ impl NativeSession {
             let http = self.transport.http.as_ref();
             let clock = self.transport.clock.as_ref();
             let receipt = match route {
+                Route::Cdn(cdn, desc) if matches!(media, ReceivedMedia::TranscodedPicture) => {
+                    cdn.download_verified_jpeg_to_async(desc, cdn.http.as_ref(), clock, progress, &mut sink)
+                        .await?
+                }
                 Route::Cdn(cdn, desc) => {
                     cdn.download_to_with_progress_async(desc, cdn.http.as_ref(), clock, progress, &mut sink)
                         .await?
@@ -1904,10 +1939,13 @@ impl NativeSession {
                         ReceivedMedia::Video { .. } => videos::verifies(&receipt, plan),
                         ReceivedMedia::OriginalPicture =>
                             pictures::verifies_original(&receipt, plan),
+                        ReceivedMedia::TranscodedPicture =>
+                            pictures::verifies_transcoded(&receipt),
                     },
                 "Attachment integrity or scope check failed"
             );
-            if expected.is_none() || matches!(media, ReceivedMedia::Video { representation_cap: Some(_) }) {
+            if expected.is_none() || matches!(media,
+                ReceivedMedia::Video { representation_cap: Some(_) } | ReceivedMedia::TranscodedPicture) {
                 sink.finish_received(receipt.byte_length).await?;
             } else {
                 sink.finish().await?;
@@ -1920,6 +1958,13 @@ impl NativeSession {
                 },
                 ReceivedMedia::OriginalPicture => {
                     Some(sink.inspect_original_picture(receipt.byte_length).await?)
+                }
+                ReceivedMedia::TranscodedPicture => {
+                    anyhow::ensure!(
+                        sink.inspect_original_picture(receipt.byte_length).await? == "jpg",
+                        "Transcoded picture is not a JPEG"
+                    );
+                    Some("jpg")
                 }
                 ReceivedMedia::File => None,
             };

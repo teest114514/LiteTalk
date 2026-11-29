@@ -199,13 +199,13 @@ struct StagedOriginalPicture: Identifiable, Sendable {
         return try AttachmentStaging(name: stagingName, boundary: boundary, readable: true)
     }
 
-    init(staging: AttachmentStaging, receipt: OriginalPictureReceipt) throws {
+    init(staging: AttachmentStaging, receipt: OriginalPictureReceipt, transcoded: Bool = false) throws {
         let count = receipt.file.byteCount
-        guard staging.name == Self.stagingName, receipt.file.isValid,
+        guard staging.name == Self.stagingName, receipt.file.isValid, !transcoded || receipt.format == .jpg,
               (1...Self.maxBytes).contains(count),
               staging.ready(at: staging.url, confirmedBytes: count) else { throw FileChoiceError.changed }
         let checked = staging.url.deletingLastPathComponent()
-            .appendingPathComponent("原图." + receipt.format.rawValue)
+            .appendingPathComponent((transcoded ? "转码副本." : "原图.") + receipt.format.rawValue)
         try FileManager.default.moveItem(at: staging.url, to: checked)
         guard staging.ready(at: checked, confirmedBytes: count) else { throw FileChoiceError.changed }
         self.staging = staging

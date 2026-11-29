@@ -604,7 +604,8 @@ struct SQLiteInbox: Sendable {
     /// A narrow sync only owns the message keys it validated. No omitted
     /// history row can be treated as a deletion.
     func saveChanges(_ state: InboxSnapshot, rows: [ChatMessage], generation: Int64,
-                     newlyRecalled: Set<MessageKey> = [], cancellable: Bool = false) throws -> Int64 {
+                     newlyRecalled: Set<MessageKey> = [], mediaArrivals: [MessageKey] = [],
+                     cancellable: Bool = false) throws -> Int64 {
         guard generation > 0, generation < Int64.max, try wasMigrated() else { throw InboxError.invalidSnapshot }
         let db = try connect()
         if cancellable { try Task.checkCancellation() }
@@ -615,13 +616,14 @@ struct SQLiteInbox: Sendable {
             let changed = try db.upsertChanges(rows)
             try db.updateTimeline(changed.union(newlyRecalled), recalled: state.recalled ?? [], updateSearch: version == 4)
             try db.writeState(state, generation: generation + 1)
+            try db.recordMediaArrivals(mediaArrivals)
             if cancellable { try Task.checkCancellation() }
             return generation + 1
         }
     }
 
     func save(_ snapshot: InboxSnapshot, replacing previous: InboxSnapshot, generation: Int64,
-              cancellable: Bool = false) throws -> Int64 {
+              mediaArrivals: [MessageKey] = [], cancellable: Bool = false) throws -> Int64 {
         guard snapshot.account == previous.account, generation > 0, generation < Int64.max else {
             throw InboxError.invalidSnapshot
         }
@@ -643,8 +645,67 @@ struct SQLiteInbox: Sendable {
                 try db.updateTimeline(affected, recalled: snapshot.recalled ?? [], updateSearch: version == 4)
             }
             try db.writeState(snapshot, generation: generation + 1)
+            try db.recordMediaArrivals(mediaArrivals)
             if cancellable { try Task.checkCancellation() }
             return generation + 1
+        }
+    }
+
+    /// Queue metadata only. The protected media locator stays with its message.
+    struct MediaArrival: Equatable, Sendable {
+        let id: Int64
+        let key: MessageKey
+        let completed: Int64
+        let retryBit: Int64
+        let attempts: Int64
+        let readyAt: Date
+
+        func updated(bit: Int64, retry: Bool, now: Date) -> (mask: Int64, retryBit: Int64, attempts: Int64, next: Date) {
+            let count = retryBit == bit ? attempts + 1 : 1
+            if retry && count < 3 {
+                return (completed, bit, count, now.addingTimeInterval(count == 1 ? 5 : 15))
+            }
+            return (completed | bit, 0, 0, now)
+        }
+    }
+
+    func nextMediaArrival(account: String) throws -> MediaArrival? {
+        let db = try connect()
+        try db.checkMediaAccount(account)
+        guard try db.hasMediaArrivals() else { return nil }
+        let query = try db.prepare("SELECT id,thread,message,completed,retry_bit,attempts,ready_at FROM received_media_work ORDER BY ready_at,id LIMIT 1")
+        guard try query.step() else { return nil }
+        return .init(id: query.int(0), key: .init(threadID: try query.text(1), serverOrLocalID: try query.text(2)),
+                     completed: query.int(3), retryBit: query.int(4), attempts: query.int(5),
+                     readyAt: Date(timeIntervalSince1970: query.double(6)))
+    }
+
+    func updateMediaArrival(_ arrival: MediaArrival, account: String, bit: Int64?, retry: Bool = false,
+                            now: Date = .now) throws {
+        let db = try connect()
+        try db.transaction(writing: true) {
+            try db.checkMediaAccount(account)
+            guard try db.hasMediaArrivals() else { return }
+            if let bit {
+                let updated = arrival.updated(bit: bit, retry: retry, now: now)
+                let update = try db.prepare("UPDATE received_media_work SET completed=?,retry_bit=?,attempts=?,ready_at=? WHERE id=? AND completed=? AND retry_bit=? AND attempts=?")
+                try update.bind(updated.mask, 1); try update.bind(updated.retryBit, 2)
+                try update.bind(updated.attempts, 3); try update.bind(updated.next.timeIntervalSince1970, 4)
+                try update.bind(arrival.id, 5); try update.bind(arrival.completed, 6)
+                try update.bind(arrival.retryBit, 7); try update.bind(arrival.attempts, 8)
+                try update.finish()
+            } else {
+                let remove = try db.prepare("DELETE FROM received_media_work WHERE id=?")
+                try remove.bind(arrival.id, 1); try remove.finish()
+            }
+        }
+    }
+
+    func clearMediaArrivals(account: String) throws {
+        let db = try connect()
+        try db.transaction(writing: true) {
+            try db.checkMediaAccount(account)
+            if try db.hasMediaArrivals() { try db.exec("DELETE FROM received_media_work") }
         }
     }
 
@@ -790,6 +851,39 @@ private typealias Database = SQLiteConnection
 private typealias Statement = SQLiteStatement
 
 private extension SQLiteConnection {
+    func checkMediaAccount(_ account: String) throws {
+        let query = try prepare("SELECT account FROM inbox_state WHERE singleton=1")
+        guard try query.step(), try query.text(0) == account else { throw InboxError.invalidSnapshot }
+    }
+
+    func hasMediaArrivals() throws -> Bool {
+        let query = try prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='received_media_work'")
+        return try query.step()
+    }
+
+    func recordMediaArrivals(_ keys: [MessageKey]) throws {
+        guard !keys.isEmpty else { return }
+        try exec("""
+        CREATE TABLE IF NOT EXISTS received_media_work(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            thread TEXT NOT NULL, message TEXT NOT NULL,
+            completed INTEGER NOT NULL DEFAULT 0,
+            retry_bit INTEGER NOT NULL DEFAULT 0,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            ready_at REAL NOT NULL DEFAULT 0,
+            UNIQUE(thread,message)
+        );
+        CREATE INDEX IF NOT EXISTS received_media_ready ON received_media_work(ready_at,id);
+        """)
+        let insert = try prepare("INSERT OR IGNORE INTO received_media_work(thread,message) VALUES(?,?)")
+        for key in keys {
+            try insert.bind(key.threadID, 1); try insert.bind(key.serverOrLocalID, 2)
+            try insert.finish()
+        }
+        // Bound pending metadata without touching the canonical messages or files.
+        try exec("DELETE FROM received_media_work WHERE id IN (SELECT id FROM received_media_work ORDER BY id DESC LIMIT -1 OFFSET 1024)")
+    }
+
     func schemaVersion() throws -> Int64 {
         let query = try prepare("PRAGMA user_version")
         guard try query.step() else { throw InboxError.invalidSnapshot }

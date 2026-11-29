@@ -443,7 +443,8 @@ extension NativeWorkspace {
         guard allowed() else { return false }
         lastSyncTransport = nil
         let catchingUp = quietCatchUp || inbox.moreMessagesPending
-        let queueNewMedia = !catchingUp && inbox.mediaDownloadPolicy.mode != .off && !inbox.snapshot.cursor.isEmpty
+        let queueNewMedia = !quietCatchUp && !mediaClearingPending &&
+            inbox.mediaDownloadPolicy.mode != .off && !inbox.snapshot.cursor.isEmpty
         let canCheckForegroundNotice = !passive && messageNoticeSince != nil
         let canAnnounceInBackground = passive && messageNoticeSince != nil && inbox.foregroundChatAlertsEnabled && !catchingUp
         let knownForLiveEvent: Set<MessageKey>? = if foreground != nil, !inbox.snapshot.cursor.isEmpty,
@@ -461,7 +462,7 @@ extension NativeWorkspace {
         }
         let admitCallEvents = !passive && !catchingUp && foreground != nil && !inbox.snapshot.cursor.isEmpty
         var callEvents: [ForegroundCallEvent] = []
-        await inbox.refreshLive(authorized: allowed, didCommit: {
+        await inbox.refreshLive(authorized: allowed, queueReceivedMedia: queueNewMedia, didCommit: {
             if let foreground, allowed() {
                 owner.updatePushCursor(inbox.snapshot.cursor, generation: foreground)
             }
@@ -531,7 +532,7 @@ extension NativeWorkspace {
             return true
         case .caughtUp, .updated:
             trimAutomaticMedia(inbox)
-            if queueNewMedia {
+            if queueNewMedia, !inbox.usesIndexedHistory {
                 enqueueAutomaticMedia(inbox.lastReceivedRows, inbox: inbox)
             }
             return true
