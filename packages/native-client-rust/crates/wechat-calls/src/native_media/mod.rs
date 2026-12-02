@@ -92,6 +92,25 @@ pub trait DirectMediaHost {
     fn video_generation(&self) -> u32 {
         0
     }
+    /// Whether to ask the peer for video: a client takes it and the peer's camera is on.
+    fn wants_peer_video(&self) -> bool {
+        true
+    }
+    /// Whether the client watches `member`'s video. While it doesn't, no frame is delivered and
+    /// the peer of a direct call is asked for a lower bitrate.
+    fn watches_video(&self, _member: u16) -> bool {
+        true
+    }
+    /// Deliver one reassembled inbound video frame.
+    fn receive_video(&self, _frame: ReassembledVideoFrame) -> Result<()> {
+        Ok(())
+    }
+    /// Called when the remote peer or relay QoS requests a fresh keyframe.
+    fn on_peer_keyframe_requested(&self) {}
+    /// Poll whether the local client asked for a keyframe from a remote member (returning `Some(member_id)`).
+    fn take_local_keyframe_request(&self) -> Option<u16> {
+        None
+    }
     /// Orientation of the encoded outgoing pixels for media and metadata packets.
     /// Existing hosts encode rotated pixels and expect a clockwise quarter turn.
     fn outgoing_video_orientation(&self) -> u8 {
@@ -111,25 +130,6 @@ pub trait DirectMediaHost {
             return Ok(false);
         }
         self.submit(socket, endpoint, packet, &[])
-    }
-    /// Whether to ask the peer for video: a client takes it and the peer's camera is on.
-    fn wants_peer_video(&self) -> bool {
-        true
-    }
-    /// Whether the client watches `member`'s video. While it doesn't, no frame is delivered and
-    /// the peer of a direct call is asked for a lower bitrate.
-    fn watches_video(&self, _member: u16) -> bool {
-        true
-    }
-    /// Deliver one reassembled inbound video frame.
-    fn receive_video(&self, _frame: ReassembledVideoFrame) -> Result<()> {
-        Ok(())
-    }
-    /// Called when the remote peer or relay QoS requests a fresh keyframe.
-    fn on_peer_keyframe_requested(&self) {}
-    /// Poll whether the local client asked for a keyframe from a remote member (returning `Some(member_id)`).
-    fn take_local_keyframe_request(&self) -> Option<u16> {
-        None
     }
     /// Whether outbound media packets should prefer `Live98` (`0x98`) framing.
     fn prefer_live98_tx(&self) -> bool {

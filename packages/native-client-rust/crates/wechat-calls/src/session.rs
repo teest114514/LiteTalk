@@ -1967,6 +1967,23 @@ mod tests {
         let unify = p::message(&[p::bytes(2, &auth), p::bytes(3, &p::uint(1, uin))]).unwrap();
         host_reply(&p::message(&[p::bytes(1, &[8, 0]), p::bytes(2, &unify)]).unwrap())
     }
+    #[test]
+    fn cold_dial_does_not_construct_a_session_when_app_auth_fails() {
+        let transport = FakeTransport(std::cell::RefCell::new(
+            [(CallHostRoute::AppAuth, vec![])].into(),
+        ));
+        assert!(NativePersonalSession::authenticate(
+            &transport,
+            &mut state(),
+            authority(),
+            1,
+            [9; 32],
+            parameters(),
+        )
+        .is_err());
+        assert!(transport.0.borrow().is_empty());
+    }
+
     fn invite_reply() -> Vec<u8> {
         invite_reply_profile(17, 2)
     }
@@ -2196,23 +2213,6 @@ mod tests {
         .encode()
         .unwrap();
         host_reply(&p::message(&[p::uint(1, 0), p::bytes(2, &frame)]).unwrap())
-    }
-
-    #[test]
-    fn cold_dial_does_not_construct_a_session_when_app_auth_fails() {
-        let transport = FakeTransport(std::cell::RefCell::new(
-            [(CallHostRoute::AppAuth, vec![])].into(),
-        ));
-        assert!(NativePersonalSession::authenticate(
-            &transport,
-            &mut state(),
-            authority(),
-            1,
-            [9; 32],
-            parameters(),
-        )
-        .is_err());
-        assert!(transport.0.borrow().is_empty());
     }
 
     #[test]

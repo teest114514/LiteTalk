@@ -4397,6 +4397,52 @@ mod tests {
         assert_eq!(id, Some("synthetic-file-id".into()));
     }
     #[test]
+    fn verified_jpeg_derivative_requires_its_own_digest_and_matching_representation() {
+        let key = [0x42; 16];
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 0xff, 0xd9];
+        let cipher = ecb_encrypt(&jpeg, &key).unwrap();
+        let descriptor = MediaDescriptor {
+            file_id: "fixture-original".into(),
+            aes_key: key.to_vec(),
+            quality: MediaQuality::Original,
+            expected_bytes: Some(100),
+            expected_md5: Some("0".repeat(32)),
+            strict_size: false,
+            expires_at: None,
+        };
+        let correct = hex::encode(md5(&jpeg));
+        let wrong = "1".repeat(32);
+        for (digest, size, marked, passes) in [
+            (Some(correct.as_str()), 10, true, true),
+            (None, 10, true, false),
+            (Some(wrong.as_str()), 10, true, false),
+            (Some(correct.as_str()), 9, true, false),
+            (Some(correct.as_str()), 10, false, false),
+        ] {
+            let result = (|| -> Result<DownloadReceipt> {
+                let mut state = DownloadState::new(&descriptor, DownloadRoute::VerifiedJpeg, None)?;
+                let (_, fields) = state.build_request(&client().config, 1);
+                let mut reply = download_reply(&fields, &descriptor, &cipher);
+                if marked {
+                    put(&mut reply, "rsppicformat", 1);
+                    put(&mut reply, "substituteftype", 1);
+                }
+                put(&mut reply, "rawfilesize", size);
+                if let Some(digest) = digest {
+                    reply.insert("rawfilemd5".into(), digest.as_bytes().to_vec());
+                }
+                assert!(state.accept_reply_plaintext(1, &reply)?.1);
+                state.finalize_plaintext()?;
+                state.into_receipt()
+            })();
+            assert_eq!(result.is_ok(), passes, "{result:?}");
+            if passes {
+                assert_eq!(result.unwrap().md5, correct);
+            }
+        }
+    }
+
+    #[test]
     fn prepared_jpeg_variants_are_real_and_independent() {
         fn jpeg(w: u32, h: u32) -> Vec<u8> {
             let rgb = image::RgbImage::from_pixel(w, h, image::Rgb([12, 40, 80]));
@@ -4679,52 +4725,6 @@ mod tests {
             .is_none());
         assert_eq!(error.to_string(), "Advertised media size mismatch");
     }
-    #[test]
-    fn verified_jpeg_derivative_requires_its_own_digest_and_matching_representation() {
-        let key = [0x42; 16];
-        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4, 0xff, 0xd9];
-        let cipher = ecb_encrypt(&jpeg, &key).unwrap();
-        let descriptor = MediaDescriptor {
-            file_id: "fixture-original".into(),
-            aes_key: key.to_vec(),
-            quality: MediaQuality::Original,
-            expected_bytes: Some(100),
-            expected_md5: Some("0".repeat(32)),
-            strict_size: false,
-            expires_at: None,
-        };
-        let correct = hex::encode(md5(&jpeg));
-        let wrong = "1".repeat(32);
-        for (digest, size, marked, passes) in [
-            (Some(correct.as_str()), 10, true, true),
-            (None, 10, true, false),
-            (Some(wrong.as_str()), 10, true, false),
-            (Some(correct.as_str()), 9, true, false),
-            (Some(correct.as_str()), 10, false, false),
-        ] {
-            let result = (|| -> Result<DownloadReceipt> {
-                let mut state = DownloadState::new(&descriptor, DownloadRoute::VerifiedJpeg, None)?;
-                let (_, fields) = state.build_request(&client().config, 1);
-                let mut reply = download_reply(&fields, &descriptor, &cipher);
-                if marked {
-                    put(&mut reply, "rsppicformat", 1);
-                    put(&mut reply, "substituteftype", 1);
-                }
-                put(&mut reply, "rawfilesize", size);
-                if let Some(digest) = digest {
-                    reply.insert("rawfilemd5".into(), digest.as_bytes().to_vec());
-                }
-                assert!(state.accept_reply_plaintext(1, &reply)?.1);
-                state.finalize_plaintext()?;
-                state.into_receipt()
-            })();
-            assert_eq!(result.is_ok(), passes, "{result:?}");
-            if passes {
-                assert_eq!(result.unwrap().md5, correct);
-            }
-        }
-    }
-
     #[test]
     fn transcoded_original_image_without_raw_metadata_succeeds_when_not_strict() {
         let key = [0x42u8; 16];

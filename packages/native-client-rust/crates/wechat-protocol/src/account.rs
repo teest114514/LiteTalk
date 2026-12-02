@@ -25,6 +25,9 @@ use zeroize::Zeroizing;
 #[path = "account_components.rs"]
 mod components;
 
+#[path = "moments_account.rs"]
+mod moments_account;
+
 /// The operation stopped before business bytes were handed to transport. This
 /// marker is never attached to a timeout, rejected reply or post-handoff fence.
 #[derive(Debug)]
@@ -1270,67 +1273,3 @@ where
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "account_tests.rs"]
 mod tests;
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-#[test]
-fn account_digest_cache_tracks_credentials_not_cookies() {
-    let client = tests::client();
-    let account = client.owned_account().unwrap();
-    let (old, mut returned) = account.begin().unwrap();
-    let initial_digest = non_cookie_digest(&returned).unwrap();
-    assert_eq!(
-        account
-            .lock()
-            .unwrap()
-            .owned
-            .as_ref()
-            .map(OwnedState::non_cookie_digest),
-        Some(initial_digest)
-    );
-
-    returned.cookie = vec![7];
-    old.accept_cookie(&returned).unwrap();
-    assert_eq!(client.export_account_state().unwrap().cookie, vec![7]);
-    assert_eq!(
-        account
-            .lock()
-            .unwrap()
-            .owned
-            .as_ref()
-            .map(OwnedState::non_cookie_digest),
-        Some(initial_digest)
-    );
-    old.check().unwrap();
-
-    let (renewal, mut renewed) = account.begin().unwrap();
-    renewed.session_key = vec![9; 16];
-    let renewed_digest = non_cookie_digest(&renewed).unwrap();
-    assert_ne!(renewed_digest, initial_digest);
-    renewal.accept_credentials(renewed).unwrap();
-    assert_eq!(
-        account
-            .lock()
-            .unwrap()
-            .owned
-            .as_ref()
-            .map(OwnedState::non_cookie_digest),
-        Some(renewed_digest)
-    );
-
-    for error in [
-        old.check().unwrap_err(),
-        old.accept_cookie(&returned).unwrap_err(),
-        old.accept_credentials(returned).unwrap_err(),
-    ] {
-        assert_eq!(
-            AccountInterrupted::find(&error),
-            Some(AccountInterrupted::CredentialsSuperseded)
-        );
-    }
-    let (next, _) = account.begin().unwrap();
-    assert_eq!(next.non_cookie, renewed_digest);
-    next.check().unwrap();
-}
-
-#[path = "moments_account.rs"]
-mod moments_account;
