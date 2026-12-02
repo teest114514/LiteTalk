@@ -48,6 +48,7 @@ pub enum SessionError {
     MediaNoSource,
     MediaLimit,
     MediaStorage,
+    StickerLibraryRejected(i32),
     Rejected,
 }
 
@@ -123,6 +124,18 @@ fn classify(error: anyhow::Error) -> SessionError {
         return SessionError::TransportUnavailable;
     }
     SessionError::Rejected
+}
+
+fn classify_sticker_library(error: anyhow::Error) -> SessionError {
+    if let Some(rejected) = ServiceRejected::find(&error) {
+        if rejected.service == Service::CustomStickers && rejected.code != 0 {
+            return SessionError::StickerLibraryRejected(rejected.code);
+        }
+    }
+    match classify(error) {
+        SessionError::Rejected => SessionError::MediaUnavailable,
+        other => other,
+    }
 }
 
 // Translate only known, fixed local classifications; never send server error
@@ -2486,9 +2499,14 @@ impl NativeSession {
         )
         .await
         .map_err(|_| SessionError::TransportUnavailable)?
-        .map_err(|error| match classify(error) {
-            SessionError::Rejected => SessionError::MediaUnavailable,
-            other => other,
+        .map_err(|error| {
+            let rejection = classify_sticker_library(error);
+            if matches!(rejection, SessionError::StickerLibraryRejected(_))
+                && (!authorized.load(Ordering::Acquire) || !current())
+            {
+                return SessionError::Terminal;
+            }
+            rejection
         })?;
         self.ensure_identity()?;
         if !authorized.load(Ordering::Acquire) || !current() {
@@ -6125,6 +6143,25 @@ fn everyone_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticker_library_diagnostic_is_scoped_to_saved_service() {
+        assert_eq!(
+            classify_sticker_library(
+                anyhow::Error::new(ServiceRejected::new(Service::CustomStickers, -13,))
+                    .context("arbitrary server detail")
+            ),
+            SessionError::StickerLibraryRejected(-13),
+        );
+        assert_eq!(
+            classify_sticker_library(ServiceRejected::new(Service::NativeEnvelope, -13).into()),
+            SessionError::ServiceRequiresApproval,
+        );
+        assert_eq!(
+            classify_sticker_library(ServiceRejected::new(Service::StickerUpload, -13).into()),
+            SessionError::MediaUnavailable,
+        );
+    }
 
     #[test]
     fn media_error_categories_do_not_promote_unknown_or_integrity_failures_to_transport() {

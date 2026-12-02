@@ -130,6 +130,10 @@ struct StickerLibraryPanel: View {
             let result = try await workspace.stickerLibrary(query)
             guard !Task.isCancelled, current == tab else { return }
             data = result
+        } catch StickerLibraryReadIssue.serviceRejected(let code) {
+            guard !Task.isCancelled, current == tab else { return }
+            data = nil
+            message = "\(AppLanguage.text("服务端拒绝了此操作")) (\(code))"
         } catch {
             guard !Task.isCancelled, current == tab else { return }
             data = nil

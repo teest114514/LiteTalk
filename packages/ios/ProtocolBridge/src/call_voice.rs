@@ -2956,6 +2956,7 @@ mod tests {
             frames_per_packet: 1,
             video_enabled,
             video_dec_cap_mask: 0,
+            video_enc_mask: 0,
         };
         // The video fixture makes just one authenticated check-in. Its media
         // starts arriving immediately, before the app claims the warmed socket.
@@ -3106,6 +3107,14 @@ impl DirectMediaHost for VoiceMedia {
     }
     fn outgoing_video_orientation(&self) -> u8 {
         DEFAULT_RSM_ORIENTATION
+    }
+    fn watches_video(&self, _member: u16) -> bool {
+        self.wants_peer_video()
+    }
+    fn wants_peer_video(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_none_or(call_video::Ingress::is_watching)
     }
     fn on_peer_keyframe_requested(&self) {
         if let Some(video) = self.video.as_ref().filter(|_| self.current()) {

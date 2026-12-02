@@ -953,6 +953,28 @@ impl MediaHttp {
         Ok(address)
     }
 
+    fn approved_sticker_host(request: &HttpRequest) -> anyhow::Result<&str> {
+        wechat_protocol::media::validate_sticker_url(request.url.as_str())?;
+        let host = request.url.host_str().ok_or(EndpointError::NotApproved)?;
+        // Upstream accepts more sticker CDNs, but the iOS bridge only uses this
+        // particular host for its numeric sticker download route.
+        if host == "vweixinf.tc.qq.com" {
+            let numeric_path = request
+                .url
+                .path()
+                .strip_prefix('/')
+                .and_then(|path| path.strip_suffix("/stodownload"))
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(region, id)| {
+                    [region, id]
+                        .into_iter()
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                });
+            anyhow::ensure!(numeric_path, EndpointError::NotApproved);
+        }
+        Ok(host)
+    }
+
     fn sticker_request_host(request: &HttpRequest) -> anyhow::Result<&str> {
         anyhow::ensure!(
             request.url.scheme() == "https"
@@ -963,8 +985,7 @@ impl MediaHttp {
                 }),
             "TLS transport only serves sticker reads"
         );
-        wechat_protocol::media::validate_sticker_url(request.url.as_str())?;
-        Ok(request.url.host_str().ok_or(EndpointError::NotApproved)?)
+        Self::approved_sticker_host(request)
     }
 
     #[cfg(test)]
@@ -975,9 +996,14 @@ impl MediaHttp {
     }
 
     fn upgrade_phone_sticker_url(&self, request: &mut HttpRequest) -> anyhow::Result<()> {
+        if request.url.scheme() == "http" && request.url.host_str() == Some("vweixinf.tc.qq.com") {
+            // Reject an invalid route before send() can fall through to its
+            // general plain transport, even if the host was explicitly pinned.
+            Self::approved_sticker_host(request)?;
+        }
         if self.tcp.phone_regions.is_some()
             && request.url.scheme() == "http"
-            && wechat_protocol::media::validate_sticker_url(request.url.as_str()).is_ok()
+            && Self::approved_sticker_host(request).is_ok()
         {
             request
                 .url
@@ -998,8 +1024,17 @@ impl MediaHttp {
                     if key.eq_ignore_ascii_case("accept-encoding") && value.eq_ignore_ascii_case("identity")),
             EndpointError::NotApproved
         );
-        wechat_protocol::media::validate_sticker_url(request.url.as_str())?;
-        Ok(request.url.host_str().ok_or(EndpointError::NotApproved)?)
+        let host = Self::approved_sticker_host(request)?;
+        // New upstream hosts may be used over TLS, not via the legacy
+        // plaintext retry. Keep the original exact host scope.
+        anyhow::ensure!(
+            matches!(
+                host,
+                "wxapp.tc.qq.com" | "snsvideo.c2c.wechat.com" | "vweixinf.tc.qq.com"
+            ),
+            EndpointError::NotApproved
+        );
+        Ok(host)
     }
 
     async fn legacy_sticker_address<F, R>(
@@ -2868,6 +2903,8 @@ mod tests {
             "http://wxapp.tc.qq.com:8080/fixture",
             "http://wxapp.tc.qq.com.example/fixture",
             "http://vweixinf.tc.qq.com/wrong",
+            "http://mmbiz.qpic.cn/mmemoticon/synthetic/0",
+            "http://extra.tc.qq.com/fixture",
         ] {
             assert!(rt
                 .block_on(complete_sticker_get(
@@ -2978,6 +3015,15 @@ mod tests {
             timeout: Duration::from_secs(1),
             max_response_bytes: 256,
         };
+        let mut new_cdn = req("http://mmbiz.qpic.cn/mmemoticon/synthetic/0");
+        http.upgrade_phone_sticker_url(&mut new_cdn).unwrap();
+        assert_eq!(new_cdn.url.scheme(), "https");
+        assert_eq!(
+            MediaHttp::sticker_request_host(&new_cdn).unwrap(),
+            "mmbiz.qpic.cn"
+        );
+        let mut wrong_path = req("http://vweixinf.tc.qq.com/1/2/other");
+        assert!(http.upgrade_phone_sticker_url(&mut wrong_path).is_err());
         let mut request = req("http://vweixinf.tc.qq.com/1/2/stodownload?id=fixture");
         http.upgrade_phone_sticker_url(&mut request).unwrap();
         assert_eq!(

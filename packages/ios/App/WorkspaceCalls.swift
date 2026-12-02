@@ -15,7 +15,7 @@ extension NativeWorkspace {
     #if os(iOS)
     func canStartSystemPictureInPicture(for id: String) -> Bool {
         appInForeground && UIApplication.shared.isProtectedDataAvailable &&
-            phase == .connected && receptionGeneration != 0 && callHasPicture &&
+            phase == .connected && receptionGeneration != 0 && callHasPicture && !callRemoteVideoPaused &&
             voiceDisplay?.id == id && voiceDisplay?.video == true && voiceDisplay?.phase == .ready &&
             voiceDisplay?.pendingInvite == nil && !syncing && activeScopedSends == 0 &&
             pictureInPictureCallID == nil && AVPictureInPictureController.isPictureInPictureSupported()
@@ -590,6 +590,25 @@ extension NativeWorkspace {
                      downlink: callVideoReceiver?.diagnostic, downlinkIsSelectedGroupStream: call.conference)
     }
 
+    func canToggleRemoteVideo(for id: String) -> Bool {
+        appInForeground && canAccessPairingData && phase == .connected && receptionGeneration != 0 &&
+            voiceDisplay?.id == id && voiceDisplay?.phase == .ready && voiceDisplay?.video == true &&
+            voiceDisplay?.conference == false && pictureInPictureCallID == nil &&
+            cameraPort?.active == true && callVideoReceiver != nil
+    }
+
+    func toggleRemoteVideo(for id: String) {
+        guard canToggleRemoteVideo(for: id), let port = cameraPort,
+              let receiver = callVideoReceiver else { return }
+        let pause = !callRemoteVideoPaused
+        guard port.setWatching(!pause) else { return }
+        callDownlinkRevision &+= 1
+        callRemoteVideoPaused = pause
+        receiver.clear()
+        callHasPicture = false
+        callVideoRotated = false
+    }
+
     private func startCallVideo(id: String, owner: NativeLink, request: UUID, generation: UInt64) async {
         let port = await owner.takeCallVideo(id, generation: generation)
         guard receiving(owner, request, generation), voiceDisplay?.id == id, voiceDisplay?.phase == .ready,
@@ -604,21 +623,25 @@ extension NativeWorkspace {
             while self.ownsCallMedia(owner, request, generation, id), self.voiceDisplay?.phase == .ready,
                   self.voiceDisplay?.id == id, self.callVideoReceiver === receiver {
                 self.observeCamera(port, id: id, owner: owner, request: request, foreground: generation)
-                self.refreshCallVideoIfNeeded(port)
+                if !self.callRemoteVideoPaused { self.refreshCallVideoIfNeeded(port) }
                 for _ in 0..<3 {
-                    guard self.appInForeground || self.systemPictureInPicture != nil else { break }
+                    guard !self.callRemoteVideoPaused,
+                          self.appInForeground || self.systemPictureInPicture != nil else { break }
                     guard let frame = port.next() else { break }
+                    let downlinkRevision = self.callDownlinkRevision
                     do {
                         try await receiver.render(frame, inline: self.appInForeground, pictureInPicture: self.systemPictureInPicture) {
                             self.ownsCallMedia(owner, request, generation, id) && self.callVideoReceiver === receiver &&
-                                self.voiceDisplay?.phase == .ready && self.voiceDisplay?.id == id
+                                self.voiceDisplay?.phase == .ready && self.voiceDisplay?.id == id &&
+                                !self.callRemoteVideoPaused && self.callDownlinkRevision == downlinkRevision
                         }
                         if !self.callHasPicture { self.callHasPicture = true }
                         // Only wire orientation 1's documented CW quarter-turn.
                         let rotated = frame.orientation == 1
                         if self.callVideoRotated != rotated { self.callVideoRotated = rotated }
                     } catch is CancellationError {
-                        return
+                        if Task.isCancelled { return }
+                        break
                     } catch {
                         receiver.recordRejection()
                         receiver.clear()
@@ -742,6 +765,8 @@ extension NativeWorkspace {
         callCameraStatus = .unavailable
         videoTask?.cancel()
         videoTask = nil
+        callRemoteVideoPaused = false
+        callDownlinkRevision &+= 1
         clearCallVideoSurface()
         conferenceVideoChoices = []
         conferenceVideoFocus = nil

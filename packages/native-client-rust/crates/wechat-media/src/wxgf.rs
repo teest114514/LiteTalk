@@ -8,11 +8,14 @@
 //! partition supplies one representative frame; every original byte is retained
 //! by the caller independently of this lossy JPEG preview.
 
-use crate::{image::inspect_standard_image, DecodedImage, MAX_IMAGE_BYTES};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{image::inspect_standard_image, DecodedImage};
+use crate::{ImageInspection, MAX_IMAGE_BYTES};
 use anyhow::{bail, ensure, Result};
+use std::ops::Range;
+#[cfg(not(target_arch = "wasm32"))]
 use std::{
     io::Write,
-    ops::Range,
     path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -20,10 +23,14 @@ use std::{
 
 const MAX_PARTITIONS: usize = 512;
 const MAX_NAL_UNITS: usize = 2048;
-const MAX_DECODED_PIXELS: u64 = 33_554_432;
+const MAX_DECODED_PIXELS: u64 = 16_777_216;
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_NATIVE_DECODED_PIXELS: u64 = 33_554_432;
+#[cfg(not(target_arch = "wasm32"))]
 const DECODE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct WxgfPartition {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     range: Range<usize>,
     width: u32,
     height: u32,
@@ -91,6 +98,19 @@ fn validate_hevc(bytes: &[u8]) -> Result<()> {
 }
 
 fn partition(bytes: &[u8]) -> Result<WxgfPartition> {
+    partition_with_limits(bytes, 4096, MAX_DECODED_PIXELS)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn native_partition(bytes: &[u8]) -> Result<WxgfPartition> {
+    partition_with_limits(bytes, 16384, MAX_NATIVE_DECODED_PIXELS)
+}
+
+fn partition_with_limits(
+    bytes: &[u8],
+    max_dimension: u32,
+    max_decoded_pixels: u64,
+) -> Result<WxgfPartition> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES,
         "image_size_limit"
@@ -111,9 +131,9 @@ fn partition(bytes: &[u8]) -> Result<WxgfPartition> {
     ensure!(
         width > 0
             && height > 0
-            && width <= 16384
-            && height <= 16384
-            && u64::from(width) * u64::from(height) <= MAX_DECODED_PIXELS,
+            && width <= max_dimension
+            && height <= max_dimension
+            && u64::from(width) * u64::from(height) <= max_decoded_pixels,
         "image_decode_limit"
     );
     let mut position = header + 4;
@@ -158,12 +178,14 @@ fn partition(bytes: &[u8]) -> Result<WxgfPartition> {
 
 /// Validate the supported WXGF container and HEVC framing without a decoder.
 /// Useful when retaining the exact source on platforms without a subprocess.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn validate_wxgf_container(bytes: &[u8]) -> Result<()> {
-    partition(bytes).map(|_| ())
+    native_partition(bytes).map(|_| ())
 }
 
 /// One independently decodable HEVC picture from the representative partition.
 /// Parameter sets and slices borrow the original; start codes are excluded.
+#[cfg(not(target_arch = "wasm32"))]
 pub struct WxgfHevcStill<'a> {
     pub width: u32,
     pub height: u32,
@@ -173,12 +195,13 @@ pub struct WxgfHevcStill<'a> {
 
 /// Select the first complete random-access picture, retaining all its slices.
 /// This does not attempt to reconstruct alpha, timing, or later frames.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn wxgf_hevc_still(bytes: &[u8]) -> Result<WxgfHevcStill<'_>> {
     let WxgfPartition {
         range,
         width,
         height,
-    } = partition(bytes)?;
+    } = native_partition(bytes)?;
     let mut still = WxgfHevcStill {
         width,
         height,
@@ -225,6 +248,21 @@ pub fn wxgf_hevc_still(bytes: &[u8]) -> Result<WxgfHevcStill<'_>> {
     Ok(still)
 }
 
+/// Validate the WXGF v2 envelope and HEVC framing without invoking an external
+/// decoder. Dimensions come from the container header; `frames` does not
+/// establish the source's animation frame count.
+pub(crate) fn inspect_wxgf(bytes: &[u8]) -> Result<ImageInspection> {
+    let selected = partition(bytes)?;
+    Ok(ImageInspection {
+        content_type: "image/x-wxgf".into(),
+        width: selected.width,
+        height: selected.height,
+        frames: 1,
+        animation_preserved: false,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// Decode one representative JPEG without changing the WXGF source. This is a
 /// still preview, not a reconstruction of source animation timing or alpha.
 pub fn wxgf_preview(bytes: &[u8]) -> Result<DecodedImage> {
@@ -247,6 +285,7 @@ pub fn wxgf_preview(bytes: &[u8]) -> Result<DecodedImage> {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     wechat_platform::OpenOptions::new()
         .write(true)
@@ -257,24 +296,49 @@ fn private_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn clamp_rlimit(current: libc::rlimit, limit: libc::rlim_t) -> libc::rlimit {
+    let cap = |existing: libc::rlim_t| {
+        if existing == libc::RLIM_INFINITY {
+            limit
+        } else {
+            existing.min(limit)
+        }
+    };
+    let rlim_max = cap(current.rlim_max);
+    let rlim_cur = cap(current.rlim_cur).min(rlim_max);
+    libc::rlimit { rlim_cur, rlim_max }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn decoder_limits(command: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        // setrlimit is async-signal-safe. The pre-exec closure performs no
-        // allocation or locking and applies only to the decoder subprocess.
+        // RLIMIT_AS is intentionally omitted: it caps virtual address space
+        // rather than resident memory, so dynamically linked FFmpeg builds with
+        // many shared libraries and pipeline threads can fail in pthread_create
+        // while RSS remains small. Decoder work is bounded by per-allocation
+        // (-max_alloc) and per-frame (-max_pixels) FFmpeg limits, single-frame
+        // and input limits, wall-clock timeout, and CPU/file caps; total RSS
+        // limits belong at the container or service cgroup level.
+        // Only direct getrlimit/setrlimit syscalls run in pre_exec with no
+        // allocation or locking, applying strictly to the decoder subprocess.
         unsafe {
             command.pre_exec(|| {
                 for (resource, limit) in [
-                    (libc::RLIMIT_AS, 512 * 1024 * 1024),
                     (libc::RLIMIT_CPU, 8),
                     (libc::RLIMIT_FSIZE, MAX_IMAGE_BYTES as libc::rlim_t),
                     (libc::RLIMIT_NOFILE, 32),
                 ] {
-                    let bounds = libc::rlimit {
-                        rlim_cur: limit,
-                        rlim_max: limit,
+                    let mut current = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
                     };
+                    if libc::getrlimit(resource, &mut current) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let bounds = clamp_rlimit(current, limit);
                     if libc::setrlimit(resource, &bounds) != 0 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -287,6 +351,26 @@ fn decoder_limits(command: &mut Command) {
     let _ = command;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn classify_decoder_spawn_error(error: &std::io::Error) -> &'static str {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return "wxgf_decoder_unavailable";
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT | libc::ENOTDIR | libc::EACCES | libc::ENOEXEC)
+    ) {
+        return "wxgf_decoder_unavailable";
+    }
+    #[cfg(not(unix))]
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return "wxgf_decoder_unavailable";
+    }
+    "wxgf_decode_failed"
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn wait_for_preview(child: &mut Child, output: &Path, timeout: Duration) -> Result<()> {
     let deadline = Instant::now() + timeout;
     let result = (|| loop {
@@ -307,7 +391,13 @@ fn wait_for_preview(child: &mut Child, output: &Path, timeout: Duration) -> Resu
     result
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn decode_hevc(bytes: &[u8], program: &Path) -> Result<Vec<u8>> {
+    decode_hevc_with_max_pixels(bytes, program, MAX_DECODED_PIXELS)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_hevc_with_max_pixels(bytes: &[u8], program: &Path, max_pixels: u64) -> Result<Vec<u8>> {
     let directory = wechat_platform::private_tempdir("wechat-wxgf-")?;
     let input = directory.path().join("frame.hevc");
     let output = directory.path().join("preview.jpg");
@@ -332,10 +422,10 @@ fn decode_hevc(bytes: &[u8], program: &Path) -> Result<Vec<u8>> {
             "hevc",
             "-threads",
             "1",
-            "-err_detect",
-            "explode",
-            "-i",
+            "-max_pixels",
         ])
+        .arg(max_pixels.to_string())
+        .args(["-err_detect", "explode", "-i"])
         .arg(&input)
         .args([
             "-map",
@@ -369,7 +459,7 @@ fn decode_hevc(bytes: &[u8], program: &Path) -> Result<Vec<u8>> {
     decoder_limits(&mut command);
     let mut child = command
         .spawn()
-        .map_err(|_| anyhow::anyhow!("wxgf_decoder_unavailable"))?;
+        .map_err(|error| anyhow::anyhow!(classify_decoder_spawn_error(&error)))?;
     wait_for_preview(&mut child, &output, DECODE_TIMEOUT)?;
     let length = std::fs::metadata(&output)?.len();
     ensure!(
@@ -379,7 +469,7 @@ fn decode_hevc(bytes: &[u8], program: &Path) -> Result<Vec<u8>> {
     Ok(std::fs::read(output)?)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/static.wxgf");
@@ -407,6 +497,22 @@ mod tests {
     }
 
     #[test]
+    fn inspect_image_validates_wxgf_without_decoder() {
+        let inspected = crate::inspect_image(FIXTURE).unwrap();
+        assert_eq!(inspected.content_type, "image/x-wxgf");
+        assert_eq!(
+            (inspected.width, inspected.height, inspected.frames),
+            (32, 24, 1)
+        );
+        assert!(!inspected.animation_preserved);
+        let mut odd_canvas = FIXTURE.to_vec();
+        odd_canvas[7..9].copy_from_slice(&31u16.to_be_bytes());
+        odd_canvas[9..11].copy_from_slice(&23u16.to_be_bytes());
+        let odd = crate::inspect_image(&odd_canvas).unwrap();
+        assert_eq!((odd.width, odd.height), (31, 23));
+    }
+
+    #[test]
     fn invalid_headers_lengths_and_nal_headers_are_bounded() {
         for at in [0, 4, 14, 18, 22, FIXTURE.len() - 1] {
             assert!(partition(&FIXTURE[..at]).is_err());
@@ -430,6 +536,24 @@ mod tests {
         dimensions[7..9].copy_from_slice(&16385u16.to_be_bytes());
         assert_eq!(
             partition(&dimensions).err().unwrap().to_string(),
+            "image_decode_limit"
+        );
+    }
+
+    #[test]
+    fn native_container_and_external_preview_keep_separate_limits() {
+        let mut bytes = FIXTURE.to_vec();
+        bytes[7..9].copy_from_slice(&4097u16.to_be_bytes());
+        assert!(validate_wxgf_container(&bytes).is_ok());
+        assert_eq!(
+            inspect_wxgf(&bytes).unwrap_err().to_string(),
+            "image_decode_limit"
+        );
+
+        bytes[7..9].copy_from_slice(&8192u16.to_be_bytes());
+        bytes[9..11].copy_from_slice(&4097u16.to_be_bytes());
+        assert_eq!(
+            validate_wxgf_container(&bytes).unwrap_err().to_string(),
             "image_decode_limit"
         );
     }
@@ -560,5 +684,235 @@ mod tests {
             "wxgf_preview_limit"
         );
         assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clamp_rlimit_only_tightens_inherited_limits() {
+        let inf = libc::RLIM_INFINITY;
+        let clamped = clamp_rlimit(
+            libc::rlimit {
+                rlim_cur: inf,
+                rlim_max: inf,
+            },
+            32,
+        );
+        assert_eq!((clamped.rlim_cur, clamped.rlim_max), (32, 32));
+
+        let clamped = clamp_rlimit(
+            libc::rlimit {
+                rlim_cur: 16,
+                rlim_max: 64,
+            },
+            32,
+        );
+        assert_eq!((clamped.rlim_cur, clamped.rlim_max), (16, 32));
+
+        let clamped = clamp_rlimit(
+            libc::rlimit {
+                rlim_cur: 8,
+                rlim_max: 16,
+            },
+            32,
+        );
+        assert_eq!((clamped.rlim_cur, clamped.rlim_max), (8, 16));
+
+        let clamped = clamp_rlimit(
+            libc::rlimit {
+                rlim_cur: 4,
+                rlim_max: 4,
+            },
+            8,
+        );
+        assert_eq!((clamped.rlim_cur, clamped.rlim_max), (4, 4));
+
+        // Mixed finite/infinity pairs (such as macOS default RLIMIT_NOFILE).
+        let clamped = clamp_rlimit(
+            libc::rlimit {
+                rlim_cur: 16,
+                rlim_max: inf,
+            },
+            32,
+        );
+        assert_eq!((clamped.rlim_cur, clamped.rlim_max), (16, 32));
+
+        let clamped = clamp_rlimit(
+            libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: inf,
+            },
+            32,
+        );
+        assert_eq!((clamped.rlim_cur, clamped.rlim_max), (32, 32));
+
+        let clamped = clamp_rlimit(
+            libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            },
+            32,
+        );
+        assert_eq!((clamped.rlim_cur, clamped.rlim_max), (0, 0));
+
+        // Defensive clamp if soft limit ever exceeds hard limit.
+        let clamped = clamp_rlimit(
+            libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 16,
+            },
+            32,
+        );
+        assert_eq!((clamped.rlim_cur, clamped.rlim_max), (16, 16));
+    }
+
+    #[test]
+    fn decoder_spawn_error_classification_separates_missing_binary_from_runtime_errors() {
+        assert_eq!(
+            classify_decoder_spawn_error(&std::io::Error::from(std::io::ErrorKind::NotFound)),
+            "wxgf_decoder_unavailable"
+        );
+        #[cfg(unix)]
+        {
+            for code in [libc::ENOENT, libc::ENOTDIR, libc::EACCES, libc::ENOEXEC] {
+                assert_eq!(
+                    classify_decoder_spawn_error(&std::io::Error::from_raw_os_error(code)),
+                    "wxgf_decoder_unavailable"
+                );
+            }
+            for code in [libc::EPERM, libc::EINVAL, libc::EAGAIN, libc::ENOMEM] {
+                assert_eq!(
+                    classify_decoder_spawn_error(&std::io::Error::from_raw_os_error(code)),
+                    "wxgf_decode_failed"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decoder_limits_preserve_address_space_and_clamp_stricter_bounds() {
+        use std::os::unix::process::CommandExt;
+
+        let mut parent_as = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut parent_as) },
+            0
+        );
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", ":"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        decoder_limits(&mut command);
+        unsafe {
+            command.pre_exec(move || {
+                let mut current = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::getrlimit(libc::RLIMIT_AS, &mut current) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if current.rlim_cur != parent_as.rlim_cur || current.rlim_max != parent_as.rlim_max
+                {
+                    return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                for (resource, expected_max) in [
+                    (libc::RLIMIT_CPU, 8 as libc::rlim_t),
+                    (libc::RLIMIT_FSIZE, MAX_IMAGE_BYTES as libc::rlim_t),
+                    (libc::RLIMIT_NOFILE, 32 as libc::rlim_t),
+                ] {
+                    if libc::getrlimit(resource, &mut current) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if current.rlim_max == libc::RLIM_INFINITY
+                        || current.rlim_max > expected_max
+                        || current.rlim_cur > current.rlim_max
+                    {
+                        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                    }
+                }
+                Ok(())
+            });
+        }
+        assert!(command.status().unwrap().success());
+
+        // Tighter inherited hard limits must be clamped rather than failing with EPERM.
+        let mut tighter = Command::new("/bin/sh");
+        tighter
+            .args(["-c", ":"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            tighter.pre_exec(|| {
+                for (resource, cap) in [
+                    (libc::RLIMIT_CPU, 4 as libc::rlim_t),
+                    (libc::RLIMIT_FSIZE, (1024 * 1024) as libc::rlim_t),
+                ] {
+                    let mut current = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::getrlimit(resource, &mut current) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let bounds = clamp_rlimit(current, cap);
+                    if libc::setrlimit(resource, &bounds) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        decoder_limits(&mut tighter);
+        unsafe {
+            tighter.pre_exec(|| {
+                for (resource, cap) in [
+                    (libc::RLIMIT_CPU, 4 as libc::rlim_t),
+                    (libc::RLIMIT_FSIZE, (1024 * 1024) as libc::rlim_t),
+                ] {
+                    let mut current = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::getrlimit(resource, &mut current) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if current.rlim_max == libc::RLIM_INFINITY || current.rlim_max > cap {
+                        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+                    }
+                }
+                Ok(())
+            });
+        }
+        assert!(tighter.status().unwrap().success());
+    }
+
+    #[test]
+    fn decode_hevc_enforces_max_pixels_inside_decoder() {
+        if Command::new("ffmpeg")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let selected = partition(FIXTURE).unwrap();
+        let hevc = &FIXTURE[selected.range];
+        assert!(decode_hevc(hevc, Path::new("ffmpeg")).is_ok());
+        assert_eq!(
+            decode_hevc_with_max_pixels(hevc, Path::new("ffmpeg"), 100)
+                .unwrap_err()
+                .to_string(),
+            "wxgf_decode_failed"
+        );
     }
 }

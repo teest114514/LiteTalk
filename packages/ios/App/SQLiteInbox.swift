@@ -391,7 +391,7 @@ struct SQLiteInbox: Sendable {
     }
 
     func syncSelection(keys: Set<MessageKey>, recalls: Set<MessageKey>, threads: Set<String>,
-                       account: String, generation: Int64) throws -> SyncSelection {
+                       account: String, generation: Int64, payments: [PaymentUpdate] = []) throws -> SyncSelection {
         try read(account, generation) { db in
             let raw = try db.prepare("SELECT value,position FROM messages WHERE thread=? AND message=?")
             let linked = try db.prepare("""
@@ -418,6 +418,25 @@ struct SQLiteInbox: Sendable {
                     rows[row.key] = (row, linked.int(1))
                 }
                 try linked.reset()
+            }
+            if !payments.isEmpty {
+                let payment = try db.prepare("""
+                    SELECT value,position,json_extract(CAST(value AS TEXT),'$.applicationMessage.paymentKey')
+                    FROM messages WHERE thread=?
+                    AND json_type(CAST(value AS TEXT),'$.applicationMessage.paymentKey')='text'
+                    """)
+                for (thread, updates) in Dictionary(grouping: payments, by: \.thread) {
+                    let keys = Set(updates.map(\.key))
+                    try Task.checkCancellation()
+                    try payment.bind(thread, 1)
+                    while try payment.step() {
+                        try Task.checkCancellation()
+                        guard keys.contains(try payment.text(2)) else { continue }
+                        let row = try db.row(payment, 0)
+                        rows[row.key] = (row, payment.int(1))
+                    }
+                    try payment.reset()
+                }
             }
             let existing = try db.prepare("SELECT 1 FROM messages WHERE thread=? LIMIT 1")
             var known = Set<String>()

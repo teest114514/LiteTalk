@@ -19,6 +19,10 @@ struct StickerPackEntry: Decodable, Identifiable, Equatable {
     let isLoadable: Bool
 }
 
+enum StickerLibraryReadIssue: Error {
+    case serviceRejected(Int32)
+}
+
 struct StickerLibraryResult: Decodable {
     let saved: [String]?
     let packs: [StickerPackRow]?

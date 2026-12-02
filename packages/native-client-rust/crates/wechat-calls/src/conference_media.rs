@@ -71,7 +71,20 @@ pub struct StreamReport {
     pub decode_errors: u64,
 }
 
-const MAX_READY_VIDEO_FRAMES: usize = 8;
+/// Holds what the reassembler passes on at once after it waited for an older frame.
+const MAX_READY_VIDEO_FRAMES: usize = 24;
+
+/// Queue completed frames, discarding the oldest ones beyond [`MAX_READY_VIDEO_FRAMES`].
+fn queue_video(queue: &mut VecDeque<ReassembledVideoFrame>, frames: Vec<ReassembledVideoFrame>) {
+    queue.extend(frames);
+    while queue.len() > MAX_READY_VIDEO_FRAMES {
+        queue.pop_front();
+        // The next frame may need the one discarded here.
+        if let Some(next) = queue.front_mut() {
+            next.prior_frames_dropped |= !next.is_keyframe;
+        }
+    }
+}
 
 pub struct ConferenceReceiver {
     channel: Live96,
@@ -136,6 +149,18 @@ impl ConferenceReceiver {
     /// Poll due `0x06` ARQ/NACK missing packet sequence ranges for this member.
     pub(crate) fn poll_due_nack(&mut self, now_ms: u64) -> Option<(u8, Vec<(u16, u16)>)> {
         self.video.poll_due_nack(now_ms)
+    }
+
+    /// Start or stop passing on this member's video.
+    pub(crate) fn set_watching_video(&mut self, watching: bool) {
+        if self.video.is_watching() != watching {
+            self.ready_video.clear();
+            self.video.set_watching(watching);
+        }
+    }
+
+    pub(crate) fn is_watching_video(&self) -> bool {
+        self.video.is_watching()
     }
 
     pub(crate) fn has_active_video_window(&self) -> bool {
@@ -273,10 +298,7 @@ impl ConferenceReceiver {
                             self.video.ingest_rsm(stream_id, raw, elapsed_ms)
                         };
                         out.need_keyframe = batch.assembly_dropped;
-                        self.ready_video.extend(batch.frames);
-                        while self.ready_video.len() > MAX_READY_VIDEO_FRAMES {
-                            self.ready_video.pop_front();
-                        }
+                        queue_video(&mut self.ready_video, batch.frames);
                         out.video = self.ready_video.pop_front();
                     }
                 }
@@ -720,6 +742,44 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_discarded_from_a_full_queue_marks_the_next_one() {
+        let frames = |count: u32, keyframe: Option<u32>| -> Vec<ReassembledVideoFrame> {
+            (0..count)
+                .map(|frame_index| ReassembledVideoFrame {
+                    codec: VideoWireCodec::H264,
+                    member_id: 1,
+                    stream_id: 1,
+                    frame_index,
+                    timestamp_ms: 0,
+                    orientation: 1,
+                    prior_frames_dropped: false,
+                    fec_recovered: false,
+                    is_keyframe: keyframe == Some(frame_index),
+                    has_codec_config: false,
+                    payload: vec![],
+                })
+                .collect()
+        };
+        let full = MAX_READY_VIDEO_FRAMES as u32;
+        let queued = |frames| {
+            let mut queue = VecDeque::new();
+            queue_video(&mut queue, frames);
+            assert_eq!(queue.len(), MAX_READY_VIDEO_FRAMES);
+            let marked: Vec<u32> = queue
+                .iter()
+                .filter(|frame| frame.prior_frames_dropped)
+                .map(|frame| frame.frame_index)
+                .collect();
+            (queue[0].frame_index, marked)
+        };
+        assert_eq!(queued(frames(full, None)), (0, vec![]));
+        assert_eq!(queued(frames(full + 2, None)), (2, vec![2]));
+        // A keyframe needs none of the discarded frames, and neither do those after it.
+        assert_eq!(queued(frames(full + 2, Some(2))), (2, vec![]));
+        assert_eq!(queued(frames(full + 2, Some(1))), (2, vec![2]));
+    }
+
+    #[test]
     fn late_join_and_rejoin_anchor_p2s_window_and_audio_only_consume_clears_ready_video() {
         use zeroize::Zeroizing;
         let selected = SelectedRelay {
@@ -774,8 +834,8 @@ mod tests {
         let late_rep = rx.snapshot_video_p2s(1, 1, 0x1d, 120_550);
         assert!(late_rep.recv_fps >= 12);
         assert_eq!(late_rep.play_fps, 0);
-        assert_eq!(late_rep.heavy_freeze_cnt, 1);
-        assert!(late_rep.heavy_freeze_time_ratio >= 80);
+        assert_eq!(late_rep.heavy_freeze_cnt, 0);
+        assert_eq!(late_rep.heavy_freeze_time_ratio, 0);
 
         // Member departs and rejoins another 120 seconds later (`reset_decoder()`):
         // window_start_ms re-anchors to 240_000 ms rather than freezing at 120_550 ms.

@@ -31,8 +31,11 @@ use wechat_protocol::calls::{
     },
     video_qos::KeyframeRequestReason,
 };
+#[path = "conference_p2s.rs"]
+mod p2s;
 #[path = "conference_tone.rs"]
 mod tone;
+use p2s::UnsentFreezes;
 
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,6 +148,7 @@ pub fn run_conference_media_with_video<H: ConferenceMediaHost>(
     let mut unattributed = BTreeMap::<u16, Receiver>::new();
     let mut last_p2s_tx: Option<Instant> = None;
     let mut p2s_seq = 1u16;
+    let mut unsent_freezes = UnsentFreezes::default();
     let video_enabled = options.video_enabled || video.is_some();
     let video_trace = std::env::var("WX_CALL_VIDEO_TRACE").as_deref() == Ok("1");
     let mut trace_last_s2p: Option<VideoS2pCommand> = None;
@@ -380,6 +384,9 @@ pub fn run_conference_media_with_video<H: ConferenceMediaHost>(
                             }
                         }
                         for (&member_id, bound) in &mut receivers {
+                            bound
+                                .receiver
+                                .set_watching_video(host.watches_video(member_id));
                             if !bound.active {
                                 continue;
                             }
@@ -432,6 +439,7 @@ pub fn run_conference_media_with_video<H: ConferenceMediaHost>(
                         if video_enabled {
                             let awaiting_sync = receivers.values().any(|b| {
                                 b.active
+                                    && b.receiver.is_watching_video()
                                     && b.receiver.has_active_video_window()
                                     && !b.receiver.is_video_keyframe_synced()
                             });
@@ -444,6 +452,7 @@ pub fn run_conference_media_with_video<H: ConferenceMediaHost>(
                                 // Snapshot every active bound receiver so paused/camera-off streams
                                 // clear stale gap anchors and multi-sender streams roll their 1s
                                 // windows evenly without starving higher member IDs.
+                                unsent_freezes.next_interval();
                                 let mut active_reports = Vec::new();
                                 for (&mid, b) in &mut receivers {
                                     if !b.active {
@@ -451,13 +460,14 @@ pub fn run_conference_media_with_video<H: ConferenceMediaHost>(
                                     }
                                     let was_active = b.receiver.has_active_video_window();
                                     let synced = b.receiver.is_video_keyframe_synced();
-                                    let rep = b.receiver.snapshot_video_p2s(
+                                    let mut rep = b.receiver.snapshot_video_p2s(
                                         mid,
                                         u32::from(selected.connection_id),
                                         P2S_CODEC_SUPPORT_H264_H265,
                                         now_ms,
                                     );
-                                    if was_active {
+                                    if was_active && b.receiver.is_watching_video() {
+                                        unsent_freezes.add_to(&mut rep, b.generation);
                                         active_reports.push((synced, rep));
                                     }
                                 }
@@ -482,9 +492,9 @@ pub fn run_conference_media_with_video<H: ConferenceMediaHost>(
                                 } else {
                                     None
                                 };
-                                // Report only a member whose video arrived in this interval, as
-                                // direct calls do: a report without one would name no real
-                                // sender and offer codecs that sender may not encode.
+                                // Report only a member whose video arrived in this interval: a
+                                // report without one would name no real sender and offer codecs
+                                // that sender may not encode.
                                 let encoded = match selected_rep {
                                     Some(p2s_rep) => {
                                         encode_p2s_report(p2s_seq, 2, selected.own_member, p2s_rep)
@@ -502,6 +512,9 @@ pub fn run_conference_media_with_video<H: ConferenceMediaHost>(
                                         let _ =
                                             host.submit(&socket, selected.endpoint, &datagram, &[]);
                                         last_p2s_tx = Some(video_now);
+                                        if let Some(sent) = selected_rep {
+                                            unsent_freezes.clear(sent.remote_member_id);
+                                        }
                                     }
                                 }
                             }

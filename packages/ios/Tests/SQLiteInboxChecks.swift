@@ -5,6 +5,10 @@ import SQLite3
 private enum SQLiteInboxChecks {
     @MainActor
     static func main() async throws {
+        if CommandLine.arguments.dropFirst().first == "--payment-status" {
+            try await paymentStatus()
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--local-records" {
             try await localRecords()
             return
@@ -148,6 +152,72 @@ private enum SQLiteInboxChecks {
         try await scopedSyncAndSearch(at: root)
         try await fullTextSearch(at: root)
         print("SQLite inbox: indexed paging and echo dedupe, migration, per-row writes, >24,000 rows, transaction rollback, SQLITE_FULL, retry, missing database and account/generation isolation passed.")
+    }
+
+    @MainActor
+    private static func paymentStatus() async throws {
+        let account = "payment_fixture"
+        let peer = "fixture_peer"
+        let other = "other_peer"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let legacy = DiskInbox(url: root.appendingPathComponent("payment.json"), liveCheckpoint: true)
+        let db = SQLiteInbox(legacy: legacy)
+        let store = await DemoStore.openLiveInbox(account: account, disk: legacy, sqlite: db) { true }!
+        let transfer = String(repeating: "a", count: 64)
+        let packet = String(repeating: "b", count: 64)
+        let body = "转账消息\n原消息状态：等待收款"
+        let original = ChatMessage(id: "41", threadID: peer, body: body, outgoing: false, timestamp: 100,
+                                   applicationMessage: .init(subtype: 2000, placeholder: false, paymentKey: transfer))
+        let unrelated = ChatMessage(id: "41", threadID: other, body: body, outgoing: false, timestamp: 100,
+                                    applicationMessage: .init(subtype: 2000, placeholder: false, paymentKey: transfer))
+        func update(_ thread: String, _ key: String, _ id: String, _ stamp: UInt32, _ status: UInt8,
+                    receive: UInt8? = nil) -> PaymentUpdate {
+            .init(thread: thread, key: key, sourceID: id, sequence: nil, stamp: stamp,
+                  kind: receive == nil ? .transfer : .redPacket, status: status, receive: receive)
+        }
+        func receive(_ target: DemoStore, _ cursor: UInt8, _ rows: [ChatMessage] = [],
+                     _ updates: [PaymentUpdate] = []) async {
+            await target.refreshLive(authorized: { true }) { _ in
+                .init(cursor: [cursor], hasMore: false, messages: rows, deferred: [], paymentUpdates: updates)
+            }
+        }
+        func stored(_ target: DemoStore, _ thread: String, _ id: String) throws -> ChatMessage {
+            try target.timelinePage(thread).rows.first { $0.id == id }!
+        }
+        await receive(store, 1, [original, unrelated])
+        precondition(store.snapshot.cursor == [1])
+        // Update an already-persisted payment with no incoming message row.
+        await receive(store, 2, [], [update(peer, transfer, "42", 110, 2)])
+        let expired = try stored(store, peer, "41")
+        let foreign = try stored(store, other, "41")
+        precondition(expired.body == body && store.displayBody(expired) == "转账消息\n同步状态：已过期")
+        precondition(foreign.applicationMessage?.paymentState == nil)
+        precondition(store.snapshot.unread[peer] == 1 && !store.snapshot.didReadDeferredMessages)
+        // A status arriving before its record is retained across reopening.
+        await receive(store, 3, [], [update(peer, packet, "52", 130, 5, receive: 2)])
+        let reopened = await DemoStore.openLiveInbox(account: account, disk: legacy, sqlite: db) { true }!
+        let red = ChatMessage(id: "51", threadID: peer, body: "红包消息", outgoing: false, timestamp: 120,
+                              applicationMessage: .init(subtype: 2001, placeholder: false, paymentKey: packet))
+        await receive(reopened, 4, [original, red], [update(peer, transfer, "40", 90, 4)])
+        let replayed = try stored(reopened, peer, "41")
+        let received = try stored(reopened, peer, "51")
+        precondition(reopened.snapshot.cursor == [4] && replayed == expired)
+        precondition(reopened.displayBody(received) == "红包消息\n同步状态：已领取")
+        precondition(reopened.snapshot.unread[peer] == 2)
+        // Failure writing the sync cursor leaves both summary and old cursor unchanged.
+        try sql(db.url, """
+            CREATE TRIGGER reject_payment_state_before_publish BEFORE UPDATE ON inbox_state
+            BEGIN SELECT RAISE(ABORT, 'payment fixture fails state publish'); END;
+            """)
+        await receive(reopened, 5, [], [update(peer, transfer, "53", 140, 3)])
+        let afterFailure = try stored(reopened, peer, "41")
+        precondition(reopened.snapshot.cursor == [4] && afterFailure == expired)
+        try sql(db.url, "DROP TRIGGER reject_payment_state_before_publish")
+        await receive(reopened, 5, [], [update(peer, transfer, "53", 140, 3)])
+        let settled = try stored(reopened, peer, "41")
+        precondition(reopened.displayBody(settled) == "转账消息\n同步状态：已收款")
+        print("Payment status checks passed: account/thread scope, out-of-order replay, unread preservation, SQLite atomicity and reopening.")
     }
 
     @MainActor

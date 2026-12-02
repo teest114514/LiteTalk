@@ -60,6 +60,7 @@ struct NativeReply: Decodable {
     let previewLimited: Bool?
     let pictureMotion: PictureMotionPayload?
     let library: StickerLibraryResult?
+    let stickerServiceCode: Int32?
     let forwarded: ForwardedText?
     let expanded: ChatMessage?
     let discovery: FriendDiscovery?
@@ -86,7 +87,7 @@ struct NativeReply: Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, directory, directoryNames, labels, contact, roster, avatar, channelsCover, conversationContacts,
-             imagePreview, previewLimited, pictureMotion, library, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
+             imagePreview, previewLimited, pictureMotion, library, stickerServiceCode, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
              qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, pairingSeconds, lanState,
              privacyOutcome, contactRemoval, removalOutcome, groupCreation, groupManagement, groupAnnouncement,
              groupEdit, threadPreferences, threadPreferenceOutcome, readOutcome, push, heartbeat, logout, callDecline, voiceCall
@@ -528,6 +529,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var callVideoReceiver: CallVideoReceiver?
     var callHasPicture = false
     var callVideoRotated = false
+    var callRemoteVideoPaused = false
+    @ObservationIgnored var callDownlinkRevision: UInt64 = 0
     var conferenceVideoChoices: [ConferenceVideoChoice] = []
     var conferenceVideoFocus: UInt32?
     var conferenceVideoUnavailable = false

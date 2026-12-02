@@ -179,6 +179,7 @@ XMCallVideoPort *xm_session_take_call_video(const XMNativeSession *session, uint
                                             const uint8_t *id, size_t len);
 XMCallVideoFrame xm_call_video_pop(const XMCallVideoPort *port);
 uint8_t xm_call_video_active(const XMCallVideoPort *port);
+uint8_t xm_call_video_set_watching(const XMCallVideoPort *port, uint8_t watching);
 void xm_call_video_request_keyframe(const XMCallVideoPort *port);
 void xm_call_video_resync(const XMCallVideoPort *port);
 void xm_call_video_frame_free(XMCallVideoFrame frame);

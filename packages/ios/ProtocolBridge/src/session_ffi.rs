@@ -3787,6 +3787,9 @@ fn session_problem(error: SessionError) -> Value {
         SessionError::MediaNoSource => "media_no_source",
         SessionError::MediaLimit => "media_limit",
         SessionError::MediaStorage => "media_storage",
+        SessionError::StickerLibraryRejected(code) => {
+            return json!({"kind":"error","error":"sticker_library_rejected","stickerServiceCode":code});
+        }
         SessionError::Rejected => "rejected",
     })
 }
@@ -5362,6 +5365,17 @@ pub unsafe extern "C" fn xm_session_free(handle: *mut XMNativeSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticker_library_ffi_failure_exposes_only_numeric_diagnostic() {
+        assert_eq!(
+            session_problem(SessionError::StickerLibraryRejected(-17)),
+            json!({"kind":"error","error":"sticker_library_rejected","stickerServiceCode":-17}),
+        );
+        assert!(session_problem(SessionError::Terminal)
+            .get("stickerServiceCode")
+            .is_none());
+    }
 
     #[test]
     fn pairing_mismatch_returns_only_a_valid_hint_for_local_direct_setup() {

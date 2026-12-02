@@ -1,5 +1,5 @@
 //! Custom collection reads and mutations, separate from sticker chat sends.
-use crate::protobuf as p;
+use crate::{protobuf as p, Service, ServiceRejected};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
@@ -68,7 +68,8 @@ pub fn custom_sticker_metadata_request(ids: &[String]) -> Result<Vec<u8>> {
 /// that the service omits. Callers enforce advancing cursors and page limits.
 pub fn decode_custom_stickers(raw: &[u8]) -> Result<CustomStickerPage> {
     let fields = p::decode(raw)?;
-    ensure!(p::base_code(&fields)? == 0, "custom_stickers_rejected");
+    ServiceRejected::check(Service::CustomStickers, p::base_code(&fields)?)
+        .map_err(|error| error.context("custom_stickers_rejected"))?;
     let mut ids = Vec::new();
     let mut metadata = Vec::new();
     for field in &fields {
@@ -191,6 +192,21 @@ pub fn custom_sticker_mutation_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_sticker_failure_preserves_signed_code_without_requiring_login() {
+        let base = p::message(&[p::int32(1, -13), p::bytes(2, b"server detail")]).unwrap();
+        let reply = p::message(&[p::bytes(1, &base)]).unwrap();
+        let error = decode_custom_stickers(&reply).err().unwrap();
+        assert_eq!(error.to_string(), "custom_stickers_rejected");
+        assert_eq!(
+            ServiceRejected::find(&error),
+            Some(&ServiceRejected::new(Service::CustomStickers, -13))
+        );
+        assert!(!crate::is_session_rejected(&error));
+        let malformed = decode_custom_stickers(&[255]).err().unwrap();
+        assert!(ServiceRejected::find(&malformed).is_none());
+    }
     #[test]
     fn initial_list_and_metadata_use_distinct_presence() {
         assert_eq!(

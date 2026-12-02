@@ -3286,7 +3286,7 @@ dependencies = [
 
 [[package]]
 name = "wechat-calls"
-version = "3.1.1"
+version = "3.8.0"
 dependencies = [
  "anyhow",
  "opusic-c",
@@ -3331,7 +3331,7 @@ dependencies = [
 
 [[package]]
 name = "wechat-media"
-version = "3.1.1"
+version = "3.8.0"
 dependencies = [
  "anyhow",
  "gif",
@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "wechat-platform"
-version = "3.1.1"
+version = "3.8.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -3388,7 +3388,7 @@ dependencies = [
 
 [[package]]
 name = "wechat-protocol"
-version = "3.1.1"
+version = "3.8.0"
 dependencies = [
  "aes",
  "aes-gcm",

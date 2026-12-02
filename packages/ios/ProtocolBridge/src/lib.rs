@@ -300,13 +300,15 @@ fn project_batch_with_calls(
         roster_versions,
         announcement_versions,
         sticker_library_changed,
+        payment_updates,
     ) = project_commands(batch.commands, account)?;
     serde_json::to_vec(&json!({
         "cursor": batch.cursor, "hasMore": batch.continuation,
         "messages": messages, "recalls": recalls, "deferred": deferred, "quoteBlockedThreads": quote_blocked,
         "friendRequests":friend_requests, "contactRemovals":contact_removals, "readCutoffs":read_cutoffs,
         "callEvents":call_events, "rosterVersions":roster_versions,
-        "announcementVersions":announcement_versions, "stickerLibraryChanged":sticker_library_changed
+        "announcementVersions":announcement_versions, "stickerLibraryChanged":sticker_library_changed,
+        "paymentUpdates":payment_updates
     }))
     .ok()
 }
@@ -322,6 +324,7 @@ type ProjectedCommands = (
     std::collections::BTreeMap<String, u32>,
     std::collections::BTreeMap<String, u32>,
     bool,
+    Vec<Value>,
 );
 
 /// Field 53 and 64 are the member and detail versions already consumed
@@ -352,6 +355,7 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
     let mut roster_versions = std::collections::BTreeMap::<String, u32>::new();
     let mut announcement_versions = std::collections::BTreeMap::<String, u32>::new();
     let mut sticker_library_changed = false;
+    let mut payment_updates = Vec::new();
     for command in commands {
         if command.id == 2 {
             if let Some((room, members, detail)) = group_versions(&command.payload) {
@@ -377,6 +381,14 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
             let msg = wire::decode_add_message(&command.payload, account).ok()?;
             if msg.from != account && msg.to != account {
                 return None;
+            }
+            if let Some(update) = message_projection::payment_update(&msg, account) {
+                if payment_updates.len() < 256 {
+                    payment_updates.push(update);
+                } else {
+                    deferred.push(json!({"kind":command.id, "payload":command.payload}));
+                }
+                continue;
             }
             if sticker_library::supported_sticker_control(&msg, account) {
                 sticker_library_changed = true;
@@ -559,11 +571,31 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                     let expansion = (subtype == 40
                         && forwarded_card::expansion_request(&msg, account).is_some())
                     .then(|| STANDARD.encode(&msg.raw));
-                    emit(json!({
+                    let mut row = json!({
                         "id":id, "threadID":msg.peer, "body":summary.as_deref().unwrap_or("暂不支持的消息"),
                         "outgoing":msg.outgoing, "timestamp":msg.created_at, "groupSenderID":group_sender,
-                        "applicationMessage":{"subtype":subtype,"placeholder":placeholder,"expansionPacket":expansion}
-                    }));
+                        "applicationMessage":{"subtype":subtype,"placeholder":placeholder}
+                    });
+                    if let Some(packet) = &expansion {
+                        row["applicationMessage"]["expansionPacket"] = json!(packet);
+                    }
+                    if !placeholder && matches!(subtype, 2000 | 2001) {
+                        if let Some((field, value, update)) =
+                            message_projection::payment_binding(&msg, account, subtype)
+                        {
+                            row["applicationMessage"][field] = json!(value);
+                            if let Some(update) = update {
+                                if payment_updates.len() < 256 {
+                                    payment_updates.push(update);
+                                } else {
+                                    deferred.push(
+                                        json!({"kind":command.id, "payload":command.payload}),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    emit(row);
                     if placeholder && expansion.is_none() {
                         deferred.push(json!({"kind":command.id, "payload":command.payload}));
                     }
@@ -593,6 +625,7 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
         roster_versions,
         announcement_versions,
         sticker_library_changed,
+        payment_updates,
     ))
 }
 
@@ -1167,6 +1200,190 @@ mod tests {
         assert_eq!(page["messages"][2]["attachedVideo"]["copies"], json!([]));
         assert_eq!(page["deferred"], json!([{"kind":5,"payload":unsupported}]));
         assert!(!page.to_string().contains("do-not-open.invalid"));
+    }
+
+    #[test]
+    fn upstream_readonly_cards_project_without_actions_or_private_fields() {
+        let cases = [
+            (49, "<msg><appmsg><type>24</type><title>A note</title><des>Short excerpt</des><url>https://private.invalid/note</url></appmsg></msg>"),
+            (49, "<msg><appmsg><type>33</type><title>Morning menu</title><weappinfo><sourcedisplayname>Sample Cafe</sourcedisplayname><pagepath>private-path</pagepath></weappinfo></appmsg></msg>"),
+            (49, "<msg><appmsg><type>36</type><title>Fake program</title></appmsg></msg>"),
+            (49, "<msg><appmsg><type>63</type><finderLive><desc>Bird feeder</desc><nickname>Park team</nickname><feedId>private-feed</feedId></finderLive></appmsg></msg>"),
+            (49, "<msg><appmsg><type>24</type><title>wxpay://private.invalid/unsafe</title></appmsg></msg>"),
+            (67, "<msg username='support@kefu.openim' nickname='Sample desk' bigheadimgurl='https://private.invalid/photo'/>"),
+            (50, "<voipmsg><voipbubblemsg><msg>Visit https://private.invalid/unsafe</msg></voipbubblemsg></voipmsg>"),
+        ];
+        let commands = cases
+            .into_iter()
+            .enumerate()
+            .map(|(i, (kind, body))| {
+                (
+                    5,
+                    fixture_message_kind("peer", "self", body, 800 + i as u64, 123, kind),
+                )
+            })
+            .collect::<Vec<_>>();
+        let page: Value = serde_json::from_slice(
+            &decode_page(&pack_sync(&commands, 1, 0).unwrap(), &[], "self").unwrap(),
+        )
+        .unwrap();
+        let rows = page["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), cases.len());
+        for (index, subtype, body) in [
+            (0, 24, "笔记\nA note\nShort excerpt"),
+            (1, 33, "小程序\nMorning menu\nSample Cafe"),
+            (3, 63, "视频号直播\nBird feeder\nPark team"),
+        ] {
+            assert_eq!(
+                rows[index]["applicationMessage"],
+                json!({"subtype":subtype,"placeholder":false})
+            );
+            assert_eq!(rows[index]["body"], body);
+        }
+        for index in [2, 4] {
+            assert_eq!(rows[index]["applicationMessage"]["placeholder"], true);
+        }
+        assert_eq!(
+            rows[5]["attachedContact"],
+            json!({"username":"support@kefu.openim","nickname":"Sample desk"})
+        );
+        assert!(rows[6]["callHistory"].is_object() && rows[6]["callHistory"]["detail"].is_null());
+        assert_eq!(page["deferred"].as_array().unwrap().len(), 2);
+        for row in rows {
+            assert!(row.get("attachedLink").is_none());
+            for forbidden in [
+                "private.invalid",
+                "private-path",
+                "private-feed",
+                "expansionPacket",
+            ] {
+                assert!(!row.to_string().contains(forbidden), "{row}");
+            }
+        }
+    }
+
+    #[test]
+    fn upstream_readonly_payment_record_does_not_apply_control_or_expose_locators() {
+        let transfer = |parties: &str, status| {
+            format!("<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>{status}</paysubtype>{parties}<invalidtime>1</invalidtime><transferid>private-transfer</transferid><nativeurl>wxpay://private-url</nativeurl><pay_memo>private-memo</pay_memo></wcpayinfo></appmsg></msg>")
+        };
+        let bound =
+            "<payer_username>peer</payer_username><receiver_username>self</receiver_username>";
+        let foreign =
+            "<payer_username>other</payer_username><receiver_username>self</receiver_username>";
+        let pending = transfer(bound, 1);
+        let expired = transfer(bound, 2);
+        let wrong_party = transfer(foreign, 2);
+        let unknown = transfer(bound, 99);
+        let red_packet = "<msg><appmsg><type>2001</type><wcpayinfo><sceneid>1002</sceneid><nativeurl>wxpay://private-url</nativeurl></wcpayinfo></appmsg></msg>";
+        let split_bill = red_packet.replace("1002", "1001");
+        let control = "<sysmsg type='paymsg'><paymsg><PayMsgType>25</PayMsgType><transferid>private-transfer</transferid></paymsg></sysmsg>";
+        let commands = [
+            (49, pending.as_str()),
+            (49, expired.as_str()),
+            (49, wrong_party.as_str()),
+            (49, red_packet),
+            (49, split_bill.as_str()),
+            (49, unknown.as_str()),
+            (10002, control),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (kind, body))| {
+            (
+                5,
+                fixture_message_kind("peer", "self", body, 900 + i as u64, 123, kind),
+            )
+        })
+        .collect::<Vec<_>>();
+        let page: Value = serde_json::from_slice(
+            &decode_page(&pack_sync(&commands, 1, 0).unwrap(), &[], "self").unwrap(),
+        )
+        .unwrap();
+        let rows = page["messages"].as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        for (row, body) in rows.iter().zip([
+            "转账消息\n原消息状态：等待收款",
+            "转账消息\n原消息状态：已过期",
+            "转账消息",
+            "红包消息",
+            "群收款消息",
+            "暂不支持的消息",
+        ]) {
+            assert_eq!(row["body"], body);
+            assert!(row.get("attachedLink").is_none());
+            for private in [
+                "private-transfer",
+                "private-url",
+                "private-memo",
+                "expansionPacket",
+            ] {
+                assert!(!row.to_string().contains(private));
+            }
+        }
+        assert_eq!(page["deferred"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn payment_status_events_match_only_same_conversation_and_hide_raw_identifiers() {
+        let original = "<msg><appmsg><type>2000</type><wcpayinfo><paysubtype>1</paysubtype><payer_username>peer</payer_username><receiver_username>self</receiver_username><transferid>private-pay-id</transferid></wcpayinfo></appmsg></msg>";
+        let expiry = "<sysmsg type='paymsg'><paymsg><PayMsgType>45</PayMsgType><transfer_msg_type>0</transfer_msg_type><fromusername>peer</fromusername><tousername>self</tousername><transferid>private-pay-id</transferid></paymsg></sysmsg>";
+        let unrelated = expiry.replace("<fromusername>peer", "<fromusername>different");
+        let red = "<msg><appmsg><type>2001</type><wcpayinfo><sceneid>1002</sceneid><nativeurl><![CDATA[wxpay://synthetic?sendid=private-red]]></nativeurl></wcpayinfo></appmsg></msg>";
+        let red_status = "<sysmsg type='paymsg'><paymsg><PayMsgType>70</PayMsgType><SendId>private-red</SendId><HbType>0</HbType><HbStatus>5</HbStatus><ReceiveStatus>2</ReceiveStatus></paymsg></sysmsg>";
+        let bill = "<msg><appmsg><type>2001</type><wcpayinfo><sceneid>1001</sceneid><newaa><payerlist>self:42,other:8</payerlist></newaa></wcpayinfo></appmsg></msg>";
+        let packets = [
+            ("peer", original, 49),
+            ("peer", expiry, 10002),
+            ("peer", unrelated.as_str(), 10002),
+            ("peer", red, 49),
+            ("other", red_status, 10002),
+            ("peer", red_status, 10002),
+            ("group@chatroom", bill, 49),
+        ];
+        let cmds = packets
+            .into_iter()
+            .enumerate()
+            .map(|(index, (peer, body, kind))| {
+                (
+                    5,
+                    fixture_message_kind(
+                        peer,
+                        "self",
+                        body,
+                        500 + index as u64,
+                        10 + index as u32,
+                        kind,
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        let page: Value = serde_json::from_slice(
+            &decode_page(&pack_sync(&cmds, 1, 0).unwrap(), &[], "self").unwrap(),
+        )
+        .unwrap();
+        let rows = page["messages"].as_array().unwrap();
+        let updates = page["paymentUpdates"].as_array().unwrap();
+        assert_eq!((rows.len(), updates.len()), (3, 3));
+        assert_eq!(page["deferred"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            rows[0]["applicationMessage"]["paymentKey"],
+            updates[0]["key"]
+        );
+        assert_eq!(updates[0]["status"], 2);
+        assert_ne!(updates[1]["key"], updates[2]["key"]);
+        assert_eq!(
+            rows[1]["applicationMessage"]["paymentKey"],
+            updates[2]["key"]
+        );
+        assert_eq!(updates[2]["receive"], 2);
+        assert_eq!(rows[2]["applicationMessage"]["paymentRole"], "payer");
+        for value in rows.iter().chain(updates) {
+            let projected = value.to_string();
+            for forbidden in ["private-pay-id", "private-red", "wxpay:", "self:42"] {
+                assert!(!projected.contains(forbidden));
+            }
+        }
     }
 
     #[test]

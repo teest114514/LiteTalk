@@ -43,6 +43,7 @@ struct Queue {
 struct Video {
     peer: u16,
     active: Arc<AtomicBool>,
+    watching: AtomicBool,
     request: AtomicBool,
     lost: AtomicBool,
     queue: Mutex<Queue>,
@@ -74,6 +75,7 @@ fn bind(
     let video = Arc::new(Video {
         peer,
         active,
+        watching: AtomicBool::new(true),
         request: AtomicBool::new(false),
         lost: AtomicBool::new(false),
         queue: Mutex::new(Queue {
@@ -428,6 +430,30 @@ fn codec_config(codec: VideoWireCodec, annexb: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl Video {
+    fn admits_video(&self) -> bool {
+        self.active.load(Ordering::Acquire) && self.watching.load(Ordering::Acquire)
+    }
+
+    fn set_watching(&self, watching: bool) -> bool {
+        let Ok(mut queue) = self.queue.lock() else {
+            return false;
+        };
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.watching.load(Ordering::Acquire) != watching {
+            self.reset_at(&mut queue, Instant::now());
+            queue.config = None;
+            self.lost.store(false, Ordering::Release);
+            if !watching {
+                queue.reset_retry_until = None;
+                self.request.store(false, Ordering::Release);
+            }
+            self.watching.store(watching, Ordering::Release);
+        }
+        true
+    }
+
     fn reset_at(&self, queue: &mut Queue, now: Instant) {
         queue.frames.clear();
         queue.bytes = 0;
@@ -439,6 +465,10 @@ impl Video {
 }
 
 impl Ingress {
+    pub(crate) fn is_watching(&self) -> bool {
+        self.0.admits_video()
+    }
+
     pub(crate) fn port(&self) -> Box<XMCallVideoPort> {
         Box::new(XMCallVideoPort(self.0.clone()))
     }
@@ -456,7 +486,7 @@ impl Ingress {
 
     fn push_at(&self, mut frame: ReassembledVideoFrame, now: Instant) {
         let video = &self.0;
-        if !video.active.load(Ordering::Acquire)
+        if !video.admits_video()
             || frame.member_id != video.peer
             || !matches!(frame.codec, VideoWireCodec::H264 | VideoWireCodec::H265)
         {
@@ -469,7 +499,7 @@ impl Ingress {
             video.lost.store(true, Ordering::Release);
             return;
         };
-        if !video.active.load(Ordering::Acquire) {
+        if !video.admits_video() {
             return;
         }
         let stream = (frame.stream_id, frame.codec);
@@ -587,11 +617,11 @@ impl Ingress {
 
     fn keyframe_request_at(&self, now: Instant) -> Option<u16> {
         let video = &self.0;
-        if !video.active.load(Ordering::Acquire) {
+        if !video.admits_video() {
             return None;
         }
         let mut queue = video.queue.try_lock().ok()?;
-        if !video.active.load(Ordering::Acquire) {
+        if !video.admits_video() {
             return None;
         }
         let elapsed = queue
@@ -645,16 +675,13 @@ impl XMCallVideoFrame {
 
 #[no_mangle]
 pub unsafe extern "C" fn xm_call_video_pop(port: *const XMCallVideoPort) -> XMCallVideoFrame {
-    let Some(port) = port
-        .as_ref()
-        .filter(|port| port.0.active.load(Ordering::Acquire))
-    else {
+    let Some(port) = port.as_ref().filter(|port| port.0.admits_video()) else {
         return XMCallVideoFrame::empty();
     };
     let Ok(mut queue) = port.0.queue.lock() else {
         return XMCallVideoFrame::empty();
     };
-    if !port.0.active.load(Ordering::Acquire) {
+    if !port.0.admits_video() {
         return XMCallVideoFrame::empty();
     }
     let Some((frame, reset)) = queue.frames.pop_front() else {
@@ -673,6 +700,26 @@ pub unsafe extern "C" fn xm_call_video_pop(port: *const XMCallVideoPort) -> XMCa
             | (u8::from(frame.has_codec_config) << 1)
             | (u8::from(reset) << 2),
     }
+}
+
+/// Select receive video only. This never changes camera or microphone consent.
+///
+/// # Safety
+/// `port` must be null or a live retained port from this bridge.
+#[no_mangle]
+pub unsafe extern "C" fn xm_call_video_set_watching(
+    port: *const XMCallVideoPort,
+    watching: u8,
+) -> u8 {
+    let watching = match watching {
+        0 => false,
+        1 => true,
+        _ => return 0,
+    };
+    u8::from(
+        port.as_ref()
+            .is_some_and(|port| port.0.set_watching(watching)),
+    )
 }
 
 /// Request a peer keyframe for an additional renderer without flushing the active one.
@@ -872,6 +919,40 @@ mod tests {
                 assert_eq!((retained.flags, retained.len), (flags, 100));
                 xm_call_video_frame_free(retained);
             }
+        }
+    }
+
+    #[test]
+    fn ios_call_video_watch_fences_paused_frames_without_touching_camera() {
+        let active = Arc::new(AtomicBool::new(true));
+        let (port, ingress, _) = duplex(7, active.clone(), 0);
+        let camera = ingress.camera().unwrap();
+        assert!(ingress.is_watching());
+        ingress.push(frame(7, 1, true));
+        unsafe {
+            assert_eq!(xm_call_video_set_watching(&*port, 2), 0);
+            assert_eq!(xm_call_video_set_watching(&*port, 0), 1);
+            assert_eq!(xm_call_video_active(&*port), 1);
+            assert!(!ingress.is_watching());
+            ingress.push(frame(7, 2, true));
+            assert!(xm_call_video_pop(&*port).bytes.is_null());
+            assert_eq!(ingress.keyframe_request(), None);
+            assert_eq!(camera.generation(), 0);
+
+            assert_eq!(xm_call_video_set_watching(&*port, 1), 1);
+            assert_eq!(ingress.keyframe_request(), Some(7));
+            ingress.push(frame(7, 3, false));
+            ingress.push(frame(9, 4, true));
+            assert!(xm_call_video_pop(&*port).bytes.is_null());
+            ingress.push(frame(7, 5, true));
+            assert_eq!(xm_call_video_set_watching(&*port, 1), 1);
+            let first = xm_call_video_pop(&*port);
+            assert_eq!((first.timestamp_ms, first.flags), (150, 7));
+            xm_call_video_frame_free(first);
+
+            active.store(false, Ordering::Release);
+            assert_eq!(xm_call_video_set_watching(&*port, 1), 0);
+            assert!(!ingress.is_watching());
         }
     }
 

@@ -330,10 +330,53 @@ pub(super) struct OwnedAccount {
     short_link: Arc<crate::mmtls::ShortLinkCache>,
 }
 
+mod owned_state {
+    use super::{non_cookie_digest, AccountState};
+    use anyhow::Result;
+
+    /// Owned credentials paired with their non-cookie SHA-256 digest.
+    ///
+    /// Keeping both fields private to this submodule ensures no code in
+    /// `mod account` can mutate a non-cookie field in place and leave the
+    /// cached digest stale; credential changes must go through [`Self::new`].
+    pub(super) struct OwnedState {
+        state: AccountState,
+        non_cookie_digest: [u8; 32],
+    }
+
+    impl OwnedState {
+        pub(super) fn new(state: AccountState) -> Result<Self> {
+            let non_cookie_digest = non_cookie_digest(&state)?;
+            Ok(Self {
+                state,
+                non_cookie_digest,
+            })
+        }
+
+        pub(super) fn state(&self) -> &AccountState {
+            &self.state
+        }
+
+        pub(super) fn non_cookie_digest(&self) -> [u8; 32] {
+            self.non_cookie_digest
+        }
+
+        /// Cookie-only updates preserve `non_cookie_digest` by definition.
+        pub(super) fn set_cookie(&mut self, cookie: &[u8]) {
+            zeroize::Zeroize::zeroize(&mut self.state.cookie);
+            self.state.cookie.clear();
+            self.state.cookie.extend_from_slice(cookie);
+        }
+
+        pub(super) fn into_state(self) -> AccountState {
+            self.state
+        }
+    }
+}
+use owned_state::OwnedState;
+
 struct AccountData {
-    state: Option<AccountState>,
-    // Paired with state; cookie-only updates leave this unchanged.
-    non_cookie_digest: Option<[u8; 32]>,
+    owned: Option<OwnedState>,
     revision: u64,
     credential_generation: u64,
     lifecycle: AccountLifecycle,
@@ -417,11 +460,9 @@ impl OwnedAccount {
         state: AccountState,
         persistence: Option<Arc<dyn AccountPersistence>>,
     ) -> Result<Arc<Self>> {
-        let non_cookie_digest = non_cookie_digest(&state)?;
         Ok(Arc::new(Self {
             data: Mutex::new(AccountData {
-                state: Some(state),
-                non_cookie_digest: Some(non_cookie_digest),
+                owned: Some(OwnedState::new(state)?),
                 revision: 0,
                 credential_generation: 0,
                 lifecycle: AccountLifecycle::Active,
@@ -464,8 +505,9 @@ impl OwnedAccount {
             return Err(data.interruption().because("Account is stopped"));
         }
         data.ensure_active("Account is stopped")?;
-        let state = data.state.as_ref().ok_or_else(transferred)?.clone();
-        let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
+        let owned = data.owned.as_ref().ok_or_else(transferred)?;
+        let state = owned.state().clone();
+        let non_cookie = owned.non_cookie_digest();
         data.in_flight = data
             .in_flight
             .checked_add(1)
@@ -560,10 +602,10 @@ impl Exchange {
             data.lifecycle == AccountLifecycle::Stopped && data.in_flight == 1,
             "Logout is not the exclusive account operation"
         );
-        let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
+        let owned = data.owned.as_ref().ok_or_else(transferred)?;
         ensure!(
             data.credential_generation == self.credential_generation
-                && non_cookie == self.non_cookie,
+                && owned.non_cookie_digest() == self.non_cookie,
             "Account authentication superseded logout"
         );
         Ok(())
@@ -573,8 +615,9 @@ impl Exchange {
     fn check(&self) -> Result<()> {
         let data = self.account.lock()?;
         data.ensure_active("Account stopped during request")?;
-        let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
-        if data.credential_generation != self.credential_generation || non_cookie != self.non_cookie
+        let owned = data.owned.as_ref().ok_or_else(transferred)?;
+        if data.credential_generation != self.credential_generation
+            || owned.non_cookie_digest() != self.non_cookie
         {
             return Err(AccountInterrupted::CredentialsSuperseded
                 .because("Account credentials changed during request"));
@@ -588,32 +631,29 @@ impl Exchange {
             non_cookie_digest(returned)? == self.non_cookie,
             "Unexpected account credential change"
         );
-        let mut data = self.account.lock()?;
+        let mut guard = self.account.lock()?;
+        let data = &mut *guard;
         data.ensure_active("Account stopped during request")?;
-        let current = data.state.as_ref().ok_or_else(transferred)?;
-        let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
-        if data.credential_generation != self.credential_generation || non_cookie != self.non_cookie
+        let owned = data.owned.as_mut().ok_or_else(transferred)?;
+        if data.credential_generation != self.credential_generation
+            || owned.non_cookie_digest() != self.non_cookie
         {
             return Err(AccountInterrupted::CredentialsSuperseded
                 .because("Account credentials changed during request"));
         }
         // A concurrent response already adopted a newer cookie. Preserve that
         // whole accepted state rather than overwriting it with a stale snapshot.
-        if data.revision == self.revision && current.cookie != returned.cookie {
+        if data.revision == self.revision && owned.state().cookie != returned.cookie {
             let revision = data
                 .revision
                 .checked_add(1)
                 .context("Account revision exhausted")?;
             if let Some(storage) = &data.persistence {
                 storage
-                    .persist(current, returned)
+                    .persist(owned.state(), returned)
                     .map_err(|error| error.context(AccountPersistenceFailed))?;
             }
-            data.state
-                .as_mut()
-                .ok_or_else(transferred)?
-                .cookie
-                .clone_from(&returned.cookie);
+            owned.set_cookie(&returned.cookie);
             data.revision = revision;
         }
         Ok(())
@@ -621,21 +661,24 @@ impl Exchange {
 
     fn accept_credentials(&self, returned: AccountState) -> Result<()> {
         returned.validate()?;
+        let accepted = OwnedState::new(returned)?;
         let mut data = self.account.lock()?;
         data.ensure_active("Account stopped during authentication")?;
-        let current = data.state.as_ref().ok_or_else(transferred)?;
-        let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
-        if data.credential_generation != self.credential_generation || non_cookie != self.non_cookie
+        let owned = data.owned.as_ref().ok_or_else(transferred)?;
+        if data.credential_generation != self.credential_generation
+            || owned.non_cookie_digest() != self.non_cookie
         {
             return Err(AccountInterrupted::CredentialsSuperseded
                 .because("Account authentication superseded"));
         }
+        let current = owned.state();
+        let next = accepted.state();
         ensure!(
-            current.uin == returned.uin
-                && current.own_username == returned.own_username
-                && current.device.device_id == returned.device.device_id
-                && current.device.device_type == returned.device.device_type
-                && current.device.client_version == returned.device.client_version,
+            current.uin == next.uin
+                && current.own_username == next.own_username
+                && current.device.device_id == next.device.device_id
+                && current.device.device_type == next.device.device_type
+                && current.device.client_version == next.device.client_version,
             "Account authentication identity mismatch"
         );
         let revision = data
@@ -646,14 +689,12 @@ impl Exchange {
             .credential_generation
             .checked_add(1)
             .context("Account credential generation exhausted")?;
-        let non_cookie_digest = non_cookie_digest(&returned)?;
         if let Some(storage) = &data.persistence {
             storage
-                .persist(current, &returned)
+                .persist(current, next)
                 .map_err(|error| error.context(AccountPersistenceFailed))?;
         }
-        data.state = Some(returned);
-        data.non_cookie_digest = Some(non_cookie_digest);
+        data.owned = Some(accepted);
         data.revision = revision;
         data.credential_generation = generation;
         self.account
@@ -799,7 +840,7 @@ impl NativeClient {
 
     pub fn account_identity(&self) -> Result<AccountIdentity> {
         let data = self.owned_account()?.lock()?;
-        let state = data.state.as_ref().ok_or_else(transferred)?;
+        let state = data.owned.as_ref().ok_or_else(transferred)?.state();
         Ok(AccountIdentity {
             uin: state.uin,
             own_username: state.own_username.clone(),
@@ -824,9 +865,9 @@ impl NativeClient {
     pub fn export_account_state(&self) -> Result<AccountState> {
         self.owned_account()?
             .lock()?
-            .state
+            .owned
             .as_ref()
-            .cloned()
+            .map(|owned| owned.state().clone())
             .ok_or_else(transferred)
     }
 
@@ -870,13 +911,12 @@ impl NativeClient {
         let account = self.owned_account()?;
         account.stop_and_drain().await?;
         let mut data = account.lock()?;
-        let state = data
-            .state
+        let owned = data
+            .owned
             .take()
             .context("Account state already transferred")?;
-        data.non_cookie_digest = None;
         data.lifecycle = AccountLifecycle::Transferred;
-        Ok(state)
+        Ok(owned.into_state())
     }
 
     async fn async_short_session(
@@ -889,6 +929,29 @@ impl NativeClient {
         if let Some(short) = short_link.get_at_ms(host, now_ms) {
             return Ok(short);
         }
+        Self::async_new_short_session(options, transport, short_link, host).await
+    }
+
+    /// The short session for one call request: the shared cached ticket while
+    /// it is fresh enough for a call, otherwise one from a new handshake.
+    async fn async_call_short_session(
+        options: &NativeOptions,
+        transport: &crate::transport::ProtocolTransport,
+        short_link: &crate::mmtls::ShortLinkCache,
+        host: &str,
+    ) -> Result<crate::mmtls::ShortSession> {
+        if let Some(short) = short_link.get_for_call(host, &*transport.clock) {
+            return Ok(short);
+        }
+        Self::async_new_short_session(options, transport, short_link, host).await
+    }
+
+    async fn async_new_short_session(
+        options: &NativeOptions,
+        transport: &crate::transport::ProtocolTransport,
+        short_link: &crate::mmtls::ShortLinkCache,
+        host: &str,
+    ) -> Result<crate::mmtls::ShortSession> {
         let session = crate::mmtls::AsyncSession::connect(
             host,
             options.timeout,
@@ -899,8 +962,7 @@ impl NativeClient {
         .await?;
         let short = session.short.clone();
         let _ = session.close().await;
-        let issued_ms = transport.clock.monotonic_ms();
-        short_link.put_at_ms(host, short.clone(), issued_ms);
+        short_link.put_issued(host, short.clone(), &*transport.clock);
         Ok(short)
     }
 
@@ -1217,7 +1279,12 @@ fn account_digest_cache_tracks_credentials_not_cookies() {
     let (old, mut returned) = account.begin().unwrap();
     let initial_digest = non_cookie_digest(&returned).unwrap();
     assert_eq!(
-        account.lock().unwrap().non_cookie_digest,
+        account
+            .lock()
+            .unwrap()
+            .owned
+            .as_ref()
+            .map(OwnedState::non_cookie_digest),
         Some(initial_digest)
     );
 
@@ -1225,7 +1292,12 @@ fn account_digest_cache_tracks_credentials_not_cookies() {
     old.accept_cookie(&returned).unwrap();
     assert_eq!(client.export_account_state().unwrap().cookie, vec![7]);
     assert_eq!(
-        account.lock().unwrap().non_cookie_digest,
+        account
+            .lock()
+            .unwrap()
+            .owned
+            .as_ref()
+            .map(OwnedState::non_cookie_digest),
         Some(initial_digest)
     );
     old.check().unwrap();
@@ -1236,7 +1308,12 @@ fn account_digest_cache_tracks_credentials_not_cookies() {
     assert_ne!(renewed_digest, initial_digest);
     renewal.accept_credentials(renewed).unwrap();
     assert_eq!(
-        account.lock().unwrap().non_cookie_digest,
+        account
+            .lock()
+            .unwrap()
+            .owned
+            .as_ref()
+            .map(OwnedState::non_cookie_digest),
         Some(renewed_digest)
     );
 

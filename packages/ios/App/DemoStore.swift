@@ -151,20 +151,107 @@ struct EmbeddedQuoteExcerpt: Codable, Equatable {
     mutating func removeMedia() { image = nil; sticker = nil }
 }
 
+struct PaymentUpdate: Codable, Equatable, Sendable {
+    enum Kind: String, Codable, Sendable { case transfer, redPacket }
+    let thread: String
+    let key: String
+    let sourceID: String
+    let sequence: UInt32?
+    let stamp: UInt32
+    let kind: Kind
+    var status: UInt8
+    var receive: UInt8?
+
+    func isValid(for account: String) -> Bool {
+        guard thread != account, DirectoryCache.validID(thread), Self.validKey(key),
+              TextDelivery.validServerID(sourceID), stamp > 0, sequence != 0 else { return false }
+        return kind == .transfer ? (2...5).contains(status) && receive == nil
+                                 : (3...6).contains(status) && receive.map { $0 <= 2 } == true
+    }
+
+    static func validKey(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func indexKey(thread: String, key: String) -> String { thread + "\u{0}" + key }
+    var indexKey: String { Self.indexKey(thread: thread, key: key) }
+
+    func isLater(than old: Self) -> Bool {
+        if sourceID == old.sourceID {
+            guard let sequence, let prior = old.sequence else { return false }
+            return sequence > prior
+        }
+        if stamp != old.stamp { return stamp > old.stamp }
+        if let sequence, let prior = old.sequence, sequence != prior { return sequence > prior }
+        return (UInt64(sourceID) ?? 0) > (UInt64(old.sourceID) ?? 0)
+    }
+
+    func merging(_ later: Self) -> Self {
+        guard key == later.key, thread == later.thread, kind == later.kind,
+              later.isLater(than: self) else { return self }
+        var result = later
+        if kind == .redPacket {
+            if status == 4 { result.status = 4 }
+            if later.receive == 0 { result.receive = receive }
+        } else if later.status == 2 && [3, 4, 5].contains(status) {
+            result.status = status
+        }
+        return result
+    }
+
+    func label(outgoing: Bool) -> String? {
+        switch kind {
+        case .transfer:
+            switch status {
+            case 2: return "已过期"
+            case 3: return "已收款"
+            case 4: return "已拒收"
+            case 5: return "已收款（延迟到账）"
+            default: return nil
+            }
+        case .redPacket:
+            let received = !outgoing && receive == 2
+            let group = thread.hasSuffix("@chatroom") || thread.hasSuffix("@im.chatroom")
+            switch status {
+            case 6: return "已过期"
+            case 5: return received ? "已领取" : "已过期"
+            case 3: return received ? "已领取" : nil
+            case 4: return received || (!group && !outgoing) ? "已领取" : "已领完"
+            default: return nil
+            }
+        }
+    }
+}
+
 struct ApplicationMessageProjection: Codable, Equatable {
     static let unsupportedBody = "暂不支持的消息"
 
     let subtype: UInt32
     let placeholder: Bool
     var expansionPacket: Data? = nil
+    var paymentKey: String? = nil
+    var paymentState: PaymentUpdate? = nil
+    var paymentRole: String? = nil
 
     func validates(body: String) -> Bool {
         guard (1...UInt32(Int32.max)).contains(subtype) else { return false }
         if let expansionPacket {
             guard placeholder, subtype == 40, !expansionPacket.isEmpty, expansionPacket.count <= 32 * 1024 else { return false }
         }
+        if let paymentKey {
+            guard !placeholder, [2000, 2001].contains(subtype), PaymentUpdate.validKey(paymentKey),
+                  paymentRole == nil else { return false }
+        }
+        if let paymentState {
+            guard paymentState.key == paymentKey,
+                  paymentState.kind == (subtype == 2000 ? .transfer : .redPacket) else { return false }
+        }
+        if let paymentRole {
+            guard !placeholder, subtype == 2001, paymentKey == nil,
+                  ["creator", "payer", "notInvolved"].contains(paymentRole) else { return false }
+        }
         if placeholder { return body == Self.unsupportedBody }
-        guard [1, 17, 74, 87].contains(subtype),
+        guard [1, 17, 24, 33, 36, 63, 74, 87, 2000, 2001].contains(subtype),
               !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, body.utf8.count <= 16 * 1024 + 64
         else { return false }
         return !body.unicodeScalars.contains { scalar in
@@ -1160,6 +1247,7 @@ struct SyncPage: Decodable {
     var rosterVersions: [String: UInt32]? = nil
     var announcementVersions: [String: UInt32]? = nil
     var stickerLibraryChanged: Bool? = nil
+    var paymentUpdates: [PaymentUpdate]? = nil
 }
 
 /// Coarse local diagnostics only: no account identifiers, cursor, or content.
@@ -1382,6 +1470,9 @@ struct InboxSnapshot: Codable, Equatable {
     var unreadMessageKeys: Set<MessageKey>?
     var readCutoffs: [String: UInt32]?
     var readAttempts: [String: ConversationReadAttempt]?
+    // Bounded correlation for updates arriving before their message rows.
+    // Contains only derived keys and fixed status codes, never payment links.
+    var paymentObservations: [String: PaymentUpdate]?
     var pinned: Set<String> = []
     var recalled: Set<MessageKey>?
     // nil is disabled; an empty log is an explicitly enabled account.
@@ -1514,6 +1605,14 @@ struct InboxSnapshot: Codable, Equatable {
               syncJournal?.isValid ?? true,
               localRecallHistory?.validates(recalled: recalled ?? []) ?? true,
               foregroundRestoreBinding.map(AttachedFile.validDigest) ?? true else { throw InboxError.invalidSnapshot }
+        if let observations = paymentObservations {
+            guard observations.count <= 512, observations.allSatisfy({
+                $0.key == $0.value.indexKey && $0.value.isValid(for: account)
+            }) else { throw InboxError.invalidSnapshot }
+        }
+        guard messages.allSatisfy({ row in
+            row.applicationMessage?.paymentState.map { $0.thread == row.threadID && $0.isValid(for: account) } ?? true
+        }) else { throw InboxError.invalidSnapshot }
         if let drafts = composerDrafts {
             guard drafts.count <= Self.maxComposerDrafts,
                   Set(drafts.values.map(\.revision)).count == drafts.count,
@@ -4101,6 +4200,17 @@ final class DemoStore {
 
     static func baseDisplayBody(_ message: ChatMessage, verifiedSenderID: String? = nil) -> String {
         if let record = message.callHistory { return record.searchableText }
+        if let projection = message.applicationMessage, !projection.placeholder {
+            if let payment = projection.paymentState, let label = payment.label(outgoing: message.outgoing) {
+                return (payment.kind == .transfer ? "转账消息" : "红包消息") + "\n同步状态：" + label
+            }
+            switch projection.paymentRole {
+            case "creator": return "群收款消息\n本账号发起"
+            case "payer": return "群收款消息\n原消息列为付款人"
+            case "notInvolved": return "群收款消息\n原消息未列本账号为付款人"
+            default: break
+            }
+        }
         if message.localMentionEveryone == true, message.body.hasPrefix(MentionScope.everyonePrefix) {
             return "@所有人\u{2005}" + String(message.body.dropFirst(MentionScope.everyonePrefix.count))
         }
@@ -4897,6 +5007,7 @@ final class DemoStore {
         next.unread.removeValue(forKey: thread)
         next.readCutoffs?.removeValue(forKey: thread)
         next.readAttempts?.removeValue(forKey: thread)
+        next.paymentObservations = next.paymentObservations?.filter { $0.value.thread != thread }
         next.pinned.remove(thread)
         next.composerDrafts?.removeValue(forKey: thread)
         next.directory?.createdRooms?.remove(thread)
@@ -5044,8 +5155,15 @@ final class DemoStore {
                 threads.formUnion((page.announcementVersions ?? [:]).keys)
             }
             keys.formUnion((baseline.unreadMessageKeys ?? []).lazy.filter { readThreads.contains($0.threadID) })
+            var payments: [PaymentUpdate] = []
+            for page in batch.pages {
+                let pending = page.paymentUpdates ?? []
+                guard pending.count <= 256, pending.allSatisfy({ $0.isValid(for: baseline.account) })
+                else { throw InboxError.invalidPayload }
+                payments.append(contentsOf: pending)
+            }
             let selection = try database.syncSelection(keys: keys, recalls: recalls, threads: threads,
-                                                       account: baseline.account, generation: generation)
+                                                       account: baseline.account, generation: generation, payments: payments)
             working.messages = selection.rows
             knownThreads = selection.knownThreads
         } else {
@@ -5177,7 +5295,8 @@ final class DemoStore {
         staged.removeProjectedDeferred(Set(commands).subtracting(retained))
         try Self.apply(.init(cursor: original.cursor, hasMore: false, messages: page.messages,
                         deferred: [], recalls: page.recalls, quoteBlockedThreads: page.quoteBlockedThreads,
-                        friendRequests: page.friendRequests, readCutoffs: page.readCutoffs),
+                        friendRequests: page.friendRequests, readCutoffs: page.readCutoffs,
+                        paymentUpdates: page.paymentUpdates),
                   to: &staged, known: &known, countUnread: false, sqlite: sqliteInbox != nil)
         return staged
     }
@@ -5353,7 +5472,7 @@ final class DemoStore {
                   raw.localMentionEveryone == nil,
                   raw.attachedFile?.sourceSHA256 == nil, raw.attachedVoice?.settleAt == nil,
                   raw.attachedVoice?.unreadOnSettlement == nil, raw.attachedVoice?.streamState != .incomplete,
-                  raw.expandedFromBigXML == nil
+                  raw.expandedFromBigXML == nil, raw.applicationMessage?.paymentState == nil
             else { throw InboxError.invalidPayload }
             if staged.erasedPrivateFile(raw) { continue }
             let redacted = staged.recalled?.contains(raw.serviceKey) ?? false
@@ -5442,6 +5561,20 @@ final class DemoStore {
                 }
                 let sameContext = previous.timestamp == confirmed.timestamp && previous.outgoing == confirmed.outgoing &&
                     merged.groupSenderID == confirmed.groupSenderID && merged.mentionIDs == confirmed.mentionIDs
+                if sameContext, previous.body == confirmed.body,
+                   let old = previous.applicationMessage, let new = confirmed.applicationMessage,
+                   !old.placeholder, !new.placeholder, old.subtype == new.subtype, [2000, 2001].contains(new.subtype),
+                   old.paymentKey == nil || new.paymentKey == nil || old.paymentKey == new.paymentKey,
+                   old.paymentRole == nil || new.paymentRole == nil || old.paymentRole == new.paymentRole {
+                    var enriched = new
+                    enriched.paymentKey = old.paymentKey ?? new.paymentKey
+                    enriched.paymentRole = old.paymentRole ?? new.paymentRole
+                    enriched.paymentState = old.paymentState
+                    if enriched.validates(body: confirmed.body) {
+                        merged.applicationMessage = enriched
+                        confirmed.applicationMessage = enriched
+                    }
+                }
                 if let stub = previous.applicationMessage, stub.placeholder, sameContext,
                    confirmed.validApplicationMessage, !confirmed.isUnsupportedApplicationMessage,
                    confirmed.applicationMessage?.subtype == stub.subtype ||
@@ -5503,6 +5636,7 @@ final class DemoStore {
                 return row.timestamp > TimeInterval(time)
             }
         }
+        try Self.applyPaymentUpdates(page.paymentUpdates ?? [], to: &staged, known: &known)
         Self.storeUnread(unreadKeys, in: &staged)
         try staged.retainDeferred(page.deferred)
         guard !(page.hasMore && page.cursor == staged.cursor) else { throw InboxError.noCursorProgress }
@@ -5545,6 +5679,37 @@ final class DemoStore {
         }
         staged.cursor = page.cursor
         try staged.validate(for: boundAccount, sqlite: sqlite, partialRows: partialRows)
+    }
+
+    private static func applyPaymentUpdates(_ updates: [PaymentUpdate], to state: inout InboxSnapshot,
+                                            known: inout [MessageKey: ChatMessage]) throws {
+        guard updates.count <= 256, updates.allSatisfy({ $0.isValid(for: state.account) }) else {
+            throw InboxError.invalidPayload
+        }
+        guard !updates.isEmpty || state.paymentObservations != nil else { return }
+        var observations = state.paymentObservations ?? [:]
+        for update in updates where state.deletedConversations?.contains(update.thread) != true {
+            observations[update.indexKey] = observations[update.indexKey].map { $0.merging(update) } ?? update
+        }
+        for index in state.messages.indices {
+            let row = state.messages[index]
+            guard let key = row.applicationMessage?.paymentKey,
+                  let update = observations[PaymentUpdate.indexKey(thread: row.threadID, key: key)],
+                  update.thread == row.threadID,
+                  TimeInterval(update.stamp) >= row.timestamp, state.recalled?.contains(row.serviceKey) != true,
+                  update.kind == (row.applicationMessage?.subtype == 2000 ? .transfer : .redPacket) else { continue }
+            let before = row.applicationMessage?.paymentState
+            let after = before?.merging(update) ?? update
+            if after != before {
+                state.messages[index].applicationMessage?.paymentState = after
+                known[row.key] = state.messages[index]
+            }
+        }
+        if observations.count > 512 {
+            let keep = observations.values.sorted { ($0.stamp, $0.indexKey) > ($1.stamp, $1.indexKey) }.prefix(512)
+            observations = Dictionary(uniqueKeysWithValues: keep.map { ($0.indexKey, $0) })
+        }
+        state.paymentObservations = observations.isEmpty ? nil : observations
     }
 
     private static func mergeFriendRequests(_ events: [IncomingFriendEvent], into state: inout InboxSnapshot) throws {

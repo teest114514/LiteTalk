@@ -327,6 +327,9 @@ final class CallVideoPort: @unchecked Sendable {
     }
 
     var active: Bool { xm_call_video_active(handle) == 1 }
+    func setWatching(_ enabled: Bool) -> Bool {
+        xm_call_video_set_watching(handle, enabled ? 1 : 0) == 1
+    }
     func requestKeyframe() { xm_call_video_request_keyframe(handle) }
     func resync() { xm_call_video_resync(handle) }
     var cameraCodec: CallVideoFrame.Codec? { .init(rawValue: xm_call_video_camera_codec(handle)) }

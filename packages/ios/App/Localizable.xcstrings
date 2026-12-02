@@ -12421,6 +12421,17 @@
         }
       }
     },
+    "已暂停接收对方视频": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Incoming Video Paused"
+          }
+        }
+      }
+    },
     "已暂停自动同步。现有消息和同步进度均已保留。": {
       "extractionState": "manual",
       "localizations": {
@@ -13715,6 +13726,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "Restoration was not confirmed. Scan a QR code or try again manually later."
+          }
+        }
+      }
+    },
+    "恢复接收对方视频": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume Incoming Video"
           }
         }
       }
@@ -15816,6 +15838,17 @@
           "stringUnit": {
             "state": "translated",
             "value": "Pause Animation"
+          }
+        }
+      }
+    },
+    "暂停接收对方视频": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pause Incoming Video"
           }
         }
       }

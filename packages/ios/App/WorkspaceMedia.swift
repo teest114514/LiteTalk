@@ -2359,8 +2359,12 @@ extension NativeWorkspace {
         guard phase == .connected, let owner = link, permitted() else { throw NativeIssue.unavailable }
         let request = lease
         let reply = try await owner.call(["action": "sticker_library", "query": query])
-        guard permitted(), acceptsRead(reply, owner: owner, request: request),
-              reply.kind == "library", let record = reply.library, record.isValid else { throw NativeIssue.unavailable }
+        guard permitted(), acceptsRead(reply, owner: owner, request: request) else { throw NativeIssue.unavailable }
+        if reply.kind == "error", reply.error == "sticker_library_rejected",
+           let code = reply.stickerServiceCode, code != 0 {
+            throw StickerLibraryReadIssue.serviceRejected(code)
+        }
+        guard reply.kind == "library", let record = reply.library, record.isValid else { throw NativeIssue.unavailable }
         // The Rust reply only exposes complete Saved and Added snapshots.
         if !libraryMutationRunning { try? stickerJournal().reconcile(record) }
         return record

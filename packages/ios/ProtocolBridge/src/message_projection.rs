@@ -2,6 +2,7 @@
 //! reuse received XML as an outgoing message.
 
 use roxmltree::{Document, Node, ParsingOptions};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use wechat_protocol::wire::AddMessage;
 
@@ -104,6 +105,21 @@ fn message_xml<'a>(message: &'a AddMessage, account: &str) -> Option<Document<'a
     None
 }
 
+fn has_notice_url(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("//")
+        || lower.contains("www.")
+        || ["http:", "https:", "weixin:", "wxpay:", "mailto:", "tel:", "data:", "javascript:"]
+            .into_iter()
+            .any(|scheme| {
+                lower.match_indices(scheme).any(|(offset, _)| {
+                    (offset == 0
+                        || !matches!(lower.as_bytes()[offset - 1], b'a'..=b'z' | b'0'..=b'9' | b'+' | b'.' | b'-'))
+                        && lower[offset + scheme.len()..].chars().next().is_some_and(|c| !c.is_whitespace())
+                })
+            })
+}
+
 /// Type 50 is stored call history, not an incoming-call control. Keep only
 /// the optional human-readable leaf, never XML, signaling or relay fields.
 pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<serde_json::Value> {
@@ -132,7 +148,7 @@ pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<serde_
     };
     let detail = detail.and_then(|text| {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        (!text.is_empty() && text.len() <= 512 && !text.contains(['<', '>']) &&
+        (!text.is_empty() && text.len() <= 512 && !text.contains(['<', '>']) && !has_notice_url(&text) &&
             !text.chars().any(|c| c.is_control() || matches!(
                 c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
             ))).then_some(text)
@@ -145,7 +161,7 @@ pub(crate) fn static_card(
     account: &str,
 ) -> Option<(&'static str, &'static str, serde_json::Value)> {
     use wechat_media::message_cards::{parse_shared_contact, parse_static_location};
-    if !matches!(message.message_type, 42 | 48 | 66)
+    if !matches!(message.message_type, 42 | 48 | 66 | 67)
         || (message.from != account && message.to != account)
     {
         return None;
@@ -161,7 +177,7 @@ pub(crate) fn static_card(
             c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
         ))
     };
-    if matches!(message.message_type, 42 | 66) {
+    if matches!(message.message_type, 42 | 66 | 67) {
         let card = parse_shared_contact(content)?;
         if !safe(&card.username) || !card.nickname.as_deref().is_none_or(safe) {
             return None;
@@ -379,7 +395,7 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
             child(root, tag)?;
             (label, None)
         }
-        42 | 66 => {
+        42 | 66 | 67 => {
             let card = wechat_media::message_cards::parse_shared_contact(&content)?;
             ("contact", card.nickname)
         }
@@ -490,6 +506,268 @@ fn card_text(node: Node<'_, '_>, name: &str, limit: usize) -> Option<String> {
     safe_link_text(value, limit).then(|| value.to_owned())
 }
 
+fn readonly_card_text(node: Node<'_, '_>, name: &str, limit: usize) -> Option<String> {
+    let text = card_text(node, name, limit)?;
+    (!text.contains(['<', '>']) && !has_notice_url(&text))
+        .then(|| text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn readonly_card_summary(
+    label: &str,
+    values: impl IntoIterator<Item = Option<String>>,
+) -> Option<String> {
+    let mut lines = vec![label.to_owned()];
+    for text in values.into_iter().flatten() {
+        if !lines.contains(&text) {
+            lines.push(text);
+        }
+    }
+    (lines.len() > 1).then(|| lines.join("\n"))
+}
+
+/// Only describe the original chat record. An expiry control, the device
+/// clock, or a URL in the message cannot update a payment from this projection.
+fn readonly_payment(
+    app: Node<'_, '_>,
+    subtype: i32,
+    message: &AddMessage,
+    account: &str,
+) -> Option<String> {
+    let pay = child(app, "wcpayinfo")?;
+    match subtype {
+        2000 => {
+            let status = match field(pay, "paysubtype")?.trim().parse::<i32>().ok()? {
+                0 | 1 | 7 => "等待收款",
+                2 => "已过期",
+                3 => "已收款",
+                4 => "已拒收",
+                5 => "已收款（延迟到账）",
+                _ => return None,
+            };
+            let payer = field(pay, "payer_username");
+            let receiver = field(pay, "receiver_username");
+            let party_bound = !group(&message.peer)
+                && matches!((payer.as_deref(), receiver.as_deref()),
+                    (Some(a), Some(b)) if (a == account && b == message.peer) || (a == message.peer && b == account));
+            Some(if party_bound {
+                format!("转账消息\n原消息状态：{status}")
+            } else {
+                "转账消息".into()
+            })
+        }
+        2001 => match field(pay, "sceneid")?.trim().parse::<i32>().ok()? {
+            1001 => Some("群收款消息".into()),
+            1002..=1005 => Some("红包消息".into()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn payment_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+}
+
+fn payment_fingerprint(
+    account: &str,
+    thread: &str,
+    kind: &str,
+    identifier: &str,
+) -> Option<String> {
+    if !payment_identifier(identifier) {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(b"LiteTalk payment projection v1");
+    for part in [account, thread, kind, identifier] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+fn payment_evidence(
+    message: &AddMessage,
+    key: String,
+    kind: &str,
+    status: u8,
+    receive: Option<u8>,
+) -> Option<serde_json::Value> {
+    let id = id(message.server_message_id.as_deref()?)?;
+    if message.created_at == 0 {
+        return None;
+    }
+    Some(serde_json::json!({
+        "thread":message.peer, "key":key, "sourceID":id, "sequence":message.server_sequence,
+        "stamp":message.created_at, "kind":kind, "status":status, "receive":receive
+    }))
+}
+
+fn direct_payment_parties(payer: &str, receiver: &str, account: &str, peer: &str) -> bool {
+    (payer == account && receiver == peer) || (payer == peer && receiver == account)
+}
+
+/// Tags for accepted chat records. Signed links and raw payment identifiers
+/// are never projected to Swift or used to make a request.
+pub(crate) fn payment_binding(
+    message: &AddMessage,
+    account: &str,
+    subtype: u32,
+) -> Option<(&'static str, String, Option<serde_json::Value>)> {
+    let doc = message_xml(message, account)?;
+    let app = link_app(doc.root_element())?;
+    let pay = child(app, "wcpayinfo")?;
+    let tag = |kind, value, update| Some((kind, value, update));
+    match subtype {
+        2000 if !group(&message.peer) => {
+            if !direct_payment_parties(
+                &field(pay, "payer_username")?,
+                &field(pay, "receiver_username")?,
+                account,
+                &message.peer,
+            ) {
+                return None;
+            }
+            let key = payment_fingerprint(
+                account,
+                &message.peer,
+                "transfer",
+                field(pay, "transferid")?.trim(),
+            )?;
+            let update = match field(pay, "paysubtype")?.trim().parse::<u8>().ok()? {
+                state @ 2..=5 => payment_evidence(message, key.clone(), "transfer", state, None),
+                _ => None,
+            };
+            tag("paymentKey", key, update)
+        }
+        2001 => match field(pay, "sceneid")?.trim().parse::<u32>().ok()? {
+            1001 => {
+                let role = if message.outgoing {
+                    "creator"
+                } else {
+                    let aa = child(pay, "newaa").or_else(|| child(app, "newaa"))?;
+                    let mut listed = false;
+                    let mut own = false;
+                    for name in ["payerlist", "customize_payerlist"] {
+                        if let Some(list) = field(aa, name).filter(|value| value.len() <= 16_384) {
+                            for entry in list.split([',', ';', '\n']) {
+                                let party = entry
+                                    .split_once(':')
+                                    .map_or(entry, |(party, _)| party)
+                                    .trim();
+                                if !party.is_empty()
+                                    && party.len() <= 256
+                                    && !party.chars().any(|c| c.is_whitespace() || c.is_control())
+                                {
+                                    listed = true;
+                                    own |= party == account;
+                                }
+                            }
+                        }
+                    }
+                    if own {
+                        "payer"
+                    } else if listed {
+                        "notInvolved"
+                    } else {
+                        return None;
+                    }
+                };
+                tag("paymentRole", role.into(), None)
+            }
+            1002..=1005 => {
+                let raw = field(pay, "nativeurl")?;
+                if raw.len() > 8192 {
+                    return None;
+                }
+                let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+                if parsed.scheme() != "wxpay"
+                    || !parsed.username().is_empty()
+                    || parsed.password().is_some()
+                    || parsed.fragment().is_some()
+                {
+                    return None;
+                }
+                let mut identifiers = parsed.query_pairs().filter(|(key, _)| key == "sendid");
+                let (_, identifier) = identifiers.next()?;
+                if identifiers.next().is_some() {
+                    return None;
+                }
+                let key = payment_fingerprint(account, &message.peer, "redPacket", &identifier)?;
+                tag("paymentKey", key, None)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn payment_update(message: &AddMessage, account: &str) -> Option<serde_json::Value> {
+    if message.message_type != 10002
+        || message.peer == account
+        || message.peer.is_empty()
+        || message.outgoing
+        || message.from != message.peer
+        || message.to != account
+        || message
+            .peer
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "sysmsg"
+        || root.tag_name().namespace().is_some()
+        || root.attribute("type") != Some("paymsg")
+    {
+        return None;
+    }
+    let pay = child(root, "paymsg")?;
+    let number = |name| field(pay, name)?.trim().parse::<u8>().ok();
+    match number("PayMsgType")? {
+        kind @ (25 | 45) if !group(&message.peer) => {
+            let from = field(pay, "fromusername")?;
+            let to = field(pay, "tousername");
+            if (kind == 45 && number("transfer_msg_type")? != 0)
+                || !to.as_ref().map_or(from == message.peer, |to| {
+                    direct_payment_parties(&from, to, account, &message.peer)
+                })
+            {
+                return None;
+            }
+            let key = payment_fingerprint(
+                account,
+                &message.peer,
+                "transfer",
+                field(pay, "transferid")?.trim(),
+            )?;
+            payment_evidence(message, key, "transfer", 2, None)
+        }
+        70 => {
+            number("HbType")?;
+            let state = number("HbStatus")?;
+            let receive = number("ReceiveStatus")?;
+            if !(3..=6).contains(&state) || receive > 2 {
+                return None;
+            }
+            let key = payment_fingerprint(
+                account,
+                &message.peer,
+                "redPacket",
+                field(pay, "SendId")?.trim(),
+            )?;
+            payment_evidence(message, key, "redPacket", state, Some(receive))
+        }
+        _ => None,
+    }
+}
+
 /// Only a validated chat app-message envelope can produce a summary or
 /// placeholder. Do not classify unread, recall or other sync controls here.
 pub(crate) fn application_preview(
@@ -518,8 +796,37 @@ pub(crate) fn application_preview(
     let summary = match subtype {
         1 => text("title"),
         17 => text("title").map(|text| format!("实时位置共享\n{text}")),
+        24 => readonly_card_summary(
+            "笔记",
+            [
+                readonly_card_text(app, "title", 512),
+                readonly_card_text(app, "des", 1024),
+            ],
+        ),
+        33 | 36 => child(app, "weappinfo").and_then(|info| {
+            readonly_card_summary(
+                "小程序",
+                [
+                    readonly_card_text(app, "title", 512),
+                    readonly_card_text(app, "sourcedisplayname", 256)
+                        .or_else(|| readonly_card_text(info, "sourcedisplayname", 256)),
+                    readonly_card_text(app, "des", 1024),
+                ],
+            )
+        }),
+        63 => child(app, "finderLive").and_then(|live| {
+            readonly_card_summary(
+                "视频号直播",
+                [
+                    readonly_card_text(live, "desc", 512),
+                    readonly_card_text(live, "nickname", 256)
+                        .or_else(|| readonly_card_text(live, "bizNickname", 256)),
+                ],
+            )
+        }),
         74 => text("title").map(|text| format!("文件上传通知\n{text}")),
         87 => text("textannouncement").map(|text| format!("群公告\n{text}")),
+        2000 | 2001 => readonly_payment(app, subtype, message, account),
         _ => None,
     };
     Some((subtype as u32, summary))

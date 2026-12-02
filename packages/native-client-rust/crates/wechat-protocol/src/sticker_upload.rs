@@ -45,7 +45,8 @@ pub fn decode_sticker_upload(
     expected_md5: &str,
 ) -> Result<StickerUploadAcknowledgement> {
     let fields = p::decode(raw)?;
-    ensure!(p::base_code(&fields)? == 0, "sticker_upload_rejected");
+    crate::ServiceRejected::check(crate::Service::StickerUpload, p::base_code(&fields)?)
+        .map_err(|error| error.context("sticker_upload_rejected"))?;
     let items = fields
         .iter()
         .filter(|field| field.number == 2)
