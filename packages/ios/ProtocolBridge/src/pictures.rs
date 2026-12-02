@@ -367,7 +367,11 @@ pub(crate) fn saved_format(bytes: &[u8]) -> anyhow::Result<&'static str> {
 }
 
 #[cfg(test)]
-pub(crate) fn verify_download(fetched: DownloadedMedia, plan: &DownloadPlan, variant: Variant) -> Option<Preview> {
+pub(crate) fn verify_download(
+    fetched: DownloadedMedia,
+    plan: &DownloadPlan,
+    variant: Variant,
+) -> Option<Preview> {
     verified_preview(fetched, plan, variant).ok()
 }
 
@@ -384,7 +388,10 @@ pub(crate) fn verified_preview(
         return Err(SessionError::MediaIntegrity);
     }
     if variant == Variant::VideoPoster {
-        return Ok(Preview::Still { bytes: first_preview(&bytes).ok_or(SessionError::MediaFormat)?, limited: false });
+        return Ok(Preview::Still {
+            bytes: first_preview(&bytes).ok_or(SessionError::MediaFormat)?,
+            limited: false,
+        });
     }
     if matches!(
         image::guess_format(&bytes),
@@ -427,22 +434,39 @@ fn motion_preview_with_limit(bytes: &[u8], max_frames: u32) -> Option<Preview> {
                 .ok()?
                 .checked_add(8)?;
             let mut decoder = WebPDecoder::new(Cursor::new(bytes.get(..span)?)).ok()?;
-            decoder.set_limits(limits).ok()?;
             if decoder.has_animation() {
+                decoder.set_limits(limits).ok()?;
                 let cycles = decoder.loop_count();
                 present_frames(decoder.into_frames(), info.frames, cycles, max_frames)
             } else {
+                let mut still_limits = Limits::default();
+                still_limits.max_image_width = Some(32768);
+                still_limits.max_image_height = Some(32768);
+                still_limits.max_alloc = Some(128 * 1024 * 1024);
+                decoder.set_limits(still_limits).ok()?;
                 let orientation = decoder.orientation().ok()?;
                 let mut image = DynamicImage::from_decoder(decoder).ok()?;
                 image.apply_orientation(orientation);
-                first_frame(&image.into_rgba8(), false)
+                if image.color().has_alpha() {
+                    first_frame(&image.into_rgba8(), false)
+                } else {
+                    encode_preview(&image).map(|bytes| Preview::Still {
+                        bytes,
+                        limited: false,
+                    })
+                }
             }
         }
         _ => None,
     }
 }
 
-fn present_frames(mut source: Frames<'_>, count: u32, cycles: LoopCount, max_frames: u32) -> Option<Preview> {
+fn present_frames(
+    mut source: Frames<'_>,
+    count: u32,
+    cycles: LoopCount,
+    max_frames: u32,
+) -> Option<Preview> {
     let first = source.next()?.ok()?;
     let (width, height) = first.buffer().dimensions();
     if width == 0 || height == 0 || count == 0 {
@@ -563,7 +587,7 @@ fn preview(input: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(any(target_os = "ios", all(target_os = "macos", test)))]
-fn decode_wxgf(input: &[u8]) -> Option<DynamicImage> {
+pub(crate) fn decode_wxgf(input: &[u8]) -> Option<DynamicImage> {
     unsafe extern "C" {
         fn xm_decode_wxgf_still(
             sets: *const *const u8,
@@ -595,9 +619,26 @@ fn decode_wxgf(input: &[u8]) -> Option<DynamicImage> {
         .map(|nal| nal.as_ptr())
         .collect();
     let sizes: Vec<_> = still.parameter_sets.iter().map(|nal| nal.len()).collect();
-    let preview_edge = 1440;
-    let possible_width = (still.width + (still.width & 1)).min(preview_edge);
-    let possible_height = (still.height + (still.height & 1)).min(preview_edge);
+    let longest = still.width.max(still.height);
+    let shortest = still.width.min(still.height).max(1);
+    let (max_long, max_short) = if longest > shortest * 2 {
+        (4096u32, 1440u32)
+    } else {
+        (1440u32, 1440u32)
+    };
+    let mut scale = ((max_long as f64) / (longest as f64))
+        .min((max_short as f64) / (shortest as f64))
+        .min(1.0);
+    let est_pixels = (still.width as f64 * scale) * (still.height as f64 * scale);
+    if est_pixels > 4_500_000.0 {
+        scale *= (4_500_000.0 / est_pixels).sqrt();
+    }
+    let possible_width = ((still.width as f64 * scale).ceil() as u32)
+        .max(1)
+        .min(max_long);
+    let possible_height = ((still.height as f64 * scale).ceil() as u32)
+        .max(1)
+        .min(max_long);
     let mut rgb = vec![0; (possible_width * possible_height * 3) as usize];
     let (mut width, mut height) = (0, 0);
     // The checked parameter sets borrow input and the sized sample and RGB
@@ -675,7 +716,17 @@ fn decode_still(input: &[u8]) -> Option<DynamicImage> {
     let (width, height) = ImageReader::with_format(Cursor::new(input), format)
         .into_dimensions()
         .ok()?;
-    if u64::from(width) * u64::from(height) > 16_000_000 {
+    let max_pixels = if format == ImageFormat::Jpeg {
+        64_000_000
+    } else {
+        32_000_000
+    };
+    if width == 0
+        || height == 0
+        || width > 32768
+        || height > 32768
+        || u64::from(width) * u64::from(height) > max_pixels
+    {
         return None;
     }
     // The shared inspector checks the actual framing, including JPEG/PNG end markers.
@@ -684,9 +735,9 @@ fn decode_still(input: &[u8]) -> Option<DynamicImage> {
         return None;
     }
     let mut limits = Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(64 * 1024 * 1024);
+    limits.max_image_width = Some(32768);
+    limits.max_image_height = Some(32768);
+    limits.max_alloc = Some(256 * 1024 * 1024);
     let mut reader = ImageReader::with_format(Cursor::new(input), format);
     reader.limits(limits);
     let mut decoder = reader.into_decoder().ok()?;
@@ -758,7 +809,34 @@ fn encode_jpeg(image: &DynamicImage, edge: u32, quality: u8) -> Option<Vec<u8>> 
 }
 
 fn encode_preview(image: &DynamicImage) -> Option<Vec<u8>> {
-    for (edge, quality) in [(1440, 83), (900, 75)] {
+    let w = image.width();
+    let h = image.height();
+    let longest = w.max(h);
+    let shortest = w.min(h).max(1);
+    if longest > shortest.saturating_mul(2) {
+        for (max_short, max_long, max_pixels, quality) in [
+            (1080u32, 8192u32, 4_500_000.0f64, 80u8),
+            (900, 6144, 3_500_000.0, 72),
+            (720, 4096, 2_500_000.0, 64),
+            (540, 3072, 1_500_000.0, 55),
+            (360, 2048, 900_000.0, 50),
+        ] {
+            let mut scale = ((max_short as f64) / (shortest as f64))
+                .min((max_long as f64) / (longest as f64))
+                .min(1.0);
+            let pixels = (w as f64 * scale) * (h as f64 * scale);
+            if pixels > max_pixels {
+                scale *= (max_pixels / pixels).sqrt();
+            }
+            let target_edge = ((longest as f64 * scale).floor() as u32).max(1);
+            let bytes = encode_jpeg(image, target_edge, quality)?;
+            if bytes.len() <= MAX_PREVIEW {
+                return Some(bytes);
+            }
+        }
+        return None;
+    }
+    for (edge, quality) in [(1440, 83), (900, 75), (720, 65)] {
         let bytes = encode_jpeg(image, edge, quality)?;
         if bytes.len() <= MAX_PREVIEW {
             return Some(bytes);
@@ -1080,5 +1158,32 @@ mod tests {
         assert_ne!(frames[0]["image"], frames[1]["image"]);
         assert!(reply.to_string().len() <= 2 * 1024 * 1024);
         assert!(motion_preview(&webp[..webp.len() - 2]).is_none());
+    }
+
+    #[test]
+    fn tall_long_images_decode_to_readable_previews_within_budget() {
+        let tall_jpg_img = DynamicImage::new_rgb8(1000, 10000);
+        let mut tall_jpg = Cursor::new(Vec::new());
+        JpegEncoder::new_with_quality(&mut tall_jpg, 75)
+            .encode_image(&tall_jpg_img.to_rgb8())
+            .unwrap();
+        let jpg_preview = preview(&tall_jpg.into_inner()).expect("tall JPEG should preview");
+        assert!(jpg_preview.len() <= MAX_PREVIEW);
+        let jpg_dims = ImageReader::with_format(Cursor::new(&jpg_preview), ImageFormat::Jpeg)
+            .into_dimensions()
+            .unwrap();
+        assert!(jpg_dims.1 > 1440);
+
+        let tall_png_img = DynamicImage::new_rgb8(600, 6000);
+        let mut tall_png = Cursor::new(Vec::new());
+        tall_png_img
+            .write_to(&mut tall_png, ImageFormat::Png)
+            .unwrap();
+        let png_preview = preview(&tall_png.into_inner()).expect("tall PNG should preview");
+        assert!(png_preview.len() <= MAX_PREVIEW);
+        let png_dims = ImageReader::with_format(Cursor::new(&png_preview), ImageFormat::Jpeg)
+            .into_dimensions()
+            .unwrap();
+        assert!(png_dims.1 > 1440);
     }
 }

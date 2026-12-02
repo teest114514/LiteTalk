@@ -4,6 +4,9 @@
 use super::*;
 use crate::DeviceProfile;
 
+#[path = "moments_account_tests.rs"]
+mod moments_account_tests;
+
 pub(super) fn client() -> NativeClient {
     NativeClient::from_account(
         AccountState {

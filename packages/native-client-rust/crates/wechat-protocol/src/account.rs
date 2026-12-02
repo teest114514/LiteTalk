@@ -574,8 +574,7 @@ impl Exchange {
         let data = self.account.lock()?;
         data.ensure_active("Account stopped during request")?;
         let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
-        if data.credential_generation != self.credential_generation
-            || non_cookie != self.non_cookie
+        if data.credential_generation != self.credential_generation || non_cookie != self.non_cookie
         {
             return Err(AccountInterrupted::CredentialsSuperseded
                 .because("Account credentials changed during request"));
@@ -593,8 +592,7 @@ impl Exchange {
         data.ensure_active("Account stopped during request")?;
         let current = data.state.as_ref().ok_or_else(transferred)?;
         let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
-        if data.credential_generation != self.credential_generation
-            || non_cookie != self.non_cookie
+        if data.credential_generation != self.credential_generation || non_cookie != self.non_cookie
         {
             return Err(AccountInterrupted::CredentialsSuperseded
                 .because("Account credentials changed during request"));
@@ -627,8 +625,7 @@ impl Exchange {
         data.ensure_active("Account stopped during authentication")?;
         let current = data.state.as_ref().ok_or_else(transferred)?;
         let non_cookie = data.non_cookie_digest.ok_or_else(transferred)?;
-        if data.credential_generation != self.credential_generation
-            || non_cookie != self.non_cookie
+        if data.credential_generation != self.credential_generation || non_cookie != self.non_cookie
         {
             return Err(AccountInterrupted::CredentialsSuperseded
                 .because("Account authentication superseded"));
@@ -1219,12 +1216,18 @@ fn account_digest_cache_tracks_credentials_not_cookies() {
     let account = client.owned_account().unwrap();
     let (old, mut returned) = account.begin().unwrap();
     let initial_digest = non_cookie_digest(&returned).unwrap();
-    assert_eq!(account.lock().unwrap().non_cookie_digest, Some(initial_digest));
+    assert_eq!(
+        account.lock().unwrap().non_cookie_digest,
+        Some(initial_digest)
+    );
 
     returned.cookie = vec![7];
     old.accept_cookie(&returned).unwrap();
     assert_eq!(client.export_account_state().unwrap().cookie, vec![7]);
-    assert_eq!(account.lock().unwrap().non_cookie_digest, Some(initial_digest));
+    assert_eq!(
+        account.lock().unwrap().non_cookie_digest,
+        Some(initial_digest)
+    );
     old.check().unwrap();
 
     let (renewal, mut renewed) = account.begin().unwrap();
@@ -1232,7 +1235,10 @@ fn account_digest_cache_tracks_credentials_not_cookies() {
     let renewed_digest = non_cookie_digest(&renewed).unwrap();
     assert_ne!(renewed_digest, initial_digest);
     renewal.accept_credentials(renewed).unwrap();
-    assert_eq!(account.lock().unwrap().non_cookie_digest, Some(renewed_digest));
+    assert_eq!(
+        account.lock().unwrap().non_cookie_digest,
+        Some(renewed_digest)
+    );
 
     for error in [
         old.check().unwrap_err(),
@@ -1248,3 +1254,6 @@ fn account_digest_cache_tracks_credentials_not_cookies() {
     assert_eq!(next.non_cookie, renewed_digest);
     next.check().unwrap();
 }
+
+#[path = "moments_account.rs"]
+mod moments_account;

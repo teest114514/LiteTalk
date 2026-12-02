@@ -14,8 +14,8 @@ use std::{
     time::Instant,
 };
 use wechat_calls::session::{
-    independent_video_parameters, independent_voice_parameters, CallRpcNotSubmitted, IncomingPhase, NativeIncomingSession,
-    PersonalTransport, TaskIds,
+    independent_video_parameters, independent_voice_parameters, CallRpcNotSubmitted, IncomingPhase,
+    NativeIncomingSession, PersonalTransport, TaskIds,
 };
 use wechat_protocol::{
     calls::{
@@ -146,13 +146,19 @@ fn run(
         };
         let seed = crypto::random::<32>()?;
         let (mut parameters, media) = if video {
-            (independent_video_parameters(false)?, VoiceOffer::from_owned_random_video(
-                state.device.client_version, seed, VideoOfferOptions::default(),
-            )?)
+            (
+                independent_video_parameters(false)?,
+                VoiceOffer::from_owned_random_video(
+                    state.device.client_version,
+                    seed,
+                    VideoOfferOptions::default(),
+                )?,
+            )
         } else {
-            (independent_voice_parameters()?, VoiceOffer::from_owned_random(
-                state.device.client_version, seed,
-            )?)
+            (
+                independent_voice_parameters()?,
+                VoiceOffer::from_owned_random(state.device.client_version, seed)?,
+            )
         };
         parameters.apply_offer(&media);
         let base = u32::from_be_bytes(crypto::random::<4>()?) & 0x3fff_ffff;

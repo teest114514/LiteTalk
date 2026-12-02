@@ -40,6 +40,19 @@ extension NativeWorkspace {
         return (image, cost)
     }
 
+    func cachedAvatarForDisplay(peer: String, room: String?, store: DemoStore) -> UIImage? {
+        guard !cleaningLocalStorage, !account.isEmpty,
+              (inbox === store || messageInboxForDisplay === store),
+              !peer.isEmpty, peer.utf8.count <= 128,
+              peer.caseInsensitiveCompare(account) != .orderedSame else { return nil }
+        let key = ContactAvatarKey(peer: peer, room: room)
+        if let hit = avatarCache.get(key, at: .now) { return hit.value }
+        guard let stored = avatarDiskCache?.read(key), let decoded = decodeAvatar(stored.pixels) else { return nil }
+        avatarDiskCache?.recordUse(key)
+        avatarCache.put(decoded.image, for: key, at: .now, lifetime: .seconds(max(60, stored.refreshAfter)), cost: decoded.cost)
+        return decoded.image
+    }
+
     func cachedAvatar(_ avatar: ContactAvatarRequest, store: DemoStore) -> UIImage? {
         let key = avatar.key
         guard avatarRequest(peer: key.peer, room: key.room, store: store) == avatar else { return nil }
@@ -284,6 +297,10 @@ extension NativeWorkspace {
         let request = lease, generation = receptionGeneration
         guard generation != 0, receiving(owner, request, generation) else { return }
         await syncDirectory(owner, inbox: inbox, request: request, generation: generation, pageLimit: 4)
+        let labelsOk = await refreshContactLabels()
+        if (labelsOk || !inbox.contactLabels().isEmpty), !inbox.pendingContactLabelPeers().isEmpty {
+            await refreshMissingContactLabels(in: inbox)
+        }
         // A stale inventory page alone cannot restore a removed relationship.
         // Resolve a few returning IDs with authenticated full contact reads.
         guard current(owner, request), self.inbox === inbox, !Task.isCancelled,
@@ -291,6 +308,63 @@ extension NativeWorkspace {
         for peer in inbox.contactsReappearingInDirectory().prefix(4) {
             guard receiving(owner, request, generation), !workingContactEdit else { return }
             _ = try? await loadContactRemoval(peer)
+        }
+    }
+
+    @discardableResult
+    func refreshContactLabels() async -> Bool {
+        guard !Task.isCancelled, phase == .connected, let owner = link, let inbox,
+              receptionGeneration != 0 else { return false }
+        let request = lease, generation = receptionGeneration
+        guard receiving(owner, request, generation),
+              let reply = try? await owner.call(["action": "contact_labels", "generation": generation]),
+              receiving(owner, request, generation), self.inbox === inbox,
+              acceptsRead(reply, owner: owner, request: request),
+              reply.kind == "contact_labels", let labels = reply.labels else { return false }
+        return inbox.saveContactLabels(labels)
+    }
+
+    func refreshMissingContactLabels(in store: DemoStore) async {
+        guard !Task.isCancelled, phase == .connected, appInForeground, inbox === store,
+              let owner = link, receptionGeneration != 0 else { return }
+        let request = lease, generation = receptionGeneration
+        var attempted: Set<String> = []
+        while !Task.isCancelled, receiving(owner, request, generation), appInForeground, inbox === store {
+            let missing = store.pendingContactLabelPeers(excluding: attempted)
+            guard !missing.isEmpty else { return }
+            var index = 0
+            while index < missing.count {
+                guard receiving(owner, request, generation), appInForeground, inbox === store,
+                      !Task.isCancelled else { return }
+                let end = min(index + 2, missing.count)
+                let batch = Array(missing[index..<end])
+                index = end
+                var returnedIDs: Set<String> = []
+                if let reply = try? await owner.call(["action": "directory_names", "generation": generation, "peers": batch]),
+                   receiving(owner, request, generation), self.inbox === store,
+                   acceptsRead(reply, owner: owner, request: request),
+                   reply.kind == "directory_names", let rows = reply.directoryNames {
+                    store.rememberContactLabels(rows, requested: batch)
+                    returnedIDs = Set(rows.map(\.id))
+                }
+                let unreturned = batch.filter { !returnedIDs.contains($0) }
+                if !unreturned.isEmpty && batch.count > 1 {
+                    for peer in unreturned {
+                        guard receiving(owner, request, generation), appInForeground, inbox === store,
+                              !Task.isCancelled else { return }
+                        if let reply = try? await owner.call(["action": "directory_names", "generation": generation, "peers": [peer]]),
+                           receiving(owner, request, generation), self.inbox === store,
+                           acceptsRead(reply, owner: owner, request: request),
+                           reply.kind == "directory_names", let rows = reply.directoryNames {
+                            store.rememberContactLabels(rows, requested: [peer])
+                            returnedIDs.formUnion(rows.map(\.id))
+                        }
+                    }
+                }
+                for peer in batch where !returnedIDs.contains(peer) {
+                    attempted.insert(peer)
+                }
+            }
         }
     }
 

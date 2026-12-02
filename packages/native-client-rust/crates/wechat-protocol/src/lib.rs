@@ -92,7 +92,9 @@ pub mod business;
 pub mod calls;
 mod client;
 mod errors;
-pub use errors::{is_session_rejected, AccountInterrupted, LoginCompletionStage, Service, ServiceRejected};
+pub use errors::{
+    is_session_rejected, AccountInterrupted, LoginCompletionStage, Service, ServiceRejected,
+};
 mod lan_login;
 pub use lan_login::login_lan_error_reason;
 #[cfg(not(target_arch = "wasm32"))]
@@ -103,6 +105,7 @@ pub mod file_upload;
 pub mod media;
 pub mod media_send;
 pub mod mmtls;
+pub mod moments;
 mod notice;
 pub mod openim;
 pub use openim::{OpenImContact, OpenImServiceError};

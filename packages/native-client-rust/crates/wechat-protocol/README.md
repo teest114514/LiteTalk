@@ -34,6 +34,30 @@ does not transfer ownership. Ordinary operations no longer accept a separate
 mutable `AccountState`. The daemon shares this same owner and stores accepted
 updates through its encrypted persistence callback.
 
+### Offline Moments first-page encoding
+
+`moments::timeline_first_page_request` encodes an ordinary first page or
+refresh with both cursors fixed to zero. Pass a same-account BaseRequest and a
+`TimelineFirstPageInput` containing the cached hash, the two separate inner
+session byte arrays, and the complete host-provided advertising JSON. Empty
+caches must be chosen by the host; the builder does not discover or reset them.
+It wraps each byte array once and rejects input or encoded bodies over 1 MiB.
+The function performs no network or storage operations.
+
+The encoder checks protobuf structure and local size limits, not account
+authorization or advertising feature eligibility. Its caller must validate
+the JSON and supply the correct platform profile. Encoding successfully does
+not establish that a server accepts a cold cache or that Moments works on a
+particular device.
+
+### Moments media slots
+
+Moments media source slots keep conditional SNS locator/decode material private
+to the native caller; only display metadata is serializable. Response-advertised
+ISAAC64 decoding does not itself verify a media container or authorize a network
+request. Shared Channels identities require fresh playback resolution; their card
+locators are not playback credentials.
+
 ### Pluggable async transport and WebAssembly
 
 Use the `transport` module (`StreamTransport`, `AsyncByteStream`,

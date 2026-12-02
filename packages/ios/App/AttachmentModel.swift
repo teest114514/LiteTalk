@@ -1014,7 +1014,7 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
             switch self {
             case .off: AppLanguage.text("仅手动下载")
             case .wifi: AppLanguage.text("Wi-Fi 时自动下载")
-            case .any: AppLanguage.text("Wi-Fi 时自动下载")
+            case .any: AppLanguage.text("Wi-Fi 和蜂窝网络")
             }
         }
     }
@@ -1070,12 +1070,18 @@ struct MediaDownloadPolicy: Codable, Equatable, Sendable {
             result.limitBytes = Self.mib
             return result
         }
-        return wifiOnly
+        return self
     }
 
     func allows(_ network: MediaDownloadNetwork, foreground: Bool) -> Bool {
-        foreground && isValid && mode != .off && network.available && !network.constrained &&
-            network.wifi && !network.expensive && !network.cellular
+        guard foreground && isValid && mode != .off && network.available && !network.constrained else {
+            return false
+        }
+        switch mode {
+        case .off: return false
+        case .wifi: return network.wifi && !network.expensive && !network.cellular
+        case .any: return network.wifi || network.cellular
+        }
     }
 
     func admits(_ size: UInt64?, for category: Category? = nil) -> Bool {

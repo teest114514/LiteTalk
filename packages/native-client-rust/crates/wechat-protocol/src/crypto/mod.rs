@@ -321,6 +321,22 @@ pub(crate) fn generate_rsa_1024_public_pem() -> Result<Vec<u8>> {
     active::generate_rsa_1024_public_pem()
 }
 
+pub(crate) fn rsa_pkcs1_v15_encrypt(
+    modulus_be: &[u8],
+    exponent_be: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    ensure!(
+        (128..=512).contains(&modulus_be.len())
+            && !exponent_be.is_empty()
+            && exponent_be.len() <= 8
+            && !plaintext.is_empty()
+            && plaintext.len() <= modulus_be.len() - 11,
+        "Invalid RSA PKCS#1 v1.5 input"
+    );
+    active::rsa_pkcs1_v15_encrypt(modulus_be, exponent_be, plaintext)
+}
+
 /// Ephemeral or fixed-scalar ECDH key pair for NIST P-224 or P-256.
 pub struct Ecdh {
     inner: active::Ecdh,

@@ -306,11 +306,13 @@ impl PersonalTransport for Host<'_> {
                 return Err(CallRpcNotSubmitted.into());
             }
             if action == Action::Exit {
-                owner.shared.terminal_handoff(if route == CallHostRoute::Cancel {
-                    TerminalAction::Cancel
-                } else {
-                    TerminalAction::Exit
-                });
+                owner
+                    .shared
+                    .terminal_handoff(if route == CallHostRoute::Cancel {
+                        TerminalAction::Cancel
+                    } else {
+                        TerminalAction::Exit
+                    });
             }
             if matches!(
                 action,
@@ -527,11 +529,15 @@ pub(super) fn run(
     owner.shared.silence();
     owner.shared.publish(Phase::Ending);
     host.stage.set(Stage::Teardown);
-    if !owner.current() { return Ok(Phase::Unconfirmed); }
+    if !owner.current() {
+        return Ok(Phase::Unconfirmed);
+    }
     let result = session.exit(&host, &mut state, authority, tasks.next()?);
     // It may instead have verified the member already departed, without an RPC.
     owner.shared.finish_terminal(None, result.is_ok());
-    if result.is_err() { return Ok(Phase::Unconfirmed); }
+    if result.is_err() {
+        return Ok(Phase::Unconfirmed);
+    }
     Ok(phase)
 }
 
@@ -589,7 +595,9 @@ fn run_joined(
     if !owner.progressing() || !session.has_room() || !session.own_membership_ready() {
         return Ok(Phase::Ended);
     }
-    let (connection, udp, endpoint) = owner.shared.authorize_relay(&rules, &session.relay_candidates()?)?;
+    let (connection, udp, endpoint) = owner
+        .shared
+        .authorize_relay(&rules, &session.relay_candidates()?)?;
     let selected = session.take_media(connection, udp)?;
     ensure!(selected.endpoint == endpoint);
     owner.shared.publish_roster(RosterView::conference(

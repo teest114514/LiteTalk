@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+#if os(iOS)
+import UIKit
+#endif
 
 /// Holds the verified staging owner alive until the system Photos copy
 /// completes. This cannot be made from a preview, remote URL, or raw file path.
@@ -20,6 +23,37 @@ struct PhotosMediaSource: Identifiable, Sendable {
         self.byteCount = byteCount
         self.staging = staging
     }
+
+    #if os(iOS)
+    /// An explicitly labelled display derivative, never represented as an original.
+    @MainActor static func displayStill(_ image: CGImage) throws -> PhotosMediaSource {
+        guard image.width > 0, image.height > 0, image.width <= 32768, image.height <= 32768,
+              UInt64(image.width) * UInt64(image.height) <= 32_000_000 else { throw FileChoiceError.tooLarge }
+        let ratio = min(1, 1600 / Double(max(image.width, image.height)))
+        let size = CGSize(width: max(1, Double(image.width) * ratio), height: max(1, Double(image.height) * ratio))
+        let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
+        let bytes = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.9) { _ in
+            UIImage(cgImage: image).draw(in: CGRect(origin: .zero, size: size))
+        }
+        guard !bytes.isEmpty, bytes.count <= 8 * 1024 * 1024 else { throw FileChoiceError.tooLarge }
+        let staging = try AttachmentStaging(name: "图片预览.jpg", boundary: .exact(UInt64(bytes.count)), readable: true)
+        try staging.writeVerifiedPayload(bytes, maximum: 8 * 1024 * 1024)
+        return .init(kind: .photo, url: staging.url, byteCount: UInt64(bytes.count), staging: staging)
+    }
+
+    @MainActor static func displayStill(fromData data: Data) throws -> PhotosMediaSource {
+        guard let cgImage = UIImage(data: data)?.cgImage else { throw CocoaError(.fileReadCorruptFile) }
+        return try displayStill(cgImage)
+    }
+
+    init?(moment: MomentDownloaded) {
+        guard ["image", "video"].contains(moment.kind), moment.byteCount > 0,
+              moment.staging.ready(at: moment.staging.url, confirmedBytes: moment.byteCount) else { return nil }
+        self.init(kind: moment.kind == "video" ? .video : .photo, url: moment.staging.url,
+                  byteCount: moment.byteCount, staging: moment.staging)
+    }
+
+    #endif
 
     init?(picture: StagedOriginalPicture) {
         guard picture.ready, picture.format == .jpg || picture.format == .png else { return nil }
@@ -125,8 +159,29 @@ private struct SystemPhotosMedia: PhotosMediaAdding {
 }
 
 @MainActor
+struct PreviewStillSaveControl: View {
+    let image: CGImage
+    let permits: () -> Bool
+    @State private var source: PhotosMediaSource?
+    @State private var failed = false
+    var body: some View {
+        VStack(spacing: 3) {
+            if let source { PhotosMediaSaveButton(source: source, permits: permits) }
+            if failed { Text("预览副本暂时无法保存。").font(.caption).foregroundStyle(.secondary) }
+            Text("保存当前预览副本，非原图；动图仅保存首帧。").font(.caption2).foregroundStyle(.secondary)
+        }
+        .task {
+            guard permits(), !Task.isCancelled else { return }
+            do { source = try PhotosMediaSource.displayStill(image) } catch { failed = true }
+        }
+        .onDisappear { source = nil }
+    }
+}
+
+@MainActor
 struct PhotosMediaSaveButton: View {
     let source: PhotosMediaSource
+    var flat = false
     let permits: () -> Bool
     @Environment(\.scenePhase) private var scene
     @State private var operation = PhotosMediaSave()
@@ -143,7 +198,7 @@ struct PhotosMediaSaveButton: View {
                     Label("保存到「照片」", systemImage: "photo.badge.arrow.down")
                         .frame(minHeight: 44)
                 }
-                .buttonStyle(.bordered)
+                .modifier(PhotosSaveAppearance(flat: flat))
                 .disabled(scene != .active || !source.ready)
             }
             switch operation.status {
@@ -176,6 +231,63 @@ struct PhotosMediaSaveButton: View {
             confirming = false
             work?.cancel()
         }
+    }
+}
+private struct PhotosSaveAppearance: ViewModifier {
+    let flat: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if flat { content.buttonStyle(.plain).padding(.horizontal, 16) }
+        else { content.buttonStyle(.bordered) }
+    }
+}
+
+@MainActor
+enum BatchPhotosExporter {
+    struct Outcome: Equatable {
+        let saved: Int
+        let failed: Int
+        let permissionDenied: Bool
+    }
+
+    static func ensureAddPermission() async -> Bool {
+        let current = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if current == .authorized || current == .limited { return true }
+        if current == .notDetermined {
+            let requested = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+            return requested == .authorized || requested == .limited
+        }
+        return false
+    }
+
+    static func saveAll(_ sources: [PhotosMediaSource], permits: () -> Bool) async -> Outcome {
+        guard await ensureAddPermission() else {
+            return .init(saved: 0, failed: sources.count, permissionDenied: true)
+        }
+        var saved = 0
+        var failed = 0
+        for source in sources {
+            guard !Task.isCancelled, permits(), source.ready else {
+                failed += 1
+                continue
+            }
+            do {
+                defer { withExtendedLifetime(source) {} }
+                try await PHPhotoLibrary.shared().performChanges {
+                    let request = PHAssetCreationRequest.forAsset()
+                    let options = PHAssetResourceCreationOptions()
+                    options.shouldMoveFile = false
+                    request.addResource(
+                        with: source.kind == .photo ? .photo : .video,
+                        fileURL: source.url,
+                        options: options
+                    )
+                }
+                saved += 1
+            } catch {
+                failed += 1
+            }
+        }
+        return .init(saved: saved, failed: failed, permissionDenied: false)
     }
 }
 #endif

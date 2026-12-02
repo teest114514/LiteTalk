@@ -54,6 +54,13 @@ final class NativeLink: @unchecked Sendable {
         catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
     }
 
+    func publishMoment(_ object: [String: Any], media: [Data], signal: FileTransferSignal? = nil) async throws -> NativeReply {
+        let request = try JSONSerialization.data(withJSONObject: object)
+        do { return try await session.publishMoment(request, media: media, as: NativeReply.self, signal: signal) }
+        catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
+        catch RustSession.OperationError.unavailable { throw NativeIssue.unavailable }
+    }
+
     func receive(_ command: ReceiveCommand) async throws -> NativeReply {
         do { return try await session.call(JSONEncoder().encode(command), as: NativeReply.self) }
         catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
@@ -150,7 +157,9 @@ final class NativeLink: @unchecked Sendable {
 
     func revoke() { session.revoke() }
     func setPushForeground(_ foreground: Bool) -> UInt64 { session.setPushForeground(foreground) }
-    func enterPassivePush(_ generation: UInt64) -> Bool { session.enterPassivePush(generation) }
+    func enterPassivePush(_ generation: UInt64, allowReconnect: Bool = false) -> Bool {
+        session.enterPassivePush(generation, allowReconnect: allowReconnect)
+    }
     func resumePassivePush(_ generation: UInt64) -> Bool { session.resumePassivePush(generation) }
     func setPushNetworkPath(_ available: Bool?, generation: UInt64) {
         session.setPushNetworkPath(available, generation: generation)

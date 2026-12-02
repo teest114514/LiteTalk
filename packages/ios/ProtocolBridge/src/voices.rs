@@ -270,10 +270,21 @@ mod tests {
         assert!(offered(&early, "self", "peer", "61").is_none());
         let pending = project(&wire::decode_add_message(&early, "self").unwrap(), "self").unwrap();
         assert_eq!(pending, (json!({"streamState":"pending"}), true));
-        let cancelled = crate::fixture_message_kind("peer", "self",
-            &body.replace("<voicemsg", "<voicemsg cancelflag='1'"), 61, 1, 34);
+        let cancelled = crate::fixture_message_kind(
+            "peer",
+            "self",
+            &body.replace("<voicemsg", "<voicemsg cancelflag='1'"),
+            61,
+            1,
+            34,
+        );
         assert!(offered(&cancelled, "self", "peer", "61").is_none());
-        assert_eq!(project(&wire::decode_add_message(&cancelled, "self").unwrap(), "self"),
-            Some((json!({"streamState":"cancelled"}), true)));
+        assert_eq!(
+            project(
+                &wire::decode_add_message(&cancelled, "self").unwrap(),
+                "self"
+            ),
+            Some((json!({"streamState":"cancelled"}), true))
+        );
     }
 }

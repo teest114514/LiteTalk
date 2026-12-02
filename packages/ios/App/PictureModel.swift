@@ -62,7 +62,7 @@ enum PicturePreviewPayload: Codable, Sendable {
         try Task.checkCancellation()
         switch self {
         case .still(let bytes, let limited):
-            return .init(images: [try Self.decodeFrame(bytes, maxEdge: 1440)], ends: [],
+            return .init(images: [try Self.decodeFrame(bytes, maxEdge: 8192)], ends: [],
                          cycles: nil, limited: limited)
         case .motion(let motion):
             guard (2...120).contains(motion.frames.count), motion.cycles != 0 else {
@@ -99,6 +99,7 @@ enum PicturePreviewPayload: Codable, Sendable {
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int, (1...maxEdge).contains(width),
               let height = properties[kCGImagePropertyPixelHeight] as? Int, (1...maxEdge).contains(height),
+              width * height <= 6_000_000,
               let frame = CGImageSourceCreateImageAtIndex(source, 0, [
                 kCGImageSourceShouldCacheImmediately: true
               ] as CFDictionary),

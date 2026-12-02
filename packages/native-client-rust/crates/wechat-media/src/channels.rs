@@ -71,6 +71,34 @@ fn mix(v: &mut [u64; 8]) {
 /// The seed occupies the first result word; the remaining 255 words start at
 /// zero. Result words are consumed in descending order and emitted big-endian.
 pub fn channels_prefix_keystream(seed: u64) -> ChannelsPrefixStream {
+    let mut output = Box::new([0u8; CHANNELS_PREFIX_BYTES]);
+    sns_xor(&mut output[..], seed);
+    ChannelsPrefixStream(output)
+}
+
+/// Apply the SNS ISAAC64 byte stream to exactly the supplied byte range.
+///
+/// The caller must select the range and key from its authenticated media source
+/// and response flags. This does not decide whether a file is encrypted, validate
+/// a response, or infer a prefix length. Each call starts at stream offset zero;
+/// call once on the complete encrypted range, not once per network chunk.
+pub fn sns_xor(bytes: &mut [u8], seed: u64) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut chunks = bytes.chunks_mut(8);
+    isaac64_words(seed, |word| {
+        let Some(chunk) = chunks.next() else {
+            return false;
+        };
+        for (byte, key) in chunk.iter_mut().zip(word.to_be_bytes()) {
+            *byte ^= key;
+        }
+        true
+    });
+}
+
+fn isaac64_words(seed: u64, mut consume: impl FnMut(u64) -> bool) {
     let mut result = [0u64; WORDS];
     result[0] = seed;
     let mut memory = [0u64; WORDS];
@@ -93,9 +121,7 @@ pub fn channels_prefix_keystream(seed: u64) -> ChannelsPrefixStream {
         }
     }
     let (mut aa, mut bb, mut cc) = (0u64, 0u64, 0u64);
-    let mut output = Box::new([0u8; CHANNELS_PREFIX_BYTES]);
-    let mut written = 0;
-    while written < CHANNELS_PREFIX_BYTES {
+    loop {
         cc = cc.wrapping_add(1);
         bb = bb.wrapping_add(cc);
         for i in 0..WORDS {
@@ -115,16 +141,13 @@ pub fn channels_prefix_keystream(seed: u64) -> ChannelsPrefixStream {
             result[i] = bb;
         }
         for word in result.iter().rev() {
-            if written == CHANNELS_PREFIX_BYTES {
-                break;
+            if !consume(*word) {
+                result.fill(0);
+                memory.fill(0);
+                return;
             }
-            output[written..written + 8].copy_from_slice(&word.to_be_bytes());
-            written += 8;
         }
     }
-    result.fill(0);
-    memory.fill(0);
-    ChannelsPrefixStream(output)
 }
 
 /// XOR the part of `data` that overlaps the encrypted prefix.
@@ -233,5 +256,31 @@ mod tests {
         assert_eq!(&edge[..4], &stream.as_bytes()[CHANNELS_PREFIX_BYTES - 4..]);
         assert_eq!(&edge[4..], &[0u8; 12]);
         assert_eq!(format!("{stream:?}"), "ChannelsPrefixStream(<redacted>)");
+    }
+    #[test]
+    fn sns_stream_extends_past_channels_prefix_and_keeps_byte_order() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/channels-prefix-vectors.json"
+        ))
+        .unwrap();
+        for vector in fixture["vectors"].as_array().unwrap() {
+            let seed = vector["seed"].as_str().unwrap().parse().unwrap();
+            let mut bytes = vec![0; CHANNELS_PREFIX_BYTES + 19];
+            sns_xor(&mut bytes, seed);
+            assert_eq!(hex(&bytes[..64]), vector["first64Hex"]);
+            assert_eq!(
+                hex(&Sha256::digest(&bytes[..CHANNELS_PREFIX_BYTES])),
+                vector["prefixSha256"]
+            );
+            assert_ne!(&bytes[CHANNELS_PREFIX_BYTES..], &[0; 19]);
+            sns_xor(&mut bytes, seed);
+            assert!(bytes.iter().all(|b| *b == 0));
+            for size in [0, 1, 7, 8, 9, 2047, 2048, 2049] {
+                let mut part = vec![0; size];
+                sns_xor(&mut part, seed);
+                let stream = channels_prefix_keystream(seed);
+                assert_eq!(&part, &stream.as_bytes()[..size]);
+            }
+        }
     }
 }

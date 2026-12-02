@@ -73,6 +73,17 @@ private enum ConversationReadChecks {
         let foreign = await reopened.syncConversationRead(current, confirmedThread: room, using: sender)
         precondition(stale == .notSubmitted && foreign == .notSubmitted && sender.attempts.isEmpty)
 
+        // Reading one visible row cannot clear another offscreen arrival or room.
+        precondition(reopened.isUnreadMessage(first.key) && reopened.isUnreadMessage(newer.key))
+        disk.denyWrites = true
+        precondition(!reopened.markVisibleMessageRead(first.key))
+        disk.denyWrites = false
+        precondition(reopened.isUnreadMessage(first.key))
+        precondition(reopened.markVisibleMessageRead(first.key))
+        precondition(!reopened.isUnreadMessage(first.key) && reopened.isUnreadMessage(newer.key))
+        precondition(reopened.unread(in: peer) == 1 && reopened.unread(in: room) == 1)
+        precondition(!reopened.markVisibleMessageRead(sameTime.key)) // Outgoing is not an unread arrival.
+
         // Opening the chat only marks local messages; it does not create a receipt.
         reopened.markRead(peer)
         precondition(reopened.unread(in: peer) == 0 && reopened.lastConversationRead(peer) == nil)

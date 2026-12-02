@@ -168,7 +168,12 @@ pub(crate) async fn download(
         expected > 0 && expected <= 16 * 1024 * 1024 && current(),
         "Invalid or revoked pack transfer"
     );
-    let cdn = crate::native_transport::bind_cdn(cfg, std::time::Duration::from_secs(25), transport, scope)?;
+    let cdn = crate::native_transport::bind_cdn(
+        cfg,
+        std::time::Duration::from_secs(25),
+        transport,
+        scope,
+    )?;
     let result = cdn
         .download_storage_with_progress_async(
             &work.locator,

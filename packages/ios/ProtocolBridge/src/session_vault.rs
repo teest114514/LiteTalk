@@ -140,6 +140,41 @@ impl Remembered {
         }
     }
 
+    pub(crate) fn moments_key(&self, account: &str) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+        self.ensure_allowed()?;
+        if account.is_empty() || account.len() > 256 || account.contains('\0') {
+            return Err(VaultError::Invalid);
+        }
+        let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
+        self.ensure_allowed()?;
+        let mut hash = Sha256::new();
+        hash.update(b"xiaomei.moments.archive.key.v1\0");
+        hash.update(self.slot);
+        hash.update(account.as_bytes());
+        let slot: [u8; 64] = format!("{:x}", hash.finalize())
+            .into_bytes()
+            .try_into()
+            .map_err(|_| VaultError::Invalid)?;
+        match self.backend.read(&slot) {
+            Ok(key) if key.len() == 16 => {
+                self.ensure_allowed()?;
+                Ok(key)
+            }
+            Ok(_) => Err(VaultError::Invalid),
+            Err(VaultError::Missing) => {
+                let key = Zeroizing::new(
+                    wechat_protocol::crypto::random::<16>()
+                        .map_err(|_| VaultError::Unavailable)?
+                        .to_vec(),
+                );
+                self.backend.write(&slot, &key)?;
+                self.ensure_allowed()?;
+                Ok(key)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn ensure_allowed(&self) -> Result<(), VaultError> {
         if self.allowed.load(Ordering::Acquire) {
             Ok(())
@@ -238,7 +273,9 @@ impl Remembered {
     }
 
     pub(crate) fn replace_after_device_approval(
-        &self, previous: &AccountState, accepted: &AccountState,
+        &self,
+        previous: &AccountState,
+        accepted: &AccountState,
     ) -> Result<(), VaultError> {
         let _access = ACCESS.lock().map_err(|_| VaultError::Unavailable)?;
         self.require_current(previous)?;
@@ -411,6 +448,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn moments_archive_key_is_stable_scoped_and_revocable() {
+        let backend = Arc::new(Memory::default());
+        let allowed = Arc::new(AtomicBool::new(true));
+        let vault = |profile: &[u8], id: u8| {
+            Remembered::with_backend(profile, [id; 16], allowed.clone(), backend.clone())
+        };
+        let owner = vault(b"fixture_profile", 1);
+        let key = owner.moments_key("fixture_account").unwrap();
+        assert_eq!(key.len(), 16);
+        assert_eq!(*key, *owner.moments_key("fixture_account").unwrap());
+        assert_ne!(*key, *owner.moments_key("other_account").unwrap());
+        assert_ne!(
+            *key,
+            *vault(b"other_profile", 1)
+                .moments_key("fixture_account")
+                .unwrap()
+        );
+        assert_ne!(
+            *key,
+            *vault(b"fixture_profile", 2)
+                .moments_key("fixture_account")
+                .unwrap()
+        );
+        let iv = [5; 12];
+        let aad = b"moments-record-v1\0fixture_account\x00100";
+        let (cipher, tag) =
+            wechat_protocol::crypto::gcm_seal(&key, &iv, aad, b"synthetic archive").unwrap();
+        assert_eq!(
+            wechat_protocol::crypto::gcm_open(&key, &iv, aad, &cipher, &tag).unwrap(),
+            b"synthetic archive"
+        );
+        assert!(
+            wechat_protocol::crypto::gcm_open(&key, &iv, b"another object", &cipher, &tag).is_err()
+        );
+        let mut bad_tag = tag;
+        bad_tag[0] ^= 1;
+        assert!(wechat_protocol::crypto::gcm_open(&key, &iv, aad, &cipher, &bad_tag).is_err());
+        allowed.store(false, Ordering::Release);
+        assert!(matches!(
+            owner.moments_key("fixture_account"),
+            Err(VaultError::Cancelled)
+        ));
+    }
+
+    #[test]
     fn device_vault_is_opt_in_scoped_and_deletes_without_restoring() {
         let backend = Arc::new(Memory::default());
         let allowed = Arc::new(AtomicBool::new(true));
@@ -477,7 +559,12 @@ pub(crate) mod tests {
     #[test]
     fn saved_device_approval_only_replaces_the_current_matching_record() {
         let backend = Arc::new(Memory::default());
-        let vault = Remembered::with_backend(b"approval-fixture", [3; 16], Arc::new(AtomicBool::new(true)), backend);
+        let vault = Remembered::with_backend(
+            b"approval-fixture",
+            [3; 16],
+            Arc::new(AtomicBool::new(true)),
+            backend,
+        );
         let first = accepted();
         vault.remember(&first).unwrap();
         let before = vault.load().unwrap();
@@ -485,16 +572,30 @@ pub(crate) mod tests {
         approved.session_key[0] ^= 1;
         let mut wrong = approved.clone();
         wrong.uin += 1;
-        assert_eq!(vault.replace_after_device_approval(&before, &wrong), Err(VaultError::Cancelled));
+        assert_eq!(
+            vault.replace_after_device_approval(&before, &wrong),
+            Err(VaultError::Cancelled)
+        );
         wrong = approved.clone();
         wrong.device.device_id[0] ^= 1;
-        assert_eq!(vault.replace_after_device_approval(&before, &wrong), Err(VaultError::Cancelled));
+        assert_eq!(
+            vault.replace_after_device_approval(&before, &wrong),
+            Err(VaultError::Cancelled)
+        );
         assert_eq!(vault.load().unwrap().session_key, before.session_key);
-        vault.replace_after_device_approval(&before, &approved).unwrap();
+        vault
+            .replace_after_device_approval(&before, &approved)
+            .unwrap();
         assert_eq!(vault.load().unwrap().session_key, approved.session_key);
-        assert_eq!(vault.forget_rejected_device(&before), Err(VaultError::Cancelled));
+        assert_eq!(
+            vault.forget_rejected_device(&before),
+            Err(VaultError::Cancelled)
+        );
         vault.forget().unwrap();
-        assert_eq!(vault.replace_after_device_approval(&approved, &first), Err(VaultError::Missing));
+        assert_eq!(
+            vault.replace_after_device_approval(&approved, &first),
+            Err(VaultError::Missing)
+        );
         assert_eq!(vault.status(), Err(VaultError::Missing));
     }
 

@@ -72,6 +72,20 @@ struct ContactsDirectory: View {
                             } label: {
                                 Label(AppLanguage.text("新建群聊"), systemImage: "person.2.badge.plus")
                             }
+                            NavigationLink {
+                                ContactLabelsPanel(store: store, workspace: workspace)
+                            } label: {
+                                HStack {
+                                    Label(AppLanguage.text("标签"), systemImage: "tag")
+                                    Spacer()
+                                    let labelCount = store.contactLabels().count
+                                    if labelCount > 0 {
+                                        Text("\(labelCount)")
+                                            .font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
                             Button {
                                 Task { await workspace.refreshDirectory() }
                             } label: {
@@ -156,6 +170,12 @@ struct DirectoryDetail: View {
                                     .font(.footnote)
                                     .foregroundStyle(.secondary)
                                     .textSelection(.enabled)
+                                let contactLabels = store.labels(forContact: chat.id)
+                                if !contactLabels.isEmpty {
+                                    Label(contactLabels.map(\.name).joined(separator: "、"), systemImage: "tag")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                         .padding(.vertical, 5)
@@ -191,6 +211,13 @@ struct DirectoryDetail: View {
                             VoiceDialButton(workspace: workspace, store: store, chat: chat)
                         }
                         if let workspace, !chat.group, chat.id != workspace.account, ContactRemarkSnapshot.validPeer(chat.id) {
+                            if !chat.id.contains("@"), store.snapshot.directory?.contacts[chat.id]?.businessKind == nil {
+                                NavigationLink {
+                                    UserMomentsPanel(workspace: workspace, username: chat.id, displayTitle: store.currentTitle(chat))
+                                } label: {
+                                    Label(AppLanguage.text("朋友圈"), systemImage: "photo.on.rectangle.angled")
+                                }
+                            }
                             NavigationLink {
                                 ContactRemarkPanel(peer: chat.id, store: store, workspace: workspace)
                             } label: {
@@ -365,5 +392,169 @@ struct NewConversationPanel: View {
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: query) { limit = 48 }
         .onChange(of: scene) { if scene == .background { query = ""; limit = 48 } }
+    }
+}
+
+@MainActor
+struct ContactLabelsPanel: View {
+    let store: DemoStore
+    let workspace: NativeWorkspace
+    @Environment(\.scenePhase) private var scene
+    @State private var query = ""
+    @State private var refreshing = false
+    @State private var statusMessage: String?
+
+    private var visible: Bool { workspace.phase == .connected && workspace.appInForeground && workspace.inbox === store }
+    private var filteredLabels: [ContactLabel] {
+        let all = store.contactLabels()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return all }
+        return all.filter { $0.name.localizedStandardContains(trimmed) }
+    }
+
+    var body: some View {
+        Group {
+            if !visible {
+                ContentUnavailableView(AppLanguage.text("账户已断开"), systemImage: "lock",
+                                       description: Text(AppLanguage.text("重新连接后可查看联系人标签。")))
+            } else {
+                List {
+                    if let statusMessage {
+                        Section {
+                            Text(verbatim: statusMessage).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    if filteredLabels.isEmpty {
+                        ContentUnavailableView(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ? "暂无联系人标签" : "没有匹配的标签",
+                            systemImage: "tag",
+                            description: Text("点击右上角刷新，从微信同步标签和联系人标签映射。"))
+                        if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button {
+                                Task { await reloadLabels(forceContacts: true) }
+                            } label: {
+                                if refreshing { ProgressView("正在同步标签…") }
+                                else { Label("同步标签", systemImage: "arrow.clockwise") }
+                            }
+                            .disabled(refreshing)
+                        }
+                    } else {
+                        Section("所有标签（\(filteredLabels.count)）") {
+                            ForEach(filteredLabels) { label in
+                                let members = store.contacts(inLabel: label.id)
+                                NavigationLink {
+                                    ContactLabelMembersPanel(label: label, store: store, workspace: workspace)
+                                } label: {
+                                    HStack {
+                                        Label(label.name, systemImage: "tag")
+                                        Spacer()
+                                        Text("\(members.count) 人")
+                                            .font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                        let pending = store.pendingContactLabelPeers().count
+                        if pending > 0 {
+                            Section {
+                                if refreshing {
+                                    ProgressView("正在同步联系人标签归属（剩余 \(pending) 位）…")
+                                } else {
+                                    Button("补全其余联系人标签归属（\(pending) 位）") {
+                                        Task { await reloadLabels(forceContacts: true) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .searchable(text: $query, prompt: "搜索标签名称")
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            Task { await reloadLabels(forceContacts: true) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        .disabled(refreshing || scene != .active)
+                        .accessibilityLabel("刷新标签")
+                    }
+                }
+                .refreshable {
+                    await reloadLabels(forceContacts: true)
+                }
+                .task(id: workspace.lease) {
+                    if store.contactLabels().isEmpty || !store.pendingContactLabelPeers().isEmpty {
+                        await reloadLabels(forceContacts: !store.pendingContactLabelPeers().isEmpty)
+                    }
+                }
+            }
+        }
+        .navigationTitle("标签")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func reloadLabels(forceContacts: Bool) async {
+        guard !refreshing, visible else { return }
+        refreshing = true
+        statusMessage = nil
+        defer { refreshing = false }
+        let ok = await workspace.refreshContactLabels()
+        if !ok {
+            statusMessage = "暂时未能刷新标签列表，已保留本机缓存。"
+        }
+        if forceContacts {
+            await workspace.refreshMissingContactLabels(in: store)
+        }
+    }
+}
+
+@MainActor
+private struct ContactLabelMembersPanel: View {
+    let label: ContactLabel
+    let store: DemoStore
+    let workspace: NativeWorkspace
+    @State private var query = ""
+
+    var body: some View {
+        let members = store.contacts(inLabel: label.id, query: query)
+        List {
+            if members.isEmpty {
+                ContentUnavailableView(
+                    query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "此标签下暂无联系人" : "没有匹配联系人",
+                    systemImage: "person.2",
+                    description: Text("若该标签最近调整过成员，可返回上一页下拉刷新同步。")
+                )
+            } else {
+                Section("\(label.name) · \(members.count) 人") {
+                    ForEach(members) { chat in
+                        NavigationLink {
+                            DirectoryDetail(chat: chat, store: store, workspace: workspace)
+                        } label: {
+                            HStack(spacing: 11) {
+                                Avatar(chat: chat, size: 36, store: store, workspace: workspace)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(store.currentTitle(chat)).lineLimit(2)
+                                    let details = store.pickerSecondaryNames(for: chat)
+                                    if !details.isEmpty {
+                                        Text(verbatim: details.joined(separator: " · "))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .searchable(text: $query, prompt: "搜索标签内联系人")
+        .navigationTitle(label.name)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

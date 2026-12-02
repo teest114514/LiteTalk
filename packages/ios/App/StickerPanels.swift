@@ -66,6 +66,8 @@ extension View {
     func mediaRowVisibility(_ changed: @escaping (Bool) -> Void) -> some View {
         if #available(iOS 18, macOS 15, *) {
             onScrollVisibilityChange(threshold: 0.1, changed)
+                .onAppear { changed(true) }
+                .onDisappear { changed(false) }
         } else {
             onGeometryChange(for: Bool.self) { proxy in
                 guard let viewport = proxy.bounds(of: .scrollView(axis: .vertical)) else { return false }
@@ -85,13 +87,14 @@ struct InlineStickerBubble: View {
     let store: DemoStore
     let workspace: NativeWorkspace?
     @Environment(\.scenePhase) private var scene
-    @State private var visible = false
+    @State private var visible = true
     @State private var decoded: Decoded?
 
     private struct Demand: Equatable {
         let source: AttachedSticker
         let data: Data?
         let cacheRevision: UUID?
+        let queueRevision: UUID?
     }
 
     private struct Decoded {
@@ -103,7 +106,7 @@ struct InlineStickerBubble: View {
         let onScreen = visible && scene == .active && store.sticker(for: key, cachedOnly: true) == sticker
         let original = onScreen ? workspace?.cachedStickerAnimation(key, in: store, cachedOnly: true) : nil
         let demand: Demand? = onScreen && (original != nil || sticker.protectedPacket != nil)
-            ? .init(source: sticker, data: original, cacheRevision: workspace?.verifiedStickerCacheRevision) : nil
+            ? .init(source: sticker, data: original, cacheRevision: workspace?.verifiedStickerCacheRevision, queueRevision: workspace?.downloadQueueRevision) : nil
         let still = onScreen ? workspace?.cachedStickerThumbnail(key, in: store, cachedOnly: true) : nil
         Group {
             if let decoded, decoded.demand == demand, onScreen {

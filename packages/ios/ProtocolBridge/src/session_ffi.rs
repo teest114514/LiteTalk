@@ -6,8 +6,8 @@ use crate::{
     checked_bytes,
     foreground_push::{Foreground, NetworkPath, PushError, WakeCallback},
     native_session::{
-        ConnectionStep,
-        NativeConnector, NativePairing, NativeSession, PairingCompletion, PairingObservation, PairingRenewal, RecallIntent, SessionError,
+        ConnectionStep, NativeConnector, NativePairing, NativeSession, PairingCompletion,
+        PairingObservation, PairingRenewal, RecallIntent, SessionError,
     },
     native_transport::{
         ApprovedTcp, ChannelsCoverHttp, DEEPSEEK_SUMMARY_HOST, DEEPSEEK_SUMMARY_URL,
@@ -76,7 +76,8 @@ const DIRECT_DISCOVERY_ACCOUNT: &str = "xiaomei-pending-7c0c1fb91aa54440";
 fn direct_hosts() -> Vec<(&'static str, u16)> {
     let mut names = vec![(DIRECT_SHORT_HOST, 80), (DIRECT_LONG_HOST, 80)];
     names.extend(
-        wechat_protocol::media::AVATAR_HOSTS.iter()
+        wechat_protocol::media::AVATAR_HOSTS
+            .iter()
             .chain(wechat_protocol::media::STICKER_HOSTS)
             .chain(wechat_protocol::media::TP_MEDIA_HOSTS)
             .chain(["finder.video.qq.com", DIRECT_STICKER_DOWNLOAD_HOST].iter())
@@ -86,8 +87,10 @@ fn direct_hosts() -> Vec<(&'static str, u16)> {
 }
 
 fn direct_account(value: &str) -> bool {
-    (1..=128).contains(&value.len()) &&
-        value.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+    (1..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
 
 fn direct_ip(host: &str, addr: SocketAddr, port: u16) -> bool {
@@ -109,7 +112,11 @@ fn choose_direct_pin(host: &str, port: u16, answers: Vec<SocketAddr>) -> Option<
     if port == 80 && matches!(host, DIRECT_SHORT_HOST | DIRECT_LONG_HOST) {
         return answers.first().copied();
     }
-    answers.iter().copied().find(SocketAddr::is_ipv4).or_else(|| answers.first().copied())
+    answers
+        .iter()
+        .copied()
+        .find(SocketAddr::is_ipv4)
+        .or_else(|| answers.first().copied())
 }
 
 const DIRECT_DEVICE_TYPE: &str = "UnifiedPCLinux x86_64";
@@ -117,59 +124,97 @@ const DIRECT_DEVICE_TYPE: &str = "UnifiedPCLinux x86_64";
 fn direct_profile(account: &str, endpoints: Vec<Endpoint>) -> Option<Provisioning> {
     let options = NativeOptions::default();
     Some(Provisioning {
-        account: account.into(), label: "XiaoeMei".into(),
+        account: account.into(),
+        label: "XiaoeMei".into(),
         short_host: options.short_host,
         long_host: options.long_host,
         device: DeviceProfile::generate(DIRECT_DEVICE_TYPE.into()).ok()?,
-        endpoints, call_relay_endpoints: vec![], channels_cover_hosts: vec![],
-        keyword_webhook_urls: vec![], keyword_webhook_approval: None, summary_model_urls: vec![],
-    }).filter(valid_direct_profile)
+        endpoints,
+        call_relay_endpoints: vec![],
+        channels_cover_hosts: vec![],
+        keyword_webhook_urls: vec![],
+        keyword_webhook_approval: None,
+        summary_model_urls: vec![],
+    })
+    .filter(valid_direct_profile)
 }
 
 fn valid_direct_profile(profile: &Provisioning) -> bool {
     let hosts = direct_hosts();
     let options = NativeOptions::default();
     let deepseek = profile.summary_model_urls.as_slice() == [DEEPSEEK_SUMMARY_URL];
-    let webhook = match (profile.keyword_webhook_urls.as_slice(), profile.keyword_webhook_approval.as_deref()) {
+    let webhook = match (
+        profile.keyword_webhook_urls.as_slice(),
+        profile.keyword_webhook_approval.as_deref(),
+    ) {
         ([], None) => None,
-        ([url], Some(approval)) if approval.len() == 32 &&
-            approval.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) => {
-            let Some(host) = direct_webhook_host(url) else { return false; };
+        ([url], Some(approval))
+            if approval.len() == 32
+                && approval
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) =>
+        {
+            let Some(host) = direct_webhook_host(url) else {
+                return false;
+            };
             Some(host)
         }
         _ => return false,
     };
-    direct_account(&profile.account) && profile.label == "XiaoeMei" &&
-        profile.short_host == options.short_host && profile.long_host == options.long_host &&
-        profile.device.device_type == DIRECT_DEVICE_TYPE && profile.device.validate().is_ok() &&
-        profile.call_relay_endpoints.is_empty() && profile.channels_cover_hosts.is_empty() &&
-        (profile.summary_model_urls.is_empty() || deepseek) &&
-        deepseek == profile.endpoints.iter().any(|item| item.host == DEEPSEEK_SUMMARY_HOST) &&
-        webhook.as_ref().is_none_or(|host| profile.endpoints.iter().any(|item| &item.host == host && item.address.port() == 443)) &&
-        profile.endpoints.len() <= hosts.len() + usize::from(deepseek) + usize::from(webhook.is_some()) &&
-        [profile.short_host.as_str(), profile.long_host.as_str()].iter().all(|name| {
-            profile.endpoints.iter().any(|item| item.host == *name && item.address.port() == 80)
-        }) &&
-        profile.endpoints.iter().enumerate().all(|(index, item)| {
-            (hosts.contains(&(item.host.as_str(), item.address.port())) ||
-                (deepseek && item.host == DEEPSEEK_SUMMARY_HOST && item.address.port() == 443) ||
-                (Some(&item.host) == webhook.as_ref() && item.address.port() == 443)) &&
-                direct_ip(&item.host, item.address, item.address.port()) &&
-                !profile.endpoints[..index].iter().any(|other| {
+    direct_account(&profile.account)
+        && profile.label == "XiaoeMei"
+        && profile.short_host == options.short_host
+        && profile.long_host == options.long_host
+        && profile.device.device_type == DIRECT_DEVICE_TYPE
+        && profile.device.validate().is_ok()
+        && profile.call_relay_endpoints.is_empty()
+        && profile.channels_cover_hosts.is_empty()
+        && (profile.summary_model_urls.is_empty() || deepseek)
+        && deepseek
+            == profile
+                .endpoints
+                .iter()
+                .any(|item| item.host == DEEPSEEK_SUMMARY_HOST)
+        && webhook.as_ref().is_none_or(|host| {
+            profile
+                .endpoints
+                .iter()
+                .any(|item| &item.host == host && item.address.port() == 443)
+        })
+        && profile.endpoints.len()
+            <= hosts.len() + usize::from(deepseek) + usize::from(webhook.is_some())
+        && [profile.short_host.as_str(), profile.long_host.as_str()]
+            .iter()
+            .all(|name| {
+                profile
+                    .endpoints
+                    .iter()
+                    .any(|item| item.host == *name && item.address.port() == 80)
+            })
+        && profile.endpoints.iter().enumerate().all(|(index, item)| {
+            (hosts.contains(&(item.host.as_str(), item.address.port()))
+                || (deepseek && item.host == DEEPSEEK_SUMMARY_HOST && item.address.port() == 443)
+                || (Some(&item.host) == webhook.as_ref() && item.address.port() == 443))
+                && direct_ip(&item.host, item.address, item.address.port())
+                && !profile.endpoints[..index].iter().any(|other| {
                     other.host == item.host && other.address.port() == item.address.port()
                 })
         })
 }
 
 fn decode_direct(bytes: &[u8]) -> Option<Provisioning> {
-    serde_json::from_slice(bytes).ok().filter(valid_direct_profile)
+    serde_json::from_slice(bytes)
+        .ok()
+        .filter(valid_direct_profile)
 }
 
 fn discovered_profile(seed: &[u8], accepted: &AccountState) -> Option<Vec<u8>> {
     let mut profile = decode_direct(seed)?;
     if profile.account != DIRECT_DISCOVERY_ACCOUNT
         || !direct_account(&accepted.own_username)
-        || accepted.own_username.eq_ignore_ascii_case(DIRECT_DISCOVERY_ACCOUNT)
+        || accepted
+            .own_username
+            .eq_ignore_ascii_case(DIRECT_DISCOVERY_ACCOUNT)
         || profile.device.device_id != accepted.device.device_id
         || profile.device.device_type != accepted.device.device_type
         || profile.device.client_version != accepted.device.client_version
@@ -177,39 +222,65 @@ fn discovered_profile(seed: &[u8], accepted: &AccountState) -> Option<Vec<u8>> {
         return None;
     }
     profile.account.clone_from(&accepted.own_username);
-    valid_direct_profile(&profile).then(|| serde_json::to_vec(&profile).ok()).flatten()
+    valid_direct_profile(&profile)
+        .then(|| serde_json::to_vec(&profile).ok())
+        .flatten()
 }
 
 fn direct_bootstrap_transport(profile: &Provisioning) -> Option<ApprovedTcp> {
-    ApprovedTcp::new(profile.endpoints.iter().filter(|pin| {
-        pin.address.port() == 80 && matches!(pin.host.as_str(), DIRECT_SHORT_HOST | DIRECT_LONG_HOST)
-    }).map(|pin| (pin.host.clone(), pin.address))).ok()
+    ApprovedTcp::new(
+        profile
+            .endpoints
+            .iter()
+            .filter(|pin| {
+                pin.address.port() == 80
+                    && matches!(pin.host.as_str(), DIRECT_SHORT_HOST | DIRECT_LONG_HOST)
+            })
+            .map(|pin| (pin.host.clone(), pin.address)),
+    )
+    .ok()
 }
 
 async fn probe_pinned_route(tcp: &ApprovedTcp, host: &str, port: u16) -> bool {
     use wechat_protocol::transport::StreamTransport;
     // Success means the TCP handshake succeeded, nothing about the service.
     // Drop the stream immediately, without constructing a protocol request.
-    tcp.connect(host, port, Duration::from_secs(3)).await.is_ok()
+    tcp.connect(host, port, Duration::from_secs(3))
+        .await
+        .is_ok()
 }
 
 fn direct_routes_match(vault: &Provisioning, current: &Provisioning) -> bool {
-    vault.account == current.account && vault.label == current.label &&
-        vault.short_host == current.short_host && vault.long_host == current.long_host &&
-        vault.device.device_id == current.device.device_id &&
-        vault.device.device_type == current.device.device_type &&
-        vault.device.client_version == current.device.client_version
+    vault.account == current.account
+        && vault.label == current.label
+        && vault.short_host == current.short_host
+        && vault.long_host == current.long_host
+        && vault.device.device_id == current.device.device_id
+        && vault.device.device_type == current.device.device_type
+        && vault.device.client_version == current.device.client_version
 }
 
-fn replace_direct_pins(mut existing: Provisioning, endpoints: Vec<Endpoint>) -> Option<Provisioning> {
+fn replace_direct_pins(
+    mut existing: Provisioning,
+    endpoints: Vec<Endpoint>,
+) -> Option<Provisioning> {
     let hosts = direct_hosts();
-    if endpoints.iter().any(|pin| !hosts.contains(&(pin.host.as_str(), pin.address.port()))) { return None; }
+    if endpoints
+        .iter()
+        .any(|pin| !hosts.contains(&(pin.host.as_str(), pin.address.port())))
+    {
+        return None;
+    }
     let old = std::mem::replace(&mut existing.endpoints, endpoints);
     // Both login hosts must resolve again. Missing optional media hosts do
     // not erase a previous reviewed public pin during a transient failure.
     // External routes are not resolved or changed by this WeChat refresh.
     for pin in old.into_iter().filter(|pin| pin.address.port() == 443) {
-        if !existing.endpoints.iter().any(|candidate| candidate.host == pin.host) {
+        if !existing
+            .endpoints
+            .iter()
+            .any(|candidate| candidate.host == pin.host)
+        {
             existing.endpoints.push(pin);
         }
     }
@@ -218,12 +289,22 @@ fn replace_direct_pins(mut existing: Provisioning, endpoints: Vec<Endpoint>) -> 
 }
 
 #[cfg(test)]
-fn set_direct_deepseek(mut profile: Provisioning, address: Option<SocketAddr>) -> Option<Provisioning> {
-    if !valid_direct_profile(&profile) { return None; }
+fn set_direct_deepseek(
+    mut profile: Provisioning,
+    address: Option<SocketAddr>,
+) -> Option<Provisioning> {
+    if !valid_direct_profile(&profile) {
+        return None;
+    }
     profile.summary_model_urls.clear();
-    profile.endpoints.retain(|item| item.host != DEEPSEEK_SUMMARY_HOST);
+    profile
+        .endpoints
+        .retain(|item| item.host != DEEPSEEK_SUMMARY_HOST);
     if let Some(address) = address {
-        profile.endpoints.push(Endpoint { host: DEEPSEEK_SUMMARY_HOST.into(), address });
+        profile.endpoints.push(Endpoint {
+            host: DEEPSEEK_SUMMARY_HOST.into(),
+            address,
+        });
         profile.summary_model_urls.push(DEEPSEEK_SUMMARY_URL.into());
     }
     profile.endpoints.sort_by(|a, b| a.host.cmp(&b.host));
@@ -231,34 +312,65 @@ fn set_direct_deepseek(mut profile: Provisioning, address: Option<SocketAddr>) -
 }
 
 fn direct_webhook_host(raw: &str) -> Option<String> {
-    if raw.len() > 512 || !raw.is_ascii() || !raw.starts_with("https://") { return None; }
+    if raw.len() > 512 || !raw.is_ascii() || !raw.starts_with("https://") {
+        return None;
+    }
     let url = wechat_protocol::media::validate_link_thumbnail_url(raw).ok()?;
     let host = url.domain()?;
-    if url.as_str() != raw || url.query().is_some() || url.path() == "/" ||
-        !host.contains('.') || host == DEEPSEEK_SUMMARY_HOST ||
-        ["qq.com", "wechat.com", "localhost", "local", "internal"].iter().any(|suffix| {
-            host == *suffix || host.strip_suffix(*suffix).is_some_and(|prefix| prefix.ends_with('.'))
-        }) || direct_hosts().iter().any(|(name, _)| *name == host) ||
-        !host.split('.').all(|part| !part.is_empty() && part.len() <= 63 &&
-            !part.starts_with('-') && !part.ends_with('-') &&
-            part.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
-    { return None; }
+    if url.as_str() != raw
+        || url.query().is_some()
+        || url.path() == "/"
+        || !host.contains('.')
+        || host == DEEPSEEK_SUMMARY_HOST
+        || ["qq.com", "wechat.com", "localhost", "local", "internal"]
+            .iter()
+            .any(|suffix| {
+                host == *suffix
+                    || host
+                        .strip_suffix(*suffix)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+        || direct_hosts().iter().any(|(name, _)| *name == host)
+        || !host.split('.').all(|part| {
+            !part.is_empty()
+                && part.len() <= 63
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
+    {
+        return None;
+    }
     Some(host.into())
 }
 
 #[cfg(test)]
-fn set_direct_webhook(mut profile: Provisioning, target: Option<(&str, SocketAddr)>) -> Option<Provisioning> {
-    if !valid_direct_profile(&profile) { return None; }
-    if let Some(previous) = profile.keyword_webhook_urls.first().and_then(|url| direct_webhook_host(url)) {
+fn set_direct_webhook(
+    mut profile: Provisioning,
+    target: Option<(&str, SocketAddr)>,
+) -> Option<Provisioning> {
+    if !valid_direct_profile(&profile) {
+        return None;
+    }
+    if let Some(previous) = profile
+        .keyword_webhook_urls
+        .first()
+        .and_then(|url| direct_webhook_host(url))
+    {
         profile.endpoints.retain(|item| item.host != previous);
     }
     profile.keyword_webhook_urls.clear();
     profile.keyword_webhook_approval = None;
     if let Some((url, address)) = target {
         let host = direct_webhook_host(url)?;
-        if !direct_ip(&host, address, 443) { return None; }
+        if !direct_ip(&host, address, 443) {
+            return None;
+        }
         let nonce: [u8; 16] = wechat_protocol::crypto::random().ok()?;
-        profile.keyword_webhook_approval = Some(nonce.iter().map(|byte| format!("{byte:02x}")).collect());
+        profile.keyword_webhook_approval =
+            Some(nonce.iter().map(|byte| format!("{byte:02x}")).collect());
         profile.keyword_webhook_urls.push(url.into());
         profile.endpoints.push(Endpoint { host, address });
     }
@@ -267,8 +379,15 @@ fn set_direct_webhook(mut profile: Provisioning, target: Option<(&str, SocketAdd
 }
 
 async fn resolve_direct_pin(host: &str, port: u16) -> Option<SocketAddr> {
-    let addresses = tokio::time::timeout(Duration::from_secs(4), tokio::net::lookup_host((host, port)))
-        .await.ok()?.ok()?.take(33).collect();
+    let addresses = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .ok()?
+    .ok()?
+    .take(33)
+    .collect();
     choose_direct_pin(host, port, addresses)
 }
 
@@ -277,12 +396,17 @@ async fn resolve_direct_endpoints() -> Vec<Endpoint> {
     for (host, port) in direct_hosts() {
         queries.spawn(async move {
             let address = resolve_direct_pin(host, port).await?;
-            Some(Endpoint { host: host.into(), address })
+            Some(Endpoint {
+                host: host.into(),
+                address,
+            })
         });
     }
     let mut endpoints = Vec::new();
     while let Some(result) = queries.join_next().await {
-        if let Ok(Some(endpoint)) = result { endpoints.push(endpoint); }
+        if let Ok(Some(endpoint)) = result {
+            endpoints.push(endpoint);
+        }
     }
     endpoints.sort_by(|a, b| a.host.cmp(&b.host));
     endpoints
@@ -469,6 +593,47 @@ struct LanPairingInput {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    MomentsFeed {
+        generation: u64,
+        mode: String,
+    },
+    MomentsUserPage {
+        generation: u64,
+        username: String,
+        #[serde(default, rename = "maxId")]
+        max_id: u64,
+        #[serde(default)]
+        md5: String,
+    },
+    MomentsSync {
+        generation: u64,
+        #[serde(default)]
+        key: String,
+    },
+    MomentsDetail {
+        generation: u64,
+        post: String,
+    },
+    MomentsRecord {
+        generation: u64,
+        id: String,
+        record: Option<String>,
+    },
+    MomentsSubmit {
+        generation: u64,
+        intent: crate::moments::Intent,
+    },
+    MomentsPublish {
+        generation: u64,
+        intent: Box<crate::moments::PublishIntent>,
+    },
+    MomentsForget {
+        generation: u64,
+        id: String,
+    },
+    ContactLabels {
+        generation: u64,
+    },
     Begin {
         lan: Option<LanPairingInput>,
         #[serde(default)]
@@ -477,11 +642,16 @@ enum Request {
     BeginSavedDevice {},
     Poll {},
     Finish {},
-    AcceptDiscovered { account: String },
+    AcceptDiscovered {
+        account: String,
+    },
     SavedStatus {},
     Remember {},
     Forget {},
-    Resume { #[serde(default)] cursor: Vec<u8> },
+    Resume {
+        #[serde(default)]
+        cursor: Vec<u8>,
+    },
     Logout {
         account: String,
         operation: String,
@@ -673,7 +843,10 @@ enum Request {
         intent: crate::friend_inbox::Intent,
     },
     ExpandCard {
-        generation: u64, thread: String, server_id: String, packet: String,
+        generation: u64,
+        thread: String,
+        server_id: String,
+        packet: String,
     },
     Forwarded {
         thread: String,
@@ -765,14 +938,20 @@ impl Drop for SceneRead<'_> {
 impl XMNativeSession {
     fn provision_refreshed_direct(route: &[u8], vault: &[u8], id: [u8; 16]) -> Option<Self> {
         let active = decode_direct(route)?;
-        if active.account == DIRECT_DISCOVERY_ACCOUNT || !direct_routes_match(&decode_direct(vault)?, &active) {
+        if active.account == DIRECT_DISCOVERY_ACCOUNT
+            || !direct_routes_match(&decode_direct(vault)?, &active)
+        {
             return None;
         }
         let mut session = Self::provision_routes(route, None, true)?;
         session.installation = Some(id);
         // Keep the original app-private slot. No credential data is copied
         // or exposed, and the original pins are never used for transport.
-        session.vault = Some(Arc::new(Remembered::new(vault, id, session.allowed.clone())));
+        session.vault = Some(Arc::new(Remembered::new(
+            vault,
+            id,
+            session.allowed.clone(),
+        )));
         session.call_relays = crate::call_voice::RelayRules::phone_direct();
         Some(session)
     }
@@ -780,7 +959,8 @@ impl XMNativeSession {
     fn provision_discovery(seed: &[u8], id: [u8; 16]) -> Option<Self> {
         let profile = decode_direct(seed)?;
         if profile.account != DIRECT_DISCOVERY_ACCOUNT
-            || !profile.summary_model_urls.is_empty() || !profile.keyword_webhook_urls.is_empty()
+            || !profile.summary_model_urls.is_empty()
+            || !profile.keyword_webhook_urls.is_empty()
         {
             return None;
         }
@@ -795,7 +975,11 @@ impl XMNativeSession {
         Self::provision_routes(bytes, installation, false)
     }
 
-    fn provision_routes(bytes: &[u8], installation: Option<[u8; 16]>, direct: bool) -> Option<Self> {
+    fn provision_routes(
+        bytes: &[u8],
+        installation: Option<[u8; 16]>,
+        direct: bool,
+    ) -> Option<Self> {
         let profile: Provisioning = serde_json::from_slice(bytes).ok()?;
         if profile.label.is_empty()
             || profile.label.len() > 80
@@ -815,27 +999,40 @@ impl XMNativeSession {
         // Direct profiles cannot serialize a caller-selected cover host.
         // Only fixed hosts that already have an exact public pin are used.
         let direct_cover_hosts: Vec<String> = if direct {
-            DIRECT_CHANNELS_COVER_HOSTS.iter().copied()
-                .filter(|host| tcp.permits(host, 443)).map(str::to_owned).collect()
-        } else { Vec::new() };
-        let cover_hosts = if direct { &direct_cover_hosts } else { &profile.channels_cover_hosts };
+            DIRECT_CHANNELS_COVER_HOSTS
+                .iter()
+                .copied()
+                .filter(|host| tcp.permits(host, 443))
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let cover_hosts = if direct {
+            &direct_cover_hosts
+        } else {
+            &profile.channels_cover_hosts
+        };
         let mut channels_covers = tcp
-            .channels_covers(
-                cover_hosts,
-                &options.short_host,
-                &options.long_host,
-            )
+            .channels_covers(cover_hosts, &options.short_host, &options.long_host)
             .ok()?;
         // Direct external pins belong only to their own HTTPS clients, not
         // the account transport used by the existing WeChat protocol.
         let allowed = Arc::new(AtomicBool::new(true));
         let tcp = if direct {
             let account = tcp.without_host(DEEPSEEK_SUMMARY_HOST);
-            profile.keyword_webhook_urls.first().and_then(|url| direct_webhook_host(url))
+            profile
+                .keyword_webhook_urls
+                .first()
+                .and_then(|url| direct_webhook_host(url))
                 .map_or(account.clone(), |host| account.without_host(&host))
                 .with_phone_regions(allowed.clone())
-        } else { tcp };
-        if direct { channels_covers.use_direct_recovery(&tcp); }
+        } else {
+            tcp
+        };
+        if direct {
+            channels_covers.use_direct_recovery(&tcp);
+        }
         let connector =
             NativeConnector::with_approved_tcp(options, tcp, profile.device, profile.account)
                 .ok()?;
@@ -884,8 +1081,12 @@ impl XMNativeSession {
         pairing: &mut NativePairing,
         previous: &AccountState,
     ) -> Result<(NativeSession, String), Value> {
-        let vault = self.remembered().ok_or_else(|| vault_problem(VaultError::Unavailable))?;
-        vault.check_device_approval(previous).map_err(vault_problem)?;
+        let vault = self
+            .remembered()
+            .ok_or_else(|| vault_problem(VaultError::Unavailable))?;
+        vault
+            .check_device_approval(previous)
+            .map_err(vault_problem)?;
         let result = self.runtime.block_on(async {
             tokio::select! {
                 biased;
@@ -910,11 +1111,21 @@ impl XMNativeSession {
         if accepted.validate().is_err() || accepted.auto_auth_key.is_empty() {
             return Err(problem("login_exchange_unverified"));
         }
-        let mut session = pairing.bind_verified(accepted.clone(), &previous.own_username, Some(vault.clone()))
+        let mut session = pairing
+            .bind_verified(
+                accepted.clone(),
+                &previous.own_username,
+                Some(vault.clone()),
+            )
             .map_err(session_problem)?;
-        let result = session.bound_account().map(str::to_owned).map_err(session_problem)
+        let result = session
+            .bound_account()
+            .map(str::to_owned)
+            .map_err(session_problem)
             .and_then(|account| {
-                vault.replace_after_device_approval(previous, &accepted).map_err(vault_problem)?;
+                vault
+                    .replace_after_device_approval(previous, &accepted)
+                    .map_err(vault_problem)?;
                 Ok(account)
             });
         match result {
@@ -938,13 +1149,19 @@ impl XMNativeSession {
     fn lock_operation(&self) -> Option<std::sync::MutexGuard<'_, SessionState>> {
         let scene = self.scene.lock().ok()?;
         let state = self.state.try_lock().ok()?;
-        (!scene.paused && self.is_allowed() && !self.foreground.call_only() && !self.foreground.is_passive()).then_some(state)
+        (!scene.paused
+            && self.is_allowed()
+            && !self.foreground.call_only()
+            && !self.foreground.is_passive())
+        .then_some(state)
     }
 
     // Pause only an active idle owner or one with a cancellable read. Never
     // park a mutation whose result could be uncertain, or wait on its lock.
     fn park_scene(&self) -> bool {
-        let Ok(mut scene) = self.scene.lock() else { return false; };
+        let Ok(mut scene) = self.scene.lock() else {
+            return false;
+        };
         if !self.is_allowed() || self.foreground.call_only() {
             return false;
         }
@@ -964,7 +1181,9 @@ impl XMNativeSession {
     }
 
     fn resume_scene(&self) -> bool {
-        let Ok(mut scene) = self.scene.lock() else { return false; };
+        let Ok(mut scene) = self.scene.lock() else {
+            return false;
+        };
         if !self.is_allowed() || !scene.paused || scene.read.is_some() {
             return false;
         }
@@ -988,7 +1207,8 @@ impl XMNativeSession {
         if !matches!(state, SessionState::Pairing(_)) {
             return problem("invalid_state");
         }
-        let SessionState::Pairing(mut pairing) = std::mem::replace(state, SessionState::Closed) else {
+        let SessionState::Pairing(mut pairing) = std::mem::replace(state, SessionState::Closed)
+        else {
             return problem("invalid_state");
         };
         let result = self.runtime.block_on(async {
@@ -1014,7 +1234,11 @@ impl XMNativeSession {
             return problem("account_mismatch");
         };
         let reply = json!({"kind":"discovered", "account":accepted.own_username, "pairedProfile":STANDARD.encode(&profile)});
-        *state = SessionState::Discovered(Box::new(DiscoveredPhone { pairing, accepted, profile }));
+        *state = SessionState::Discovered(Box::new(DiscoveredPhone {
+            pairing,
+            accepted,
+            profile,
+        }));
         reply
     }
 
@@ -1031,7 +1255,11 @@ impl XMNativeSession {
             return problem("account_mismatch");
         }
         let vault = Arc::new(Remembered::new(&staged.profile, id, self.allowed.clone()));
-        let mut session = match staged.pairing.bind_verified(staged.accepted.clone(), account, Some(vault.clone())) {
+        let mut session = match staged.pairing.bind_verified(
+            staged.accepted.clone(),
+            account,
+            Some(vault.clone()),
+        ) {
             Ok(session) => session,
             Err(error) => return session_problem(error),
         };
@@ -1066,9 +1294,7 @@ impl XMNativeSession {
             return problem("invalid_state");
         };
         let pending = session.reserve_logout();
-        let cleared = self
-            .remembered()
-            .is_none_or(|vault| vault.forget().is_ok());
+        let cleared = self.remembered().is_none_or(|vault| vault.forget().is_ok());
         let result = match pending {
             Ok(terminal) if cleared && self.is_allowed() => {
                 let allowed = self.allowed.clone();
@@ -1125,16 +1351,31 @@ impl XMNativeSession {
         let (result, transport) = self.runtime.block_on(async {
             let batch = if let Some((generation, _)) = generation {
                 self.foreground.sync_page(generation, cursor).await
-            } else { None };
+            } else {
+                None
+            };
             if batch.is_none() && (long_only || self.foreground.is_passive()) {
                 return (Err(SessionError::TransportUnavailable), "LONG");
             }
             let transport = if batch.is_some() { "LONG" } else { "SHORT" };
-            let metadata = generation.and_then(|(generation, started)| started.map(|at| (generation, at)));
-            let ringing = metadata.and_then(|(generation, _)| self.foreground.launch_call_permit(generation))
+            let metadata =
+                generation.and_then(|(generation, started)| started.map(|at| (generation, at)));
+            let ringing = metadata
+                .and_then(|(generation, _)| self.foreground.launch_call_permit(generation))
                 .map(|permit| (permit, self.call_relays.clone()));
-            (session.sync_json(cursor, self.allowed.clone(), scope.clone(), metadata, batch, ringing).await,
-             transport)
+            (
+                session
+                    .sync_json(
+                        cursor,
+                        self.allowed.clone(),
+                        scope.clone(),
+                        metadata,
+                        batch,
+                        ringing,
+                    )
+                    .await,
+                transport,
+            )
         });
         match result {
             Ok(data) if current() => match serde_json::from_slice::<Value>(&data) {
@@ -1146,7 +1387,7 @@ impl XMNativeSession {
                 let mut response = session_problem(error);
                 response["syncTransport"] = json!(transport);
                 response
-            },
+            }
             Ok(_) => problem("cancelled"),
         }
     }
@@ -1375,7 +1616,11 @@ impl XMNativeSession {
             return problem("cancelled");
         }
         let transcoded = input.transcoded;
-        let input = FileLookupInput { thread: input.thread, server_id: input.server_id, packet: input.packet };
+        let input = FileLookupInput {
+            thread: input.thread,
+            server_id: input.server_id,
+            packet: input.packet,
+        };
         let Some(packet) = picture_packet(&input) else {
             return problem("invalid_request");
         };
@@ -1385,12 +1630,30 @@ impl XMNativeSession {
         let SessionState::Active(session) = &*state else {
             return problem("invalid_state");
         };
-        let locator = (input.thread.as_str(), input.server_id.as_str(), packet.as_slice());
+        let locator = (
+            input.thread.as_str(),
+            input.server_id.as_str(),
+            packet.as_slice(),
+        );
         let outcome = self.runtime.block_on(async {
             if transcoded {
-                session.download_transcoded_picture_into(locator, file, self.allowed.clone(), allowed.clone()).await
+                session
+                    .download_transcoded_picture_into(
+                        locator,
+                        file,
+                        self.allowed.clone(),
+                        allowed.clone(),
+                    )
+                    .await
             } else {
-                session.download_original_picture_into(locator, file, self.allowed.clone(), allowed.clone()).await
+                session
+                    .download_original_picture_into(
+                        locator,
+                        file,
+                        self.allowed.clone(),
+                        allowed.clone(),
+                    )
+                    .await
             }
         });
         if !self.is_allowed() || !allowed.load(Ordering::Acquire) {
@@ -1403,7 +1666,11 @@ impl XMNativeSession {
                     "format": format
                 })
             }),
-            if transcoded { "verifiedTranscodedPicture" } else { "verifiedPicture" },
+            if transcoded {
+                "verifiedTranscodedPicture"
+            } else {
+                "verifiedPicture"
+            },
         )
     }
 
@@ -1533,7 +1800,11 @@ impl XMNativeSession {
         )))
     }
 
-    fn fetch_voice(&self, scoped: VoiceRead, allowed: Arc<AtomicBool>) -> Result<Vec<u8>, SessionError> {
+    fn fetch_voice(
+        &self,
+        scoped: VoiceRead,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, SessionError> {
         let input = scoped.media;
         if tokio::runtime::Handle::try_current().is_ok()
             || !self.is_allowed()
@@ -1546,21 +1817,23 @@ impl XMNativeSession {
         let SessionState::Active(session) = &mut *state else {
             return Err(SessionError::Terminal);
         };
-        let packet = STANDARD.decode(input.packet).map_err(|_| SessionError::InvalidPage)?;
-        let output = self
-            .runtime
-            .block_on(session.download_voice(
-                &input.thread,
-                &input.server_id,
-                &packet,
-                self.allowed.clone(),
-                allowed.clone(),
-                crate::voices::DownloadOptions {
-                    reservation: scoped.reservation,
-                    preserve_encoded: scoped.encoded,
-                },
-            ))?;
-        (self.is_allowed() && allowed.load(Ordering::Acquire)).then_some(output).ok_or(SessionError::Terminal)
+        let packet = STANDARD
+            .decode(input.packet)
+            .map_err(|_| SessionError::InvalidPage)?;
+        let output = self.runtime.block_on(session.download_voice(
+            &input.thread,
+            &input.server_id,
+            &packet,
+            self.allowed.clone(),
+            allowed.clone(),
+            crate::voices::DownloadOptions {
+                reservation: scoped.reservation,
+                preserve_encoded: scoped.encoded,
+            },
+        ))?;
+        (self.is_allowed() && allowed.load(Ordering::Acquire))
+            .then_some(output)
+            .ok_or(SessionError::Terminal)
     }
 
     fn send_sticker(&self, input: PictureInput, gif: &[u8]) -> Value {
@@ -1591,24 +1864,51 @@ impl XMNativeSession {
         )))
     }
 
-    fn fetch_sticker(&self, scoped: BudgetedRead, allowed: Arc<AtomicBool>, trace: &crate::stickers::ReadTrace) -> Result<Vec<u8>, crate::stickers::ReadError> {
+    fn fetch_sticker(
+        &self,
+        scoped: BudgetedRead,
+        allowed: Arc<AtomicBool>,
+        trace: &crate::stickers::ReadTrace,
+    ) -> Result<Vec<u8>, crate::stickers::ReadError> {
         use crate::stickers::ReadError;
         let input = scoped.media;
-        if tokio::runtime::Handle::try_current().is_ok() || !self.is_allowed() || !allowed.load(Ordering::Acquire) {
+        if tokio::runtime::Handle::try_current().is_ok()
+            || !self.is_allowed()
+            || !allowed.load(Ordering::Acquire)
+        {
             return Err(ReadError::Cancelled);
         }
-        if input.packet.len() > crate::stickers::MAX_PACKET.div_ceil(3) * 4 { return Err(ReadError::NoSource); }
+        if input.packet.len() > crate::stickers::MAX_PACKET.div_ceil(3) * 4 {
+            return Err(ReadError::NoSource);
+        }
         let mut state = self.lock_operation().ok_or_else(|| {
-            if self.is_allowed() && allowed.load(Ordering::Acquire) { ReadError::Busy }
-            else { ReadError::Cancelled }
+            if self.is_allowed() && allowed.load(Ordering::Acquire) {
+                ReadError::Busy
+            } else {
+                ReadError::Cancelled
+            }
         })?;
-        let SessionState::Active(session) = &mut *state else { return Err(ReadError::Cancelled); };
-        let packet = STANDARD.decode(input.packet).map_err(|_| ReadError::NoSource)?;
+        let SessionState::Active(session) = &mut *state else {
+            return Err(ReadError::Cancelled);
+        };
+        let packet = STANDARD
+            .decode(input.packet)
+            .map_err(|_| ReadError::NoSource)?;
         let bytes = self.runtime.block_on(session.download_sticker(
-            &input.thread, &input.server_id, &packet, self.allowed.clone(), allowed.clone(),
-            scoped.reservation, (scoped.preview, scoped.recover_length), trace,
+            &input.thread,
+            &input.server_id,
+            &packet,
+            self.allowed.clone(),
+            allowed.clone(),
+            scoped.reservation,
+            (scoped.preview, scoped.recover_length),
+            trace,
         ))?;
-        if self.is_allowed() && allowed.load(Ordering::Acquire) { Ok(bytes) } else { Err(ReadError::Cancelled) }
+        if self.is_allowed() && allowed.load(Ordering::Acquire) {
+            Ok(bytes)
+        } else {
+            Err(ReadError::Cancelled)
+        }
     }
 
     fn fetch_picture(&self, input: PictureRead, allowed: Arc<AtomicBool>) -> Value {
@@ -1684,7 +1984,8 @@ impl XMNativeSession {
                     transfer.1.clone(),
                 )
                 .await?;
-            let receipt = crate::channels_playback::stage_verified(&verified, &mut sink, current).await;
+            let receipt =
+                crate::channels_playback::stage_verified(&verified, &mut sink, current).await;
             if !current() {
                 sink.discard().await;
                 return Err(SessionError::Terminal);
@@ -1726,10 +2027,18 @@ impl XMNativeSession {
         if tokio::runtime::Handle::try_current().is_ok() || !self.is_allowed() {
             return problem("cancelled");
         }
-        let Ok(mut scene) = self.scene.lock() else { return problem("cancelled"); };
-        if scene.paused || !self.is_allowed() || (self.foreground.call_only() && !matches!(
-            &request, Request::VoiceCallState { .. } | Request::EndVoiceCall { .. }
-        )) || (self.foreground.is_passive() && !matches!(&request, Request::PassiveSync { .. })) {
+        let Ok(mut scene) = self.scene.lock() else {
+            return problem("cancelled");
+        };
+        if scene.paused
+            || !self.is_allowed()
+            || (self.foreground.call_only()
+                && !matches!(
+                    &request,
+                    Request::VoiceCallState { .. } | Request::EndVoiceCall { .. }
+                ))
+            || (self.foreground.is_passive() && !matches!(&request, Request::PassiveSync { .. }))
+        {
             return problem("cancelled");
         }
         let Ok(mut state) = self.state.try_lock() else {
@@ -1737,16 +2046,35 @@ impl XMNativeSession {
         };
         // Scoped reads already stop with their foreground permit. Plain sync
         // and roster reads use the read's own one-way permit instead.
-        let scene_read = if matches!(&*state, SessionState::Active(_)) && matches!(
-            &request,
-            Request::Sync { .. } | Request::ForegroundSync { .. } | Request::PassiveSync { .. } | Request::ForegroundHeartbeat { .. } |
-            Request::StartPush { .. } | Request::PushSnapshot { .. } |
-            Request::ContactChanges { .. } | Request::ContactChangeLookup { .. } |
-            Request::Directory { .. } |
-            Request::OwnAccountNickname { .. } | Request::ConversationContacts { .. } |
-            Request::DirectoryNames { .. } | Request::GroupAnnouncement { .. } | Request::Roster { .. } |
-            Request::AvatarPreview { .. } | Request::ChannelsCover { .. }
-        ) {
+        let scene_read = if matches!(&*state, SessionState::Active(_))
+            && matches!(
+                &request,
+                Request::Sync { .. }
+                    | Request::ForegroundSync { .. }
+                    | Request::PassiveSync { .. }
+                    | Request::ForegroundHeartbeat { .. }
+                    | Request::StartPush { .. }
+                    | Request::PushSnapshot { .. }
+                    | Request::ContactChanges { .. }
+                    | Request::ContactChangeLookup { .. }
+                    | Request::Directory { .. }
+                    | Request::MomentsFeed { .. }
+                    | Request::MomentsUserPage { .. }
+                    | Request::MomentsSync { .. }
+                    | Request::MomentsDetail { .. }
+                    | Request::MomentsRecord { .. }
+                    | Request::MomentsSubmit { .. }
+                    | Request::MomentsPublish { .. }
+                    | Request::MomentsForget { .. }
+                    | Request::ContactLabels { .. }
+                    | Request::OwnAccountNickname { .. }
+                    | Request::ConversationContacts { .. }
+                    | Request::DirectoryNames { .. }
+                    | Request::GroupAnnouncement { .. }
+                    | Request::Roster { .. }
+                    | Request::AvatarPreview { .. }
+                    | Request::ChannelsCover { .. }
+            ) {
             let permit = Arc::new(AtomicBool::new(true));
             scene.read = Some(permit.clone());
             Some(SceneRead(&self.scene, permit))
@@ -1763,7 +2091,10 @@ impl XMNativeSession {
                 let Some(renewal) = PairingRenewal::new(qr_refreshes) else {
                     return problem("invalid_configuration");
                 };
-                let lan = match lan.map(|scope| wechat_protocol::LanLoginPeer::new(scope.local, scope.scanner)).transpose() {
+                let lan = match lan
+                    .map(|scope| wechat_protocol::LanLoginPeer::new(scope.local, scope.scanner))
+                    .transpose()
+                {
                     Ok(scope) => scope,
                     Err(_) => return problem("lan_configuration"),
                 };
@@ -1833,7 +2164,11 @@ impl XMNativeSession {
                     },
                     Err((SessionError::SavedDeviceTrustRejected, step)) => {
                         match vault.forget_rejected_device(&accepted) {
-                            Ok(()) => connection_problem(SessionError::SavedDeviceTrustRejected, step, None),
+                            Ok(()) => connection_problem(
+                                SessionError::SavedDeviceTrustRejected,
+                                step,
+                                None,
+                            ),
                             Err(error) => vault_problem(error),
                         }
                     }
@@ -1856,27 +2191,40 @@ impl XMNativeSession {
                     return problem("cancelled");
                 }
                 match result {
-                    Ok(PairingObservation::Renewed) => match pairing_challenge(pairing, "challenge_renewed") {
-                        Ok(reply) => reply,
-                        Err(code) => {
-                            *state = SessionState::Closed;
-                            problem(code)
+                    Ok(PairingObservation::Renewed) => {
+                        match pairing_challenge(pairing, "challenge_renewed") {
+                            Ok(reply) => reply,
+                            Err(code) => {
+                                *state = SessionState::Closed;
+                                problem(code)
+                            }
                         }
-                    },
+                    }
                     Ok(PairingObservation::RenewalFailed) => {
                         *state = SessionState::Closed;
                         problem("qr_refresh_failed")
                     }
-                    Ok(PairingObservation::State(status @ (LoginStatus::Pending | LoginStatus::Scanned | LoginStatus::Approved))) => {
+                    Ok(PairingObservation::State(
+                        status @ (LoginStatus::Pending
+                        | LoginStatus::Scanned
+                        | LoginStatus::Approved),
+                    )) => {
                         let Some((scan, approve)) = pairing.remaining_seconds() else {
                             *state = SessionState::Closed;
                             return problem("expired");
                         };
-                        let (kind, remaining) = pairing_poll_status(pairing.saved_device().is_some(), status, scan, approve);
+                        let (kind, remaining) = pairing_poll_status(
+                            pairing.saved_device().is_some(),
+                            status,
+                            scan,
+                            approve,
+                        );
                         // A pending reply can land exactly at the scan
                         // deadline. Let the opted-in client make its one
                         // bounded expiry check; don't show an expired QR.
-                        if remaining == 0 && !(status == LoginStatus::Pending && pairing.renewals_remaining() > 0) {
+                        if remaining == 0
+                            && !(status == LoginStatus::Pending && pairing.renewals_remaining() > 0)
+                        {
                             *state = SessionState::Closed;
                             return problem("expired");
                         }
@@ -1924,7 +2272,9 @@ impl XMNativeSession {
                             return problem("account_mismatch");
                         };
                         let result = json!({"kind":"connected","account":account});
-                        if self.direct_cdn { session.enable_direct_cdn(self.allowed.clone()); }
+                        if self.direct_cdn {
+                            session.enable_direct_cdn(self.allowed.clone());
+                        }
                         *state = SessionState::Active(session);
                         result
                     }
@@ -1935,12 +2285,16 @@ impl XMNativeSession {
                     }
                     Ok(PairingCompletion::DifferentAccount(id)) => {
                         *state = SessionState::Closed;
-                        if !self.is_allowed() { return problem("cancelled"); }
+                        if !self.is_allowed() {
+                            return problem("cancelled");
+                        }
                         pairing_account_mismatch(self.direct_cdn, &id)
                     }
                     Ok(PairingCompletion::ExchangeFailed(failure)) => {
                         *state = SessionState::Closed;
-                        if !self.is_allowed() { return problem("cancelled"); }
+                        if !self.is_allowed() {
+                            return problem("cancelled");
+                        }
                         let mut result = problem(failure.error);
                         result["pairingDiagnosticCode"] = json!(failure.code);
                         result
@@ -1959,12 +2313,10 @@ impl XMNativeSession {
                 match vault.status() {
                     Ok(()) => json!({"kind":"saved"}),
                     Err(VaultError::Missing) => json!({"kind":"not_saved"}),
-                    Err(VaultError::Invalid) if self.direct_cdn => {
-                        match vault.forget() {
-                            Ok(()) => vault_problem(VaultError::Invalid),
-                            Err(error) => vault_problem(error),
-                        }
-                    }
+                    Err(VaultError::Invalid) if self.direct_cdn => match vault.forget() {
+                        Ok(()) => vault_problem(VaultError::Invalid),
+                        Err(error) => vault_problem(error),
+                    },
                     Err(error) => vault_problem(error),
                 }
             }
@@ -2027,7 +2379,9 @@ impl XMNativeSession {
                             return problem("account_mismatch");
                         };
                         let result = json!({"kind":"connected","account":account});
-                        if self.direct_cdn { session.enable_direct_cdn(self.allowed.clone()); }
+                        if self.direct_cdn {
+                            session.enable_direct_cdn(self.allowed.clone());
+                        }
                         *state = SessionState::Active(session);
                         result
                     }
@@ -2035,13 +2389,19 @@ impl XMNativeSession {
                         let _ = self.runtime.block_on(session.shutdown());
                         problem("cancelled")
                     }
-                    Err((SessionError::ServiceRequiresApproval, step @ ConnectionStep::RestoreRenew))
-                        if self.direct_cdn =>
-                    {
-                        if !self.is_allowed() { return problem("cancelled"); }
+                    Err((
+                        SessionError::ServiceRequiresApproval,
+                        step @ ConnectionStep::RestoreRenew,
+                    )) if self.direct_cdn => {
+                        if !self.is_allowed() {
+                            return problem("cancelled");
+                        }
                         *state = SessionState::Ready(connector, label);
-                        connection_problem(SessionError::ServiceRequiresApproval, step,
-                                           Some("saved_device_approval_required"))
+                        connection_problem(
+                            SessionError::ServiceRequiresApproval,
+                            step,
+                            Some("saved_device_approval_required"),
+                        )
                     }
                     Err((SessionError::ServiceRequiresApproval, _)) if !self.direct_cdn => {
                         if let Err(error) = vault.forget() {
@@ -2052,11 +2412,15 @@ impl XMNativeSession {
                     Err((error, step)) => {
                         // A temporary failure must leave the exact same route,
                         // device and vault available for a bounded resume.
-                        if self.is_allowed() && matches!(error, SessionError::TransportUnavailable) {
+                        if self.is_allowed() && matches!(error, SessionError::TransportUnavailable)
+                        {
                             *state = SessionState::Ready(connector, label);
                         }
-                        if self.direct_cdn { connection_problem(error, step, None) }
-                        else { session_problem(error) }
+                        if self.direct_cdn {
+                            connection_problem(error, step, None)
+                        } else {
+                            session_problem(error)
+                        }
                     }
                 }
             }
@@ -2075,21 +2439,21 @@ impl XMNativeSession {
                 let SessionState::Active(session) = &mut *state else {
                     return problem("invalid_state");
                 };
-                let phase =
-                    self.foreground
-                        .launch_call_permit(generation)
-                        .map_or(Phase::NotSubmitted, |scope| {
-                            session.answer_voice(
-                                generation,
-                                &account,
-                                &id,
-                                &caller,
-                                video,
-                                self.allowed.clone(),
-                                scope,
-                                self.call_relays.clone(),
-                            )
-                        });
+                let phase = self.foreground.launch_call_permit(generation).map_or(
+                    Phase::NotSubmitted,
+                    |scope| {
+                        session.answer_voice(
+                            generation,
+                            &account,
+                            &id,
+                            &caller,
+                            video,
+                            self.allowed.clone(),
+                            scope,
+                            self.call_relays.clone(),
+                        )
+                    },
+                );
                 json!({"kind":"voice_call","voiceCall":{"id":id,"phase":phase}})
             }
             Request::JoinConference {
@@ -2107,22 +2471,22 @@ impl XMNativeSession {
                 let SessionState::Active(session) = &mut *state else {
                     return problem("invalid_state");
                 };
-                let phase =
-                    self.foreground
-                        .launch_call_permit(generation)
-                        .map_or(Phase::NotSubmitted, |scope| {
-                            session.join_conference(
-                                generation,
-                                &account,
-                                &id,
-                                &group,
-                                &caller,
-                                video,
-                                self.allowed.clone(),
-                                scope,
-                                self.call_relays.clone(),
-                            )
-                        });
+                let phase = self.foreground.launch_call_permit(generation).map_or(
+                    Phase::NotSubmitted,
+                    |scope| {
+                        session.join_conference(
+                            generation,
+                            &account,
+                            &id,
+                            &group,
+                            &caller,
+                            video,
+                            self.allowed.clone(),
+                            scope,
+                            self.call_relays.clone(),
+                        )
+                    },
+                );
                 json!({"kind":"voice_call","voiceCall":{"id":id,"phase":phase}})
             }
             Request::CreateConference {
@@ -2141,23 +2505,23 @@ impl XMNativeSession {
                 let SessionState::Active(session) = &mut *state else {
                     return problem("invalid_state");
                 };
-                let phase =
-                    self.foreground
-                        .launch_call_permit(generation)
-                        .map_or(Phase::NotSubmitted, |scope| {
-                            session.create_conference(
-                                generation,
-                                &account,
-                                &id,
-                                &group,
-                                invitees,
-                                created_at,
-                                video,
-                                self.allowed.clone(),
-                                scope,
-                                self.call_relays.clone(),
-                            )
-                        });
+                let phase = self.foreground.launch_call_permit(generation).map_or(
+                    Phase::NotSubmitted,
+                    |scope| {
+                        session.create_conference(
+                            generation,
+                            &account,
+                            &id,
+                            &group,
+                            invitees,
+                            created_at,
+                            video,
+                            self.allowed.clone(),
+                            scope,
+                            self.call_relays.clone(),
+                        )
+                    },
+                );
                 json!({"kind":"voice_call","voiceCall":{"id":id,"phase":phase}})
             }
             Request::InviteConferenceMembers {
@@ -2207,24 +2571,28 @@ impl XMNativeSession {
                 if let Some(installation) = self.installation {
                     session.bind_call_installation(installation);
                 }
-                let result =
-                    self.foreground
-                        .launch_call_permit(generation)
-                        .map_or(Err("CALL-FOREGROUND"), |scope| {
-                            session.dial_voice(
-                                generation,
-                                &account,
-                                &id,
-                                &peer,
-                                &confirmed_peer,
-                                created_at,
-                                video,
-                                self.allowed.clone(),
-                                scope,
-                                self.call_relays.clone(),
-                            )
-                        });
-                let phase = if result.is_ok() { Phase::Connecting } else { Phase::NotSubmitted };
+                let result = self.foreground.launch_call_permit(generation).map_or(
+                    Err("CALL-FOREGROUND"),
+                    |scope| {
+                        session.dial_voice(
+                            generation,
+                            &account,
+                            &id,
+                            &peer,
+                            &confirmed_peer,
+                            created_at,
+                            video,
+                            self.allowed.clone(),
+                            scope,
+                            self.call_relays.clone(),
+                        )
+                    },
+                );
+                let phase = if result.is_ok() {
+                    Phase::Connecting
+                } else {
+                    Phase::NotSubmitted
+                };
                 json!({"kind":"voice_call","voiceCall":{"id":id,"phase":phase,"diagnostic":result.err()}})
             }
             Request::VoiceCallState { generation, id } => {
@@ -2237,7 +2605,9 @@ impl XMNativeSession {
                 let Some(call) = session.voice_call(&id, generation) else {
                     return if session.prepared_offer_ended(&id, generation) {
                         json!({"kind":"ringing_ended"})
-                    } else { problem("invalid_state") };
+                    } else {
+                        problem("invalid_state")
+                    };
                 };
                 json!({"kind":"voice_call","voiceCall":{"id":id,"phase":call.phase(),"diagnostic":call.diagnostic(),
                     "invitationSummary":call.invitation_summary(), "inviteResult":call.invite_result(),
@@ -2247,7 +2617,8 @@ impl XMNativeSession {
                 if !valid_call_id(&id) {
                     return problem("invalid_request");
                 }
-                if self.foreground.call_only() && !self.foreground.may_observe_call(generation, &id) {
+                if self.foreground.call_only() && !self.foreground.may_observe_call(generation, &id)
+                {
                     return problem("cancelled");
                 }
                 let SessionState::Active(session) = &*state else {
@@ -2297,7 +2668,13 @@ impl XMNativeSession {
                 );
                 json!({"kind":"decline_call","callDecline":{ "account":account, "id":id, "caller":caller, "outcome":result, "video":video }})
             }
-            Request::Sync { cursor } => self.sync(&mut state, &cursor, scene_read.as_ref().map(|read| read.1.clone()), None, false),
+            Request::Sync { cursor } => self.sync(
+                &mut state,
+                &cursor,
+                scene_read.as_ref().map(|read| read.1.clone()),
+                None,
+                false,
+            ),
             Request::ForegroundSync { generation, cursor } => {
                 let Some((scope, started_at)) = self.foreground.sync_permit(generation) else {
                     return problem("cancelled");
@@ -2311,11 +2688,21 @@ impl XMNativeSession {
                 )
             }
             Request::PassiveSync { generation, cursor } => {
-                let Some(scope) = self.foreground.passive_permit(generation) else { return problem("cancelled"); };
-                self.sync(&mut state, &cursor, Some(scope), Some((generation, None)), true)
+                let Some(scope) = self.foreground.passive_permit(generation) else {
+                    return problem("cancelled");
+                };
+                self.sync(
+                    &mut state,
+                    &cursor,
+                    Some(scope),
+                    Some((generation, None)),
+                    true,
+                )
             }
             Request::ForegroundHeartbeat { generation, cursor } => {
-                let Some((scope, mut stop, listening)) = self.foreground.heartbeat_scope(generation) else {
+                let Some((scope, mut stop, listening)) =
+                    self.foreground.heartbeat_scope(generation)
+                else {
                     return problem("cancelled");
                 };
                 let SessionState::Active(session) = &*state else {
@@ -2408,11 +2795,17 @@ impl XMNativeSession {
                     Err(error) => push_problem(error),
                 }
             }
-            Request::Directory { contacts, rooms, generation } => {
+            Request::Directory {
+                contacts,
+                rooms,
+                generation,
+            } => {
                 let SessionState::Active(session) = &mut *state else {
                     return problem("invalid_state");
                 };
-                let Some(read) = scene_read.as_ref() else { return problem("cancelled"); };
+                let Some(read) = scene_read.as_ref() else {
+                    return problem("cancelled");
+                };
                 let scene = read.1.clone();
                 let scope = match generation {
                     Some(generation) => match self.foreground.permit(generation) {
@@ -2422,14 +2815,20 @@ impl XMNativeSession {
                     None => None,
                 };
                 let allowed = self.allowed.clone();
-                let current = move || allowed.load(Ordering::Acquire) && scene.load(Ordering::Acquire)
-                    && scope.as_ref().is_none_or(|permit| permit.load(Ordering::Acquire));
-                let result = self.runtime.block_on(session.directory_page(contacts, rooms, current.clone()));
-                if !current() { return problem("cancelled"); }
-                self.read_result(
-                    result,
-                    "directory",
-                )
+                let current = move || {
+                    allowed.load(Ordering::Acquire)
+                        && scene.load(Ordering::Acquire)
+                        && scope
+                            .as_ref()
+                            .is_none_or(|permit| permit.load(Ordering::Acquire))
+                };
+                let result =
+                    self.runtime
+                        .block_on(session.directory_page(contacts, rooms, current.clone()));
+                if !current() {
+                    return problem("cancelled");
+                }
+                self.read_result(result, "directory")
             }
             Request::CreateChatroom { intent } => {
                 let SessionState::Active(session) = &mut *state else {
@@ -2550,6 +2949,246 @@ impl XMNativeSession {
                     .block_on(session.submit_remark(intent, self.allowed.clone()));
                 json!({"kind":"remark_outcome","remarkOutcome":result})
             }
+            Request::MomentsRecord {
+                generation,
+                id,
+                record,
+            } => {
+                if id != "cursor"
+                    && (id.len() > 20
+                        || id
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|n| *n > 0 && n.to_string() == id)
+                            .is_none())
+                {
+                    return problem("invalid_archive_record");
+                }
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let current = || {
+                    self.is_allowed()
+                        && scope.load(Ordering::Acquire)
+                        && scene_read
+                            .as_ref()
+                            .is_some_and(|r| r.1.load(Ordering::Acquire))
+                };
+                if !current() {
+                    return problem("cancelled");
+                }
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                let Some(vault) = self.vault.as_ref().or_else(|| self.discovery_vault.get()) else {
+                    return problem("storage_unavailable");
+                };
+                let Ok(key) = vault.moments_key(session.moments_account()) else {
+                    return problem("storage_unavailable");
+                };
+                let aad = format!("moments-record-v1\0{}\0{}", session.moments_account(), id);
+                let work = (|| -> anyhow::Result<Value> {
+                    if let Some(record) = record {
+                        anyhow::ensure!(record.len() <= 1500000, "Record limit");
+                        let sealed = STANDARD.decode(record)?;
+                        anyhow::ensure!(sealed.len() >= 28, "Invalid archive record");
+                        let plain = zeroize::Zeroizing::new(wechat_protocol::crypto::gcm_open(
+                            &key,
+                            &sealed[..12],
+                            aad.as_bytes(),
+                            &sealed[12..sealed.len() - 16],
+                            &sealed[sealed.len() - 16..],
+                        )?);
+                        anyhow::ensure!(current(), "Cancelled");
+                        session
+                            .restore_moments_record(&id, &plain)
+                            .map_err(|_| anyhow::anyhow!("Invalid archive record"))?;
+                        Ok(json!({"kind":"moments_restored","account":session.moments_account()}))
+                    } else {
+                        let plain = zeroize::Zeroizing::new(
+                            session
+                                .moments_record(&id)
+                                .map_err(|_| anyhow::anyhow!("Invalid archive record"))?,
+                        );
+                        let iv = wechat_protocol::crypto::random::<12>()?;
+                        let (cipher, tag) =
+                            wechat_protocol::crypto::gcm_seal(&key, &iv, aad.as_bytes(), &plain)?;
+                        let mut sealed = iv.to_vec();
+                        sealed.extend(cipher);
+                        sealed.extend(tag);
+                        Ok(
+                            json!({"kind":"moments_record","account":session.moments_account(),"momentsRecord":STANDARD.encode(sealed)}),
+                        )
+                    }
+                })();
+                if !current() {
+                    return problem("cancelled");
+                }
+                work.unwrap_or_else(|_| problem("invalid_archive_record"))
+            }
+            Request::MomentsFeed { generation, mode } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                let scene_scope = scene_read
+                    .as_ref()
+                    .map(|r| r.1.clone())
+                    .unwrap_or_else(|| scope.clone());
+                match self.runtime.block_on(session.moments_feed(
+                    &mode,
+                    self.allowed.clone(),
+                    scope,
+                    scene_scope,
+                )) {
+                    Ok(v) => v,
+                    Err(error) => session_problem(error),
+                }
+            }
+            Request::MomentsUserPage {
+                generation,
+                username,
+                max_id,
+                md5,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                let scene_scope = scene_read
+                    .as_ref()
+                    .map(|r| r.1.clone())
+                    .unwrap_or_else(|| scope.clone());
+                match self.runtime.block_on(session.moments_user_page(
+                    username,
+                    max_id,
+                    md5,
+                    self.allowed.clone(),
+                    scope,
+                    scene_scope,
+                )) {
+                    Ok(v) => v,
+                    Err(error) => session_problem(error),
+                }
+            }
+            Request::MomentsSync { generation, key } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                let scene_scope = scene_read
+                    .as_ref()
+                    .map(|r| r.1.clone())
+                    .unwrap_or_else(|| scope.clone());
+                match self.runtime.block_on(session.moments_sync(
+                    key,
+                    self.allowed.clone(),
+                    scope,
+                    scene_scope,
+                )) {
+                    Ok(v) => v,
+                    Err(error) => session_problem(error),
+                }
+            }
+            Request::MomentsDetail { generation, post } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                let scene_scope = scene_read
+                    .as_ref()
+                    .map(|r| r.1.clone())
+                    .unwrap_or_else(|| scope.clone());
+                match self.runtime.block_on(session.moments_detail(
+                    post,
+                    self.allowed.clone(),
+                    scope,
+                    scene_scope,
+                )) {
+                    Ok(v) => v,
+                    Err(error) => session_problem(error),
+                }
+            }
+            Request::MomentsSubmit { generation, intent } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                let scene_scope = scene_read
+                    .as_ref()
+                    .map(|r| r.1.clone())
+                    .unwrap_or_else(|| scope.clone());
+                self.runtime.block_on(session.moments_submit(
+                    intent,
+                    self.allowed.clone(),
+                    scope,
+                    scene_scope,
+                ))
+            }
+            Request::MomentsPublish { generation, intent } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                let scene_scope = scene_read
+                    .as_ref()
+                    .map(|r| r.1.clone())
+                    .unwrap_or_else(|| scope.clone());
+                self.runtime.block_on(session.moments_publish(
+                    *intent,
+                    &[],
+                    self.allowed.clone(),
+                    scope,
+                    scene_scope,
+                    None,
+                ))
+            }
+            Request::MomentsForget { generation, id } => {
+                if self.foreground.permit(generation).is_none() {
+                    return problem("cancelled");
+                }
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                match session.moments_forget(&id) {
+                    Ok(v) => v,
+                    Err(error) => session_problem(error),
+                }
+            }
+            Request::ContactLabels { generation } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
+                match self.runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(8),
+                        session.contact_labels(self.allowed.clone(), scope.clone()),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(labels)) if self.is_allowed() && scope.load(Ordering::Acquire) => {
+                        json!({"kind":"contact_labels","account":session.moments_account(),"labels":labels})
+                    }
+                    Ok(Ok(_)) => problem("cancelled"),
+                    Ok(Err(error)) => session_problem(error),
+                    Err(_) => problem("busy"),
+                }
+            }
             Request::OwnAccountNickname { generation } => {
                 let Some(scope) = self.foreground.permit(generation) else {
                     return problem("cancelled");
@@ -2627,10 +3266,15 @@ impl XMNativeSession {
                 let Some(scope) = self.foreground.permit(generation) else {
                     return problem("cancelled");
                 };
-                let SessionState::Active(session) = &*state else { return problem("invalid_state"); };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
                 match self.runtime.block_on(async {
-                    tokio::time::timeout(Duration::from_secs(18),
-                        session.group_announcement(&room, self.allowed.clone(), scope.clone())).await
+                    tokio::time::timeout(
+                        Duration::from_secs(18),
+                        session.group_announcement(&room, self.allowed.clone(), scope.clone()),
+                    )
+                    .await
                 }) {
                     Ok(Ok(announcement)) if self.is_allowed() && scope.load(Ordering::Acquire) => {
                         json!({"kind":"group_announcement", "groupAnnouncement":announcement})
@@ -2643,7 +3287,8 @@ impl XMNativeSession {
             Request::Roster { room, generation } => {
                 let scope = match generation {
                     Some(generation) => match self.foreground.permit(generation) {
-                        Some(scope) => Some(scope), None => return problem("cancelled"),
+                        Some(scope) => Some(scope),
+                        None => return problem("cancelled"),
                     },
                     None => None,
                 };
@@ -2651,15 +3296,27 @@ impl XMNativeSession {
                 let SessionState::Active(session) = &mut *state else {
                     return problem("invalid_state");
                 };
-                let Some(read) = scene_read.as_ref() else { return problem("cancelled"); };
+                let Some(read) = scene_read.as_ref() else {
+                    return problem("cancelled");
+                };
                 let allowed = self.allowed.clone();
                 let permit = read.1.clone();
-                let result = self.runtime.block_on(session.room_roster(&room, generation.is_some(), move || {
-                    allowed.load(Ordering::Acquire) && permit.load(Ordering::Acquire)
-                        && scope.as_ref().is_none_or(|gate| gate.load(Ordering::Acquire))
-                }));
+                let result = self.runtime.block_on(session.room_roster(
+                    &room,
+                    generation.is_some(),
+                    move || {
+                        allowed.load(Ordering::Acquire)
+                            && permit.load(Ordering::Acquire)
+                            && scope
+                                .as_ref()
+                                .is_none_or(|gate| gate.load(Ordering::Acquire))
+                    },
+                ));
                 if !read.1.load(Ordering::Acquire)
-                    || allow_result.is_some_and(|gate| !gate.load(Ordering::Acquire)) { return problem("cancelled"); }
+                    || allow_result.is_some_and(|gate| !gate.load(Ordering::Acquire))
+                {
+                    return problem("cancelled");
+                }
                 self.read_result(result, "roster")
             }
             Request::AvatarPreview {
@@ -2792,16 +3449,34 @@ impl XMNativeSession {
                     json!({"kind":outcome.kind()})
                 }
             }
-            Request::ExpandCard { generation, thread, server_id, packet } => {
-                let Some(scope) = self.foreground.permit(generation) else { return problem("cancelled"); };
-                let SessionState::Active(session) = &*state else { return problem("invalid_state"); };
+            Request::ExpandCard {
+                generation,
+                thread,
+                server_id,
+                packet,
+            } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
                 if packet.len() > crate::forwarded_card::MAX_PACKET.div_ceil(3) * 4 {
                     return problem("invalid_request");
                 }
-                let Ok(packet) = STANDARD.decode(packet) else { return problem("invalid_request"); };
-                self.read_result(self.runtime.block_on(session.expand_big_xml(
-                    &thread, &server_id, &packet, self.allowed.clone(), scope,
-                )), "expanded")
+                let Ok(packet) = STANDARD.decode(packet) else {
+                    return problem("invalid_request");
+                };
+                self.read_result(
+                    self.runtime.block_on(session.expand_big_xml(
+                        &thread,
+                        &server_id,
+                        &packet,
+                        self.allowed.clone(),
+                        scope,
+                    )),
+                    "expanded",
+                )
             }
             Request::Forwarded {
                 thread,
@@ -2826,19 +3501,26 @@ impl XMNativeSession {
             }
             Request::StickerLibrary { query, generation } => {
                 let scope = match (&query, generation) {
-                    (crate::sticker_library::Command::Reconcile {}, Some(g)) => match self.foreground.permit(g) {
-                        Some(scope) => Some(scope),
-                        None => return problem("cancelled"),
-                    },
-                    (crate::sticker_library::Command::Reconcile {}, None) | (_, Some(_)) => return problem("invalid_request"),
+                    (crate::sticker_library::Command::Reconcile {}, Some(g)) => {
+                        match self.foreground.permit(g) {
+                            Some(scope) => Some(scope),
+                            None => return problem("cancelled"),
+                        }
+                    }
+                    (crate::sticker_library::Command::Reconcile {}, None) | (_, Some(_)) => {
+                        return problem("invalid_request")
+                    }
                     (_, None) => None,
                 };
                 let SessionState::Active(session) = &mut *state else {
                     return problem("invalid_state");
                 };
                 self.read_result(
-                    self.runtime
-                        .block_on(session.sticker_library(query, self.allowed.clone(), scope)),
+                    self.runtime.block_on(session.sticker_library(
+                        query,
+                        self.allowed.clone(),
+                        scope,
+                    )),
                     "library",
                 )
             }
@@ -2894,11 +3576,20 @@ impl XMNativeSession {
                     mentions: &[],
                 };
                 let outcome = self.runtime.block_on(session.resume_completed_file(
-                    intent, &input.name, input.byte_count, &input.sha256, self.allowed.clone(),
+                    intent,
+                    &input.name,
+                    input.byte_count,
+                    &input.sha256,
+                    self.allowed.clone(),
                 ));
                 if matches!(outcome, TextOutcome::NotSubmitted)
                     && self.is_allowed()
-                    && session.completed_file_offered(intent, &input.name, input.byte_count, &input.sha256)
+                    && session.completed_file_offered(
+                        intent,
+                        &input.name,
+                        input.byte_count,
+                        &input.sha256,
+                    )
                 {
                     return json!({"kind":"file_upload_ready"});
                 }
@@ -2995,12 +3686,19 @@ fn delivery_result(result: TextOutcome) -> Value {
 }
 
 fn device_approval_challenge(pairing: &NativePairing) -> Result<Value, &'static str> {
-    let (_, remaining) = pairing.remaining_seconds()
-        .filter(|(_, remaining)| (1..=900).contains(remaining)).ok_or("expired")?;
+    let (_, remaining) = pairing
+        .remaining_seconds()
+        .filter(|(_, remaining)| (1..=900).contains(remaining))
+        .ok_or("expired")?;
     Ok(json!({"kind":"device_approval", "pairingSeconds":remaining}))
 }
 
-fn pairing_poll_status(saved_device: bool, status: LoginStatus, scan: u32, approve: u32) -> (&'static str, u32) {
+fn pairing_poll_status(
+    saved_device: bool,
+    status: LoginStatus,
+    scan: u32,
+    approve: u32,
+) -> (&'static str, u32) {
     match status {
         LoginStatus::Pending if !saved_device => ("waiting", scan),
         LoginStatus::Pending | LoginStatus::Scanned => ("scanned", approve),
@@ -3009,14 +3707,18 @@ fn pairing_poll_status(saved_device: bool, status: LoginStatus, scan: u32, appro
 }
 
 fn pairing_challenge(pairing: &NativePairing, kind: &str) -> Result<Value, &'static str> {
-    let qr = pairing.qr_png()
+    let qr = pairing
+        .qr_png()
         .filter(|png| !png.is_empty() && png.len() <= 192 * 1024)
         .ok_or("invalid_challenge")?;
-    let (scan, approve) = pairing.remaining_seconds().filter(|(scan, approve)| {
-        (1..=240).contains(scan) && (*scan..=900).contains(approve)
-    }).ok_or("expired")?;
-    Ok(json!({"kind":kind, "qr":qr, "qrScanSeconds":scan, "qrApprovalSeconds":approve,
-              "qrRefreshesRemaining":pairing.renewals_remaining()}))
+    let (scan, approve) = pairing
+        .remaining_seconds()
+        .filter(|(scan, approve)| (1..=240).contains(scan) && (*scan..=900).contains(approve))
+        .ok_or("expired")?;
+    Ok(
+        json!({"kind":kind, "qr":qr, "qrScanSeconds":scan, "qrApprovalSeconds":approve,
+              "qrRefreshesRemaining":pairing.renewals_remaining()}),
+    )
 }
 
 fn problem(code: &str) -> Value {
@@ -3115,10 +3817,16 @@ fn envelope(value: Value) -> XMNativeReply {
 /// # Safety
 /// Nonempty input must be readable for len bytes.
 #[no_mangle]
-pub unsafe extern "C" fn xm_session_prepare_direct_profile(input: *const u8, len: usize) -> XMNativeReply {
+pub unsafe extern "C" fn xm_session_prepare_direct_profile(
+    input: *const u8,
+    len: usize,
+) -> XMNativeReply {
     let Some(account) = unsafe { checked_bytes(input, len, 128) }
-        .and_then(|b| std::str::from_utf8(b).ok()).filter(|s| direct_account(s))
-    else { return envelope(problem("invalid_account")); };
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .filter(|s| direct_account(s))
+    else {
+        return envelope(problem("invalid_account"));
+    };
     direct_profile_reply(|endpoints| direct_profile(account, endpoints))
 }
 
@@ -3128,18 +3836,30 @@ pub extern "C" fn xm_session_prepare_direct_discovery() -> XMNativeReply {
     direct_profile_reply(|endpoints| direct_profile(DIRECT_DISCOVERY_ACCOUNT, endpoints))
 }
 
-fn direct_profile_reply(build: impl FnOnce(Vec<Endpoint>) -> Option<Provisioning>) -> XMNativeReply {
-    if tokio::runtime::Handle::try_current().is_ok() { return envelope(problem("busy")); }
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build()
-    else { return envelope(problem("transport_unavailable")); };
+fn direct_profile_reply(
+    build: impl FnOnce(Vec<Endpoint>) -> Option<Provisioning>,
+) -> XMNativeReply {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return envelope(problem("busy"));
+    }
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return envelope(problem("transport_unavailable"));
+    };
     let resolved = runtime.block_on(resolve_direct_endpoints());
     runtime.shutdown_timeout(Duration::from_millis(50));
     encoded_direct_profile(build(resolved))
 }
 
 fn encoded_direct_profile(profile: Option<Provisioning>) -> XMNativeReply {
-    let Some(profile) = profile else { return envelope(problem("direct_dns_unavailable")); };
-    let Ok(bytes) = serde_json::to_vec(&profile) else { return envelope(problem("invalid_configuration")); };
+    let Some(profile) = profile else {
+        return envelope(problem("direct_dns_unavailable"));
+    };
+    let Ok(bytes) = serde_json::to_vec(&profile) else {
+        return envelope(problem("invalid_configuration"));
+    };
     envelope(json!({"kind":"direct_profile", "profile":STANDARD.encode(bytes)}))
 }
 
@@ -3148,9 +3868,14 @@ fn encoded_direct_profile(profile: Option<Provisioning>) -> XMNativeReply {
 /// # Safety
 /// The input must be readable for len bytes. This blocks on the resolver.
 #[no_mangle]
-pub unsafe extern "C" fn xm_session_refresh_direct_profile(input: *const u8, len: usize) -> XMNativeReply {
+pub unsafe extern "C" fn xm_session_refresh_direct_profile(
+    input: *const u8,
+    len: usize,
+) -> XMNativeReply {
     let Some(current) = unsafe { checked_bytes(input, len, MAX_PROFILE) }.and_then(decode_direct)
-    else { return envelope(problem("invalid_configuration")); };
+    else {
+        return envelope(problem("invalid_configuration"));
+    };
     direct_profile_reply(|endpoints| replace_direct_pins(current, endpoints))
 }
 
@@ -3160,8 +3885,11 @@ pub unsafe extern "C" fn xm_session_refresh_direct_profile(input: *const u8, len
 /// Nonempty input must be readable for len bytes.
 #[no_mangle]
 pub unsafe extern "C" fn xm_session_is_direct_profile(input: *const u8, len: usize) -> u8 {
-    u8::from(unsafe { checked_bytes(input, len, MAX_PROFILE) }
-        .and_then(decode_direct).is_some())
+    u8::from(
+        unsafe { checked_bytes(input, len, MAX_PROFILE) }
+            .and_then(decode_direct)
+            .is_some(),
+    )
 }
 
 // Kept in sync with the exported constants in ProtocolBridge.h.
@@ -3174,20 +3902,37 @@ const DIRECT_ROUTE_SHORT_IPV6: u32 = 0x20;
 const DIRECT_ROUTE_LONG_IPV6: u32 = 0x40;
 
 fn direct_route_coverage(profile: &Provisioning) -> u32 {
-    let pinned = |host: &str| profile.endpoints.iter()
-        .any(|entry| entry.host == host && entry.address.port() == 443);
+    let pinned = |host: &str| {
+        profile
+            .endpoints
+            .iter()
+            .any(|entry| entry.host == host && entry.address.port() == 443)
+    };
     let has = |hosts: &[&str]| hosts.iter().any(|host| pinned(host));
     let mut result = DIRECT_ROUTE_VALID;
-    if has(wechat_protocol::media::AVATAR_HOSTS) { result |= DIRECT_ROUTE_AVATAR; }
+    if has(wechat_protocol::media::AVATAR_HOSTS) {
+        result |= DIRECT_ROUTE_AVATAR;
+    }
     if has(wechat_protocol::media::STICKER_HOSTS) || pinned(DIRECT_STICKER_DOWNLOAD_HOST) {
         result |= DIRECT_ROUTE_STICKER;
     }
-    if has(wechat_protocol::media::TP_MEDIA_HOSTS) { result |= DIRECT_ROUTE_WECOM; }
-    if has(DIRECT_CHANNELS_COVER_HOSTS) { result |= DIRECT_ROUTE_CHANNELS_COVER; }
-    let pinned_ipv6 = |host: &str| profile.endpoints.iter()
-        .any(|entry| entry.host == host && entry.address.port() == 80 && entry.address.is_ipv6());
-    if pinned_ipv6(&profile.short_host) { result |= DIRECT_ROUTE_SHORT_IPV6; }
-    if pinned_ipv6(&profile.long_host) { result |= DIRECT_ROUTE_LONG_IPV6; }
+    if has(wechat_protocol::media::TP_MEDIA_HOSTS) {
+        result |= DIRECT_ROUTE_WECOM;
+    }
+    if has(DIRECT_CHANNELS_COVER_HOSTS) {
+        result |= DIRECT_ROUTE_CHANNELS_COVER;
+    }
+    let pinned_ipv6 = |host: &str| {
+        profile.endpoints.iter().any(|entry| {
+            entry.host == host && entry.address.port() == 80 && entry.address.is_ipv6()
+        })
+    };
+    if pinned_ipv6(&profile.short_host) {
+        result |= DIRECT_ROUTE_SHORT_IPV6;
+    }
+    if pinned_ipv6(&profile.long_host) {
+        result |= DIRECT_ROUTE_LONG_IPV6;
+    }
     result
 }
 
@@ -3199,7 +3944,9 @@ fn direct_route_coverage(profile: &Provisioning) -> u32 {
 #[no_mangle]
 pub unsafe extern "C" fn xm_session_direct_route_coverage(input: *const u8, len: usize) -> u32 {
     unsafe { checked_bytes(input, len, MAX_PROFILE) }
-        .and_then(decode_direct).as_ref().map_or(0, direct_route_coverage)
+        .and_then(decode_direct)
+        .as_ref()
+        .map_or(0, direct_route_coverage)
 }
 
 /// Connect once to each saved direct bootstrap address, then close without
@@ -3208,12 +3955,23 @@ pub unsafe extern "C" fn xm_session_direct_route_coverage(input: *const u8, len:
 /// # Safety
 /// Input must be readable for len bytes. Call only from a worker thread.
 #[no_mangle]
-pub unsafe extern "C" fn xm_session_probe_direct_routes(input: *const u8, len: usize) -> XMNativeReply {
+pub unsafe extern "C" fn xm_session_probe_direct_routes(
+    input: *const u8,
+    len: usize,
+) -> XMNativeReply {
     let Some(tcp) = unsafe { checked_bytes(input, len, MAX_PROFILE) }
-        .and_then(decode_direct).as_ref().and_then(direct_bootstrap_transport)
-    else { return envelope(problem("invalid_configuration")); };
-    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build()
-    else { return envelope(problem("transport_unavailable")); };
+        .and_then(decode_direct)
+        .as_ref()
+        .and_then(direct_bootstrap_transport)
+    else {
+        return envelope(problem("invalid_configuration"));
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return envelope(problem("transport_unavailable"));
+    };
     let (short, long) = runtime.block_on(async {
         tokio::join!(
             probe_pinned_route(&tcp, DIRECT_SHORT_HOST, 80),
@@ -3229,11 +3987,18 @@ pub unsafe extern "C" fn xm_session_probe_direct_routes(input: *const u8, len: u
 /// Inputs must be readable for their declared lengths.
 #[no_mangle]
 pub unsafe extern "C" fn xm_session_direct_profiles_match(
-    route: *const u8, route_len: usize, vault: *const u8, vault_len: usize
+    route: *const u8,
+    route_len: usize,
+    vault: *const u8,
+    vault_len: usize,
 ) -> u8 {
     let route = unsafe { checked_bytes(route, route_len, MAX_PROFILE) }.and_then(decode_direct);
     let vault = unsafe { checked_bytes(vault, vault_len, MAX_PROFILE) }.and_then(decode_direct);
-    u8::from(route.zip(vault).is_some_and(|(route, vault)| direct_routes_match(&vault, &route)))
+    u8::from(
+        route
+            .zip(vault)
+            .is_some_and(|(route, vault)| direct_routes_match(&vault, &route)),
+    )
 }
 
 /// Construct an owner with freshly resolved pins and the original vault binding.
@@ -3243,16 +4008,27 @@ pub unsafe extern "C" fn xm_session_direct_profiles_match(
 /// Inputs must be readable for their declared lengths.
 #[no_mangle]
 pub unsafe extern "C" fn xm_session_new_with_direct_route(
-    route: *const u8, route_len: usize, vault: *const u8, vault_len: usize,
-    installation: *const u8, installation_len: usize,
+    route: *const u8,
+    route_len: usize,
+    vault: *const u8,
+    vault_len: usize,
+    installation: *const u8,
+    installation_len: usize,
 ) -> *mut XMNativeSession {
     let Some(id) = (unsafe { checked_bytes(installation, installation_len, 16) })
-        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok()).filter(|id| *id != [0; 16])
-    else { return std::ptr::null_mut(); };
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+        .filter(|id| *id != [0; 16])
+    else {
+        return std::ptr::null_mut();
+    };
     let route = unsafe { checked_bytes(route, route_len, MAX_PROFILE) };
     let vault = unsafe { checked_bytes(vault, vault_len, MAX_PROFILE) };
-    route.zip(vault).and_then(|(route, vault)| XMNativeSession::provision_refreshed_direct(route, vault, id))
-        .map_or(std::ptr::null_mut(), |session| Box::into_raw(Box::new(session)))
+    route
+        .zip(vault)
+        .and_then(|(route, vault)| XMNativeSession::provision_refreshed_direct(route, vault, id))
+        .map_or(std::ptr::null_mut(), |session| {
+            Box::into_raw(Box::new(session))
+        })
 }
 
 /// Construct a fresh phone pairing owner, with no credential slot until
@@ -3262,14 +4038,22 @@ pub unsafe extern "C" fn xm_session_new_with_direct_route(
 /// Inputs must be readable for the declared lengths.
 #[no_mangle]
 pub unsafe extern "C" fn xm_session_new_for_direct_discovery(
-    input: *const u8, len: usize, installation: *const u8, installation_len: usize,
+    input: *const u8,
+    len: usize,
+    installation: *const u8,
+    installation_len: usize,
 ) -> *mut XMNativeSession {
     let Some(id) = (unsafe { checked_bytes(installation, installation_len, 16) })
-        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok()).filter(|id| *id != [0; 16])
-    else { return std::ptr::null_mut(); };
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+        .filter(|id| *id != [0; 16])
+    else {
+        return std::ptr::null_mut();
+    };
     unsafe { checked_bytes(input, len, MAX_PROFILE) }
         .and_then(|seed| XMNativeSession::provision_discovery(seed, id))
-        .map_or(std::ptr::null_mut(), |session| Box::into_raw(Box::new(session)))
+        .map_or(std::ptr::null_mut(), |session| {
+            Box::into_raw(Box::new(session))
+        })
 }
 
 /// Construct one session with a trusted profile. Does not connect.
@@ -3790,8 +4574,10 @@ pub unsafe extern "C" fn xm_session_fetch_file_into(
     let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
         return envelope(problem("invalid_request"));
     };
-    envelope(crate::native_transport::with_media_downlink(&transfer.1, ||
-        handle.fetch_file_into(request, std::fs::File::from(owned), transfer.0.clone())))
+    envelope(crate::native_transport::with_media_downlink(
+        &transfer.1,
+        || handle.fetch_file_into(request, std::fs::File::from(owned), transfer.0.clone()),
+    ))
 }
 
 /// Stream one selected video into an empty readable private descriptor.
@@ -3824,8 +4610,10 @@ pub unsafe extern "C" fn xm_session_fetch_video_into(
     let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
         return envelope(problem("invalid_request"));
     };
-    envelope(crate::native_transport::with_media_downlink(&transfer.1, ||
-        handle.fetch_video_into(request, std::fs::File::from(owned), transfer.0.clone())))
+    envelope(crate::native_transport::with_media_downlink(
+        &transfer.1,
+        || handle.fetch_video_into(request, std::fs::File::from(owned), transfer.0.clone()),
+    ))
 }
 
 fn picture_packet(input: &FileLookupInput) -> Option<Vec<u8>> {
@@ -3881,7 +4669,10 @@ pub unsafe extern "C" fn xm_media_prefetch_reservation(control: *const u8, len: 
         input.media.server_id.as_str(),
     );
     match input.kind {
-        PrefetchKind::Thumbnail | PrefetchKind::Standard | PrefetchKind::Original | PrefetchKind::VideoPoster => {
+        PrefetchKind::Thumbnail
+        | PrefetchKind::Standard
+        | PrefetchKind::Original
+        | PrefetchKind::VideoPoster => {
             let variant = match input.kind {
                 PrefetchKind::Thumbnail => crate::pictures::Variant::Thumbnail,
                 PrefetchKind::Standard => crate::pictures::Variant::Standard,
@@ -3893,17 +4684,28 @@ pub unsafe extern "C" fn xm_media_prefetch_reservation(control: *const u8, len: 
         }
         PrefetchKind::Voice => crate::voices::offered(&bytes, account, thread, id)
             .and_then(|offer| offer.prefetch_reservation()),
-        PrefetchKind::Sticker => crate::stickers::original_for(&bytes, account, thread, id)
-            .map(|offer| match input.limit {
-                Some(limit) => offer.bounded_reservation(limit),
-                None => offer.reservation(),
-            }),
+        PrefetchKind::Sticker => {
+            crate::stickers::original_for(&bytes, account, thread, id).map(|offer| {
+                match input.limit {
+                    Some(limit) => offer.bounded_reservation(limit),
+                    None => offer.reservation(),
+                }
+            })
+        }
         PrefetchKind::StickerLength => crate::stickers::original_for(&bytes, account, thread, id)
             .map(|offer| offer.expected_length()),
-        PrefetchKind::StickerThumbnail => crate::stickers::thumbnails_for(&bytes, account, thread, id)
-            .map(|offer| input.limit.map_or_else(|| offer.reservation(), |limit| offer.bounded_reservation(limit))),
-        PrefetchKind::StickerRecovery => crate::stickers::scoped_thumbnails(&bytes, account, thread, id, true)
-            .map(|offer| offer.reservation()),
+        PrefetchKind::StickerThumbnail => {
+            crate::stickers::thumbnails_for(&bytes, account, thread, id).map(|offer| {
+                input.limit.map_or_else(
+                    || offer.reservation(),
+                    |limit| offer.bounded_reservation(limit),
+                )
+            })
+        }
+        PrefetchKind::StickerRecovery => {
+            crate::stickers::scoped_thumbnails(&bytes, account, thread, id, true)
+                .map(|offer| offer.reservation())
+        }
     }
     .unwrap_or(0)
 }
@@ -3924,8 +4726,10 @@ pub unsafe extern "C" fn xm_session_fetch_picture_preview(
         let transfer = unsafe { transfer.as_ref() }?;
         let input = unsafe { checked_bytes(control, len, MAX_REQUEST) }?;
         let input = serde_json::from_slice::<PictureRead>(input).ok()?;
-        Some(crate::native_transport::with_media_downlink(&transfer.1, ||
-            handle.fetch_picture(input, transfer.0.clone())))
+        Some(crate::native_transport::with_media_downlink(
+            &transfer.1,
+            || handle.fetch_picture(input, transfer.0.clone()),
+        ))
     })();
     envelope(result.unwrap_or_else(|| problem("invalid_request")))
 }
@@ -3960,8 +4764,10 @@ pub unsafe extern "C" fn xm_session_fetch_original_picture_into(
     let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
         return envelope(problem("invalid_request"));
     };
-    envelope(crate::native_transport::with_media_downlink(&transfer.1, ||
-        handle.fetch_original_picture_into(input, owned.into(), transfer.0.clone())))
+    envelope(crate::native_transport::with_media_downlink(
+        &transfer.1,
+        || handle.fetch_original_picture_into(input, owned.into(), transfer.0.clone()),
+    ))
 }
 
 /// Write a verified Channels MP4 to an empty private descriptor. No URL or playback credential is returned.
@@ -4051,8 +4857,10 @@ pub unsafe extern "C" fn xm_session_fetch_voice(
         let transfer = unsafe { transfer.as_ref() }?;
         let control = unsafe { checked_bytes(control, len, MAX_REQUEST) }?;
         let input = serde_json::from_slice::<VoiceRead>(control).ok()?;
-        Some(crate::native_transport::with_media_downlink(&transfer.1, ||
-            handle.fetch_voice(input, transfer.0.clone())))
+        Some(crate::native_transport::with_media_downlink(
+            &transfer.1,
+            || handle.fetch_voice(input, transfer.0.clone()),
+        ))
     })();
     match output {
         Some(Ok(bytes)) => raw_reply(Some(bytes), crate::voices::MAX_WAV),
@@ -4100,25 +4908,36 @@ pub unsafe extern "C" fn xm_session_send_sticker(
 /// Keep input readable, status writable and non-null trace storage writable for 256 bytes; free the reply once.
 #[no_mangle]
 pub unsafe extern "C" fn xm_session_fetch_sticker(
-    handle: *const XMNativeSession, control: *const u8, len: usize,
-    transfer: *const XMFileTransfer, status: *mut u8, trace_out: *mut u8, trace_len: usize,
+    handle: *const XMNativeSession,
+    control: *const u8,
+    len: usize,
+    transfer: *const XMFileTransfer,
+    status: *mut u8,
+    trace_out: *mut u8,
+    trace_len: usize,
 ) -> XMNativeReply {
     use crate::stickers::{ReadError, ReadTrace};
     let trace = ReadTrace::default();
     let result = (|| {
         let handle = unsafe { handle.as_ref() }.ok_or(ReadError::Cancelled)?;
         let transfer = unsafe { transfer.as_ref() }.ok_or(ReadError::Cancelled)?;
-        let control = unsafe { checked_bytes(control, len, MAX_REQUEST) }.ok_or(ReadError::NoSource)?;
-        let input = serde_json::from_slice::<BudgetedRead>(control).map_err(|_| ReadError::NoSource)?;
-        crate::native_transport::with_media_downlink(&transfer.1, ||
-            handle.fetch_sticker(input, transfer.0.clone(), &trace))
+        let control =
+            unsafe { checked_bytes(control, len, MAX_REQUEST) }.ok_or(ReadError::NoSource)?;
+        let input =
+            serde_json::from_slice::<BudgetedRead>(control).map_err(|_| ReadError::NoSource)?;
+        crate::native_transport::with_media_downlink(&transfer.1, || {
+            handle.fetch_sticker(input, transfer.0.clone(), &trace)
+        })
     })();
     if !trace_out.is_null() && trace_len == crate::stickers::TRACE_BYTES {
         trace.copy_into(unsafe { std::slice::from_raw_parts_mut(trace_out, trace_len) });
     }
     let result = result.and_then(|bytes| {
-        if (1..=crate::stickers::MAX_DOWNLOAD).contains(&bytes.len()) { Ok(bytes) }
-        else { Err(ReadError::Integrity) }
+        if (1..=crate::stickers::MAX_DOWNLOAD).contains(&bytes.len()) {
+            Ok(bytes)
+        } else {
+            Err(ReadError::Integrity)
+        }
     });
     if let Some(out) = unsafe { status.as_mut() } {
         *out = result.as_ref().err().map_or(0, |error| *error as u8);
@@ -4285,7 +5104,9 @@ pub unsafe extern "C" fn xm_session_push_foreground(
     };
     match active {
         1 => match handle.scene.lock() {
-            Ok(scene) if !scene.paused && handle.is_allowed() => handle.foreground.enable().unwrap_or(0),
+            Ok(scene) if !scene.paused && handle.is_allowed() => {
+                handle.foreground.enable().unwrap_or(0)
+            }
             _ => 0,
         },
         0 => {
@@ -4312,8 +5133,12 @@ pub unsafe extern "C" fn xm_session_set_push_wake(
     let Some(handle) = (unsafe { handle.as_ref() }) else {
         return 0;
     };
-    u8::from((callback.is_none() || handle.is_allowed())
-        && handle.foreground.set_wake(generation, callback, context as usize))
+    u8::from(
+        (callback.is_none() || handle.is_allowed())
+            && handle
+                .foreground
+                .set_wake(generation, callback, context as usize),
+    )
 }
 
 /// Keep the already-live phone socket through a normal scene transition.
@@ -4322,10 +5147,35 @@ pub unsafe extern "C" fn xm_session_set_push_wake(
 /// # Safety
 /// The handle must remain live until this returns.
 #[no_mangle]
-pub unsafe extern "C" fn xm_session_enter_passive_push(handle: *const XMNativeSession, generation: u64) -> u8 {
-    let Some(handle) = (unsafe { handle.as_ref() }) else { return 0; };
-    u8::from(handle.scene.lock().is_ok_and(|scene| !scene.paused && handle.is_allowed() && handle.direct_cdn
-        && handle.foreground.enter_passive(generation)))
+pub unsafe extern "C" fn xm_session_enter_passive_push(
+    handle: *const XMNativeSession,
+    generation: u64,
+) -> u8 {
+    unsafe { xm_session_enter_passive_push_ex(handle, generation, 0) }
+}
+
+/// Keep the already-live phone socket through a scene transition, optionally
+/// permitting push-socket reconnects when background audio keep-alive is active.
+///
+/// # Safety
+/// The handle must remain live until this returns.
+#[no_mangle]
+pub unsafe extern "C" fn xm_session_enter_passive_push_ex(
+    handle: *const XMNativeSession,
+    generation: u64,
+    allow_reconnect: u8,
+) -> u8 {
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    u8::from(handle.scene.lock().is_ok_and(|scene| {
+        !scene.paused
+            && handle.is_allowed()
+            && handle.direct_cdn
+            && handle
+                .foreground
+                .enter_passive_with_reconnect(generation, allow_reconnect != 0)
+    }))
 }
 
 /// Resume the existing phone socket only if its passive generation is still live.
@@ -4337,9 +5187,15 @@ pub unsafe extern "C" fn xm_session_resume_passive_push(
     handle: *const XMNativeSession,
     generation: u64,
 ) -> u8 {
-    let Some(handle) = (unsafe { handle.as_ref() }) else { return 0; };
-    u8::from(handle.scene.lock().is_ok_and(|scene| !scene.paused && handle.is_allowed()
-        && handle.direct_cdn && handle.foreground.resume_passive(generation)))
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    u8::from(handle.scene.lock().is_ok_and(|scene| {
+        !scene.paused
+            && handle.is_allowed()
+            && handle.direct_cdn
+            && handle.foreground.resume_passive(generation)
+    }))
 }
 
 /// Publish the foreground system path to the current direct connection.
@@ -4352,11 +5208,16 @@ pub unsafe extern "C" fn xm_session_set_push_network_path(
     generation: u64,
     path: u8,
 ) -> u8 {
-    let (Some(handle), Some(path)) = (unsafe { handle.as_ref() }, NetworkPath::from_ffi(path)) else {
+    let (Some(handle), Some(path)) = (unsafe { handle.as_ref() }, NetworkPath::from_ffi(path))
+    else {
         return 0;
     };
-    u8::from(handle.scene.lock().is_ok_and(|scene| !scene.paused && handle.is_allowed()
-        && handle.direct_cdn && handle.foreground.set_network_path(generation, path)))
+    u8::from(handle.scene.lock().is_ok_and(|scene| {
+        !scene.paused
+            && handle.is_allowed()
+            && handle.direct_cdn
+            && handle.foreground.set_network_path(generation, path)
+    }))
 }
 
 /// Consume coalesced local events without updating the committed cursor.
@@ -4388,13 +5249,20 @@ pub unsafe extern "C" fn xm_session_update_push_cursor(
     let Some(handle) = (unsafe { handle.as_ref() }).filter(|owner| owner.is_allowed()) else {
         return 0;
     };
-    let bytes = if len == 0 { &[] } else {
+    let bytes = if len == 0 {
+        &[]
+    } else {
         let Some(bytes) = (unsafe { checked_bytes(cursor, len, crate::MAX_CURSOR) }) else {
             return 0;
         };
         bytes
     };
-    u8::from(handle.foreground.set_cursor(generation, bytes.to_vec()).is_ok())
+    u8::from(
+        handle
+            .foreground
+            .set_cursor(generation, bytes.to_vec())
+            .is_ok(),
+    )
 }
 
 /// Park or reopen the same in-memory owner without network I/O.
@@ -4403,9 +5271,12 @@ pub unsafe extern "C" fn xm_session_update_push_cursor(
 /// The non-null handle must remain live until this returns.
 #[no_mangle]
 pub unsafe extern "C" fn xm_session_set_scene_parked(
-    handle: *const XMNativeSession, parked: u8,
+    handle: *const XMNativeSession,
+    parked: u8,
 ) -> u8 {
-    let Some(handle) = (unsafe { handle.as_ref() }) else { return 0; };
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
     match parked {
         1 => u8::from(handle.park_scene()),
         0 => u8::from(handle.resume_scene()),
@@ -4420,17 +5291,35 @@ pub unsafe extern "C" fn xm_session_set_scene_parked(
 /// Keep the handle live and the declared ID buffer readable until return.
 #[no_mangle]
 pub unsafe extern "C" fn xm_session_suspend_for_call_pip(
-    handle: *const XMNativeSession, generation: u64, id: *const u8, len: usize,
+    handle: *const XMNativeSession,
+    generation: u64,
+    id: *const u8,
+    len: usize,
 ) -> u8 {
-    let Some(handle) = (unsafe { handle.as_ref() }) else { return 0; };
+    let Some(handle) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
     let Some(id) = (unsafe { checked_bytes(id, len, 64) })
-        .and_then(|bytes| std::str::from_utf8(bytes).ok()).filter(|id| valid_call_id(id))
-    else { return 0; };
-    let Ok(state) = handle.state.try_lock() else { return 0; };
-    let SessionState::Active(session) = &*state else { return 0; };
-    u8::from(handle.is_allowed()
-        && session.voice_call(id, generation).is_some_and(|call| call.can_enter_picture_in_picture())
-        && handle.foreground.suspend_for_picture_in_picture(generation, id))
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .filter(|id| valid_call_id(id))
+    else {
+        return 0;
+    };
+    let Ok(state) = handle.state.try_lock() else {
+        return 0;
+    };
+    let SessionState::Active(session) = &*state else {
+        return 0;
+    };
+    u8::from(
+        handle.is_allowed()
+            && session
+                .voice_call(id, generation)
+                .is_some_and(|call| call.can_enter_picture_in_picture())
+            && handle
+                .foreground
+                .suspend_for_picture_in_picture(generation, id),
+    )
 }
 
 /// After cancelling the handle, wait for its revoked notification worker.
@@ -4476,9 +5365,18 @@ mod tests {
 
     #[test]
     fn pairing_mismatch_returns_only_a_valid_hint_for_local_direct_setup() {
-        assert_eq!(pairing_account_mismatch(false, "wxid_fixture"), problem("account_mismatch"));
-        assert_eq!(pairing_account_mismatch(true, "not a canonical ID"), problem("account_mismatch"));
-        assert_eq!(pairing_account_mismatch(true, ""), problem("account_mismatch"));
+        assert_eq!(
+            pairing_account_mismatch(false, "wxid_fixture"),
+            problem("account_mismatch")
+        );
+        assert_eq!(
+            pairing_account_mismatch(true, "not a canonical ID"),
+            problem("account_mismatch")
+        );
+        assert_eq!(
+            pairing_account_mismatch(true, ""),
+            problem("account_mismatch")
+        );
         let reply = pairing_account_mismatch(true, "wxid_fixture");
         assert_eq!(reply["error"], "account_mismatch");
         assert_eq!(reply["pairedAccountHint"], "wxid_fixture");
@@ -4488,21 +5386,41 @@ mod tests {
     #[test]
     fn pairing_renewal_is_opt_in_and_invalid_budget_does_not_consume_connector() {
         let old: Request = serde_json::from_str(r#"{"action":"begin"}"#).unwrap();
-        assert!(matches!(old, Request::Begin { lan: None, qr_refreshes: 0 }));
-        let opted_in: Request = serde_json::from_str(r#"{"action":"begin","qr_refreshes":3}"#).unwrap();
-        assert!(matches!(opted_in, Request::Begin { lan: None, qr_refreshes: 3 }));
-        let candidate: Request = serde_json::from_str(r#"{"action":"begin","qr_refreshes":4}"#).unwrap();
+        assert!(matches!(
+            old,
+            Request::Begin {
+                lan: None,
+                qr_refreshes: 0
+            }
+        ));
+        let opted_in: Request =
+            serde_json::from_str(r#"{"action":"begin","qr_refreshes":3}"#).unwrap();
+        assert!(matches!(
+            opted_in,
+            Request::Begin {
+                lan: None,
+                qr_refreshes: 3
+            }
+        ));
+        let candidate: Request =
+            serde_json::from_str(r#"{"action":"begin","qr_refreshes":4}"#).unwrap();
         let options = NativeOptions::default();
         let endpoints = ApprovedTcp::new([
             (options.short_host.clone(), "192.0.2.1:80".parse().unwrap()),
             (options.long_host.clone(), "192.0.2.2:80".parse().unwrap()),
-        ]).unwrap();
+        ])
+        .unwrap();
         let device = DeviceProfile::generate("synthetic-only".into()).unwrap();
-        let connector = NativeConnector::with_approved_tcp(options, endpoints, device, "fixture".into()).unwrap();
+        let connector =
+            NativeConnector::with_approved_tcp(options, endpoints, device, "fixture".into())
+                .unwrap();
         let owner = XMNativeSession::new(SessionState::Ready(connector, "fixture".into())).unwrap();
         // No connection occurs: validation precedes consumption of Ready.
         assert_eq!(owner.call(candidate), problem("invalid_configuration"));
-        assert!(matches!(&*owner.state.lock().unwrap(), SessionState::Ready(_, _)));
+        assert!(matches!(
+            &*owner.state.lock().unwrap(),
+            SessionState::Ready(_, _)
+        ));
     }
 
     #[test]
@@ -4519,7 +5437,9 @@ mod tests {
                     _ = owner.pairing_cancelled() => true,
                     _ = retire => false,
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             assert!(ended && !owner.is_allowed());
         });
     }
@@ -4528,14 +5448,23 @@ mod tests {
     fn direct_route_probe_uses_only_the_two_bootstrap_pins_and_sends_no_bytes() {
         use std::net::{IpAddr, Ipv6Addr};
         use tokio::io::AsyncReadExt;
-        let pin = |host: &str, address: &str| Endpoint { host: host.into(), address: address.parse().unwrap() };
-        let mut profile = direct_profile("wxid_fixture", vec![
-            pin(DIRECT_SHORT_HOST, "8.8.8.8:80"),
-            pin(DIRECT_LONG_HOST, "[2606:4700:4700::1111]:80"),
-            pin("finder.video.qq.com", "1.0.0.1:443"),
-        ]).unwrap();
+        let pin = |host: &str, address: &str| Endpoint {
+            host: host.into(),
+            address: address.parse().unwrap(),
+        };
+        let mut profile = direct_profile(
+            "wxid_fixture",
+            vec![
+                pin(DIRECT_SHORT_HOST, "8.8.8.8:80"),
+                pin(DIRECT_LONG_HOST, "[2606:4700:4700::1111]:80"),
+                pin("finder.video.qq.com", "1.0.0.1:443"),
+            ],
+        )
+        .unwrap();
         let bootstrap = direct_bootstrap_transport(&profile).unwrap();
-        assert!(bootstrap.permits(DIRECT_SHORT_HOST, 80) && bootstrap.permits(DIRECT_LONG_HOST, 80));
+        assert!(
+            bootstrap.permits(DIRECT_SHORT_HOST, 80) && bootstrap.permits(DIRECT_LONG_HOST, 80)
+        );
         assert!(!bootstrap.permits(DIRECT_SHORT_HOST, 443));
         assert!(!bootstrap.permits("finder.video.qq.com", 443));
 
@@ -4543,19 +5472,39 @@ mod tests {
         let invalid = serde_json::to_vec(&profile).unwrap();
         let reply = unsafe { xm_session_probe_direct_routes(invalid.as_ptr(), invalid.len()) };
         let body = unsafe { std::slice::from_raw_parts(reply.bytes, reply.len) };
-        assert_eq!(serde_json::from_slice::<Value>(body).unwrap()["error"], "invalid_configuration");
-        unsafe { xm_session_reply_free(reply); }
+        assert_eq!(
+            serde_json::from_slice::<Value>(body).unwrap()["error"],
+            "invalid_configuration"
+        );
+        unsafe {
+            xm_session_reply_free(reply);
+        }
 
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         runtime.block_on(async {
-            for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
-                let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+            for ip in [
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ] {
+                let listener = tokio::net::TcpListener::bind(SocketAddr::new(ip, 0))
+                    .await
+                    .unwrap();
                 let addr = listener.local_addr().unwrap();
                 let tcp = ApprovedTcp::new([(DIRECT_SHORT_HOST.into(), addr)]).unwrap();
                 assert!(!probe_pinned_route(&tcp, DIRECT_LONG_HOST, addr.port()).await);
                 assert!(probe_pinned_route(&tcp, DIRECT_SHORT_HOST, addr.port()).await);
-                let (mut server, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await.unwrap().unwrap();
-                let n = tokio::time::timeout(Duration::from_secs(1), server.read(&mut [0; 1])).await.unwrap().unwrap();
+                let (mut server, _) =
+                    tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let n = tokio::time::timeout(Duration::from_secs(1), server.read(&mut [0; 1]))
+                    .await
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(n, 0, "probe socket must close with no payload");
             }
         });
@@ -4566,20 +5515,32 @@ mod tests {
         let seed = direct_profile(
             DIRECT_DISCOVERY_ACCOUNT,
             vec![
-                Endpoint { host: DIRECT_SHORT_HOST.into(), address: "8.8.8.8:80".parse().unwrap() },
-                Endpoint { host: DIRECT_LONG_HOST.into(), address: "1.1.1.1:80".parse().unwrap() },
+                Endpoint {
+                    host: DIRECT_SHORT_HOST.into(),
+                    address: "8.8.8.8:80".parse().unwrap(),
+                },
+                Endpoint {
+                    host: DIRECT_LONG_HOST.into(),
+                    address: "1.1.1.1:80".parse().unwrap(),
+                },
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let bytes = serde_json::to_vec(&seed).unwrap();
         let pending = XMNativeSession::provision_discovery(&bytes, [4; 16]).unwrap();
         assert!(pending.remembered().is_none());
         assert!(XMNativeSession::provision_refreshed_direct(&bytes, &bytes, [4; 16]).is_none());
         assert_eq!(
-            pending.call(Request::AcceptDiscovered { account: "wxid_fixture".into() }),
+            pending.call(Request::AcceptDiscovered {
+                account: "wxid_fixture".into()
+            }),
             problem("invalid_state")
         );
         assert_eq!(pending.call(Request::Finish {}), problem("invalid_state"));
-        assert_eq!(pending.call(Request::SavedStatus {}), problem("vault_unavailable"));
+        assert_eq!(
+            pending.call(Request::SavedStatus {}),
+            problem("vault_unavailable")
+        );
 
         let mut verified = crate::session_vault::tests::accepted();
         verified.own_username = "wxid_verified".into();
@@ -4589,7 +5550,10 @@ mod tests {
         let mut final_profile = decode_direct(&final_bytes).unwrap();
         assert_eq!(final_profile.account, "wxid_verified");
         assert!(XMNativeSession::provision_discovery(&final_bytes, [4; 16]).is_none());
-        assert!(XMNativeSession::provision_refreshed_direct(&final_bytes, &final_bytes, [4; 16]).is_some());
+        assert!(
+            XMNativeSession::provision_refreshed_direct(&final_bytes, &final_bytes, [4; 16])
+                .is_some()
+        );
         final_profile.account = DIRECT_DISCOVERY_ACCOUNT.into();
         assert_eq!(serde_json::to_vec(&final_profile).unwrap(), bytes);
         for invalid in ["", "someone@example.test", DIRECT_DISCOVERY_ACCOUNT] {
@@ -4600,9 +5564,16 @@ mod tests {
 
     #[test]
     fn phone_direct_profile_accepts_system_login_routes_without_public_ip_filter() {
-        let seed = |host: &str, addr: &str| Endpoint { host: host.into(), address: addr.parse().unwrap() };
+        let seed = |host: &str, addr: &str| Endpoint {
+            host: host.into(),
+            address: addr.parse().unwrap(),
+        };
         let endpoint = |host, port, addresses: &[&str]| {
-            choose_direct_pin(host, port, addresses.iter().map(|v| v.parse().unwrap()).collect())
+            choose_direct_pin(
+                host,
+                port,
+                addresses.iter().map(|v| v.parse().unwrap()).collect(),
+            )
         };
         let v6 = "[2606:4700:4700::1111]:80";
         let v4 = "8.8.8.8:80";
@@ -4610,13 +5581,31 @@ mod tests {
             assert_eq!(endpoint(host, 80, &[v6, v4]), Some(v6.parse().unwrap()));
             assert_eq!(endpoint(host, 80, &[v4, v6]), Some(v4.parse().unwrap()));
             assert_eq!(endpoint(host, 80, &[v6]), Some(v6.parse().unwrap()));
-            for address in ["127.0.0.1:80", "10.0.0.1:80", "100.64.0.1:80", "198.18.0.1:80",
-                "192.0.2.1:80", "[::ffff:8.8.8.8]:80", "[fe80::1%1]:80"] {
-                assert_eq!(endpoint(host, 80, &[address]), Some(address.parse().unwrap()));
-                assert_eq!(endpoint(host, 80, &[address, v6]), Some(address.parse().unwrap()));
+            for address in [
+                "127.0.0.1:80",
+                "10.0.0.1:80",
+                "100.64.0.1:80",
+                "198.18.0.1:80",
+                "192.0.2.1:80",
+                "[::ffff:8.8.8.8]:80",
+                "[fe80::1%1]:80",
+            ] {
+                assert_eq!(
+                    endpoint(host, 80, &[address]),
+                    Some(address.parse().unwrap())
+                );
+                assert_eq!(
+                    endpoint(host, 80, &[address, v6]),
+                    Some(address.parse().unwrap())
+                );
             }
-            for mixed in ["0.0.0.0:80", "224.0.0.1:80", "255.255.255.255:80", "[::]:80", "8.8.8.8:443"]
-            {
+            for mixed in [
+                "0.0.0.0:80",
+                "224.0.0.1:80",
+                "255.255.255.255:80",
+                "[::]:80",
+                "8.8.8.8:443",
+            ] {
                 assert!(endpoint(host, 80, &[v6, mixed]).is_none());
                 assert!(endpoint(host, 80, &[mixed, v6]).is_none());
             }
@@ -4624,32 +5613,61 @@ mod tests {
             assert!(endpoint(host, 80, &[v4; 33]).is_none());
         }
         assert_eq!(
-            endpoint(DEEPSEEK_SUMMARY_HOST, 443, &["[2606:4700:4700::1111]:443", "8.8.8.8:443"]),
+            endpoint(
+                DEEPSEEK_SUMMARY_HOST,
+                443,
+                &["[2606:4700:4700::1111]:443", "8.8.8.8:443"]
+            ),
             Some("8.8.8.8:443".parse().unwrap())
         );
         let endpoints = vec![
-            seed("short.weixin.qq.com", "8.8.8.8:80"), seed("long.weixin.qq.com", "1.1.1.1:80"),
+            seed("short.weixin.qq.com", "8.8.8.8:80"),
+            seed("long.weixin.qq.com", "1.1.1.1:80"),
             seed("finder.video.qq.com", "1.0.0.1:443"),
         ];
         let mut profile = direct_profile("wxid_fixture", endpoints).unwrap();
         let approved = serde_json::to_vec(&profile).unwrap();
-        assert_eq!(unsafe { xm_session_is_direct_profile(approved.as_ptr(), approved.len()) }, 1);
+        assert_eq!(
+            unsafe { xm_session_is_direct_profile(approved.as_ptr(), approved.len()) },
+            1
+        );
         // This constructs the same existing Rust owner offline; it never calls Begin.
         assert!(XMNativeSession::provision(&approved, None).is_some());
         profile.endpoints.pop();
         profile.endpoints.push(seed("example.test", "8.8.8.8:443"));
-        assert!(!valid_direct_profile(&profile), "never allow a third-party destination");
+        assert!(
+            !valid_direct_profile(&profile),
+            "never allow a third-party destination"
+        );
         profile.endpoints.pop();
-        profile.endpoints.push(seed("short.weixin.qq.com", "8.8.4.4:80"));
-        assert!(!valid_direct_profile(&profile), "never accept duplicate pins");
+        profile
+            .endpoints
+            .push(seed("short.weixin.qq.com", "8.8.4.4:80"));
+        assert!(
+            !valid_direct_profile(&profile),
+            "never accept duplicate pins"
+        );
         profile.endpoints.pop();
         profile.endpoints.pop();
-        assert!(!valid_direct_profile(&profile), "both bootstrap roles are mandatory");
-        for invalid in ["", " account", "display name", "https://example.test", "wxid\0x"] {
+        assert!(
+            !valid_direct_profile(&profile),
+            "both bootstrap roles are mandatory"
+        );
+        for invalid in [
+            "",
+            " account",
+            "display name",
+            "https://example.test",
+            "wxid\0x",
+        ] {
             assert!(!direct_account(invalid));
-            let error = unsafe { xm_session_prepare_direct_profile(invalid.as_ptr(), invalid.len()) };
+            let error =
+                unsafe { xm_session_prepare_direct_profile(invalid.as_ptr(), invalid.len()) };
             let bytes = unsafe { std::slice::from_raw_parts(error.bytes, error.len) };
-            assert_eq!(serde_json::from_slice::<Value>(bytes).unwrap()["error"], "invalid_account");
+            assert_eq!(
+                serde_json::from_slice::<Value>(bytes).unwrap()["error"],
+                "invalid_account"
+            );
             unsafe { xm_session_reply_free(error) };
         }
     }
@@ -4658,78 +5676,157 @@ mod tests {
     fn direct_webhook_requires_a_public_exact_url_and_fresh_consent() {
         const FIRST: &str = "https://hooks.example.com/inbox";
         const SECOND: &str = "https://notify.example.com/events";
-        assert_eq!(direct_webhook_host(FIRST).as_deref(), Some("hooks.example.com"));
+        assert_eq!(
+            direct_webhook_host(FIRST).as_deref(),
+            Some("hooks.example.com")
+        );
         for url in [
-            "http://hooks.example.com/inbox", "https://hooks.example.com/",
-            "https://hooks.example.com:443/inbox", "https://hooks.example.com/inbox?secret=x",
-            "https://hooks.example.com/inbox#anchor", "https://user@hooks.example.com/inbox",
-            "https://127.0.0.1/inbox", "https://8.8.8.8/inbox", "https://hooks.localhost/inbox",
-            "https://my-hook.local/inbox", "https://finder.video.qq.com/inbox",
-            "https://api.deepseek.com/inbox", "https://HOoks.example.com/inbox",
+            "http://hooks.example.com/inbox",
+            "https://hooks.example.com/",
+            "https://hooks.example.com:443/inbox",
+            "https://hooks.example.com/inbox?secret=x",
+            "https://hooks.example.com/inbox#anchor",
+            "https://user@hooks.example.com/inbox",
+            "https://127.0.0.1/inbox",
+            "https://8.8.8.8/inbox",
+            "https://hooks.localhost/inbox",
+            "https://my-hook.local/inbox",
+            "https://finder.video.qq.com/inbox",
+            "https://api.deepseek.com/inbox",
+            "https://HOoks.example.com/inbox",
         ] {
             assert!(direct_webhook_host(url).is_none(), "{url}");
         }
-        let pins = || vec![
-            Endpoint {host:"short.weixin.qq.com".into(), address:"8.8.8.8:80".parse().unwrap()},
-            Endpoint {host:"long.weixin.qq.com".into(), address:"1.1.1.1:80".parse().unwrap()},
-        ];
+        let pins = || {
+            vec![
+                Endpoint {
+                    host: "short.weixin.qq.com".into(),
+                    address: "8.8.8.8:80".parse().unwrap(),
+                },
+                Endpoint {
+                    host: "long.weixin.qq.com".into(),
+                    address: "1.1.1.1:80".parse().unwrap(),
+                },
+            ]
+        };
         let original = direct_profile("wxid_fixture", pins()).unwrap();
         let baseline = serde_json::to_vec(&original).unwrap();
         let public = "8.8.4.4:443".parse().unwrap();
         let local = "192.168.1.3:443".parse().unwrap();
-        assert!(set_direct_webhook(decode_direct(&baseline).unwrap(), Some((FIRST, local))).is_none());
+        assert!(
+            set_direct_webhook(decode_direct(&baseline).unwrap(), Some((FIRST, local))).is_none()
+        );
         assert!(choose_direct_pin("hooks.example.com", 443, vec![public, local]).is_none());
-        let first = set_direct_webhook(decode_direct(&baseline).unwrap(), Some((FIRST, public))).unwrap();
+        let first =
+            set_direct_webhook(decode_direct(&baseline).unwrap(), Some((FIRST, public))).unwrap();
         let first_bytes = serde_json::to_vec(&first).unwrap();
         let first_approval = first.keyword_webhook_approval.as_ref().unwrap();
         assert_eq!(first_approval.len(), 32);
         let refresh = replace_direct_pins(decode_direct(&first_bytes).unwrap(), pins()).unwrap();
-        assert_eq!(refresh.keyword_webhook_approval.as_ref(), Some(first_approval));
-        let same = set_direct_webhook(decode_direct(&first_bytes).unwrap(), Some((FIRST, public))).unwrap();
+        assert_eq!(
+            refresh.keyword_webhook_approval.as_ref(),
+            Some(first_approval)
+        );
+        let same = set_direct_webhook(decode_direct(&first_bytes).unwrap(), Some((FIRST, public)))
+            .unwrap();
         assert_ne!(same.keyword_webhook_approval.as_ref(), Some(first_approval));
-        let second = set_direct_webhook(decode_direct(&first_bytes).unwrap(), Some((SECOND, public))).unwrap();
+        let second =
+            set_direct_webhook(decode_direct(&first_bytes).unwrap(), Some((SECOND, public)))
+                .unwrap();
         assert_eq!(second.keyword_webhook_urls, [SECOND]);
-        assert!(second.endpoints.iter().all(|pin| pin.host != "hooks.example.com"));
+        assert!(second
+            .endpoints
+            .iter()
+            .all(|pin| pin.host != "hooks.example.com"));
         assert!(direct_routes_match(&original, &second));
-        let routed = XMNativeSession::provision_refreshed_direct(&first_bytes, &baseline, [7; 16]).unwrap();
-        let legacy = XMNativeSession::provision_refreshed_direct(&baseline, &baseline, [7; 16]).unwrap();
-        assert!(legacy.vault.as_ref().unwrap().same_test_slot(routed.vault.as_ref().unwrap()));
+        let routed =
+            XMNativeSession::provision_refreshed_direct(&first_bytes, &baseline, [7; 16]).unwrap();
+        let legacy =
+            XMNativeSession::provision_refreshed_direct(&baseline, &baseline, [7; 16]).unwrap();
+        assert!(legacy
+            .vault
+            .as_ref()
+            .unwrap()
+            .same_test_slot(routed.vault.as_ref().unwrap()));
         let removed = set_direct_webhook(second, None).unwrap();
-        assert!(removed.keyword_webhook_urls.is_empty() && removed.keyword_webhook_approval.is_none());
-        assert!(removed.endpoints.iter().all(|pin| pin.host != "notify.example.com"));
+        assert!(
+            removed.keyword_webhook_urls.is_empty() && removed.keyword_webhook_approval.is_none()
+        );
+        assert!(removed
+            .endpoints
+            .iter()
+            .all(|pin| pin.host != "notify.example.com"));
     }
 
     #[test]
     fn direct_deepseek_requires_exact_opt_in_and_keeps_the_wechat_vault() {
-        let pin = |host: &str, address: &str| Endpoint { host:host.into(), address:address.parse().unwrap() };
-        let seed = || vec![pin("short.weixin.qq.com", "8.8.8.8:80"), pin("long.weixin.qq.com", "1.1.1.1:80")];
+        let pin = |host: &str, address: &str| Endpoint {
+            host: host.into(),
+            address: address.parse().unwrap(),
+        };
+        let seed = || {
+            vec![
+                pin("short.weixin.qq.com", "8.8.8.8:80"),
+                pin("long.weixin.qq.com", "1.1.1.1:80"),
+            ]
+        };
         let original = direct_profile("wxid_fixture", seed()).unwrap();
         let baseline = serde_json::to_vec(&original).unwrap();
         assert!(original.summary_model_urls.is_empty());
-        assert!(!direct_hosts().iter().any(|(host, _)| *host == DEEPSEEK_SUMMARY_HOST));
+        assert!(!direct_hosts()
+            .iter()
+            .any(|(host, _)| *host == DEEPSEEK_SUMMARY_HOST));
         let mut unapproved = decode_direct(&baseline).unwrap();
-        unapproved.endpoints.push(pin(DEEPSEEK_SUMMARY_HOST, "8.8.4.4:443"));
+        unapproved
+            .endpoints
+            .push(pin(DEEPSEEK_SUMMARY_HOST, "8.8.4.4:443"));
         assert!(!valid_direct_profile(&unapproved));
         for invalid in ["10.0.0.6:443", "8.8.4.4:80", "127.0.0.1:443"] {
-            assert!(set_direct_deepseek(decode_direct(&baseline).unwrap(), Some(invalid.parse().unwrap())).is_none());
+            assert!(set_direct_deepseek(
+                decode_direct(&baseline).unwrap(),
+                Some(invalid.parse().unwrap())
+            )
+            .is_none());
         }
-        let enabled = set_direct_deepseek(decode_direct(&baseline).unwrap(), Some("8.8.4.4:443".parse().unwrap())).unwrap();
+        let enabled = set_direct_deepseek(
+            decode_direct(&baseline).unwrap(),
+            Some("8.8.4.4:443".parse().unwrap()),
+        )
+        .unwrap();
         assert!(direct_routes_match(&original, &enabled));
         assert_eq!(enabled.summary_model_urls, [DEEPSEEK_SUMMARY_URL]);
         let json = serde_json::to_vec(&enabled).unwrap();
-        let routed = XMNativeSession::provision_refreshed_direct(&json, &baseline, [7; 16]).unwrap();
-        let legacy = XMNativeSession::provision_refreshed_direct(&baseline, &baseline, [7;16]).unwrap();
-        assert!(legacy.vault.as_ref().unwrap().same_test_slot(routed.vault.as_ref().unwrap()));
+        let routed =
+            XMNativeSession::provision_refreshed_direct(&json, &baseline, [7; 16]).unwrap();
+        let legacy =
+            XMNativeSession::provision_refreshed_direct(&baseline, &baseline, [7; 16]).unwrap();
+        assert!(legacy
+            .vault
+            .as_ref()
+            .unwrap()
+            .same_test_slot(routed.vault.as_ref().unwrap()));
         let mut wrong_path = decode_direct(&json).unwrap();
-        wrong_path.summary_model_urls = ["https://api.deepseek.com/v2/chat/completions".into()].to_vec();
+        wrong_path.summary_model_urls =
+            ["https://api.deepseek.com/v2/chat/completions".into()].to_vec();
         assert!(!valid_direct_profile(&wrong_path));
         let mut no_pin = decode_direct(&json).unwrap();
-        no_pin.endpoints.retain(|rule| rule.host != DEEPSEEK_SUMMARY_HOST);
+        no_pin
+            .endpoints
+            .retain(|rule| rule.host != DEEPSEEK_SUMMARY_HOST);
         assert!(!valid_direct_profile(&no_pin));
         let refresh = replace_direct_pins(decode_direct(&json).unwrap(), seed()).unwrap();
-        assert!(refresh.endpoints.iter().any(|rule| rule.host == DEEPSEEK_SUMMARY_HOST));
+        assert!(refresh
+            .endpoints
+            .iter()
+            .any(|rule| rule.host == DEEPSEEK_SUMMARY_HOST));
         let result = set_direct_deepseek(decode_direct(&json).unwrap(), None).unwrap();
-        assert!(result.summary_model_urls.is_empty() && result.endpoints.iter().all(|rule| rule.host != DEEPSEEK_SUMMARY_HOST));
+        assert!(
+            result.summary_model_urls.is_empty()
+                && result
+                    .endpoints
+                    .iter()
+                    .all(|rule| rule.host != DEEPSEEK_SUMMARY_HOST)
+        );
         assert!(direct_routes_match(&original, &result));
     }
 
@@ -4745,11 +5842,16 @@ mod tests {
 
     #[test]
     fn phone_direct_route_coverage_uses_only_validated_pins() {
-        let pin = |host: &str, address: &str| Endpoint { host: host.into(), address: address.parse().unwrap() };
-        let basic = || vec![
-            pin("short.weixin.qq.com", "1.1.1.1:80"),
-            pin("long.weixin.qq.com", "8.8.8.8:80"),
-        ];
+        let pin = |host: &str, address: &str| Endpoint {
+            host: host.into(),
+            address: address.parse().unwrap(),
+        };
+        let basic = || {
+            vec![
+                pin("short.weixin.qq.com", "1.1.1.1:80"),
+                pin("long.weixin.qq.com", "8.8.8.8:80"),
+            ]
+        };
         let coverage = |profile: &Provisioning| {
             let bytes = serde_json::to_vec(profile).unwrap();
             unsafe { xm_session_direct_route_coverage(bytes.as_ptr(), bytes.len()) }
@@ -4758,8 +5860,10 @@ mod tests {
         assert_eq!(coverage(&original), 0x01);
         for (mask, host) in [(0x20, DIRECT_SHORT_HOST), (0x40, DIRECT_LONG_HOST)] {
             let mut pins = basic();
-            pins.iter_mut().find(|pin| pin.host == host).unwrap().address =
-                "[2606:4700:4700::1111]:80".parse().unwrap();
+            pins.iter_mut()
+                .find(|pin| pin.host == host)
+                .unwrap()
+                .address = "[2606:4700:4700::1111]:80".parse().unwrap();
             pins.push(pin("finder.video.qq.com", "[2606:4700:4700::1001]:443"));
             let dual_stack = direct_profile("wxid_fixture", pins).unwrap();
             assert_eq!(coverage(&dual_stack), 0x11 | mask);
@@ -4782,40 +5886,71 @@ mod tests {
         let mut refreshed_pins = basic();
         refreshed_pins.extend(cases.into_iter().map(|(host, _)| pin(host, "9.9.9.9:443")));
         let old_bytes = serde_json::to_vec(&original).unwrap();
-        let mut refreshed = replace_direct_pins(decode_direct(&old_bytes).unwrap(), refreshed_pins).unwrap();
+        let mut refreshed =
+            replace_direct_pins(decode_direct(&old_bytes).unwrap(), refreshed_pins).unwrap();
         assert_eq!(coverage(&refreshed), 0x1f);
         assert!(direct_routes_match(&original, &refreshed));
         assert_eq!(coverage(&original), 0x01, "vault binding remains unchanged");
 
         // Private, duplicate and unrecognized pins do not produce partial UI results.
-        refreshed.endpoints.push(pin("finder.video.qq.com", "1.1.1.1:443"));
+        refreshed
+            .endpoints
+            .push(pin("finder.video.qq.com", "1.1.1.1:443"));
         assert_eq!(coverage(&refreshed), 0);
         refreshed.endpoints.pop();
-        refreshed.endpoints.push(pin("media.example.invalid", "1.1.1.1:443"));
+        refreshed
+            .endpoints
+            .push(pin("media.example.invalid", "1.1.1.1:443"));
         assert_eq!(coverage(&refreshed), 0);
         refreshed.endpoints.pop();
-        refreshed.endpoints.iter_mut().find(|entry| entry.host == "finder.video.qq.com")
-            .unwrap().address = "127.0.0.1:443".parse().unwrap();
+        refreshed
+            .endpoints
+            .iter_mut()
+            .find(|entry| entry.host == "finder.video.qq.com")
+            .unwrap()
+            .address = "127.0.0.1:443".parse().unwrap();
         assert_eq!(coverage(&refreshed), 0);
 
-        let external = set_direct_webhook(original, Some((
-            "https://hooks.example.com/inbox", "8.8.4.4:443".parse().unwrap()
-        ))).unwrap();
-        assert_eq!(coverage(&external), 0x01, "external destinations are not media coverage");
+        let external = set_direct_webhook(
+            original,
+            Some((
+                "https://hooks.example.com/inbox",
+                "8.8.4.4:443".parse().unwrap(),
+            )),
+        )
+        .unwrap();
+        assert_eq!(
+            coverage(&external),
+            0x01,
+            "external destinations are not media coverage"
+        );
     }
 
     #[test]
     fn phone_direct_cover_routes_only_use_the_built_in_public_pins() {
-        let pin = |host: &str, address: &str| Endpoint { host: host.into(), address: address.parse().unwrap() };
-        let mut profile = direct_profile("wxid_fixture", vec![
-            pin("short.weixin.qq.com", "1.1.1.1:80"), pin("long.weixin.qq.com", "8.8.8.8:80"),
-            pin("finder.video.qq.com", "1.1.1.1:443"), pin("wxapp.tc.qq.com", "8.8.8.8:443"),
-            pin(DIRECT_STICKER_DOWNLOAD_HOST, "9.9.9.9:443"),
-        ]).unwrap();
+        let pin = |host: &str, address: &str| Endpoint {
+            host: host.into(),
+            address: address.parse().unwrap(),
+        };
+        let mut profile = direct_profile(
+            "wxid_fixture",
+            vec![
+                pin("short.weixin.qq.com", "1.1.1.1:80"),
+                pin("long.weixin.qq.com", "8.8.8.8:80"),
+                pin("finder.video.qq.com", "1.1.1.1:443"),
+                pin("wxapp.tc.qq.com", "8.8.8.8:443"),
+                pin(DIRECT_STICKER_DOWNLOAD_HOST, "9.9.9.9:443"),
+            ],
+        )
+        .unwrap();
         let bytes = serde_json::to_vec(&profile).unwrap();
         let owner = XMNativeSession::provision_refreshed_direct(&bytes, &bytes, [1; 16]).unwrap();
-        assert!(owner.channels_covers.permits("https://finder.video.qq.com/fixture.jpg"));
-        assert!(owner.channels_covers.permits("https://wxapp.tc.qq.com/251/20304/stodownload?v=1"));
+        assert!(owner
+            .channels_covers
+            .permits("https://finder.video.qq.com/fixture.jpg"));
+        assert!(owner
+            .channels_covers
+            .permits("https://wxapp.tc.qq.com/251/20304/stodownload?v=1"));
         for refused in [
             "https://vweixinf.tc.qq.com/251/20304/stodownload",
             "https://short.weixin.qq.com/fixture.jpg",
@@ -4825,47 +5960,74 @@ mod tests {
             assert!(!owner.channels_covers.permits(refused), "{refused}");
         }
         let integrator = XMNativeSession::provision(&bytes, None).unwrap();
-        assert!(!integrator.channels_covers.permits("https://finder.video.qq.com/fixture.jpg"));
+        assert!(!integrator
+            .channels_covers
+            .permits("https://finder.video.qq.com/fixture.jpg"));
 
         // Existing setups with no optional pins cannot silently resolve one.
         profile.endpoints.retain(|rule| rule.address.port() == 80);
         let old = serde_json::to_vec(&profile).unwrap();
         let owner = XMNativeSession::provision_refreshed_direct(&old, &old, [1; 16]).unwrap();
-        assert!(!owner.channels_covers.permits("https://finder.video.qq.com/fixture.jpg"));
+        assert!(!owner
+            .channels_covers
+            .permits("https://finder.video.qq.com/fixture.jpg"));
         profile.channels_cover_hosts.push("outside.example".into());
         assert!(!valid_direct_profile(&profile));
     }
 
     #[test]
     fn phone_direct_refresh_changes_pins_without_rebinding_the_vault() {
-        let pin = |host: &str, address: &str| Endpoint { host: host.into(), address: address.parse().unwrap() };
-        let old = direct_profile("wxid_route_fixture", vec![
-            pin("short.weixin.qq.com", "8.8.8.8:80"),
-            pin("long.weixin.qq.com", "8.8.4.4:80"),
-            pin("finder.video.qq.com", "1.0.0.1:443"),
-        ]).unwrap();
+        let pin = |host: &str, address: &str| Endpoint {
+            host: host.into(),
+            address: address.parse().unwrap(),
+        };
+        let old = direct_profile(
+            "wxid_route_fixture",
+            vec![
+                pin("short.weixin.qq.com", "8.8.8.8:80"),
+                pin("long.weixin.qq.com", "8.8.4.4:80"),
+                pin("finder.video.qq.com", "1.0.0.1:443"),
+            ],
+        )
+        .unwrap();
         let anchor = serde_json::to_vec(&old).unwrap();
-        let incoming = || vec![
-            pin(DIRECT_SHORT_HOST, "[2606:4700:4700::1111]:80"),
-            pin(DIRECT_LONG_HOST, "[2606:4700:4700::1001]:80"),
-        ];
-        assert!(replace_direct_pins(decode_direct(&anchor).unwrap(), vec![
-            pin("long.weixin.qq.com", "9.9.9.9:80"),
-        ]).is_none(), "a mandatory DNS refresh cannot fall back to stale addresses");
-        assert!(replace_direct_pins(decode_direct(&anchor).unwrap(), vec![
-            pin("short.weixin.qq.com", "10.0.0.3:80"),
-            pin("long.weixin.qq.com", "9.9.9.9:80"),
-        ]).is_none());
+        let incoming = || {
+            vec![
+                pin(DIRECT_SHORT_HOST, "[2606:4700:4700::1111]:80"),
+                pin(DIRECT_LONG_HOST, "[2606:4700:4700::1001]:80"),
+            ]
+        };
+        assert!(
+            replace_direct_pins(
+                decode_direct(&anchor).unwrap(),
+                vec![pin("long.weixin.qq.com", "9.9.9.9:80"),]
+            )
+            .is_none(),
+            "a mandatory DNS refresh cannot fall back to stale addresses"
+        );
+        assert!(replace_direct_pins(
+            decode_direct(&anchor).unwrap(),
+            vec![
+                pin("short.weixin.qq.com", "10.0.0.3:80"),
+                pin("long.weixin.qq.com", "9.9.9.9:80"),
+            ]
+        )
+        .is_none());
         let mut updated = replace_direct_pins(decode_direct(&anchor).unwrap(), incoming()).unwrap();
         assert!(direct_routes_match(&old, &updated));
         assert_eq!(direct_route_coverage(&updated), 0x71);
-        assert!(updated.endpoints.iter().any(|p| p.host == "finder.video.qq.com"));
+        assert!(updated
+            .endpoints
+            .iter()
+            .any(|p| p.host == "finder.video.qq.com"));
         let route = serde_json::to_vec(&updated).unwrap();
         assert_ne!(route, anchor);
         let original_owner = XMNativeSession::provision(&anchor, Some([7; 16])).unwrap();
-        let refreshed_owner = XMNativeSession::provision_refreshed_direct(&route, &anchor, [7; 16]).unwrap();
+        let refreshed_owner =
+            XMNativeSession::provision_refreshed_direct(&route, &anchor, [7; 16]).unwrap();
         assert!(!original_owner.direct_cdn && refreshed_owner.direct_cdn);
-        let unrelated_owner = XMNativeSession::provision_refreshed_direct(&route, &anchor, [8; 16]).unwrap();
+        let unrelated_owner =
+            XMNativeSession::provision_refreshed_direct(&route, &anchor, [8; 16]).unwrap();
         let legacy_slot = original_owner.vault.as_ref().unwrap();
         assert!(legacy_slot.same_test_slot(refreshed_owner.vault.as_ref().unwrap()));
         assert!(!legacy_slot.same_test_slot(unrelated_owner.vault.as_ref().unwrap()));
@@ -4914,7 +6076,15 @@ mod tests {
             xm_session_fetch_voice(std::ptr::null(), std::ptr::null(), 0, std::ptr::null())
         };
         let sticker = unsafe {
-            xm_session_fetch_sticker(std::ptr::null(), std::ptr::null(), 0, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            xm_session_fetch_sticker(
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
         };
         for reply in [file, video, voice, sticker] {
             assert!(reply.bytes.is_null());
@@ -4935,7 +6105,8 @@ mod tests {
             .unwrap();
             unsafe { xm_media_prefetch_reservation(data.as_ptr(), data.len()) }
         };
-        let lookup = |xml: &str, ty, kind: &str, peer: &str| lookup_with_limit(xml, ty, kind, peer, None);
+        let lookup =
+            |xml: &str, ty, kind: &str, peer: &str| lookup_with_limit(xml, ty, kind, peer, None);
         let photo = "<msg><img cdnmidimgurl='fixture' length='360' cdnthumburl='small' aeskey='000102030405060708090a0b0c0d0e0f' cdnthumbaeskey='000102030405060708090a0b0c0d0e0f'/></msg>";
         assert_eq!(lookup(photo, 3, "standard", "peer"), 360);
         assert_eq!(lookup(photo, 3, "thumbnail", "peer"), 512 * 1024);
@@ -4954,23 +6125,67 @@ mod tests {
         let sticker = "<msg><emoji len='123' md5='0123456789abcdef0123456789abcdef' cdnurl='https://wxapp.tc.qq.com/fixture'/></msg>";
         assert_eq!(lookup(sticker, 47, "sticker", "peer"), 123);
         assert_eq!(lookup(sticker, 47, "voice", "peer"), 0);
-        let alternate = sticker.replace("/fixture'/", "/fixture' externurl='https://wxapp.tc.qq.com/spare'/");
+        let alternate = sticker.replace(
+            "/fixture'/",
+            "/fixture' externurl='https://wxapp.tc.qq.com/spare'/",
+        );
         assert_eq!(lookup(&alternate, 47, "sticker", "peer"), 246);
-        assert_eq!(lookup_with_limit(&alternate, 47, "sticker", "peer", Some(160)), 123);
-        assert_eq!(lookup_with_limit(&alternate, 47, "sticker", "peer", Some(122)), 0);
-        assert_eq!(lookup_with_limit(&alternate, 47, "sticker", "other", Some(160)), 0);
+        assert_eq!(
+            lookup_with_limit(&alternate, 47, "sticker", "peer", Some(160)),
+            123
+        );
+        assert_eq!(
+            lookup_with_limit(&alternate, 47, "sticker", "peer", Some(122)),
+            0
+        );
+        assert_eq!(
+            lookup_with_limit(&alternate, 47, "sticker", "other", Some(160)),
+            0
+        );
         assert_eq!(lookup(&alternate, 47, "sticker_length", "peer"), 123);
         let video = "<msg><videomsg cdnvideourl='fixture' length='12000000' aeskey='000102030405060708090a0b0c0d0e0f' cdnthumburl='poster' cdnthumblength='350' cdnthumbaeskey='000102030405060708090a0b0c0d0e0f'/></msg>";
         assert_eq!(lookup(video, 43, "video_poster", "peer"), 350);
         assert_eq!(lookup(video, 62, "video_poster", "peer"), 350);
         assert_eq!(lookup(video, 43, "video_poster", "other"), 0);
         assert_eq!(lookup(video, 43, "thumbnail", "peer"), 0);
-        assert_eq!(lookup(&video.replace("cdnthumblength='350'", "cdnthumblength='524289'"), 43, "video_poster", "peer"), 0);
-        assert_eq!(lookup(&video.replace("poster'", "https://example.invalid/poster'"), 43, "video_poster", "peer"), 0);
-        assert_eq!(lookup(&video.replace("cdnthumblength='350'", ""), 43, "video_poster", "peer"), 512 * 1024);
+        assert_eq!(
+            lookup(
+                &video.replace("cdnthumblength='350'", "cdnthumblength='524289'"),
+                43,
+                "video_poster",
+                "peer"
+            ),
+            0
+        );
+        assert_eq!(
+            lookup(
+                &video.replace("poster'", "https://example.invalid/poster'"),
+                43,
+                "video_poster",
+                "peer"
+            ),
+            0
+        );
+        assert_eq!(
+            lookup(
+                &video.replace("cdnthumblength='350'", ""),
+                43,
+                "video_poster",
+                "peer"
+            ),
+            512 * 1024
+        );
         let original = "<msg><img cdnbigimgurl='fixture' hdlength='360' aeskey='000102030405060708090a0b0c0d0e0f'/></msg>";
         assert_eq!(lookup(original, 3, "original", "peer"), 360);
-        assert_eq!(lookup(&original.replace("hdlength='360'", ""), 3, "original", "peer"), 0);
+        assert_eq!(
+            lookup(
+                &original.replace("hdlength='360'", ""),
+                3,
+                "original",
+                "peer"
+            ),
+            0
+        );
     }
 
     #[test]
@@ -5006,15 +6221,35 @@ mod tests {
         let generation = owner.foreground.enable().unwrap();
         let id = "a".repeat(64);
         let other = "b".repeat(64);
-        assert_eq!(unsafe { xm_session_suspend_for_call_pip(&owner, generation, id.as_ptr(), id.len()) }, 0);
+        assert_eq!(
+            unsafe { xm_session_suspend_for_call_pip(&owner, generation, id.as_ptr(), id.len()) },
+            0
+        );
         assert!(owner.lock_operation().is_some());
-        assert!(owner.foreground.suspend_for_picture_in_picture(generation, &id));
-        assert!(owner.lock_operation().is_none(), "binary media admission must also be closed");
+        assert!(owner
+            .foreground
+            .suspend_for_picture_in_picture(generation, &id));
+        assert!(
+            owner.lock_operation().is_none(),
+            "binary media admission must also be closed"
+        );
         let invoke = |input: Value| owner.call(serde_json::from_value(input).unwrap());
-        assert_eq!(invoke(json!({"action":"foreground_sync","generation":generation,"cursor":[]})), problem("cancelled"));
-        assert_eq!(invoke(json!({"action":"voice_call_state","generation":generation,"id":other})), problem("cancelled"));
-        assert_eq!(invoke(json!({"action":"end_voice_call","generation":generation,"id":other})), problem("cancelled"));
-        assert_eq!(invoke(json!({"action":"voice_call_state","generation":generation,"id":id})), problem("invalid_state"));
+        assert_eq!(
+            invoke(json!({"action":"foreground_sync","generation":generation,"cursor":[]})),
+            problem("cancelled")
+        );
+        assert_eq!(
+            invoke(json!({"action":"voice_call_state","generation":generation,"id":other})),
+            problem("cancelled")
+        );
+        assert_eq!(
+            invoke(json!({"action":"end_voice_call","generation":generation,"id":other})),
+            problem("cancelled")
+        );
+        assert_eq!(
+            invoke(json!({"action":"voice_call_state","generation":generation,"id":id})),
+            problem("invalid_state")
+        );
         assert_eq!(owner.foreground.enable(), Some(generation));
         assert!(owner.lock_operation().is_some());
     }
@@ -5027,7 +6262,8 @@ mod tests {
         let tcp = ApprovedTcp::new([
             (options.short_host.clone(), "192.0.2.1:80".parse().unwrap()),
             (options.long_host.clone(), "192.0.2.2:80".parse().unwrap()),
-        ]).unwrap();
+        ])
+        .unwrap();
         let native = NativeSession::bind(saved, options, tcp.protocol(), &account).unwrap();
         let owner = XMNativeSession::new(SessionState::Active(native)).unwrap();
         let generation = unsafe { xm_session_push_foreground(&owner, 1) };
@@ -5046,24 +6282,44 @@ mod tests {
             assert!(owner.park_scene(), "duplicate scene callback is harmless");
             assert!(!read.1.load(Ordering::Acquire));
             assert!(!old_push.load(Ordering::Acquire));
-            assert!(!owner.resume_scene(), "wait for the cancelled read to drain");
+            assert!(
+                !owner.resume_scene(),
+                "wait for the cancelled read to drain"
+            );
             drop(read);
             drop(active);
         }
         assert!(owner.lock_operation().is_none());
-        assert_eq!(owner.call(Request::Sync { cursor: vec![] }), problem("cancelled"));
-        assert_eq!(owner.call(Request::Directory { contacts: 0, rooms: 0, generation: Some(generation) }),
-            problem("cancelled"));
+        assert_eq!(
+            owner.call(Request::Sync { cursor: vec![] }),
+            problem("cancelled")
+        );
+        assert_eq!(
+            owner.call(Request::Directory {
+                contacts: 0,
+                rooms: 0,
+                generation: Some(generation)
+            }),
+            problem("cancelled")
+        );
         assert_eq!(unsafe { xm_session_push_foreground(&owner, 1) }, 0);
         assert_eq!(unsafe { xm_session_set_scene_parked(&owner, 0) }, 1);
         assert!(!owner.resume_scene());
-        assert!(matches!(&*owner.lock_operation().unwrap(), SessionState::Active(session)
-            if session.bound_account() == Ok(account.as_str())));
+        assert!(
+            matches!(&*owner.lock_operation().unwrap(), SessionState::Active(session)
+            if session.bound_account() == Ok(account.as_str()))
+        );
         let new_generation = unsafe { xm_session_push_foreground(&owner, 1) };
         assert_ne!(new_generation, generation);
         assert!(owner.foreground.permit(generation).is_none());
-        assert_eq!(owner.call(Request::Directory { contacts: 0, rooms: 0, generation: Some(generation) }),
-            problem("cancelled"));
+        assert_eq!(
+            owner.call(Request::Directory {
+                contacts: 0,
+                rooms: 0,
+                generation: Some(generation)
+            }),
+            problem("cancelled")
+        );
         assert!(owner.park_scene());
         owner.close();
         assert!(!owner.resume_scene(), "retired owners cannot reopen");
@@ -5081,14 +6337,38 @@ mod tests {
         ));
         let generation = unsafe { xm_session_push_foreground(handle, 1) };
         assert_ne!(generation, 0);
-        assert_eq!(unsafe { xm_session_set_push_wake(handle, generation + 1, Some(unexpected), context) }, 0);
-        assert_eq!(unsafe { xm_session_enter_passive_push(handle, generation) }, 0);
-        assert_eq!(unsafe { xm_session_resume_passive_push(handle, generation) }, 0);
-        assert_eq!(unsafe { xm_session_set_push_network_path(handle, generation + 1, 1) }, 0);
-        assert_eq!(unsafe { xm_session_set_push_network_path(handle, generation, 3) }, 0);
-        assert_eq!(unsafe { xm_session_set_push_wake(handle, generation, Some(unexpected), context) }, 1);
-        assert_eq!(unsafe { xm_session_take_push_events(handle, generation) }, 0);
-        assert_eq!(unsafe { xm_session_update_push_cursor(handle, generation, std::ptr::null(), 0) }, 0);
+        assert_eq!(
+            unsafe { xm_session_set_push_wake(handle, generation + 1, Some(unexpected), context) },
+            0
+        );
+        assert_eq!(
+            unsafe { xm_session_enter_passive_push(handle, generation) },
+            0
+        );
+        assert_eq!(
+            unsafe { xm_session_resume_passive_push(handle, generation) },
+            0
+        );
+        assert_eq!(
+            unsafe { xm_session_set_push_network_path(handle, generation + 1, 1) },
+            0
+        );
+        assert_eq!(
+            unsafe { xm_session_set_push_network_path(handle, generation, 3) },
+            0
+        );
+        assert_eq!(
+            unsafe { xm_session_set_push_wake(handle, generation, Some(unexpected), context) },
+            1
+        );
+        assert_eq!(
+            unsafe { xm_session_take_push_events(handle, generation) },
+            0
+        );
+        assert_eq!(
+            unsafe { xm_session_update_push_cursor(handle, generation, std::ptr::null(), 0) },
+            0
+        );
         let call = |action: &str, epoch| {
             let body = serde_json::to_vec(&json!({"action":action,"generation":epoch,"cursor":[]}))
                 .unwrap();
@@ -5101,7 +6381,10 @@ mod tests {
         };
         assert_eq!(announcement(generation), problem("invalid_state"));
         assert_eq!(call("start_push", generation), problem("invalid_state"));
-        assert_eq!(call("foreground_heartbeat", generation), problem("invalid_state"));
+        assert_eq!(
+            call("foreground_heartbeat", generation),
+            problem("invalid_state")
+        );
         assert_eq!(call("passive_sync", generation), problem("cancelled"));
         assert_eq!(
             call("foreground_sync", generation),
@@ -5109,12 +6392,21 @@ mod tests {
         );
         assert_eq!(unsafe { xm_session_push_foreground(handle, 0) }, 0);
         assert_eq!(call("foreground_sync", generation), problem("cancelled"));
-        assert_eq!(call("foreground_heartbeat", generation), problem("cancelled"));
+        assert_eq!(
+            call("foreground_heartbeat", generation),
+            problem("cancelled")
+        );
         assert_eq!(announcement(generation), problem("cancelled"));
         let latest = unsafe { xm_session_push_foreground(handle, 1) };
         assert_ne!(latest, generation);
-        assert_eq!(unsafe { xm_session_take_push_events(handle, generation) }, 0);
-        assert_eq!(unsafe { xm_session_set_push_wake(handle, generation, Some(unexpected), context) }, 0);
+        assert_eq!(
+            unsafe { xm_session_take_push_events(handle, generation) },
+            0
+        );
+        assert_eq!(
+            unsafe { xm_session_set_push_wake(handle, generation, Some(unexpected), context) },
+            0
+        );
         assert_eq!(call("foreground_sync", generation), problem("cancelled"));
         unsafe { xm_session_cancel(handle) };
         assert_eq!(unsafe { xm_session_push_foreground(handle, 1) }, 0);
@@ -5246,39 +6538,57 @@ mod tests {
     }
 
     #[test]
-    fn saved_device_approval_uses_only_the_existing_direct_vault_and_falls_back_on_typed_rejection() {
+    fn saved_device_approval_uses_only_the_existing_direct_vault_and_falls_back_on_typed_rejection()
+    {
         use crate::session_vault::tests::{accepted, Memory};
         use std::sync::atomic::AtomicUsize;
-        use wechat_protocol::{Service, ServiceRejected};
         use wechat_protocol::transport::{
             AsyncByteStream, HttpRequest, HttpResponse, HttpTransport, ProtocolTransport,
             StreamTransport, SystemClock, TransportError, TransportFuture,
         };
+        use wechat_protocol::{Service, ServiceRejected};
 
         #[derive(Clone, Copy)]
-        enum Failure { Revoked, OtherService, Offline, DnsAddress }
+        enum Failure {
+            Revoked,
+            OtherService,
+            Offline,
+            DnsAddress,
+        }
         struct Rejected(AtomicUsize, Failure);
         impl StreamTransport for Rejected {
             fn connect<'a>(
-                &'a self, _: &'a str, _: u16, _: Duration,
+                &'a self,
+                _: &'a str,
+                _: u16,
+                _: Duration,
             ) -> TransportFuture<'a, anyhow::Result<Box<dyn AsyncByteStream>>> {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 Box::pin(async move {
                     Err(match self.1 {
-                        Failure::Revoked => ServiceRejected::new(Service::SavedDeviceLogin, -2017).into(),
-                        Failure::OtherService => ServiceRejected::new(Service::LoginPoll, -2017).into(),
+                        Failure::Revoked => {
+                            ServiceRejected::new(Service::SavedDeviceLogin, -2017).into()
+                        }
+                        Failure::OtherService => {
+                            ServiceRejected::new(Service::LoginPoll, -2017).into()
+                        }
                         Failure::Offline => TransportError::Disconnected.into(),
                         Failure::DnsAddress => panic!("an invalid route must not connect"),
                     })
                 })
             }
 
-            fn prepare_authenticated_region<'a>(&'a self, _: &'a str, _: &'a str)
-                -> TransportFuture<'a, anyhow::Result<()>> {
+            fn prepare_authenticated_region<'a>(
+                &'a self,
+                _: &'a str,
+                _: &'a str,
+            ) -> TransportFuture<'a, anyhow::Result<()>> {
                 Box::pin(async move {
                     if matches!(self.1, Failure::DnsAddress) {
-                        return Err(anyhow::Error::new(crate::native_transport::EndpointError::NotApproved)
-                            .context(crate::native_transport::PhoneRegionBlock::DnsAddress));
+                        return Err(anyhow::Error::new(
+                            crate::native_transport::EndpointError::NotApproved,
+                        )
+                        .context(crate::native_transport::PhoneRegionBlock::DnsAddress));
                     }
                     Ok(())
                 })
@@ -5293,25 +6603,58 @@ mod tests {
         for (direct, wrong_device, failure, expected, sent, kept) in [
             (false, false, Failure::Revoked, "invalid_state", 0, true),
             (true, true, Failure::Revoked, "account_mismatch", 0, true),
-            (true, false, Failure::Offline, "transport_unavailable", 1, true),
+            (
+                true,
+                false,
+                Failure::Offline,
+                "transport_unavailable",
+                1,
+                true,
+            ),
             (true, false, Failure::OtherService, "rejected", 1, true),
             (true, false, Failure::DnsAddress, "rejected", 0, true),
-            (true, false, Failure::Revoked, "saved_device_trust_rejected", 1, false),
+            (
+                true,
+                false,
+                Failure::Revoked,
+                "saved_device_trust_rejected",
+                1,
+                false,
+            ),
         ] {
             let socket = Arc::new(Rejected(AtomicUsize::new(0), failure));
-            let transport = ProtocolTransport::new(socket.clone(), socket.clone(), Arc::new(SystemClock::new()));
+            let transport = ProtocolTransport::new(
+                socket.clone(),
+                socket.clone(),
+                Arc::new(SystemClock::new()),
+            );
             let saved = accepted();
             let mut device = saved.device.clone();
-            if wrong_device { device.device_id[0] ^= 1; }
-            let connector = NativeConnector::new(NativeOptions::default(), transport, device, saved.own_username.clone()).unwrap();
-            let mut owner = XMNativeSession::new(SessionState::Ready(connector, "Test".into())).unwrap();
+            if wrong_device {
+                device.device_id[0] ^= 1;
+            }
+            let connector = NativeConnector::new(
+                NativeOptions::default(),
+                transport,
+                device,
+                saved.own_username.clone(),
+            )
+            .unwrap();
+            let mut owner =
+                XMNativeSession::new(SessionState::Ready(connector, "Test".into())).unwrap();
             let vault = Arc::new(Remembered::with_backend(
-                b"device-approval-fixture", [1; 16], owner.allowed.clone(), Arc::new(Memory::default()),
+                b"device-approval-fixture",
+                [1; 16],
+                owner.allowed.clone(),
+                Arc::new(Memory::default()),
             ));
             owner.vault = Some(vault.clone());
             owner.direct_cdn = direct;
             if direct {
-                assert_eq!(owner.call(Request::BeginSavedDevice {}), problem("vault_missing"));
+                assert_eq!(
+                    owner.call(Request::BeginSavedDevice {}),
+                    problem("vault_missing")
+                );
             }
             vault.remember(&saved).unwrap();
             let reply = owner.call(Request::BeginSavedDevice {});
@@ -5329,9 +6672,18 @@ mod tests {
             assert_eq!(socket.0.load(Ordering::Relaxed), sent);
             assert_eq!(vault.status().is_ok(), kept);
         }
-        assert_eq!(pairing_poll_status(false, LoginStatus::Pending, 20, 90), ("waiting", 20));
-        assert_eq!(pairing_poll_status(true, LoginStatus::Pending, 0, 90), ("scanned", 90));
-        assert_eq!(pairing_poll_status(true, LoginStatus::Approved, 0, 44), ("approved", 44));
+        assert_eq!(
+            pairing_poll_status(false, LoginStatus::Pending, 20, 90),
+            ("waiting", 20)
+        );
+        assert_eq!(
+            pairing_poll_status(true, LoginStatus::Pending, 0, 90),
+            ("scanned", 90)
+        );
+        assert_eq!(
+            pairing_poll_status(true, LoginStatus::Approved, 0, 44),
+            ("approved", 44)
+        );
     }
 
     #[test]
@@ -5378,8 +6730,11 @@ mod tests {
             (false, true, false, true),
         ] {
             let closed = Arc::new(Closed(AtomicUsize::new(0), rejected));
-            let transport =
-                ProtocolTransport::new(closed.clone(), closed.clone(), Arc::new(SystemClock::new()));
+            let transport = ProtocolTransport::new(
+                closed.clone(),
+                closed.clone(),
+                Arc::new(SystemClock::new()),
+            );
             let state = accepted();
             let mut device = state.device.clone();
             if wrong_device {
@@ -5413,7 +6768,10 @@ mod tests {
                 owner.call(Request::SavedStatus {}),
                 json!({"kind":"not_saved"})
             );
-            assert_eq!(owner.call(Request::Resume { cursor: vec![] }), problem("vault_missing"));
+            assert_eq!(
+                owner.call(Request::Resume { cursor: vec![] }),
+                problem("vault_missing")
+            );
             assert_eq!(owner.call(Request::Remember {}), problem("invalid_state"));
             seed.remember(&state).unwrap();
             if corrupt {
@@ -5432,15 +6790,27 @@ mod tests {
                 } else if wrong_device {
                     ("account_mismatch", Some("AUTH-RESTORE-STATE-IDENTITY"))
                 } else if rejected {
-                    ("saved_device_approval_required", Some("AUTH-RESTORE-RENEW-APPROVAL"))
+                    (
+                        "saved_device_approval_required",
+                        Some("AUTH-RESTORE-RENEW-APPROVAL"),
+                    )
                 } else {
-                    ("transport_unavailable", Some("AUTH-RESTORE-HEARTBEAT-NETWORK"))
+                    (
+                        "transport_unavailable",
+                        Some("AUTH-RESTORE-HEARTBEAT-NETWORK"),
+                    )
                 };
                 assert_eq!(reply["error"], code);
                 assert_eq!(reply["connectionDiagnosticCode"], json!(diagnostic));
                 assert_eq!(
                     owner.call(Request::Resume { cursor: vec![] })["error"],
-                    if corrupt { "vault_missing" } else if wrong_device { "invalid_state" } else { code }
+                    if corrupt {
+                        "vault_missing"
+                    } else if wrong_device {
+                        "invalid_state"
+                    } else {
+                        code
+                    }
                 );
                 assert_eq!(
                     owner.call(Request::Sync { cursor: vec![] }),
@@ -5450,7 +6820,11 @@ mod tests {
             assert_eq!(
                 closed.0.load(Ordering::Relaxed),
                 if !wrong_device && try_resume && !corrupt {
-                    if rejected { 4 } else { 2 }
+                    if rejected {
+                        4
+                    } else {
+                        2
+                    }
                 } else {
                     0
                 }
@@ -5462,7 +6836,13 @@ mod tests {
                 json!({"kind":"not_saved"})
             );
             owner.close();
-            assert_eq!(owner.call(Request::Resume { cursor: vec![] }), problem("cancelled"));
+            assert_eq!(
+                owner.call(Request::Resume { cursor: vec![] }),
+                problem("cancelled")
+            );
         }
     }
 }
+
+#[path = "session_ffi_moments.rs"]
+mod moments_media_ffi;

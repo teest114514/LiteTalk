@@ -273,6 +273,26 @@ private enum LiveBridgeChecks {
         }
         precondition(persisted.lastReceiveCode == .replay && persisted.pendingProjectionCount == 257)
         precondition(persisted.unread(in: "fixture_peer") == 2)
+
+        // When deferredOverflow reaches the 8 MiB archive ceiling, retainDeferred
+        // must evict oldest non-message (kind != 5) entries first instead of
+        // throwing InboxError.overLimit and wedging future syncs.
+        var bounded = InboxSnapshot(account: "receive_fixture")
+        bounded.deferred = full
+        let bigNonMessage = (0..<16).map { index in
+            var bytes = [UInt8](repeating: UInt8(index), count: 512 * 1024)
+            bytes[0] = UInt8(index & 0xff)
+            return DeferredCommand(kind: 9_000 + Int32(index), payload: bytes)
+        }
+        try bounded.retainDeferred(bigNonMessage)
+        precondition((bounded.deferredOverflow?.count ?? 0) == 16)
+        let importantMessage = DeferredCommand(kind: 5, payload: [UInt8](repeating: 0xaa, count: 64 * 1024))
+        try bounded.retainDeferred([importantMessage])
+        precondition(bounded.deferredOverflow?.contains(ArchivedDeferredCommand(importantMessage)) == true)
+        precondition((bounded.deferredOverflow?.count ?? 0) == 16)
+        precondition(bounded.deferredOverflow?.first?.kind == 9_001)
+        try bounded.retainDeferred([DeferredCommand(kind: 9_999, payload: [UInt8](repeating: 0xbb, count: 8 * 1024 * 1024 + 1))])
+        try bounded.validate(for: "receive_fixture", sqlite: true)
         print("Full deferred window: incoming page and overflow commit together, recover after a failed write, and do not duplicate.")
     }
 

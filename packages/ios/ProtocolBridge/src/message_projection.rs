@@ -39,9 +39,13 @@ fn group(name: &str) -> bool {
 /// The desktop exposes plain 10000/11000 notices. Controls such as 10002
 /// remain on the typed recall/call paths; never show their XML as text.
 pub(crate) fn plain_system_notice<'a>(message: &'a AddMessage, account: &str) -> Option<&'a str> {
-    if !matches!(message.message_type, 10000 | 11000) || message.peer == account ||
-        (message.from != account && message.to != account) ||
-        message.peer.chars().any(|c| c.is_control() || c.is_whitespace())
+    if !matches!(message.message_type, 10000 | 11000)
+        || message.peer == account
+        || (message.from != account && message.to != account)
+        || message
+            .peer
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
     {
         return None;
     }
@@ -103,19 +107,23 @@ fn message_xml<'a>(message: &'a AddMessage, account: &str) -> Option<Document<'a
 /// Type 50 is stored call history, not an incoming-call control. Keep only
 /// the optional human-readable leaf, never XML, signaling or relay fields.
 pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<serde_json::Value> {
-    if message.message_type != 50 || message.peer == account ||
-        (message.from != account && message.to != account) ||
-        message.peer.chars().any(|c| c.is_control() || c.is_whitespace()) ||
-        message.content.len() > 64 * 1024
+    if message.message_type != 50
+        || message.peer == account
+        || (message.from != account && message.to != account)
+        || message
+            .peer
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+        || message.content.len() > 64 * 1024
     {
         return None;
     }
     let doc = message_xml(message, account)?;
     let root = doc.root_element();
-    if root.tag_name().namespace().is_some() { return None; }
-    let description = |bubble| {
-        child(bubble, "msg").and_then(leaf).or_else(|| leaf(bubble))
-    };
+    if root.tag_name().namespace().is_some() {
+        return None;
+    }
+    let description = |bubble| child(bubble, "msg").and_then(leaf).or_else(|| leaf(bubble));
     let detail = match root.tag_name().name() {
         "voipmsg" => child(root, "voipbubblemsg").and_then(description),
         "voipbubblemsg" => description(root),
@@ -252,7 +260,9 @@ pub(crate) fn quote(message: &AddMessage, account: &str) -> Option<QuoteProjecti
                     }
                 }
                 47 | 49 if view["kind"] == "sticker" => {
-                    if let Some(offer) = crate::stickers::embedded_offer(&message.raw, &content, kind) {
+                    if let Some(offer) =
+                        crate::stickers::embedded_offer(&message.raw, &content, kind)
+                    {
                         view["sticker"] = offer;
                     }
                 }
@@ -260,7 +270,11 @@ pub(crate) fn quote(message: &AddMessage, account: &str) -> Option<QuoteProjecti
             }
         }
     }
-    Some(QuoteProjection { body, target: target_id, excerpt })
+    Some(QuoteProjection {
+        body,
+        target: target_id,
+        excerpt,
+    })
 }
 
 type QuoteFields<'a, 'i> = (String, String, u32, Node<'a, 'i>, Option<String>);
@@ -310,7 +324,11 @@ fn quote_fields<'a, 'i>(
 
 /// Derive media only from the authenticated parent, never another message,
 /// an unbound quote, or a client-supplied XML fragment.
-pub(crate) fn quoted_media_content(message: &AddMessage, account: &str, expected_kind: u32) -> Option<String> {
+pub(crate) fn quoted_media_content(
+    message: &AddMessage,
+    account: &str,
+    expected_kind: u32,
+) -> Option<String> {
     if message.message_type != 49
         || (message.from != account && message.to != account)
         || message.raw.len() > crate::pictures::MAX_PACKET
@@ -333,7 +351,10 @@ fn quote_content(reference: Node<'_, '_>, from: &str) -> Option<String> {
     } else {
         Some(from.to_owned())
     };
-    if let Some(content) = sender.as_ref().and_then(|id| raw.strip_prefix(id)?.strip_prefix(":\n")) {
+    if let Some(content) = sender
+        .as_ref()
+        .and_then(|id| raw.strip_prefix(id)?.strip_prefix(":\n"))
+    {
         return Some(content.to_owned());
     }
     Some(raw)
@@ -350,7 +371,11 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
             if root.tag_name().name() != "msg" || root.tag_name().namespace().is_some() {
                 return None;
             }
-            let (tag, label) = if kind == 3 { ("img", "image") } else { ("emoji", "sticker") };
+            let (tag, label) = if kind == 3 {
+                ("img", "image")
+            } else {
+                ("emoji", "sticker")
+            };
             child(root, tag)?;
             (label, None)
         }
@@ -374,7 +399,10 @@ fn quote_excerpt(reference: Node<'_, '_>, kind: u32, from: &str) -> Option<serde
                 }
                 6 => ("file", field(app, "title")),
                 8 => ("sticker", None),
-                19 => ("forwarded", field(app, "title").or_else(|| field(app, "des"))),
+                19 => (
+                    "forwarded",
+                    field(app, "title").or_else(|| field(app, "des")),
+                ),
                 51 => ("channels", field(child(app, "finderFeed")?, "desc")),
                 87 => ("text", field(app, "textannouncement")),
                 _ => return None,
@@ -464,18 +492,28 @@ fn card_text(node: Node<'_, '_>, name: &str, limit: usize) -> Option<String> {
 
 /// Only a validated chat app-message envelope can produce a summary or
 /// placeholder. Do not classify unread, recall or other sync controls here.
-pub(crate) fn application_preview(message: &AddMessage, account: &str) -> Option<(u32, Option<String>)> {
-    if message.message_type != 49 || message.peer == account ||
-        (message.from != account && message.to != account) ||
-        message.peer.is_empty() || message.peer.len() > 512 ||
-        message.peer.chars().any(|c| c.is_control() || c.is_whitespace())
+pub(crate) fn application_preview(
+    message: &AddMessage,
+    account: &str,
+) -> Option<(u32, Option<String>)> {
+    if message.message_type != 49
+        || message.peer == account
+        || (message.from != account && message.to != account)
+        || message.peer.is_empty()
+        || message.peer.len() > 512
+        || message
+            .peer
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
     {
         return None;
     }
     let doc = message_xml(message, account)?;
     let app = link_app(doc.root_element())?;
     let subtype = field(app, "type")?.trim().parse::<i32>().ok()?;
-    if subtype <= 0 { return None; }
+    if subtype <= 0 {
+        return None;
+    }
     let text = |name| card_text(app, name, 16 * 1024);
     let summary = match subtype {
         1 => text("title"),
@@ -533,7 +571,15 @@ pub(crate) fn link_card(message: &AddMessage, account: &str) -> Option<serde_jso
                 .and_then(|item| text(item, "videoPlayDuration", 10))
                 .and_then(|value| value.parse::<u32>().ok())
                 .filter(|value| *value > 0);
-            ("channels", finder, None::<String>, None::<String>, duration, "desc", "nickname")
+            (
+                "channels",
+                finder,
+                None::<String>,
+                None::<String>,
+                duration,
+                "desc",
+                "nickname",
+            )
         }
         _ => return None,
     };
@@ -694,17 +740,27 @@ mod tests {
         let result = quote(&make(xml, 49), "self").unwrap();
         assert_eq!(result.body, "Comment & more");
         assert_eq!(result.target, "30");
-        assert_eq!(result.excerpt, Some(serde_json::json!({
-            "kind":"text", "text":"Example & reply", "truncated":false
-        })));
-        assert!(quote(&make(&xml.replace("<fromusr>peer</fromusr>", ""), 49), "self")
-            .unwrap().excerpt.is_none());
+        assert_eq!(
+            result.excerpt,
+            Some(serde_json::json!({
+                "kind":"text", "text":"Example & reply", "truncated":false
+            }))
+        );
+        assert!(quote(
+            &make(&xml.replace("<fromusr>peer</fromusr>", ""), 49),
+            "self"
+        )
+        .unwrap()
+        .excerpt
+        .is_none());
         let card = xml.replace("<type>1</type>", "<type>66</type>").replace(
             "Example &amp; reply",
             "<![CDATA[<msg username='wxid_fixture' nickname='Shared name' bigheadimgurl='https://private.invalid'/>]]>",
         );
-        assert_eq!(quote(&make(&card, 49), "self").unwrap().excerpt,
-            Some(serde_json::json!({"kind":"contact", "text":"Shared name", "truncated":false})));
+        assert_eq!(
+            quote(&make(&card, 49), "self").unwrap().excerpt,
+            Some(serde_json::json!({"kind":"contact", "text":"Shared name", "truncated":false}))
+        );
         let image = xml
             .replace("<type>1</type>", "<type>3</type>")
             .replace("Example &amp; reply", "<![CDATA[<msg><img cdnurl=\"https://private.invalid\" aeskey=\"private-key\"/></msg>]]>");
@@ -718,27 +774,53 @@ mod tests {
         );
         let image = make(&image, 49);
         let projected = quote(&image, "self").unwrap().excerpt.unwrap();
-        assert_eq!(projected["image"]["variants"], serde_json::json!(["thumbnail"]));
+        assert_eq!(
+            projected["image"]["variants"],
+            serde_json::json!(["thumbnail"])
+        );
         assert!(!projected.to_string().contains("opaque_thumb"));
         assert!(crate::pictures::plan_for(
-            &image.raw, "self", "peer", "31", crate::pictures::Variant::Thumbnail
-        ).is_some());
+            &image.raw,
+            "self",
+            "peer",
+            "31",
+            crate::pictures::Variant::Thumbnail
+        )
+        .is_some());
         assert!(crate::pictures::plan_for(
-            &image.raw, "self", "peer", "30", crate::pictures::Variant::Thumbnail
-        ).is_none());
+            &image.raw,
+            "self",
+            "peer",
+            "30",
+            crate::pictures::Variant::Thumbnail
+        )
+        .is_none());
         assert!(crate::pictures::plan_for(
-            &image.raw, "self", "foreign", "31", crate::pictures::Variant::Thumbnail
-        ).is_none());
+            &image.raw,
+            "self",
+            "foreign",
+            "31",
+            crate::pictures::Variant::Thumbnail
+        )
+        .is_none());
         assert!(crate::pictures::plan_for(
-            &image.raw, "self", "peer", "31", crate::pictures::Variant::Original
-        ).is_none());
+            &image.raw,
+            "self",
+            "peer",
+            "31",
+            crate::pictures::Variant::Original
+        )
+        .is_none());
         let sticker = xml.replace("<type>1</type>", "<type>47</type>").replace(
             "Example &amp; reply",
             "<![CDATA[<msg><emoji cdnurl=\"https://wxapp.tc.qq.com/fixture\" len=\"100\" md5=\"0123456789abcdef0123456789abcdef\"/></msg>]]>",
         );
         let sticker = make(&sticker, 49);
         let result = quote(&sticker, "self").unwrap().excerpt.unwrap();
-        assert_eq!(result["sticker"]["digest"], "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            result["sticker"]["digest"],
+            "0123456789abcdef0123456789abcdef"
+        );
         assert!(crate::stickers::descriptor_for(&sticker.raw, "self", "peer", "31").is_some());
         assert!(crate::stickers::descriptor_for(&sticker.raw, "self", "peer", "30").is_none());
         let longer = xml.replace("Example &amp; reply", &"你好".repeat(400));
@@ -752,16 +834,34 @@ mod tests {
         let view = quote(&make(&link, 49), "self").unwrap().excerpt.unwrap();
         assert_eq!(view["kind"], "link");
         assert_eq!(view["text"], "Link preview");
-        assert_eq!(view["link"]["url"], "https://example.invalid/embedded?q=one&v=two");
+        assert_eq!(
+            view["link"]["url"],
+            "https://example.invalid/embedded?q=one&v=two"
+        );
         assert!(!view.to_string().contains("private.invalid"));
-        for unsafe_url in ["javascript:alert(1)", "file:///private/file", "https://user:secret@example.invalid/"] {
-            let replacement = link.replace("https://example.invalid/embedded?q=one&amp;v=two", unsafe_url);
-            let view = quote(&make(&replacement, 49), "self").unwrap().excerpt.unwrap();
+        for unsafe_url in [
+            "javascript:alert(1)",
+            "file:///private/file",
+            "https://user:secret@example.invalid/",
+        ] {
+            let replacement = link.replace(
+                "https://example.invalid/embedded?q=one&amp;v=two",
+                unsafe_url,
+            );
+            let view = quote(&make(&replacement, 49), "self")
+                .unwrap()
+                .excerpt
+                .unwrap();
             assert_eq!(view["text"], "Link preview");
             assert!(view.get("link").is_none());
         }
         let duplicate = link.replace("</url>", "</url><url>https://changed.invalid/</url>");
-        assert!(quote(&make(&duplicate, 49), "self").unwrap().excerpt.unwrap().get("link").is_none());
+        assert!(quote(&make(&duplicate, 49), "self")
+            .unwrap()
+            .excerpt
+            .unwrap()
+            .get("link")
+            .is_none());
         assert!(quote(
             &make(&xml.replace("<fromusr>peer", "<fromusr>foreign"), 49),
             "self"

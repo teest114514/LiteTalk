@@ -5,7 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { MAX_EDGE = 4096, PREVIEW_EDGE = 1440, MAX_SAMPLE = 13 * 1024 * 1024 };
+enum { MAX_EDGE = 16384, PREVIEW_EDGE = 1440, LONG_PREVIEW_EDGE = 4096, MAX_SAMPLE = 13 * 1024 * 1024 };
 
 static bool matching_edge(size_t actual, uint32_t canvas) {
     return actual >= canvas && actual <= canvas + (canvas & 1u) && actual <= MAX_EDGE;
@@ -28,10 +28,26 @@ static bool copy_rgb(CVPixelBufferRef image, uint32_t w, uint32_t h, uint8_t *rg
         || CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_32BGRA
         || CVPixelBufferIsPlanar(image)) return false;
     const size_t longest = width > height ? width : height;
-    size_t scaled_w = longest > PREVIEW_EDGE ? width * PREVIEW_EDGE / longest : width;
-    size_t scaled_h = longest > PREVIEW_EDGE ? height * PREVIEW_EDGE / longest : height;
+    const size_t shortest = width < height ? width : height;
+    const size_t max_long = (longest > shortest * 2) ? LONG_PREVIEW_EDGE : PREVIEW_EDGE;
+    const size_t max_short = PREVIEW_EDGE;
+    size_t scaled_w = width;
+    size_t scaled_h = height;
+    if (longest > max_long || shortest > max_short) {
+        double s_long = (double)max_long / (double)longest;
+        double s_short = (double)max_short / (double)shortest;
+        double scale = s_long < s_short ? s_long : s_short;
+        scaled_w = (size_t)(width * scale);
+        scaled_h = (size_t)(height * scale);
+    }
     if (!scaled_w) scaled_w = 1;
     if (!scaled_h) scaled_h = 1;
+    while (scaled_w * scaled_h * 3 > capacity && (scaled_w > 1 || scaled_h > 1)) {
+        scaled_w = scaled_w * 3 / 4;
+        scaled_h = scaled_h * 3 / 4;
+        if (!scaled_w) scaled_w = 1;
+        if (!scaled_h) scaled_h = 1;
+    }
     if (scaled_w * scaled_h * 3 > capacity ||
         CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return false;
     const uint8_t *base = CVPixelBufferGetBaseAddress(image);

@@ -7,6 +7,7 @@ use wechat_protocol::{protobuf as p, wire};
 use base64::{engine::general_purpose::STANDARD, Engine};
 mod attachment_sink;
 mod attachments;
+mod avatars;
 pub mod call_audio;
 mod call_notifications;
 mod call_signaling;
@@ -28,11 +29,12 @@ mod friends;
 mod group_creation;
 mod group_management;
 mod message_projection;
+mod moments;
+mod moments_media;
 pub mod native_session;
 pub mod native_transport;
 mod pack_archive;
 mod pictures;
-mod avatars;
 mod read_sync;
 mod session_ffi;
 mod session_vault;
@@ -331,7 +333,9 @@ fn group_versions(payload: &[u8]) -> Option<(String, Option<u32>, Option<u32>)> 
     }
     let fields = p::decode(&record.raw).ok()?;
     let version = |field| {
-        let p::Value::Varint(value) = p::optional(&fields, field).ok()?? else { return None };
+        let p::Value::Varint(value) = p::optional(&fields, field).ok()?? else {
+            return None;
+        };
         u32::try_from(*value).ok().filter(|v| *v != 0)
     };
     Some((record.username, version(53), version(64)))
@@ -399,7 +403,9 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 quote_blocked.insert(msg.peer.clone());
             }
             if matches!(msg.message_type, 10000 | 11000) {
-                if let Some((id, body)) = msg.server_message_id.as_deref()
+                if let Some((id, body)) = msg
+                    .server_message_id
+                    .as_deref()
                     .zip(message_projection::plain_system_notice(&msg, account))
                 {
                     messages.push(json!({
@@ -412,7 +418,9 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 continue;
             }
             if msg.message_type == 50 {
-                if let Some((id, record)) = msg.server_message_id.as_deref()
+                if let Some((id, record)) = msg
+                    .server_message_id
+                    .as_deref()
                     .zip(message_projection::call_history(&msg, account))
                 {
                     messages.push(json!({
@@ -544,10 +552,13 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                         continue;
                     }
                 }
-                if let Some((subtype, summary)) = message_projection::application_preview(&msg, account) {
+                if let Some((subtype, summary)) =
+                    message_projection::application_preview(&msg, account)
+                {
                     let placeholder = summary.is_none();
-                    let expansion = (subtype == 40 && forwarded_card::expansion_request(&msg, account).is_some())
-                        .then(|| STANDARD.encode(&msg.raw));
+                    let expansion = (subtype == 40
+                        && forwarded_card::expansion_request(&msg, account).is_some())
+                    .then(|| STANDARD.encode(&msg.raw));
                     emit(json!({
                         "id":id, "threadID":msg.peer, "body":summary.as_deref().unwrap_or("暂不支持的消息"),
                         "outgoing":msg.outgoing, "timestamp":msg.created_at, "groupSenderID":group_sender,
@@ -770,7 +781,11 @@ mod tests {
     #[test]
     fn sync_group_versions_require_exact_ordinary_room_and_nonzero_supported_fields() {
         fn contact(id: &str, version: u64) -> Vec<u8> {
-            [p::bytes(1, &p::bytes(1, id.as_bytes())), p::uint(53, version)].concat()
+            [
+                p::bytes(1, &p::bytes(1, id.as_bytes())),
+                p::uint(53, version),
+            ]
+            .concat()
         }
         let valid = "member_fixture@chatroom";
         let mut ambiguous = contact("ambiguous@chatroom", 3);
@@ -792,10 +807,20 @@ mod tests {
             (2, ambiguous),
         ];
         let packet = pack_sync(&commands, 1, 0).unwrap();
-        let decoded: Value = serde_json::from_slice(&decode_page(&packet, &[], DEMO_ACCOUNT).unwrap()).unwrap();
-        assert_eq!(decoded["rosterVersions"], json!({"member_fixture@chatroom":8}));
-        assert_eq!(decoded["announcementVersions"], json!({"member_fixture@chatroom":9,"ambiguous@chatroom":7}));
-        assert_eq!(decoded["deferred"].as_array().unwrap().len(), commands.len());
+        let decoded: Value =
+            serde_json::from_slice(&decode_page(&packet, &[], DEMO_ACCOUNT).unwrap()).unwrap();
+        assert_eq!(
+            decoded["rosterVersions"],
+            json!({"member_fixture@chatroom":8})
+        );
+        assert_eq!(
+            decoded["announcementVersions"],
+            json!({"member_fixture@chatroom":9,"ambiguous@chatroom":7})
+        );
+        assert_eq!(
+            decoded["deferred"].as_array().unwrap().len(),
+            commands.len()
+        );
     }
 
     #[test]
@@ -809,11 +834,17 @@ mod tests {
             fixture_message_kind("peer", DEMO_ACCOUNT, "<sysmsg type='voipmt'/>", 894, 104, 50),
             fixture_message_kind("peer", DEMO_ACCOUNT, "<msg>never show as history</msg>", 895, 105, 10002),
         ].into_iter().map(|payload| (5, payload)).collect::<Vec<_>>();
-        let page: Value = serde_json::from_slice(&decode_page(&pack_sync(&items, 4, 0).unwrap(), &[], DEMO_ACCOUNT).unwrap()).unwrap();
+        let page: Value = serde_json::from_slice(
+            &decode_page(&pack_sync(&items, 4, 0).unwrap(), &[], DEMO_ACCOUNT).unwrap(),
+        )
+        .unwrap();
         let rows = page["messages"].as_array().unwrap();
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0], json!({"id":"890","threadID":"peer","body":"语音/视频通话","outgoing":false,"timestamp":100,
-            "groupSenderID":null,"callHistory":{"detail":"通话时长 & 00:12"}}));
+        assert_eq!(
+            rows[0],
+            json!({"id":"890","threadID":"peer","body":"语音/视频通话","outgoing":false,"timestamp":100,
+            "groupSenderID":null,"callHistory":{"detail":"通话时长 & 00:12"}})
+        );
         assert_eq!(rows[1]["callHistory"]["detail"], "已取消");
         assert_eq!(rows[1]["outgoing"], true);
         assert_eq!(rows[2]["threadID"], room);
@@ -829,18 +860,39 @@ mod tests {
         let commands = [
             fixture_message_kind(group, DEMO_ACCOUNT, notice, 861, 100, 10000),
             fixture_message_kind("peer", DEMO_ACCOUNT, "System notice", 862, 101, 11000),
-            fixture_message_kind(group, DEMO_ACCOUNT, "<sysmsg><data>private</data></sysmsg>", 863, 102, 10000),
-            fixture_message_kind(group, DEMO_ACCOUNT, "control must not show", 864, 103, 10002),
+            fixture_message_kind(
+                group,
+                DEMO_ACCOUNT,
+                "<sysmsg><data>private</data></sysmsg>",
+                863,
+                102,
+                10000,
+            ),
+            fixture_message_kind(
+                group,
+                DEMO_ACCOUNT,
+                "control must not show",
+                864,
+                103,
+                10002,
+            ),
             fixture_message_kind(group, DEMO_ACCOUNT, "redirect\u{202e}name", 865, 104, 11000),
             fixture_message_kind(group, DEMO_ACCOUNT, " \n ", 866, 105, 10000),
             fixture_message_kind(DEMO_ACCOUNT, "peer", "self-address alias", 867, 106, 10000),
             fixture_message_kind("peer", DEMO_ACCOUNT, "ordinary text", 868, 107, 1),
-        ].into_iter().map(|payload| (5, payload)).collect::<Vec<_>>();
+        ]
+        .into_iter()
+        .map(|payload| (5, payload))
+        .collect::<Vec<_>>();
         let packet = pack_sync(&commands, 3, 0).unwrap();
-        let page: Value = serde_json::from_slice(&decode_page(&packet, &[], DEMO_ACCOUNT).unwrap()).unwrap();
+        let page: Value =
+            serde_json::from_slice(&decode_page(&packet, &[], DEMO_ACCOUNT).unwrap()).unwrap();
         let rows = page["messages"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0], json!({"id":"861","threadID":group,"body":notice,"outgoing":false,"timestamp":100,"systemNoticeType":10000}));
+        assert_eq!(
+            rows[0],
+            json!({"id":"861","threadID":group,"body":notice,"outgoing":false,"timestamp":100,"systemNoticeType":10000})
+        );
         assert_eq!(rows[1]["systemNoticeType"], 11000);
         assert_eq!(rows[2]["body"], "ordinary text");
         assert!(rows[2].get("systemNoticeType").is_none());
@@ -897,9 +949,17 @@ mod tests {
 
     #[test]
     fn app_message_adaptation_displays_safe_summaries_and_keeps_unsupported_evidence() {
-        let app = |subtype, fields: &str| format!("<msg><appmsg><type>{subtype}</type>{fields}</appmsg></msg>");
-        let shared = app(1, "<title>https://example.invalid/shared?a=1&amp;b=2</title><des>not the body</des>");
-        let location = app(17, "<title>Meet here</title><url>https://private.invalid/join</url>");
+        let app = |subtype, fields: &str| {
+            format!("<msg><appmsg><type>{subtype}</type>{fields}</appmsg></msg>")
+        };
+        let shared = app(
+            1,
+            "<title>https://example.invalid/shared?a=1&amp;b=2</title><des>not the body</des>",
+        );
+        let location = app(
+            17,
+            "<title>Meet here</title><url>https://private.invalid/join</url>",
+        );
         let file = app(74, "<title>report.pdf</title><appattach><fileuploadtoken>private-token</fileuploadtoken></appattach>");
         let group = format!("member:\n{}", app(87, "<title>Wrong field</title><announcement><![CDATA[<b>private editor</b>]]></announcement><textannouncement>Ready &amp; posted</textannouncement>"));
         let unknown = app(777, "<title>private-unknown-body</title>");
@@ -907,15 +967,31 @@ mod tests {
         let forbidden = app(1, "<title>forged&#x202E;text</title>");
         let sticker = app(8, "<title>unverified GIF preview</title>");
         let commands = [
-            ("peer", shared.as_str(), 49), ("peer", location.as_str(), 49), ("peer", file.as_str(), 49),
-            ("room@chatroom", group.as_str(), 49), ("peer", unknown.as_str(), 49), ("peer", duplicate.as_str(), 49),
-            ("peer", "<sysmsg type='unrecognized'/>", 10002), ("peer", forbidden.as_str(), 49),
-            ("peer", "control bytes", 123), ("peer", sticker.as_str(), 49),
-        ].into_iter().enumerate().map(|(i,(from, body, kind))| (
-            5, fixture_message_kind(from, "self", body, 600 + i as u64, 1, kind)
-        )).collect::<Vec<_>>();
+            ("peer", shared.as_str(), 49),
+            ("peer", location.as_str(), 49),
+            ("peer", file.as_str(), 49),
+            ("room@chatroom", group.as_str(), 49),
+            ("peer", unknown.as_str(), 49),
+            ("peer", duplicate.as_str(), 49),
+            ("peer", "<sysmsg type='unrecognized'/>", 10002),
+            ("peer", forbidden.as_str(), 49),
+            ("peer", "control bytes", 123),
+            ("peer", sticker.as_str(), 49),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (from, body, kind))| {
+            (
+                5,
+                fixture_message_kind(from, "self", body, 600 + i as u64, 1, kind),
+            )
+        })
+        .collect::<Vec<_>>();
         let decode = |commands: &[(u64, Vec<u8>)]| -> Value {
-            serde_json::from_slice(&decode_page(&pack_sync(commands, 1, 0).unwrap(), &[], "self").unwrap()).unwrap()
+            serde_json::from_slice(
+                &decode_page(&pack_sync(commands, 1, 0).unwrap(), &[], "self").unwrap(),
+            )
+            .unwrap()
         };
         let page = decode(&commands);
         let rows = page["messages"].as_array().unwrap();
@@ -931,15 +1007,27 @@ mod tests {
             assert_eq!(rows[index]["body"], body);
         }
         assert_eq!(rows[3]["groupSenderID"], "member");
-        assert_eq!(rows[4]["applicationMessage"], json!({"subtype":777,"placeholder":true}));
+        assert_eq!(
+            rows[4]["applicationMessage"],
+            json!({"subtype":777,"placeholder":true})
+        );
         assert_eq!(rows[4]["body"], "暂不支持的消息");
-        assert_eq!(rows[5]["applicationMessage"], json!({"subtype":1,"placeholder":true}));
+        assert_eq!(
+            rows[5]["applicationMessage"],
+            json!({"subtype":1,"placeholder":true})
+        );
         assert_eq!(rows[6]["body"], "表情");
         assert!(rows[6]["attachedSticker"]["protectedPacket"].is_null());
         assert_eq!(page["deferred"].as_array().unwrap().len(), 6);
         for row in rows {
             let shown = row.to_string();
-            for secret in ["private-unknown-body", "private-token", "private.invalid", "private editor", "forged"] {
+            for secret in [
+                "private-unknown-body",
+                "private-token",
+                "private.invalid",
+                "private editor",
+                "forged",
+            ] {
                 assert!(!shown.contains(secret));
             }
         }
@@ -948,7 +1036,8 @@ mod tests {
         // returning an unknown control or consuming unsupported evidence.
         let args = serde_json::to_vec(&json!([
             {"kind":5,"payload":commands[3].1}, {"kind":5,"payload":commands[4].1},
-        ])).unwrap();
+        ]))
+        .unwrap();
         let run = |buffer, size| unsafe {
             xm_reproject_deferred(args.as_ptr(), args.len(), b"self".as_ptr(), 4, buffer, size)
         };
@@ -957,7 +1046,10 @@ mod tests {
         assert_eq!(run(out.as_mut_ptr(), out.len()), out.len());
         let repaired: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(repaired["messages"], json!([rows[3], rows[4]]));
-        assert_eq!(repaired["deferred"], json!([{"kind":5,"payload":commands[4].1}]));
+        assert_eq!(
+            repaired["deferred"],
+            json!([{"kind":5,"payload":commands[4].1}])
+        );
     }
 
     #[test]
@@ -1032,7 +1124,14 @@ mod tests {
             {"kind":5, "payload":card}, {"kind":5, "payload":video}, {"kind":5, "payload":unsupported},
         ])).unwrap();
         let run = |output, size| unsafe {
-            xm_reproject_deferred(input.as_ptr(), input.len(), b"self".as_ptr(), 4, output, size)
+            xm_reproject_deferred(
+                input.as_ptr(),
+                input.len(),
+                b"self".as_ptr(),
+                4,
+                output,
+                size,
+            )
         };
         let len = run(std::ptr::null_mut(), 0);
         assert_ne!(len, 0);
@@ -1040,13 +1139,30 @@ mod tests {
         assert_eq!(run(data.as_mut_ptr(), len), len);
         let page: Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(page["cursor"], json!([]));
-        assert_eq!(page["messages"][0]["attachedContact"], json!({"username":"sample_user","nickname":"Sample & Friend"}));
+        assert_eq!(
+            page["messages"][0]["attachedContact"],
+            json!({"username":"sample_user","nickname":"Sample & Friend"})
+        );
         assert_eq!(page["messages"][0]["groupSenderID"], "wxid_member");
         assert_eq!(page["messages"][1]["attachedVideo"]["seconds"], 5);
-        assert_eq!(page["messages"][1]["attachedVideo"]["copies"], json!([{"kind":"standard","byteCount":200}]));
-        assert!(videos::plan_for(&video, "self", "peer", "82", videos::CopyKind::Standard).is_some());
-        assert!(videos::plan_for(&video, "self", "different", "82", videos::CopyKind::Standard).is_none());
-        assert!(videos::plan_for(&video, "self", "peer", "999", videos::CopyKind::Standard).is_none());
+        assert_eq!(
+            page["messages"][1]["attachedVideo"]["copies"],
+            json!([{"kind":"standard","byteCount":200}])
+        );
+        assert!(
+            videos::plan_for(&video, "self", "peer", "82", videos::CopyKind::Standard).is_some()
+        );
+        assert!(videos::plan_for(
+            &video,
+            "self",
+            "different",
+            "82",
+            videos::CopyKind::Standard
+        )
+        .is_none());
+        assert!(
+            videos::plan_for(&video, "self", "peer", "999", videos::CopyKind::Standard).is_none()
+        );
         assert!(page["messages"][2]["attachedVideo"]["protectedPacket"].is_null());
         assert_eq!(page["messages"][2]["attachedVideo"]["copies"], json!([]));
         assert_eq!(page["deferred"], json!([{"kind":5,"payload":unsupported}]));

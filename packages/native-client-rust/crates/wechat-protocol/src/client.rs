@@ -943,41 +943,73 @@ impl NativeClient {
     ) -> Result<LoginStatus> {
         use crate::lan_login as lan;
         let guard = || {
-            if cancelled() { return Err(lan::failure("cancelled_or_expired")); }
+            if cancelled() {
+                return Err(lan::failure("cancelled_or_expired"));
+            }
             Ok(())
         };
         let Some(response) = self.pairing_notification_async(attempt, guard).await? else {
             return Ok(LoginStatus::Expired);
         };
         if !lan_login_required(&response) {
-            return apply_login_notification(attempt, response, |_| Err(lan::failure("unexpected_lan_start")));
+            return apply_login_notification(attempt, response, |_| {
+                Err(lan::failure("unexpected_lan_start"))
+            });
         }
         if !reserve_lan_login(attempt)? {
             return Ok(LoginStatus::Scanned);
         }
-        let remaining = attempt.approval_deadline().saturating_sub(wire::unix_time()?).min(120);
-        let scope = lan::Scope::new(std::time::Instant::now() + Duration::from_secs(u64::from(remaining)), cancelled.clone());
+        let remaining = attempt
+            .approval_deadline()
+            .saturating_sub(wire::unix_time()?)
+            .min(120);
+        let scope = lan::Scope::new(
+            std::time::Instant::now() + Duration::from_secs(u64::from(remaining)),
+            cancelled.clone(),
+        );
         let challenge = std::sync::Arc::new(lan::Challenge::bind_peer(peer, scope)?);
         let random = zeroize::Zeroizing::new(crate::crypto::random::<16>()?);
-        let request = zeroize::Zeroizing::new(challenge.request(&attempt.device, &attempt.identifier, &random)?);
-        let (reply, cookie, _) = self.prelogin_rpc_async_with_guard(
-            self.require_transport()?, &attempt.long_host, &attempt.short_host, lan::CGI, lan::PATH,
-            &request, &attempt.cookie, &[], Some(attempt.key_version), || {
-                guard()?;
-                if !challenge.active() { return Err(lan::failure("cancelled_or_expired")); }
-                Ok(())
-            }
-        ).await.map_err(|_| lan::failure("upload_failed"))?;
+        let request = zeroize::Zeroizing::new(challenge.request(
+            &attempt.device,
+            &attempt.identifier,
+            &random,
+        )?);
+        let (reply, cookie, _) = self
+            .prelogin_rpc_async_with_guard(
+                self.require_transport()?,
+                &attempt.long_host,
+                &attempt.short_host,
+                lan::CGI,
+                lan::PATH,
+                &request,
+                &attempt.cookie,
+                &[],
+                Some(attempt.key_version),
+                || {
+                    guard()?;
+                    if !challenge.active() {
+                        return Err(lan::failure("cancelled_or_expired"));
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .map_err(|_| lan::failure("upload_failed"))?;
         let reply = zeroize::Zeroizing::new(reply);
-        let token = lan::response(&reply).map_err(|_| lan::failure("upload_rejected_or_invalid"))?;
+        let token =
+            lan::response(&reply).map_err(|_| lan::failure("upload_rejected_or_invalid"))?;
         challenge.arm(&token)?;
-        if !cookie.is_empty() { attempt.cookie = cookie; }
+        if !cookie.is_empty() {
+            attempt.cookie = cookie;
+        }
         attempt.lan_challenge = Some(challenge);
         Ok(LoginStatus::Scanned)
     }
 
     async fn pairing_notification_async(
-        &self, attempt: &mut LoginAttempt, guard: impl Fn() -> Result<()>,
+        &self,
+        attempt: &mut LoginAttempt,
+        guard: impl Fn() -> Result<()>,
     ) -> Result<Option<wire::PollResponse>> {
         guard()?;
         ensure!(
@@ -1033,14 +1065,16 @@ impl NativeClient {
         );
         let transport = self.require_transport()?;
         attempt.stop_lan_login();
-        attempt.validate_at(transport.clock.unix_time_secs().context(Stage::Challenge)?)
+        attempt
+            .validate_at(transport.clock.unix_time_secs().context(Stage::Challenge)?)
             .context(Stage::Challenge)?;
         ensure!(
             attempt.status == LoginStatus::Approved,
             "Login has not been approved"
         );
         let inner = Ecdh::generate_for(Curve::P224).context(Stage::Request)?;
-        let request = attempt.manual_auth_request(&inner.public().context(Stage::Request)?)
+        let request = attempt
+            .manual_auth_request(&inner.public().context(Stage::Request)?)
             .context(Stage::Request)?;
         let mut long_host = attempt.long_host.clone();
         let mut short_host = attempt.short_host.clone();
@@ -1060,12 +1094,19 @@ impl NativeClient {
                     || Ok(()),
                 )
                 .await
-                .context(if redirected == 0 { Stage::Exchange } else { Stage::RedirectExchange })?;
+                .context(if redirected == 0 {
+                    Stage::Exchange
+                } else {
+                    Stage::RedirectExchange
+                })?;
             let fields = p::decode(&reply).context(Stage::Response)?;
             let code = p::base_code(&fields).context(Stage::Response)?;
             if code == -301 && redirected == 0 {
                 (long_host, short_host) = redirect(&fields).context(Stage::RedirectMap)?;
-                transport.streams.prepare_authenticated_region(&long_host, &short_host).await
+                transport
+                    .streams
+                    .prepare_authenticated_region(&long_host, &short_host)
+                    .await
                     .context(Stage::RedirectExchange)?;
                 cookie = next_cookie;
                 continue;
@@ -2223,7 +2264,9 @@ fn clear_lan_pending_credentials(attempt: &mut LoginAttempt) {
 fn reserve_lan_login(attempt: &mut LoginAttempt) -> Result<bool> {
     clear_lan_pending_credentials(attempt);
     if let Some(challenge) = &attempt.lan_challenge {
-        if challenge.active() { return Ok(false); }
+        if challenge.active() {
+            return Ok(false);
+        }
         attempt.stop_lan_login();
         return Err(crate::lan_login::failure("listener_stopped"));
     }

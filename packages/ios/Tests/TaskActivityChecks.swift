@@ -37,7 +37,24 @@ private final class FileReceiptFixture: FileSubmissionDriver {
 @MainActor
 @main
 private enum TaskActivityChecks {
+    private static func checkMomentsDownloads() {
+        var momentsDownloads = LocalDownloadJournal()
+        let momentsSubject = LocalDownloadTask.Subject.moments(post: "100", index: 0, preview: true)
+        precondition(momentsSubject.key == nil && momentsSubject.mcpVariant == nil && !momentsSubject.quoted)
+        let momentsToken = momentsDownloads.begin(momentsSubject, size: .atMost(1024))!
+        precondition(momentsDownloads.begin(momentsSubject, size: nil) == nil)
+        momentsDownloads.finish(momentsToken, outcome: .verified)
+        precondition(momentsDownloads.recentRows.first?.id == momentsSubject && momentsSubject.title == "朋友圈预览")
+
+    }
+
     static func main() async {
+        checkMomentsDownloads()
+        if CommandLine.arguments.contains("--moments-only") {
+            print("Moments download journal checks passed: distinct subject, duplicate admission, verified completion, no chat retry binding.")
+            return
+        }
+
         if CommandLine.arguments.contains("--lookup-only") {
             await checkReceiptLookup()
             return

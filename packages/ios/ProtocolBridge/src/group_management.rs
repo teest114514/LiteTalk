@@ -138,11 +138,16 @@ pub(crate) fn membership(
 /// Only a plain-text, size-bounded display projection leaves Rust. The
 /// sender/profile and opaque XML are not needed by the iPhone announcement.
 pub(crate) fn announcement_view(detail: &GroupDetail, requested: &str) -> Option<Value> {
-    if detail.group_id != requested || !valid_room(requested) || !valid_announcement(&detail.announcement) {
+    if detail.group_id != requested
+        || !valid_room(requested)
+        || !valid_announcement(&detail.announcement)
+    {
         return None;
     }
-    Some(json!({"room":requested, "version":detail.version, "text":detail.announcement,
-        "publishedAt":detail.published_at}))
+    Some(
+        json!({"room":requested, "version":detail.version, "text":detail.announcement,
+        "publishedAt":detail.published_at}),
+    )
 }
 
 pub(crate) fn observe(
@@ -190,8 +195,12 @@ pub(crate) fn observe(
             let name = row.room_display_name.as_deref().unwrap_or_default();
             valid_my_name(name).then(|| name.to_owned())
         });
-    let announcement_detail = detail.as_ref().and_then(|value| announcement_view(value, requested));
-    let announcement = detail.filter(|_| announcement_detail.is_some()).map(|value| value.announcement);
+    let announcement_detail = detail
+        .as_ref()
+        .and_then(|value| announcement_view(value, requested));
+    let announcement = detail
+        .filter(|_| announcement_detail.is_some())
+        .map(|value| value.announcement);
     let basis = serde_json::to_vec(&(
         "mobile-room-edit-v2",
         own,
@@ -533,12 +542,18 @@ mod tests {
     #[test]
     fn announcement_projection_is_exact_room_and_does_not_return_xml_or_editor() {
         let mut detail = GroupDetail {
-            group_id: ROOM.into(), version: 8, announcement: "New notice".into(),
-            editor: "non_display_leaf".into(), published_at: 88, status: 1,
+            group_id: ROOM.into(),
+            version: 8,
+            announcement: "New notice".into(),
+            editor: "non_display_leaf".into(),
+            published_at: 88,
+            status: 1,
             xml: "opaque_do_not_project".into(),
         };
-        assert_eq!(announcement_view(&detail, ROOM),
-                   Some(json!({"room":ROOM,"version":8,"text":"New notice","publishedAt":88})));
+        assert_eq!(
+            announcement_view(&detail, ROOM),
+            Some(json!({"room":ROOM,"version":8,"text":"New notice","publishedAt":88}))
+        );
         assert!(announcement_view(&detail, "different@chatroom").is_none());
         detail.announcement.push('\u{202e}');
         assert!(announcement_view(&detail, ROOM).is_none());
@@ -548,7 +563,10 @@ mod tests {
     fn group_roster_clear_my_name_requires_the_exact_detail_row() {
         use wechat_protocol::wire::RoomMember;
         let contact = fixture_record(ROOM, "", 0, b"");
-        let mutation = GroupMutation::MyName { group_id: ROOM.into(), display_name: String::new() };
+        let mutation = GroupMutation::MyName {
+            group_id: ROOM.into(),
+            display_name: String::new(),
+        };
         let missing = super::observe(&contact, roster(), "owner", ROOM, None).unwrap();
         assert_eq!(missing.view("owner")["myName"], Value::Null);
         assert!(!missing.matches(&mutation));
@@ -568,7 +586,14 @@ mod tests {
         assert_eq!(cleared.view("owner")["myName"], "");
         assert!(cleared.matches(&mutation));
         assert_ne!(missing.version, cleared.version);
-        let named = super::observe(&contact, observed(Some("Room nickname")), "owner", ROOM, None).unwrap();
+        let named = super::observe(
+            &contact,
+            observed(Some("Room nickname")),
+            "owner",
+            ROOM,
+            None,
+        )
+        .unwrap();
         assert_eq!(named.view("owner")["myName"], "Room nickname");
         assert!(!named.matches(&mutation));
     }

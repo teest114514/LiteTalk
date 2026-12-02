@@ -334,6 +334,34 @@ fn rsa_1024_spki_pem_from_pure_rust_is_accepted_by_openssl() {
 }
 
 #[test]
+fn rsa_pkcs1_v15_encrypt_cross_decrypts_between_backends() {
+    let priv_key = openssl::rsa::Rsa::generate(1024).unwrap();
+    let modulus = priv_key.n().to_vec();
+    let exponent = priv_key.e().to_vec();
+    assert_eq!(modulus.len(), 128);
+    let plain = b"0123456789abcdef";
+
+    for ciphertext in [
+        ossl::rsa_pkcs1_v15_encrypt(&modulus, &exponent, plain).unwrap(),
+        pure::rsa_pkcs1_v15_encrypt(&modulus, &exponent, plain).unwrap(),
+    ] {
+        assert_eq!(ciphertext.len(), 128);
+        let mut decrypted = vec![0u8; 128];
+        let n = priv_key
+            .private_decrypt(&ciphertext, &mut decrypted, openssl::rsa::Padding::PKCS1)
+            .unwrap();
+        assert_eq!(&decrypted[..n], plain);
+    }
+
+    // Leading-zero modulus width mismatch and overlong plaintext are rejected.
+    let mut padded_mod = vec![0u8];
+    padded_mod.extend_from_slice(&modulus);
+    assert!(ossl::rsa_pkcs1_v15_encrypt(&padded_mod, &exponent, plain).is_err());
+    assert!(pure::rsa_pkcs1_v15_encrypt(&padded_mod, &exponent, plain).is_err());
+    assert!(super::rsa_pkcs1_v15_encrypt(&modulus, &exponent, &[1u8; 118]).is_err());
+}
+
+#[test]
 fn random_and_constant_time_eq_match_semantics() {
     let a = pure::random::<32>().unwrap();
     let b = pure::random::<32>().unwrap();

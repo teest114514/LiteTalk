@@ -311,6 +311,12 @@ struct ContactChangeCheckpoint: Codable, Equatable {
     }
 }
 
+struct ContactLabel: Codable, Equatable, Identifiable, Hashable {
+    let id: UInt32
+    let name: String
+    var isValid: Bool { id != 0 && DirectoryCache.validLabel(name) }
+}
+
 struct ContactProfile: Codable, Equatable, Identifiable {
     enum BusinessKind: String, Codable { case official, service, other }
     let id: String
@@ -319,10 +325,14 @@ struct ContactProfile: Codable, Equatable, Identifiable {
     var nickname: String? = nil
     var alias: String? = nil
     var remark: String? = nil
+    var labelIds: [UInt32]? = nil
+    var pinned: Bool? = nil
+    var muted: Bool? = nil
 
     var hasValidNames: Bool {
         DirectoryCache.validLabel(displayName) && (nickname.map(DirectoryCache.validLabel) ?? true) &&
-            (alias.map(DirectoryCache.validLabel) ?? true) && (remark.map(DirectoryCache.validLabel) ?? true)
+            (alias.map(DirectoryCache.validLabel) ?? true) && (remark.map(DirectoryCache.validLabel) ?? true) &&
+            (labelIds?.count ?? 0) <= 256
     }
 
     var preferredName: String {
@@ -495,6 +505,7 @@ struct DirectoryCache: Codable, Equatable {
     var rosterRefreshVersions: [String: UInt32]?
     var groupAnnouncements: [String: GroupAnnouncement]?
     var announcementRefreshVersions: [String: UInt32]?
+    var contactLabels: [ContactLabel]? = nil
 
     func acceptsRoster(_ roster: GroupRoster) -> Bool {
         guard roster.version >= (rosters[roster.room]?.version ?? 0) else { return false }
@@ -531,6 +542,8 @@ struct DirectoryCache: Codable, Equatable {
               departedRooms?.isDisjoint(with: createdRooms ?? []) ?? true,
               removedContacts?.allSatisfy(ContactRemarkSnapshot.validPeer) ?? true,
               contacts.count <= 10_000, contacts.allSatisfy({ $0.key == $0.value.id && Self.validID($0.key) && $0.value.hasValidNames }),
+              (contactLabels?.count ?? 0) <= 4_096,
+              contactLabels?.allSatisfy(\.isValid) ?? true,
               rosters.count <= 64,
               (rosterRefreshVersions?.count ?? 0) <= 256,
               (announcementRefreshVersions?.count ?? 0) <= 256,

@@ -90,6 +90,18 @@ XMNativeReply xm_session_send_original_video(const XMNativeSession *session, con
                                              const XMFileTransfer *transfer);
 XMNativeReply xm_session_fetch_channels_into(const XMNativeSession *session, const uint8_t *input, size_t len,
                                              int32_t fd, const XMFileTransfer *transfer);
+XMNativeReply xm_session_fetch_moments_into(const XMNativeSession *session, const uint8_t *input, size_t len,
+                                           int32_t fd, const XMFileTransfer *transfer);
+typedef struct XMMomentsMediaJob XMMomentsMediaJob;
+XMMomentsMediaJob *xm_session_prepare_moments_media(const XMNativeSession *session, const uint8_t *input,
+                                                   size_t len, XMNativeReply *failure);
+XMNativeReply xm_moments_media_job_into(const XMMomentsMediaJob *job, int32_t fd, const XMFileTransfer *transfer);
+void xm_moments_media_job_free(XMMomentsMediaJob *job);
+/// Publish one Moments post with optional prepared media payloads (0 for text,
+/// 1..=9 JPEGs for images, or [mp4, poster_jpeg] for a single video).
+XMNativeReply xm_session_publish_moment(const XMNativeSession *session, const uint8_t *control, size_t len,
+                                        const uint8_t *const *media_ptrs, const size_t *media_lens,
+                                        size_t media_count, const XMFileTransfer *transfer);
 XMNativeReply xm_session_fetch_video(const XMNativeSession *session, const uint8_t *input, size_t len);
 XMNativeReply xm_session_send_voice(const XMNativeSession *session, const uint8_t *input, size_t len,
                                     const uint8_t *pcm, size_t pcm_len);
@@ -117,6 +129,8 @@ void xm_session_cancel(const XMNativeSession *session);
 uint64_t xm_session_push_foreground(const XMNativeSession *session, uint8_t active);
 /// Keep an already-live phone socket, without scheduling new background connections.
 uint8_t xm_session_enter_passive_push(const XMNativeSession *session, uint64_t generation);
+/// Keep an already-live phone socket, optionally allowing push reconnects under keep-alive.
+uint8_t xm_session_enter_passive_push_ex(const XMNativeSession *session, uint64_t generation, uint8_t allow_reconnect);
 /// Resume the same live phone socket. Returns zero if a fresh foreground scope is required.
 uint8_t xm_session_resume_passive_push(const XMNativeSession *session, uint64_t generation);
 /// Accept the current foreground path only: unknown 0, available 1, unavailable 2.

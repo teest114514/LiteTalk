@@ -14,6 +14,7 @@ struct DownloadDiagnostic: Equatable {
             case .channels: self = .channels
             case .encodedVoice: self = .originalVoice
             case .stickerPack: self = .stickerPack
+            case .moments: self = .media
             case .media(let slot), .quotedMedia(let slot):
                 switch slot.kind {
                 case .file: self = .file
@@ -293,6 +294,7 @@ struct LocalDownloadTask: Identifiable, Equatable {
         case encodedVoice(MessageKey)
         case channels(MessageKey)
         case stickerPack(String)
+        case moments(post: String, index: UInt32, preview: Bool)
 
         static func attachment(_ key: MessageKey, kind: AutomaticMediaItem.Slot.Kind, quoted: Bool) -> Self {
             quoted ? .quotedMedia(.init(key: key, kind: kind)) : .media(.init(key: key, kind: kind))
@@ -307,7 +309,7 @@ struct LocalDownloadTask: Identifiable, Equatable {
             switch self {
             case .media(let slot), .quotedMedia(let slot): slot.key
             case .channels(let key), .encodedVoice(let key): key
-            case .stickerPack: nil
+            case .stickerPack, .moments: nil
             }
         }
 
@@ -319,6 +321,7 @@ struct LocalDownloadTask: Identifiable, Equatable {
             case .encodedVoice: return AppLanguage.text("语音原件（SILK）")
             case .channels: return AppLanguage.text("视频号")
             case .stickerPack: return AppLanguage.text("免费表情包")
+            case .moments(_, _, let preview): return preview ? "朋友圈预览" : "朋友圈媒体"
             }
         }
 
@@ -327,7 +330,7 @@ struct LocalDownloadTask: Identifiable, Equatable {
             case .media(let slot), .quotedMedia(let slot): .init(slot.kind)
             case .encodedVoice: .voiceEncoded
             case .channels: .channels
-            case .stickerPack: nil
+            case .stickerPack, .moments: nil
             }
         }
     }
@@ -1892,9 +1895,11 @@ struct LocalTaskCenter<Destination: View>: View {
                 } else if workspace.mediaPolicy.visiblePolicy.mode == .off {
                     Label("仅手动下载", systemImage: "hand.tap")
                 } else if !workspace.mediaPolicy.visiblePolicy.allows(workspace.mediaNetwork, foreground: true) {
-                    Label("等待 Wi-Fi（非低数据模式）", systemImage: "wifi.slash")
+                    Label(workspace.mediaPolicy.mode == .any ? "等待可用网络（非低数据模式）" : "等待 Wi-Fi（非低数据模式）", systemImage: "wifi.slash")
                 } else if rows.contains(where: { $0.phase == .limited }) {
                     Label("部分附件超过本次连接的剩余额度", systemImage: "pause.circle")
+                } else if workspace.mediaPolicy.mode == .any {
+                    Label("前台自动下载（含蜂窝流量）", systemImage: "antenna.radiowaves.left.and.right")
                 } else {
                     Label("前台 Wi-Fi 自动下载", systemImage: "wifi")
                 }

@@ -273,6 +273,25 @@ private enum SQLiteInboxChecks {
         // The old JSON cannot resurrect an already cleared position.
         let reloaded = await DemoStore.openLiveInbox(account: account, disk: legacy, sqlite: db) { true }!
         precondition(reloaded.conversationReadingAnchor(in: saved.threadID, history: recent.rows) == nil)
+        // Moments upserts preserve absent rows and update only the selected ID.
+        try db.upsertMoments(account, rows: [(.init(key: "100", value: Data("old".utf8)), 10),
+                                             (.init(key: "200", value: Data("new".utf8)), 20)])
+        try db.upsertMoments(account, rows: [(.init(key: "200", value: Data("changed".utf8)), 20)])
+        let retained = try db.momentsRecords(account)
+        precondition(retained.map(\.key) == ["200", "100"] && retained[0].value == Data("changed".utf8))
+        let older = try db.momentsRecords(account, before: 10)
+        precondition(older.map(\.key) == ["100"])
+        do { _ = try db.momentsRecords("other_account"); preconditionFailure("foreign archive") }
+        catch InboxError.invalidSnapshot {}
+        try sql(db.url, "CREATE TRIGGER reject_moments BEFORE INSERT ON local_records WHEN NEW.collection='moments' AND NEW.id='300' BEGIN SELECT RAISE(ABORT, 'fixture'); END")
+        do {
+            try db.upsertMoments(account, rows: [(.init(key: "200", value: Data("must rollback".utf8)), 20), (.init(key: "300", value: Data([1])), 30)])
+            preconditionFailure("partial archive commit")
+        } catch InboxError.invalidSnapshot {}
+        let unchangedArchive = try db.momentsRecords(account)
+        precondition(unchangedArchive == retained)
+        let stillGeneration = try db.load(account: account).generation
+        precondition(stillGeneration == result.generation)
         print("SQLite reading positions and operational journal checks passed")
     }
 

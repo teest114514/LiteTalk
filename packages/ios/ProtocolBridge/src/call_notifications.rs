@@ -408,26 +408,40 @@ impl Offers {
     /// Reserve at most one preparation from the current page, without consuming
     /// the separately confirmed Answer or Reject intent.
     pub(crate) fn prepare(
-        &mut self, events: &[Event], at: Instant,
+        &mut self,
+        events: &[Event],
+        at: Instant,
     ) -> Option<(String, String, DeclineOffer)> {
         for event in events.iter().filter(|event| event.can_answer) {
-            let Some(entry) = self.entries.get_mut(&event.id) else { continue };
+            let Some(entry) = self.entries.get_mut(&event.id) else {
+                continue;
+            };
             if entry.prepared || entry.deadline <= at || !entry.current.load(Ordering::Acquire) {
                 continue;
             }
             let Some(invite) = &entry.offer else { continue };
-            let Some(caller) = invite.caller_username.clone() else { continue };
+            let Some(caller) = invite.caller_username.clone() else {
+                continue;
+            };
             entry.prepared = true;
-            return Some((event.id.clone(), caller, DeclineOffer {
-                invite: invite.clone(), deadline: entry.deadline, current: entry.current.clone(),
-                prepared: true,
-            }));
+            return Some((
+                event.id.clone(),
+                caller,
+                DeclineOffer {
+                    invite: invite.clone(),
+                    deadline: entry.deadline,
+                    current: entry.current.clone(),
+                    prepared: true,
+                },
+            ));
         }
         None
     }
 
     pub(crate) fn clear_unsent_preparation(&mut self, id: &str) {
-        if let Some(entry) = self.entries.get_mut(id) { entry.prepared = false; }
+        if let Some(entry) = self.entries.get_mut(id) {
+            entry.prepared = false;
+        }
     }
 
     pub(crate) fn claim_conference(
@@ -783,10 +797,15 @@ mod tests {
     #[test]
     fn ios_call_preparation_is_once_and_revoked_without_consuming_answer() {
         let at = Instant::now();
-        let invite = || events(
-            &batch(vec![control("system", "self", "self", 100, 1, 2)]),
-            "self", 100, 100, &[0; 32],
-        );
+        let invite = || {
+            events(
+                &batch(vec![control("system", "self", "self", 100, 1, 2)]),
+                "self",
+                100,
+                100,
+                &[0; 32],
+            )
+        };
         let mut offers = Offers::default();
         let mut page = invite();
         offers.observe(1, 100, at, &mut page);
@@ -797,7 +816,10 @@ mod tests {
 
         let mut cancel = events(
             &batch(vec![control("system", "self", "self", 101, 1, 0)]),
-            "self", 100, 101, &[0; 32],
+            "self",
+            100,
+            101,
+            &[0; 32],
         );
         offers.observe(1, 101, at, &mut cancel);
         assert!(!prepared.current.load(Ordering::Acquire));
@@ -828,7 +850,10 @@ mod tests {
         assert!(offers.claim_kind(1, &id, "wrong", 1, at).is_none());
         let offer = offers.claim_kind(1, &id, "peer", 1, at).unwrap();
         assert_eq!(offer.invite.room_type, Some(1));
-        assert!(offers.claim_kind(1, &id, "peer", 1, at).is_none(), "Answer and Reject share one claim");
+        assert!(
+            offers.claim_kind(1, &id, "peer", 1, at).is_none(),
+            "Answer and Reject share one claim"
+        );
         let mut cancel = events(
             &batch(vec![control("system", "self", "self", 101, 1, 0)]),
             "self",

@@ -252,6 +252,24 @@ pub(crate) fn generate_rsa_1024_public_pem() -> Result<Vec<u8>> {
     Ok(PKey::from_rsa(rsa)?.public_key_to_pem()?)
 }
 
+pub(crate) fn rsa_pkcs1_v15_encrypt(
+    modulus_be: &[u8],
+    exponent_be: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let n = BigNum::from_slice(modulus_be)?;
+    let e = BigNum::from_slice(exponent_be)?;
+    let rsa = Rsa::from_public_components(n, e)?;
+    ensure!(
+        rsa.size() as usize == modulus_be.len(),
+        "Unexpected RSA modulus width"
+    );
+    let mut out = vec![0u8; rsa.size() as usize];
+    let written = rsa.public_encrypt(plaintext, &mut out, openssl::rsa::Padding::PKCS1)?;
+    ensure!(written == out.len(), "Unexpected RSA ciphertext width");
+    Ok(out)
+}
+
 pub(crate) struct Ecdh {
     key: PKey<Private>,
     nid: Nid,

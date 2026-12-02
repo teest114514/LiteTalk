@@ -772,7 +772,7 @@ private struct MediaDownloadSettings: View {
                         get: { workspace.mediaPolicy.mode },
                         set: { set(mode: $0) }
                     )) {
-                        ForEach([MediaDownloadPolicy.Mode.off, .wifi], id: \.self) { mode in Text(mode.title).tag(mode) }
+                        ForEach(MediaDownloadPolicy.Mode.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
                     }
                     if workspace.mediaPolicy.visiblePolicy.mode != .off {
                         ForEach(MediaDownloadPolicy.Category.allCases, id: \.self) { category in
@@ -790,7 +790,7 @@ private struct MediaDownloadSettings: View {
                     }
                     if failed { Text("设置未能保存，仍使用原设置。").font(.footnote).foregroundStyle(.secondary) }
                 } footer: {
-                    Text("新收到的媒体默认仅在 Wi-Fi 下自动下载。历史消息只自动加载可视范围内的图片预览、表情和视频封面。蜂窝网络和低数据模式需手动下载。各类别额度只约束自动任务，仍受媒体自身上限约束。")
+                    Text("新收到的媒体默认仅在 Wi-Fi 下自动下载；选择「Wi-Fi 和蜂窝网络」可在流量下自动下载。历史消息只自动加载可视范围内的图片预览、表情和视频封面。低数据模式仍需手动下载。各类别额度只约束自动任务，仍受媒体自身上限约束。")
                 }
                 if workspace.mediaPolicy.visiblePolicy.mode != .off {
                     Section("本次连接") {

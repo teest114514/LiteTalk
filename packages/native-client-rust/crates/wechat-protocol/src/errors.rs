@@ -86,6 +86,8 @@ pub enum Service {
     Channels,
     /// The Channels post detail request carried by the proxy.
     ChannelsDetail,
+    /// Moments timeline, detail and single-object actions.
+    Moments,
 }
 
 impl Service {
@@ -117,6 +119,7 @@ impl Service {
             Self::ChannelsPage => "Channels page",
             Self::Channels => "Channels service",
             Self::ChannelsDetail => "Channels detail",
+            Self::Moments => "Moments service",
         }
     }
 }

@@ -289,8 +289,13 @@ struct SQLiteInbox: Sendable {
             for row in window.rows + window.latest {
                 try Task.checkCancellation()
                 window.rowsByKey[row.key] = [row]
-                if let target = row.quoteKey, window.rowsByKey[target] == nil {
-                    window.rowsByKey[target] = (try? db.timelineRow(target, visible: false)).map { [$0] } ?? []
+                if let target = row.quoteKey {
+                    if window.rowsByKey[target] == nil {
+                        window.rowsByKey[target] = (try? db.timelineRow(target, visible: false)).map { [$0] } ?? []
+                    }
+                    if window.services[target] == nil {
+                        window.services[target] = (try? db.timelineService(target)) ?? []
+                    }
                 }
                 if row.outgoing, window.services[row.serviceKey] == nil {
                     window.services[row.serviceKey] = (try? db.timelineService(row.serviceKey)) ?? []
@@ -604,6 +609,58 @@ struct SQLiteInbox: Sendable {
         }
     }
 
+    func allMessageKeys(in thread: String, account: String, generation: Int64) throws -> Set<MessageKey> {
+        try read(account, generation) { db in
+            let query = try db.prepare("SELECT value FROM messages WHERE thread=?")
+            try query.bind(thread, 1)
+            var keys: Set<MessageKey> = []
+            while try query.step() {
+                let row = try db.row(query, 0)
+                keys.insert(row.key)
+                keys.insert(row.serviceKey)
+            }
+            return keys
+        }
+    }
+
+    func deleteConversation(_ state: InboxSnapshot, thread: String, generation: Int64) throws -> Int64 {
+        guard generation > 0, generation < Int64.max, try wasMigrated(),
+              !thread.isEmpty else { throw InboxError.invalidSnapshot }
+        let db = try connect()
+        try db.exec("PRAGMA secure_delete=ON")
+        return try db.transaction(writing: true) {
+            try db.checkGeneration(state.account, generation)
+            let version = try db.schemaVersion()
+            guard (3...4).contains(version) else { throw InboxError.invalidSnapshot }
+            if version == 4 {
+                let search = try MessageSearchWriter(db: db)
+                try search.removeThread(thread, in: db)
+            }
+            for sql in [
+                "DELETE FROM messages WHERE thread=?",
+                "DELETE FROM message_timeline WHERE thread=?",
+                "DELETE FROM message_quotes WHERE thread=?",
+            ] {
+                let stmt = try db.prepare(sql)
+                try stmt.bind(thread, 1)
+                try stmt.finish()
+            }
+            if try db.hasMediaArrivals() {
+                let work = try db.prepare("DELETE FROM received_media_work WHERE thread=?")
+                try work.bind(thread, 1)
+                try work.finish()
+            }
+            let checkLocal = try db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='local_records'")
+            if try checkLocal.step() {
+                let reading = try db.prepare("DELETE FROM local_records WHERE collection='reading' AND id=?")
+                try reading.bind(thread, 1)
+                try reading.finish()
+            }
+            try db.writeState(state, generation: generation + 1)
+            return generation + 1
+        }
+    }
+
     func privateFileRows(thread: String, account: String, generation: Int64, offset: Int,
                          recalled: Set<String>) throws -> [ChatMessage] {
         guard (0...100_000).contains(offset) else { throw InboxError.overLimit }
@@ -828,9 +885,9 @@ struct SQLiteInbox: Sendable {
 
     // Additive, independently migrated data. These writes never update the
     // inbox generation, and do not read the message history or its indexes.
-    enum LocalCollection: String { case reading, friendRequests, stickerActions, callActions }
+    enum LocalCollection: String { case reading, friendRequests, stickerActions, callActions, moments }
 
-    struct LocalRecord: Equatable {
+    struct LocalRecord: Equatable, Sendable {
         let key: String
         let value: Data
 
@@ -911,6 +968,56 @@ struct SQLiteInbox: Sendable {
             }
             guard old.count == index else { throw InboxError.conflictingReplay }
             try db.changeLocalRecords(collection, from: old, to: next)
+        }
+    }
+
+    /// Retained Moments history is separate from the server's settled state.
+    /// Indexed, bounded reads and row upserts share the existing account database.
+    func momentsRecords(_ account: String, before: Int64? = nil, limit: Int = 500) throws -> [LocalRecord] {
+        var rows: [LocalRecord] = []
+        try localDatabase(account, writing: false) { db in
+            guard try db.hasLocalRecords(.moments) else { return }
+            let q = try db.prepare("SELECT id,value,length(value) FROM local_records WHERE collection='moments' AND position<=? ORDER BY position DESC,id DESC LIMIT ?")
+            try q.bind(before ?? Int64.max, 1); try q.bind(Int64(min(500, max(1, limit)) + 1), 2)
+            var bytes: Int64 = 0
+            while try q.step() {
+                let size = q.int(2)
+                guard size >= 0, size <= 2 * 1024 * 1024, bytes + size <= 24 * 1024 * 1024 else { throw InboxError.invalidSnapshot }
+                bytes += size
+                rows.append(.init(key: try q.text(0), value: try q.blob(1)))
+            }
+        }
+        return rows
+    }
+
+    func upsertMoments(_ account: String, rows: [(LocalRecord, Int64)]) throws {
+        guard rows.count <= 501, Set(rows.map { $0.0.key }).count == rows.count,
+              rows.allSatisfy({ !$0.0.key.isEmpty && $0.0.key.utf8.count <= 32 && $0.0.value.count <= 2 * 1024 * 1024 })
+        else { throw InboxError.invalidSnapshot }
+        _ = try importLocalRecords(account, .moments, rows: [])
+        try localDatabase(account, writing: true) { db in
+            let q = try db.prepare("""
+                INSERT INTO local_records(collection,id,position,value) VALUES('moments',?,?,?)
+                ON CONFLICT(collection,id) DO UPDATE SET position=excluded.position,value=excluded.value
+                WHERE local_records.value<>excluded.value
+                """)
+            for (row, position) in rows {
+                try q.bind(row.key, 1); try q.bind(position, 2); try q.bind(row.value, 3); try q.finish()
+            }
+        }
+    }
+
+    func deleteMoments(_ account: String, ids: [String]) throws {
+        guard !ids.isEmpty, ids.count <= 501,
+              ids.allSatisfy({ !$0.isEmpty && $0 != "cursor" && $0.utf8.count <= 32 })
+        else { return }
+        try localDatabase(account, writing: true) { db in
+            guard try db.hasLocalRecords(.moments) else { return }
+            let remove = try db.prepare("DELETE FROM local_records WHERE collection='moments' AND id=?")
+            for id in ids {
+                try remove.bind(id, 1)
+                try remove.finish()
+            }
         }
     }
 
@@ -1442,6 +1549,19 @@ private final class MessageSearchWriter {
         guard let value = try id(key) else { return }
         try deleteTokens.bind(value, 1); try deleteTokens.finish()
         try deleteID.bind(value, 1); try deleteID.finish()
+    }
+
+    func removeThread(_ thread: String, in db: Database) throws {
+        let query = try db.prepare("SELECT rowid FROM message_search_ids WHERE thread=?")
+        try query.bind(thread, 1)
+        var rowIDs: [Int64] = []
+        while try query.step() {
+            rowIDs.append(query.int(0))
+        }
+        for value in rowIDs {
+            try deleteTokens.bind(value, 1); try deleteTokens.finish()
+            try deleteID.bind(value, 1); try deleteID.finish()
+        }
     }
 
     func set(_ row: ChatMessage, include: Bool) throws {

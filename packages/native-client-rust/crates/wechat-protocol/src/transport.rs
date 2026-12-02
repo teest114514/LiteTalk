@@ -246,7 +246,9 @@ pub trait StreamTransport: MaybeSend + MaybeSync {
     /// saved account. A transport with a static policy can leave it unchanged.
     /// This hook is not called for ordinary DNS, HTTP redirects, or media.
     fn prepare_authenticated_region<'a>(
-        &'a self, _long_host: &'a str, _short_host: &'a str,
+        &'a self,
+        _long_host: &'a str,
+        _short_host: &'a str,
     ) -> TransportFuture<'a, Result<()>> {
         Box::pin(std::future::ready(Ok(())))
     }
@@ -263,7 +265,9 @@ impl<T: StreamTransport + ?Sized> StreamTransport for Arc<T> {
     }
 
     fn prepare_authenticated_region<'a>(
-        &'a self, long_host: &'a str, short_host: &'a str,
+        &'a self,
+        long_host: &'a str,
+        short_host: &'a str,
     ) -> TransportFuture<'a, Result<()>> {
         (**self).prepare_authenticated_region(long_host, short_host)
     }
@@ -562,7 +566,6 @@ impl ProtocolTransport {
     pub fn spawner(&self) -> Option<&Arc<dyn TaskSpawner>> {
         self.spawner.as_ref()
     }
-
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1183,7 +1186,10 @@ mod tests {
             .send(request())
             .await
             .unwrap_err();
-        assert_eq!(find_transport_error(&error), Some(TransportError::Disconnected));
+        assert_eq!(
+            find_transport_error(&error),
+            Some(TransportError::Disconnected)
+        );
         assert!(refused.written.lock().unwrap().is_empty());
 
         for reads in [
@@ -1200,7 +1206,10 @@ mod tests {
                 .send(request())
                 .await
                 .unwrap_err();
-            assert_eq!(find_transport_error(&error), Some(TransportError::Interrupted));
+            assert_eq!(
+                find_transport_error(&error),
+                Some(TransportError::Interrupted)
+            );
             assert!(interrupted.written.lock().unwrap().ends_with(b"request"));
             assert!(*interrupted.closed.lock().unwrap());
         }

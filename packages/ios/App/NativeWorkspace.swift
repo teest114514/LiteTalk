@@ -21,6 +21,17 @@ struct NativeReply: Decodable {
     let verifiedPicture: OriginalPictureReceipt?
     let verifiedTranscodedPicture: OriginalPictureReceipt?
     let kind: String
+    let momentsRecord: String?
+    let moments: MomentsSnapshot?
+    let momentsUserPage: MomentsUserPageReply?
+    let momentsSync: MomentsSyncReply?
+    let momentPost: MomentPost?
+    let momentDeleted: Bool?
+    let momentsOutcome: MomentsOutcome?
+    let momentsPublishOutcome: MomentsPublishOutcome?
+    let momentsReadError: MomentsReadFailure?
+    let momentsMediaKind: String?
+    let momentsMediaError: MomentMediaDiagnostic?
     let error: String?
     let syncTransport: String?
     let account: String?
@@ -39,6 +50,7 @@ struct NativeReply: Decodable {
     let serverID: String?
     let directory: DirectoryPage?
     let directoryNames: [ContactProfile]?
+    let labels: [ContactLabel]?
     let contact: ContactProfile?
     let conversationContacts: [ContactProfile]?
     let roster: GroupRoster?
@@ -73,7 +85,7 @@ struct NativeReply: Decodable {
     let voiceCall: VoiceCallReceipt?
 
     private enum CodingKeys: String, CodingKey {
-        case verifiedFile, verifiedVideo, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, directory, directoryNames, contact, roster, avatar, channelsCover, conversationContacts,
+        case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, directory, directoryNames, labels, contact, roster, avatar, channelsCover, conversationContacts,
              imagePreview, previewLimited, pictureMotion, library, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
              qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, pairingSeconds, lanState,
              privacyOutcome, contactRemoval, removalOutcome, groupCreation, groupManagement, groupAnnouncement,
@@ -554,6 +566,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var automaticMediaWaiting = 0
     var verifiedStickerCacheRevision = UUID()
     var automaticMediaCachedBytes: UInt64 = 0
+    let momentsFeed = MomentsFeedStore()
     var diskFileProgress: DiskFileProgress?
     var completedUploadOffers: [(operation: String, deadline: ContinuousClock.Instant)] = []
     var manualDownloadJournal = LocalDownloadJournal()
@@ -569,6 +582,36 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var foregroundChatSoundPacer = ForegroundChatSoundPacer()
     @ObservationIgnored var foregroundCallSoundPacer = ForegroundCallSoundPacer()
     @ObservationIgnored var foregroundRinging: (cue: ForegroundCallNotices.Ringtone, task: Task<Void, Never>)?
+    @ObservationIgnored lazy var backgroundAudioKeepAlive: BackgroundAudioKeepAlive = {
+        let controller = BackgroundAudioKeepAlive()
+        controller.onResumeCheck = { [weak self] in self?.refreshBackgroundAudioKeepAlive() }
+        return controller
+    }()
+    var backgroundKeepAliveEnabled: Bool = {
+        UserDefaults.standard.object(forKey: BackgroundAudioKeepAlive.enabledKey) as? Bool ?? true
+    }() {
+        didSet {
+            UserDefaults.standard.set(backgroundKeepAliveEnabled, forKey: BackgroundAudioKeepAlive.enabledKey)
+            if !backgroundKeepAliveEnabled {
+                backgroundAudioKeepAlive.stop()
+            } else {
+                refreshBackgroundAudioKeepAlive()
+            }
+        }
+    }
+    var backgroundKeepAlivePauseInLowPower: Bool = {
+        UserDefaults.standard.object(forKey: BackgroundAudioKeepAlive.pauseLowPowerKey) as? Bool ?? true
+    }() {
+        didSet {
+            UserDefaults.standard.set(backgroundKeepAlivePauseInLowPower, forKey: BackgroundAudioKeepAlive.pauseLowPowerKey)
+            refreshBackgroundAudioKeepAlive()
+        }
+    }
+    @ObservationIgnored var lockedBackgroundHintOnly = false
+    @ObservationIgnored var lockedBackgroundAlertsAllowed = true
+    @ObservationIgnored var lockedBackgroundSoundAllowed = true
+    @ObservationIgnored var lastLockedHintNoticeAt: Date?
+    @ObservationIgnored var pendingUnlockSync = false
     #endif
     var phase: NativeConnectionPhase = .idle
     private(set) var qr: Data?
@@ -1599,8 +1642,34 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     func protectedDataDidUnlock() {
+        lockedBackgroundHintOnly = false
+        if passivePhoneReceive && !appInForeground && phase == .connected {
+            if pendingUnlockSync {
+                receptionWake?.signal()
+            }
+            return
+        }
+        guard appInForeground else { return }
         foregroundReturnRestore.foreground()
         startAutomaticForegroundRestoreIfReady()
+    }
+
+    func refreshBackgroundAudioKeepAlive() {
+        guard isPhoneDirectSetup, !appInForeground, passivePhoneReceive,
+              phase == .connected, logoutRecord == nil, voiceDisplay == nil,
+              parkedSessionLease == nil, backgroundKeepAliveEnabled else {
+            backgroundAudioKeepAlive.stop()
+            return
+        }
+        if backgroundKeepAlivePauseInLowPower && ProcessInfo.processInfo.isLowPowerModeEnabled {
+            backgroundAudioKeepAlive.stop()
+            return
+        }
+        if ProcessInfo.processInfo.thermalState == .critical {
+            backgroundAudioKeepAlive.stop()
+            return
+        }
+        backgroundAudioKeepAlive.startIfEligible(lowPowerAware: backgroundKeepAlivePauseInLowPower)
     }
 
     private func monitorDirectPath() {
@@ -1682,6 +1751,12 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         foregroundNoticeDrain = .init()
         receptionSceneEpoch = UUID()
         if visible {
+            #if os(iOS)
+            backgroundAudioKeepAlive.stop()
+            lockedBackgroundHintOnly = false
+            pendingUnlockSync = false
+            lastLockedHintNoticeAt = nil
+            #endif
             if passivePhoneReceive {
                 if canAccessPairingData, phase == .connected, logoutRecord == nil, !vaultBusy,
                    receptionTask != nil, receptionWake != nil,
@@ -1735,9 +1810,16 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 if suspendingScene, isPhoneDirectSetup, phase == .connected, canAccessPairingData,
                    logoutRecord == nil, !vaultBusy, activeScopedSends == 0, !workingContactEdit,
                    diskFileSignal == nil, voiceDisplay == nil, receptionTask != nil,
-                   link?.enterPassivePush(receptionGeneration) == true {
+                   link?.enterPassivePush(receptionGeneration, allowReconnect: backgroundKeepAliveEnabled) == true {
                     passivePhoneReceive = true
+                    lockedBackgroundHintOnly = false
+                    lockedBackgroundAlertsAllowed = inbox?.foregroundChatAlertsEnabled ?? false
+                    lockedBackgroundSoundAllowed = inbox?.foregroundChatSoundEnabled ?? false
+                    pendingUnlockSync = false
                     dismissForegroundChatNotice()
+                    if backgroundKeepAliveEnabled {
+                        backgroundAudioKeepAlive.startIfEligible(lowPowerAware: backgroundKeepAlivePauseInLowPower)
+                    }
                     receptionWake?.signal()
                     return
                 }
@@ -1835,6 +1917,12 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         completedUploadOffers.removeAll()
         manualDownloadJournal = .init()
         guard phase != .closing else { return }
+        #if os(iOS)
+        backgroundAudioKeepAlive.stop()
+        lockedBackgroundHintOnly = false
+        pendingUnlockSync = false
+        lastLockedHintNoticeAt = nil
+        #endif
         stopForegroundReception()
         refreshedStickerLibrary = nil
         lease = UUID()

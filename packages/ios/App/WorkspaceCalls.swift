@@ -66,6 +66,10 @@ extension NativeWorkspace {
     func protectedDataWillLock() {
         cancelPairingIfActive()
         if isPhoneDirectSetup, phase == .connected {
+            if passivePhoneReceive, backgroundKeepAliveEnabled, voiceDisplay == nil, parkedSessionLease == nil {
+                lockedBackgroundHintOnly = true
+                return
+            }
             retire(as: .idle)
             return
         }
@@ -407,6 +411,7 @@ extension NativeWorkspace {
                 }
                 do {
                     guard let port else { throw CallAudioIssue.unavailable }
+                    backgroundAudioKeepAlive.stop()
                     try voiceAudio.startDuplex(using: port)
                     voiceDisplay?.phase = .ready
                     if voiceDisplay?.video == true {

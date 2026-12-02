@@ -2,6 +2,12 @@ import ChatCore
 import CWeChatProtocol
 import Foundation
 
+private final class PreparedMomentsMedia: @unchecked Sendable {
+    let pointer: OpaquePointer
+    init(_ pointer: OpaquePointer) { self.pointer = pointer }
+    deinit { xm_moments_media_job_free(pointer) }
+}
+
 public final class RustTransferSignal: @unchecked Sendable {
     let pointer: OpaquePointer
 
@@ -32,7 +38,7 @@ extension RustSession {
     }
 
     public enum DiskSubmission: Sendable { case file, picture(Data), video(Data, Data) }
-    public enum StreamKind: Sendable { case file, video, originalPicture, channels }
+    public enum StreamKind: Sendable { case file, video, originalPicture, channels, moments }
     public enum FetchKind: Sendable { case voice, sticker(traceBytes: Int), librarySticker, packArchive }
     public enum CallPortKind: Sendable { case audio, video, conferenceVideo }
 
@@ -43,9 +49,9 @@ extension RustSession {
         public let catchUpPending: Bool
     }
 
-    private func onSessionQueue<Value>(_ operation: @escaping @Sendable (OpaquePointer) throws -> Value) async throws -> Value {
+    private func onSessionQueue<Value>(using selected: DispatchQueue? = nil, _ operation: @escaping @Sendable (OpaquePointer) throws -> Value) async throws -> Value {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async { [self] in
+            (selected ?? queue).async { [self] in
                 continuation.resume(with: Result { try operation(handle) })
             }
         }
@@ -100,11 +106,41 @@ extension RustSession {
         let signal = try signal ?? RustTransferSignal()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await onSessionQueue { handle in
+            if case .moments = kind {
+                // Source admission is ordered with account requests. Only the
+                // frozen, one-shot download runs on the independent media queue.
+                let admission: (PreparedMomentsMedia?, Data?) = try await onSessionQueue { handle in
+                    var failure = XMNativeReply(bytes: nil, len: 0)
+                    let pointer = input.withUnsafeBytes { buffer in
+                        let raw = buffer.bindMemory(to: UInt8.self)
+                        return xm_session_prepare_moments_media(handle, raw.baseAddress, raw.count, &failure)
+                    }
+                    defer { xm_session_reply_free(failure) }
+                    if let pointer { return (PreparedMomentsMedia(pointer), nil) }
+                    guard let bytes = failure.bytes, (1...4096).contains(failure.len) else { throw SessionReplyError.invalidReply }
+                    return (nil, Data(bytes: bytes, count: failure.len))
+                }
+                if let failure = admission.1 { return try JSONDecoder().decode(type, from: failure) }
+                guard let prepared = admission.0 else { throw SessionReplyError.invalidReply }
+                try Task.checkCancellation()
+                let data: Data = try await onSessionQueue(using: momentsQueue) { _ in
+                    let reply = withExtendedLifetime((owner, prepared)) {
+                        xm_moments_media_job_into(prepared.pointer, descriptor, signal.pointer)
+                    }
+                    defer { xm_session_reply_free(reply) }
+                    guard let bytes = reply.bytes, (1...4096).contains(reply.len) else { throw SessionReplyError.invalidReply }
+                    return Data(bytes: bytes, count: reply.len)
+                }
+                return try JSONDecoder().decode(type, from: data)
+            }
+            let selected: DispatchQueue? = switch kind { case .moments: momentsQueue; default: nil }
+            return try await onSessionQueue(using: selected) { handle in
                 let reply = withExtendedLifetime(owner) {
                     input.withUnsafeBytes { buffer in
                         let raw = buffer.bindMemory(to: UInt8.self)
                         switch kind {
+                        case .moments:
+                            return xm_session_fetch_moments_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
                         case .channels:
                             return xm_session_fetch_channels_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
                         case .video:
@@ -226,8 +262,8 @@ extension RustSession {
 
     public func revoke() { xm_session_cancel(handle) }
     public func setPushForeground(_ foreground: Bool) -> UInt64 { xm_session_push_foreground(handle, foreground ? 1 : 0) }
-    public func enterPassivePush(_ generation: UInt64) -> Bool {
-        generation != 0 && xm_session_enter_passive_push(handle, generation) == 1
+    public func enterPassivePush(_ generation: UInt64, allowReconnect: Bool = false) -> Bool {
+        generation != 0 && xm_session_enter_passive_push_ex(handle, generation, allowReconnect ? 1 : 0) == 1
     }
     public func resumePassivePush(_ generation: UInt64) -> Bool {
         generation != 0 && xm_session_resume_passive_push(handle, generation) == 1
@@ -277,6 +313,70 @@ extension RustSession {
                 xm_session_drain_push(handle)
                 continuation.resume()
             }
+        }
+    }
+
+    public func publishMoment<Response: Decodable>(
+        _ control: Data,
+        media: [Data],
+        as type: Response.Type,
+        signal: RustTransferSignal? = nil
+    ) async throws -> Response {
+        let signal = try signal ?? RustTransferSignal()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await onSessionQueue { handle in
+                let reply = Self.withPinnedMedia(media, index: 0, ptrs: [], lens: []) { ptrs, lens in
+                    control.withUnsafeBytes { controlBuf in
+                        let rawControl = controlBuf.bindMemory(to: UInt8.self)
+                        if ptrs.isEmpty {
+                            return xm_session_publish_moment(
+                                handle,
+                                rawControl.baseAddress,
+                                rawControl.count,
+                                nil,
+                                nil,
+                                0,
+                                signal.pointer
+                            )
+                        }
+                        return ptrs.withUnsafeBufferPointer { ptrBuf in
+                            lens.withUnsafeBufferPointer { lenBuf in
+                                xm_session_publish_moment(
+                                    handle,
+                                    rawControl.baseAddress,
+                                    rawControl.count,
+                                    ptrBuf.baseAddress,
+                                    lenBuf.baseAddress,
+                                    ptrs.count,
+                                    signal.pointer
+                                )
+                            }
+                        }
+                    }
+                }
+                return try Self.decode(reply, maximum: 2 * 1024 * 1024, as: type)
+            }
+        } onCancel: { signal.cancel() }
+    }
+
+    private static func withPinnedMedia<T>(
+        _ media: [Data],
+        index: Int,
+        ptrs: [UnsafePointer<UInt8>?],
+        lens: [Int],
+        body: ([UnsafePointer<UInt8>?], [Int]) -> T
+    ) -> T {
+        guard index < media.count else {
+            return body(ptrs, lens)
+        }
+        return media[index].withUnsafeBytes { raw in
+            let typed = raw.bindMemory(to: UInt8.self)
+            var nextPtrs = ptrs
+            var nextLens = lens
+            nextPtrs.append(typed.baseAddress)
+            nextLens.append(typed.count)
+            return withPinnedMedia(media, index: index + 1, ptrs: nextPtrs, lens: nextLens, body: body)
         }
     }
 }

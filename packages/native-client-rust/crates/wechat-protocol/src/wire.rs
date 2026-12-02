@@ -710,6 +710,93 @@ fn skstring(f: &[p::Field], n: u32) -> Result<Option<String>> {
         p::optional_data(&nested, 1)?.unwrap_or_default(),
     )?))
 }
+/// Decode the UTF-8 contact label IDs (`ModContact` field 61) carried on a contact record.
+impl ContactRecord {
+    /// Decode comma-separated decimal contact label IDs from `ModContact` field 61.
+    pub fn label_ids(&self) -> Result<Vec<u32>> {
+        let f = p::decode(&self.raw)?;
+        let Some(bytes) = p::optional_data(&f, 61)? else {
+            return Ok(Vec::new());
+        };
+        let raw = raw_text(bytes)?;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for token in raw.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(id) = trimmed.parse::<u32>() else {
+                continue;
+            };
+            if id != 0 && seen.insert(id) {
+                out.push(id);
+                if out.len() >= 256 {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One saved contact label returned by `/cgi-bin/micromsg-bin/getcontactlabellist`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactLabel {
+    /// Server-assigned numeric label identifier.
+    pub id: u32,
+    /// Display name configured for the label.
+    pub name: String,
+}
+
+/// Build a CGI 639 (`/cgi-bin/micromsg-bin/getcontactlabellist`) request body.
+pub fn contact_label_list_request(state: &AccountState) -> Result<Vec<u8>> {
+    p::message(&[p::bytes(1, &base_request(&state.device, state.uin, 0)?)])
+}
+
+/// Decode a CGI 639 (`/cgi-bin/micromsg-bin/getcontactlabellist`) response body.
+pub fn decode_contact_label_list(input: &[u8]) -> Result<Vec<ContactLabel>> {
+    ensure!(
+        input.len() <= crate::MAX_MESSAGE_BYTES,
+        "Contact label response exceeds bound"
+    );
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ServiceRejected::check(Service::Contact, code)?;
+    let declared = p::optional(&f, 2)?
+        .map(|v| match v {
+            p::Value::Varint(n) => Ok(u32::try_from(*n)?),
+            _ => anyhow::bail!("Invalid contact label count"),
+        })
+        .transpose()?;
+    let mut labels = Vec::new();
+    let mut seen = HashSet::new();
+    let mut slot_count = 0usize;
+    for field in f.iter().filter(|field| field.number == 3) {
+        let p::Value::Bytes(raw) = &field.value else {
+            anyhow::bail!("Invalid contact label entry");
+        };
+        slot_count += 1;
+        ensure!(slot_count <= 4096, "Too many contact labels");
+        let pair = p::decode(raw)?;
+        let name = p::optional_data(&pair, 1)?
+            .map(raw_text)
+            .transpose()?
+            .unwrap_or_default();
+        let id = u32::try_from(p::scalar(&pair, 2)?)?;
+        if id == 0 || name.trim().is_empty() || name.len() > 512 {
+            continue;
+        }
+        if seen.insert(id) {
+            labels.push(ContactLabel { id, name });
+        }
+    }
+    if let Some(count) = declared {
+        ensure!(count as usize == slot_count, "Contact label count mismatch");
+    }
+    Ok(labels)
+}
+
 pub fn decode_contact_record(raw: &[u8]) -> Result<ContactRecord> {
     let f = p::decode(raw)?;
     let username = skstring(&f, 1)?.ok_or_else(|| anyhow::anyhow!("Contact has no identity"))?;
@@ -1886,6 +1973,45 @@ mod tests {
         assert_eq!(
             ServiceRejected::find(&err),
             Some(&ServiceRejected::new(Service::Voice, -13))
+        );
+    }
+
+    #[test]
+    fn contact_labels_and_modcontact_label_ids_decode() {
+        let raw_contact = p::message(&[
+            p::bytes(1, &p::bytes(1, b"friend_a")),
+            p::bytes(61, b"1, 7, 1, bad, 0, 42"),
+        ])
+        .unwrap();
+        let record = decode_contact_record(&raw_contact).unwrap();
+        assert_eq!(record.label_ids().unwrap(), vec![1, 7, 42]);
+
+        let list_reply = p::message(&[
+            p::bytes(1, &p::int32(1, 0)),
+            p::uint(2, 2),
+            p::bytes(
+                3,
+                &p::message(&[p::bytes(1, "同事".as_bytes()), p::uint(2, 1)]).unwrap(),
+            ),
+            p::bytes(
+                3,
+                &p::message(&[p::bytes(1, "家人".as_bytes()), p::uint(2, 7)]).unwrap(),
+            ),
+        ])
+        .unwrap();
+        let labels = decode_contact_label_list(&list_reply).unwrap();
+        assert_eq!(
+            labels,
+            vec![
+                ContactLabel {
+                    id: 1,
+                    name: "同事".into()
+                },
+                ContactLabel {
+                    id: 7,
+                    name: "家人".into()
+                },
+            ]
         );
     }
 }

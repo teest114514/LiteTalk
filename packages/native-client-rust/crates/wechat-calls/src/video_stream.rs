@@ -305,7 +305,8 @@ impl VideoTxPacer {
     /// Use the host's orientation for both video packets and virtual-frame metadata.
     pub(crate) fn new(own_member: u16, stream_id: u8, orientation: u8) -> Self {
         Self {
-            packetizer: RsmVideoPacketizer::new(own_member, stream_id).with_orientation(orientation),
+            packetizer: RsmVideoPacketizer::new(own_member, stream_id)
+                .with_orientation(orientation),
             queue: TxVideoQueue::new(),
             pending_packets: VecDeque::new(),
             exhausted: false,

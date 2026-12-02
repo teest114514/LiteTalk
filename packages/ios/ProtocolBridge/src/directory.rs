@@ -50,7 +50,22 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
         entry.nickname.as_deref(),
         entry.alias.as_deref(),
     );
+    if !peer_identity::is_builtin_peer(requested)
+        && (!requested.contains('@') || requested.ends_with("@chatroom"))
+    {
+        if let Ok(flags) = wechat_protocol::thread_preference_flags(entry) {
+            if let Some(pinned) = flags.pinned {
+                view["pinned"] = json!(pinned);
+            }
+            if let Some(muted) = flags.muted {
+                view["muted"] = json!(muted);
+            }
+        }
+    }
     if !peer_identity::is_builtin_peer(requested) && !requested.contains('@') {
+        if let Ok(ids) = entry.label_ids() {
+            view["labelIds"] = json!(ids);
+        }
         let metadata = business_contact_metadata(entry).ok().flatten();
         let kind = match metadata.as_ref().and_then(|row| row.service_type) {
             Some(0) => Some("official"),
@@ -249,23 +264,31 @@ pub(crate) fn roster(result: RoomRoster, requested: &str) -> Option<Value> {
         .iter()
         .map(String::as_str)
         .collect();
-    let members: Vec<_> = ids.into_iter().map(|id| {
-        let role = if result.owner.as_deref() == Some(id) { Some("owner") }
-            else if admins.contains(id) { Some("admin") } else { None };
-        let reported = names.get(id).copied();
-        let (room_name, nickname) = reported.unwrap_or_default();
-        let display = room_name.or(nickname).unwrap_or(id);
-        let mut view = json!({"id":id, "displayName":display, "role":role});
-        // The verified ID list can contain members absent from the detail
-        // rows. That absence is not a cleared group display name.
-        if reported.is_none() {
-            view["nameNotReported"] = json!(true);
-        }
-        if let Some(nick) = nickname.filter(|nick| *nick != display && *nick != id) {
-            view["nickname"] = json!(nick);
-        }
-        view
-    }).collect();
+    let members: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            let role = if result.owner.as_deref() == Some(id) {
+                Some("owner")
+            } else if admins.contains(id) {
+                Some("admin")
+            } else {
+                None
+            };
+            let reported = names.get(id).copied();
+            let (room_name, nickname) = reported.unwrap_or_default();
+            let display = room_name.or(nickname).unwrap_or(id);
+            let mut view = json!({"id":id, "displayName":display, "role":role});
+            // The verified ID list can contain members absent from the detail
+            // rows. That absence is not a cleared group display name.
+            if reported.is_none() {
+                view["nameNotReported"] = json!(true);
+            }
+            if let Some(nick) = nickname.filter(|nick| *nick != display && *nick != id) {
+                view["nickname"] = json!(nick);
+            }
+            view
+        })
+        .collect();
     Some(
         json!({"room":requested, "version":result.version, "complete":complete, "members":members}),
     )
@@ -405,20 +428,36 @@ mod tests {
             }],
             results: vec![status],
         };
-        let valid = own_account_nickname(result("fixture_owner", Some(" 茗🌿 "), 0), "fixture_owner");
+        let valid =
+            own_account_nickname(result("fixture_owner", Some(" 茗🌿 "), 0), "fixture_owner");
         assert_eq!(
             valid,
             Some(json!({"kind":"account_profile","account":"fixture_owner","ownNickname":"茗🌿"}))
         );
         let too_long = "界".repeat(171);
-        for nick in [None, Some(" "), Some("fixture_owner"), Some("\u{202e}bad"), Some("a\nb"), Some(&too_long)] {
+        for nick in [
+            None,
+            Some(" "),
+            Some("fixture_owner"),
+            Some("\u{202e}bad"),
+            Some("a\nb"),
+            Some(&too_long),
+        ] {
             assert_eq!(
                 own_account_nickname(result("fixture_owner", nick, 0), "fixture_owner"),
-                Some(json!({"kind":"account_profile","account":"fixture_owner","ownNickname":null}))
+                Some(
+                    json!({"kind":"account_profile","account":"fixture_owner","ownNickname":null})
+                )
             );
         }
-        for (id, status) in [("fixture_other", 0), ("FIXTURE_OWNER", 0), ("fixture_owner", 1)] {
-            assert!(own_account_nickname(result(id, Some("Wrong"), status), "fixture_owner").is_none());
+        for (id, status) in [
+            ("fixture_other", 0),
+            ("FIXTURE_OWNER", 0),
+            ("fixture_owner", 1),
+        ] {
+            assert!(
+                own_account_nickname(result(id, Some("Wrong"), status), "fixture_owner").is_none()
+            );
         }
         let mut duplicate = result("fixture_owner", Some("Twice"), 0);
         duplicate.contacts.push(duplicate.contacts[0].clone());
@@ -445,19 +484,27 @@ mod tests {
                     member("bob", "Bob", "\u{202e}unsafe"),
                     member("carol", "Carol", "Carol"),
                 ],
-                full_member_ids: Some(vec!["alice".into(), "bob".into(), "carol".into(), "dave".into()]),
+                full_member_ids: Some(vec![
+                    "alice".into(),
+                    "bob".into(),
+                    "carol".into(),
+                    "dave".into(),
+                ]),
                 owner: Some("alice".into()),
                 administrator_ids: None,
             },
             group,
         )
         .unwrap();
-        assert_eq!(view["members"], json!([
-            {"id":"alice","displayName":"群名","nickname":"Nick","role":"owner"},
-            {"id":"bob","displayName":"Bob","role":null},
-            {"id":"carol","displayName":"Carol","role":null},
-            {"id":"dave","displayName":"dave","role":null,"nameNotReported":true},
-        ]));
+        assert_eq!(
+            view["members"],
+            json!([
+                {"id":"alice","displayName":"群名","nickname":"Nick","role":"owner"},
+                {"id":"bob","displayName":"Bob","role":null},
+                {"id":"carol","displayName":"Carol","role":null},
+                {"id":"dave","displayName":"dave","role":null,"nameNotReported":true},
+            ])
+        );
     }
 
     #[test]

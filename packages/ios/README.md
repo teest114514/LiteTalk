@@ -2,6 +2,123 @@
 
 A SwiftUI chat app for iPhone with a direct WeChat connection. It does not need a Mac, Hub or desktop service. The Rust bridge reuses the adjacent upstream protocol crate.
 
+## Moments device testing
+
+The **朋友圈** tab provides a timeline, refresh, load more, like, unlike, ordinary
+comment, and delete-own-comment controls for the connected account. This feature
+needs device and server acceptance testing; an offline encoding test does not
+establish compatibility with a particular account or platform. Use only your own
+test posts or posts whose publisher has agreed to the test.
+
+1. Open the tab to read a first page. Pull down or tap refresh to reload it.
+   Tap **加载更多** for one older page. A failed read keeps the previous list;
+   an empty page is not presented as proof that no older posts exist.
+2. Select a post's like, unlike or comment control and confirm once. Comments
+   are ordinary text, not replies or mentions. Unknown like state disables
+   toggling until a later read supplies a usable state.
+3. Delete only a comment authored by the connected account, using that
+   comment's delete button and confirmation. The app rereads the exact object
+   before every write and rechecks comment ownership before deletion.
+4. **删除本人动态** is shown only for the connected account's own post. Confirm
+   the selected post once. The host rereads it and checks ownership again before
+   submitting. An accepted deletion keeps the local content and marks it
+   **本人删除已获接受，本机内容保留**; it disables further mutations of that post.
+   The acknowledgement is not an independent server readback. The label and
+   retained content survive account-scoped archive restoration.
+
+If a result is uncertain, the post stays locked, including after restarting the
+app. Check the result in official WeChat before using **我已在微信核对结果…** to
+unlock it. Unlocking never resends anything. Unresolved submissions contain only
+operation identifiers and scope, not post or comment text; a storage failure
+disables writes. The app now keeps a separate, account-scoped retained-history
+collection in its existing SQLite inbox: cached posts are shown first and a
+hash/cursor-based read merges updates without clearing absent posts. This is an
+app retention feature, not a replacement for official server state. Source
+material is sealed by the native host with an account/profile-scoped Keychain
+key. A missing page entry, permission error or media 404 does not prove deletion;
+automatic badges for other publishers' server-confirmed deletions are not implemented yet. The active
+window is bounded to 500 posts; older stored rows are not erased. Switching
+account or leaving the foreground invalidates pending native submissions.
+
+The timeline shows publication dates to the second in the device's local time
+(`yyyy-MM-dd HH:mm:ss`). Media use a three-column grid, initially limited to nine
+items; **显示全部** creates and loads the remaining tiles, and **收起媒体** hides
+them again. Open a tile and swipe left/right to browse the currently expanded
+set. Only the selected full-size item is fetched; adjacent pager pages do not
+start downloads. The save control is plain, without a material backdrop.
+
+The compose toolbar opens a session-only editor supporting the five confirmed
+shapes: plain text, 1–9 pictures (with or without text), and a single video
+(with or without text), with a native glass add-media button on iOS 26 and a
+bordered fallback on older systems. Mixed picture-and-video posts in one entry
+are explicitly rejected rather than downgraded. Long-press media to reorder or
+remove it. **发表** validates the draft, asks for one-shot confirmation with
+explicit visibility (**仅自己** or **朋友**), records a no-retry entry in the
+submission ledger before any network I/O, and submits through the native
+`xm_session_publish_moment` / CGI 209 pipeline. When a fresh host platform
+report (`wc_report`), SNS CDN RSA key, or video multi-spec config is unavailable
+on the current build, the bridge fails closed before network submission and
+preserves the draft. Accepted posts update the timeline and protected archive;
+uncertain results keep the publish entry locked until manually verified in
+official WeChat. The draft stays only for the current account/app session;
+returning to the feed keeps it, but account changes or app termination clear it.
+
+Visible media tiles load image previews. Tap a tile for a larger image or a
+locally staged MP4 player; videos do not autoplay. The native host keeps source
+URLs and signature parameters out of Swift, admits only supported Moments CDN
+names, verifies HTTPS certificates, and refuses redirects and LAN/loopback
+destinations. Known-CDN VPN Fake-IP routes use the same checks as sticker media.
+HTTP locators are upgraded on the same host to HTTPS, never retried in plaintext.
+Downloads run separately from account requests, so thumbnails do not queue ahead
+of comments or likes. Each request remains bound to the account, snapshot and
+foreground generation. Verified media use the existing account cache and download
+activity journal; downloaded Moments copies are retained in the existing kept
+media root by default. Storage settings still account for and can explicitly
+clear these copies. Media-only fingerprints avoid redownloading after a like or
+comment. Preview images and playable videos offer Save to Photos. Chat picture
+previews can save a labelled JPEG derivative without downloading the original;
+animated previews save their first frame. Text supports system paste; the
+composer's Paste button adds supported images/videos/files to the reviewed draft,
+never sends them automatically.
+
+JPEG, PNG, WebP and GIF stills are rendered as display JPEGs (first frame for
+GIF). WXGF uses the existing bounded native HEVC still decoder. Image sources
+are capped at 12 MiB and 32 megapixels; MP4s at 32 MiB. Unsupported hosts,
+unknown encryption and oversized content show an error rather than opening an
+unchecked URL. A video without a poster is downloaded only when tapped.
+
+SNS media slots retain their separate preview/original source attributes in
+native memory. Conditional source query parameters and response-advertised
+ISAAC64 full-buffer or prefix decoding are applied before image/container checks.
+Source URLs, tokens and keys are not serialized to Swift or diagnostic text.
+Single-video Channels shares use the existing authenticated page, ticket and
+fresh detail resolver on explicit open; a card URL is never used as a playback
+credential. An empty outer media list does not hide a unique nested list;
+quoted, ambiguous and unsupported shared objects are not selected.
+
+Single images and videos keep their advertised aspect ratio, with a bounded
+portrait/landscape preview; only multi-image grids use square crops. Shared
+articles show a thumbnail, title and source rather than an isolated picture.
+Opening a supported public WeChat article requires confirmation in the existing
+external-link sheet. Only public article query fields are retained; login tokens
+and fragments are not included. Channels shares show their received source
+nickname and still resolve playback independently. Publisher rows reuse the
+existing scoped contact-avatar cache when that capability is available.
+Existing cached records are upgraded on the next conditional read without
+clearing retained history or verified media.
+
+
+Failure labels show only fixed stages, an HTTP status and integer CDN error when
+available, and source domain names. They do not include full URLs, paths, signed
+query parameters or server response text. Source admission is ordered with
+account requests; a revocable, one-shot capability is consumed on the separate
+download queue. One alternate already-validated address can be tried only after
+a failed pre-header connection, never after certificate rejection, HTTP status
+or body failure. Requests use the accepted session's platform/version and local
+media sequence headers, without account cookies. Only the connected account's
+own comments have a delete control. Device display/playback still needs checking
+for the selected posts and supported media formats.
+
 The Rust native adapter uses upstream QR, account-sync, and guarded text-send APIs. Its TCP driver
 requires explicit host, port and address rules. The upstream HTTP layer does
 not follow redirects, and the driver cannot silently connect outside the
@@ -1137,6 +1254,9 @@ The macOS host checks exercise the Swift store against the real Rust bridge
 without starting the iOS app or contacting the network:
 
 ```sh
+xcrun swiftc App/MomentsModel.swift Tests/MomentsChecks.swift \
+  -o ProtocolBridge/target/MomentsChecks
+ProtocolBridge/target/MomentsChecks
 cargo +1.93.1 build --locked --manifest-path ProtocolBridge/Cargo.toml
 xcrun swiftc -swift-version 5 -import-objc-header App/ProtocolBridge.h \
   App/AppAppearance.swift App/DemoStore.swift App/TaskActivity.swift App/SyncActivity.swift App/DirectoryModel.swift App/PictureModel.swift App/AttachmentModel.swift App/VideoModel.swift App/VoiceModel.swift App/StickerModel.swift App/StickerLibrary.swift App/StickerPackCache.swift App/ForwardedModel.swift App/TextOutbox.swift App/FriendRequests.swift Tests/InboxChecks.swift \
@@ -1256,3 +1376,9 @@ is not verified against a live account. Group voice uses the same approval
 and has not been verified against a live account either. The desktop CLI,
 OpenClaw extension, and live synchronization with the official WeChat
 database are intentionally out of scope for the iOS app.
+
+Chat rows are marked locally read only while visible in the active foreground
+conversation for 250 ms. Offscreen arrivals remain unread and the latest-position
+button displays their count. Automatic service read acknowledgement waits until
+all known unread rows in that conversation have been viewed and the current
+service boundary is visible. Sending returns the timeline to its latest position.

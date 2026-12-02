@@ -22,8 +22,9 @@ use std::{
 use wechat_protocol::{
     is_session_rejected, login_lan_error_reason,
     transport::{ProtocolTransport, TransportError},
-    wire, AccountPersistence, AccountState, DeviceProfile, LanLoginPeer, LoginAttempt, LoginCompletionStage,
-    LoginStatus, MessageRecall, NativeClient, NativeOptions, NativeRequestNotSubmitted, Service, ServiceRejected,
+    wire, AccountPersistence, AccountState, DeviceProfile, LanLoginPeer, LoginAttempt,
+    LoginCompletionStage, LoginStatus, MessageRecall, NativeClient, NativeOptions,
+    NativeRequestNotSubmitted, Service, ServiceRejected,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,20 +66,30 @@ pub(crate) enum ConnectionStep {
 
 impl ConnectionStep {
     fn classify_route(error: anyhow::Error, device: bool) -> (SessionError, Self) {
-        let block = error.downcast_ref::<crate::native_transport::PhoneRegionBlock>().copied();
-        let step = if device { Self::DeviceRoute(block) } else { Self::RestoreRoute(block) };
+        let block = error
+            .downcast_ref::<crate::native_transport::PhoneRegionBlock>()
+            .copied();
+        let step = if device {
+            Self::DeviceRoute(block)
+        } else {
+            Self::RestoreRoute(block)
+        };
         (classify(error), step)
     }
 
     pub(crate) fn diagnostic(self, failure: SessionError) -> String {
         let step = match self {
             Self::RestoreState => "RESTORE-STATE",
-            Self::RestoreRoute(Some(block)) => return format!("AUTH-RESTORE-ROUTE-{}", block.diagnostic()),
+            Self::RestoreRoute(Some(block)) => {
+                return format!("AUTH-RESTORE-ROUTE-{}", block.diagnostic())
+            }
             Self::RestoreRoute(None) => "RESTORE-ROUTE",
             Self::RestoreHeartbeat => "RESTORE-HEARTBEAT",
             Self::RestoreRenew => "RESTORE-RENEW",
             Self::DeviceState => "DEVICE-STATE",
-            Self::DeviceRoute(Some(block)) => return format!("AUTH-DEVICE-ROUTE-{}", block.diagnostic()),
+            Self::DeviceRoute(Some(block)) => {
+                return format!("AUTH-DEVICE-ROUTE-{}", block.diagnostic())
+            }
             Self::DeviceRoute(None) => "DEVICE-ROUTE",
             Self::DeviceRequest => "DEVICE-REQUEST",
         };
@@ -96,8 +107,11 @@ impl ConnectionStep {
 
 fn classify(error: anyhow::Error) -> SessionError {
     if let Some(reason) = login_lan_error_reason(&error) {
-        return if reason == "unsupported_transport" { SessionError::UnsupportedConfirmation }
-        else { SessionError::LanConfirmationFailed };
+        return if reason == "unsupported_transport" {
+            SessionError::UnsupportedConfirmation
+        } else {
+            SessionError::LanConfirmationFailed
+        };
     }
     if is_session_rejected(&error) {
         return SessionError::ServiceRequiresApproval;
@@ -114,22 +128,29 @@ fn classify(error: anyhow::Error) -> SessionError {
 // Translate only known, fixed local classifications; never send server error
 // bodies, hosts or media locators across the UI boundary.
 fn classify_media_error(error: anyhow::Error) -> SessionError {
-    if is_session_rejected(&error) { return SessionError::ServiceRequiresApproval; }
-    if error.is::<EndpointError>() { return SessionError::NotApproved; }
+    if is_session_rejected(&error) {
+        return SessionError::ServiceRequiresApproval;
+    }
+    if error.is::<EndpointError>() {
+        return SessionError::NotApproved;
+    }
     if error.is::<wechat_protocol::media::VideoRepresentationMismatch>() {
         return SessionError::MediaIntegrity;
     }
     if let Some(error) = error.downcast_ref::<TransportError>() {
         return match error {
             TransportError::Timeout => SessionError::MediaTimeout,
-            TransportError::Disconnected | TransportError::Interrupted => SessionError::TransportUnavailable,
+            TransportError::Disconnected | TransportError::Interrupted => {
+                SessionError::TransportUnavailable
+            }
             TransportError::ResponseTooLarge => SessionError::MediaLimit,
             TransportError::DestinationNotAllowed => SessionError::NotApproved,
             _ => SessionError::MediaUnavailable,
         };
     }
     for cause in error.chain() {
-        if cause.downcast_ref::<std::io::Error>()
+        if cause
+            .downcast_ref::<std::io::Error>()
             .is_some_and(|error| error.kind() == std::io::ErrorKind::StorageFull)
         {
             return SessionError::MediaStorage;
@@ -137,16 +158,26 @@ fn classify_media_error(error: anyhow::Error) -> SessionError {
         let label = cause.to_string();
         match label.as_str() {
             "media_expired" => return SessionError::MediaExpired,
-            "media_integrity_failed" | "Attachment integrity check failed"
-            | "Advertised media size mismatch" | "Advertised media checksum mismatch"
-            | "CDN source checksum mismatch" | "CDN video response checksum mismatch"
-            | "CDN video response size mismatch" | "Unverified JPEG derivative"
-            | "CDN representation changed during transfer" | "Invalid JPEG derivative digest"
-            | "CDN JPEG digest changed during transfer" | "Invalid JPEG derivative size"
-            | "TP media checksum mismatch" | "TP media size mismatch" => return SessionError::MediaIntegrity,
-            _ => {},
+            "media_integrity_failed"
+            | "Attachment integrity check failed"
+            | "Advertised media size mismatch"
+            | "Advertised media checksum mismatch"
+            | "CDN source checksum mismatch"
+            | "CDN video response checksum mismatch"
+            | "CDN video response size mismatch"
+            | "Unverified JPEG derivative"
+            | "CDN representation changed during transfer"
+            | "Invalid JPEG derivative digest"
+            | "CDN JPEG digest changed during transfer"
+            | "Invalid JPEG derivative size"
+            | "TP media checksum mismatch"
+            | "TP media size mismatch" => return SessionError::MediaIntegrity,
+            _ => {}
         }
-        if let Some(code) = label.strip_prefix("CDN HTTP status ").and_then(|v| v.parse::<u16>().ok()) {
+        if let Some(code) = label
+            .strip_prefix("CDN HTTP status ")
+            .and_then(|v| v.parse::<u16>().ok())
+        {
             return match code {
                 408 => SessionError::MediaTimeout,
                 429 | 503 => SessionError::MediaBusy,
@@ -162,7 +193,8 @@ fn classify_media_error(error: anyhow::Error) -> SessionError {
 
 fn classify_saved_device_start(error: anyhow::Error) -> SessionError {
     if is_session_rejected(&error)
-        || ServiceRejected::find(&error) == Some(&ServiceRejected::new(Service::SavedDeviceLogin, -2017))
+        || ServiceRejected::find(&error)
+            == Some(&ServiceRejected::new(Service::SavedDeviceLogin, -2017))
     {
         SessionError::SavedDeviceTrustRejected
     } else {
@@ -190,7 +222,10 @@ async fn prepare_restored_connection(
     step.set(ConnectionStep::RestoreRenew);
     if let Err(error) = renew().await {
         if let Some(cursor) = verified_cursor {
-            if !matches!(error, SessionError::Terminal | SessionError::AccountMismatch) {
+            if !matches!(
+                error,
+                SessionError::Terminal | SessionError::AccountMismatch
+            ) {
                 // A renewal might have reached WeChat despite a lost reply.
                 // Don't publish a chat-only session without a fresh heartbeat.
                 step.set(ConnectionStep::RestoreHeartbeat);
@@ -304,17 +339,30 @@ impl NativeConnector {
         if !allowed.load(Ordering::Acquire) {
             return Err((SessionError::Terminal, ConnectionStep::DeviceState));
         }
-        self.transport.streams.prepare_authenticated_region(&accepted.long_host, &accepted.short_host)
-            .await.map_err(|error| ConnectionStep::classify_route(error, true))?;
+        self.transport
+            .streams
+            .prepare_authenticated_region(&accepted.long_host, &accepted.short_host)
+            .await
+            .map_err(|error| ConnectionStep::classify_route(error, true))?;
         if !allowed.load(Ordering::Acquire) {
             return Err((SessionError::Terminal, ConnectionStep::DeviceState));
         }
         let client = NativeClient::with_transport(self.options.clone(), self.transport.clone())
-            .map_err(|_| (SessionError::InvalidConfiguration, ConnectionStep::DeviceState))?;
+            .map_err(|_| {
+                (
+                    SessionError::InvalidConfiguration,
+                    ConnectionStep::DeviceState,
+                )
+            })?;
         let attempt = client
             .start_saved_device_login_async(accepted, label)
             .await
-            .map_err(|error| (classify_saved_device_start(error), ConnectionStep::DeviceRequest))?;
+            .map_err(|error| {
+                (
+                    classify_saved_device_start(error),
+                    ConnectionStep::DeviceRequest,
+                )
+            })?;
         if !attempt.qr_png.is_empty() {
             return Err((SessionError::Rejected, ConnectionStep::DeviceRequest));
         }
@@ -338,9 +386,10 @@ impl NativeConnector {
         allowed: Arc<AtomicBool>,
         probe_cursor: Option<&[u8]>,
     ) -> Result<NativeSession, (SessionError, ConnectionStep)> {
-        if probe_cursor.is_some_and(|cursor| cursor.len() > MAX_CURSOR
-            || (!cursor.is_empty() && wire::decode_cursor(cursor).is_err()))
-        {
+        if probe_cursor.is_some_and(|cursor| {
+            cursor.len() > MAX_CURSOR
+                || (!cursor.is_empty() && wire::decode_cursor(cursor).is_err())
+        }) {
             return Err((SessionError::InvalidPage, ConnectionStep::RestoreState));
         }
         if !self.matches_saved_device(&accepted) {
@@ -351,8 +400,11 @@ impl NativeConnector {
         }
         // These names came from the Keychain record for this exact account
         // and device, not from editable profile fields or an HTTP redirect.
-        self.transport.streams.prepare_authenticated_region(&accepted.long_host, &accepted.short_host)
-            .await.map_err(|error| ConnectionStep::classify_route(error, false))?;
+        self.transport
+            .streams
+            .prepare_authenticated_region(&accepted.long_host, &accepted.short_host)
+            .await
+            .map_err(|error| ConnectionStep::classify_route(error, false))?;
         if !allowed.load(Ordering::Acquire) {
             return Err((SessionError::Terminal, ConnectionStep::RestoreState));
         }
@@ -364,7 +416,8 @@ impl NativeConnector {
             self.transport.clone(),
             &self.expected_account,
             Some(persistence),
-        ).map_err(|error| (error, ConnectionStep::RestoreState))?;
+        )
+        .map_err(|error| (error, ConnectionStep::RestoreState))?;
         let step = std::cell::Cell::new(ConnectionStep::RestoreHeartbeat);
         let checked = tokio::time::timeout(
             std::time::Duration::from_secs(35),
@@ -383,7 +436,10 @@ impl NativeConnector {
                     session
                         .client
                         .renew_session_guarded(label, move || {
-                            anyhow::ensure!(permit.load(Ordering::Acquire), "Account restore cancelled");
+                            anyhow::ensure!(
+                                permit.load(Ordering::Acquire),
+                                "Account restore cancelled"
+                            );
                             Ok(())
                         })
                         .await
@@ -393,7 +449,8 @@ impl NativeConnector {
         )
         .await;
         let result = match checked {
-            Ok(Ok(())) if allowed.load(Ordering::Acquire) => session.ensure_identity()
+            Ok(Ok(())) if allowed.load(Ordering::Acquire) => session
+                .ensure_identity()
                 .map_err(|error| (error, ConnectionStep::RestoreState)),
             Ok(Ok(())) => Err((SessionError::Terminal, ConnectionStep::RestoreState)),
             Ok(Err(error)) => Err(error),
@@ -449,22 +506,41 @@ impl PairingDiagnostic {
             None => "UNKNOWN",
         };
         if let Some(code) = ServiceRejected::find(error) {
-            return Self { error: "login_service_error", code: format!("AUTH-WX-{}", code.code) };
+            return Self {
+                error: "login_service_error",
+                code: format!("AUTH-WX-{}", code.code),
+            };
         }
         if error.downcast_ref::<EndpointError>() == Some(&EndpointError::NotApproved) {
             return Self {
                 error: if stage == Some(Stage::RedirectExchange) {
                     "login_region_unapproved"
-                } else { "login_route_unapproved" },
+                } else {
+                    "login_route_unapproved"
+                },
                 code: format!("AUTH-ROUTE-{label}"),
             };
         }
         let transport = error.downcast_ref::<TransportError>();
-        if matches!(transport, Some(TransportError::Timeout | TransportError::Disconnected | TransportError::Interrupted)) {
-            return Self { error: "transport_unavailable", code: format!("AUTH-NET-{label}") };
+        if matches!(
+            transport,
+            Some(
+                TransportError::Timeout
+                    | TransportError::Disconnected
+                    | TransportError::Interrupted
+            )
+        ) {
+            return Self {
+                error: "transport_unavailable",
+                code: format!("AUTH-NET-{label}"),
+            };
         }
         Self {
-            error: if stage == Some(Stage::Challenge) { "login_challenge_invalid" } else { "login_exchange_unverified" },
+            error: if stage == Some(Stage::Challenge) {
+                "login_challenge_invalid"
+            } else {
+                "login_exchange_unverified"
+            },
             code: format!("AUTH-{label}"),
         }
     }
@@ -478,7 +554,10 @@ pub(crate) struct PairingRenewal {
 
 impl PairingRenewal {
     pub(crate) fn new(remaining: u8) -> Option<Self> {
-        (remaining <= 3).then_some(Self { remaining, uncertain: false })
+        (remaining <= 3).then_some(Self {
+            remaining,
+            uncertain: false,
+        })
     }
 
     fn observe(&mut self, result: Result<LoginStatus, SessionError>) -> bool {
@@ -540,7 +619,10 @@ impl NativePairing {
     }
 
     /// Poll the upstream state; a terminal reply destroys challenge secrets.
-    pub(crate) async fn poll(&mut self, allowed: Arc<AtomicBool>) -> Result<PairingObservation, SessionError> {
+    pub(crate) async fn poll(
+        &mut self,
+        allowed: Arc<AtomicBool>,
+    ) -> Result<PairingObservation, SessionError> {
         let attempt = self.attempt.as_mut().ok_or(SessionError::Terminal)?;
         if matches!(attempt.status, LoginStatus::Scanned | LoginStatus::Approved) {
             self.renewal.remaining = 0;
@@ -551,10 +633,15 @@ impl NativePairing {
         let result = match self.lan_peer {
             Some(peer) => {
                 let permit = allowed.clone();
-                self.client.poll_login_with_lan_async(attempt, peer, move || !permit.load(Ordering::Acquire)).await
+                self.client
+                    .poll_login_with_lan_async(attempt, peer, move || {
+                        !permit.load(Ordering::Acquire)
+                    })
+                    .await
             }
             None => self.client.poll_login_async(attempt).await,
-        }.map_err(classify);
+        }
+        .map_err(classify);
         if self.renewal.observe(result) && !attempt.qr_png.is_empty() {
             let expired = self.attempt.take().ok_or(SessionError::Terminal)?;
             if !allowed.load(Ordering::Acquire) {
@@ -597,9 +684,12 @@ impl NativePairing {
             Err(error) => return Ok(PairingCompletion::ExchangeFailed(error)),
         };
         if accepted.own_username != self.expected_account {
-            return Ok(PairingCompletion::DifferentAccount(accepted.own_username.clone()));
+            return Ok(PairingCompletion::DifferentAccount(
+                accepted.own_username.clone(),
+            ));
         }
-        self.bind_verified(accepted, &self.expected_account, persistence).map(PairingCompletion::Bound)
+        self.bind_verified(accepted, &self.expected_account, persistence)
+            .map(PairingCompletion::Bound)
     }
 
     pub(crate) async fn finish_exchange(
@@ -610,12 +700,18 @@ impl NativePairing {
             return Err(SessionError::NotApproved);
         }
         let mut attempt = self.attempt.take().ok_or(SessionError::Terminal)?;
-        Ok(self.client.complete_login_async(&mut attempt).await
+        Ok(self
+            .client
+            .complete_login_async(&mut attempt)
+            .await
             .map_err(|error| PairingDiagnostic::from_exchange(&error)))
     }
 
     pub(crate) fn bind_verified(
-        &self, accepted: AccountState, account: &str, persistence: Option<Arc<dyn AccountPersistence>>,
+        &self,
+        accepted: AccountState,
+        account: &str,
+        persistence: Option<Arc<dyn AccountPersistence>>,
     ) -> Result<NativeSession, SessionError> {
         NativeSession::bind_with_persistence(
             accepted,
@@ -667,10 +763,16 @@ async fn download_sticker_cdn_preview(
     trace: &stickers::ReadTrace,
 ) -> Result<Vec<u8>, stickers::ReadError> {
     use stickers::ReadError;
-    if !current() { return Err(ReadError::Cancelled); }
+    if !current() {
+        return Err(ReadError::Cancelled);
+    }
     let cap = descriptor.expected_bytes.unwrap_or(512 * 1024);
     let wire_cap = (cap / 16 + 1) * 16;
-    let transport = stickers::TraceHttp { inner: cdn.http.as_ref(), trace: Some(trace), route: 5 };
+    let transport = stickers::TraceHttp {
+        inner: cdn.http.as_ref(),
+        trace: Some(trace),
+        route: 5,
+    };
     // The HTTP body wraps filedata in length-prefixed CDN fields. Reserve
     // bounded space for those fields separately from the ciphertext cap.
     let http = PrefetchHttp::new(&transport, wire_cap);
@@ -678,15 +780,22 @@ async fn download_sticker_cdn_preview(
     // Accept that mismatch only when the exact thumbnail digest still agrees.
     // Keep both wire and decrypted payload caps unchanged.
     let mut preview = descriptor.clone();
-    if preview.expected_md5.is_some() { preview.strict_size = false; }
-    let result = cdn.download_with_progress_async(&preview, &http, clock,
-        |position, total| {
+    if preview.expected_md5.is_some() {
+        preview.strict_size = false;
+    }
+    let result = cdn
+        .download_with_progress_async(&preview, &http, clock, |position, total| {
             anyhow::ensure!(current(), ReadError::Cancelled);
-            anyhow::ensure!(position <= wire_cap &&
-                total.is_none_or(|n| n <= wire_cap), "Sticker preview revoked or exceeds size");
+            anyhow::ensure!(
+                position <= wire_cap && total.is_none_or(|n| n <= wire_cap),
+                "Sticker preview revoked or exceeds size"
+            );
             Ok(())
-        }).await;
-    if !current() { return Err(ReadError::Cancelled); }
+        })
+        .await;
+    if !current() {
+        return Err(ReadError::Cancelled);
+    }
     use stickers::{TraceCause, TraceStage};
     let reject = |cause| {
         trace.result(5, TraceStage::Integrity, cause);
@@ -695,19 +804,25 @@ async fn download_sticker_cdn_preview(
     let media = result.map_err(|error| {
         let issue = stickers::transport_error(&error);
         if issue == ReadError::Integrity {
-            let cause = error.chain().find_map(|reason| match reason.to_string().as_str() {
-                "Advertised media size mismatch" => Some(TraceCause::LengthMismatch),
-                "Advertised media checksum mismatch" => Some(TraceCause::DigestMismatch),
-                "Sticker preview revoked or exceeds size" => Some(TraceCause::TransferBudget),
-                _ => None,
-            }).unwrap_or(TraceCause::Integrity);
+            let cause = error
+                .chain()
+                .find_map(|reason| match reason.to_string().as_str() {
+                    "Advertised media size mismatch" => Some(TraceCause::LengthMismatch),
+                    "Advertised media checksum mismatch" => Some(TraceCause::DigestMismatch),
+                    "Sticker preview revoked or exceeds size" => Some(TraceCause::TransferBudget),
+                    _ => None,
+                })
+                .unwrap_or(TraceCause::Integrity);
             trace.result(5, TraceStage::Integrity, cause);
         }
         issue
     })?;
     // The CDN uses zero when it did not select a different variant.
-    if media.requested_quality != descriptor.quality ||
-        media.substituted_filetype.is_some_and(|n| n != 0 && n != descriptor.quality.filetype()) {
+    if media.requested_quality != descriptor.quality
+        || media
+            .substituted_filetype
+            .is_some_and(|n| n != 0 && n != descriptor.quality.filetype())
+    {
         return Err(reject(TraceCause::InvalidRepresentation));
     }
     if media.bytes.len() as u64 > cap {
@@ -787,6 +902,8 @@ pub struct NativeSession {
     transport: ProtocolTransport,
     expected_account: String,
     sticker_library: crate::sticker_library::Library,
+    moments: crate::moments::State,
+    moments_http_profile: crate::moments_media::HttpProfile,
     attempted_send: HashSet<u32>,
     completed_files: crate::file_send_reuse::CompletedFiles,
     attempted_recall: HashSet<(String, String)>,
@@ -830,6 +947,10 @@ impl NativeSession {
         if accepted.own_username != expected {
             return Err(SessionError::AccountMismatch);
         }
+        let moments_http_profile = crate::moments_media::HttpProfile {
+            version: accepted.device.client_version as u32,
+            os: accepted.device.device_type.clone(),
+        };
         let client = match persistence {
             Some(store) => NativeClient::from_account_with_transport_and_persistence(
                 accepted,
@@ -845,6 +966,8 @@ impl NativeSession {
             transport,
             expected_account: expected.into(),
             sticker_library: crate::sticker_library::Library::default(),
+            moments: crate::moments::State::default(),
+            moments_http_profile,
             attempted_send: HashSet::new(),
             completed_files: crate::file_send_reuse::CompletedFiles::default(),
             attempted_recall: HashSet::new(),
@@ -872,12 +995,17 @@ impl NativeSession {
         self.direct_cdn = Some(allowed);
     }
 
-    fn bind_cdn(&self, config: wechat_protocol::media::CdnConfig,
-                timeout: std::time::Duration) -> anyhow::Result<BoundCdn> {
+    fn bind_cdn(
+        &self,
+        config: wechat_protocol::media::CdnConfig,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<BoundCdn> {
         let scope = if let Some(allowed) = self.direct_cdn.clone() {
             let lease = self.client.account_lease()?;
             Some(Arc::new(move || lease.current() && allowed.load(Ordering::Acquire)) as CdnFence)
-        } else { None };
+        } else {
+            None
+        };
         bind_cdn(config, timeout, &self.transport, scope)
     }
 
@@ -926,17 +1054,36 @@ impl NativeSession {
         rules: crate::call_voice::RelayRules,
     ) {
         use crate::call_voice::{self, VoiceCall};
-        if rules.empty() || !owner.load(Ordering::Acquire) || !foreground.load(Ordering::Acquire)
+        if rules.empty()
+            || !owner.load(Ordering::Acquire)
+            || !foreground.load(Ordering::Acquire)
             || self.voice_call.as_ref().is_some_and(VoiceCall::busy)
-            || self.ringing_call.as_ref().is_some_and(VoiceCall::ringing_busy)
+            || self
+                .ringing_call
+                .as_ref()
+                .is_some_and(VoiceCall::ringing_busy)
         {
             return;
         }
-        let Some(offers) = self.call_actions.as_mut() else { return; };
-        let Some((id, caller, offer)) = offers.prepare(events, std::time::Instant::now()) else { return; };
-        match call_voice::start(self.client.clone(), self.expected_account.clone(), id.clone(),
-            caller, generation, owner, foreground, offer, rules, self.incoming_auth.clone(), true)
-        {
+        let Some(offers) = self.call_actions.as_mut() else {
+            return;
+        };
+        let Some((id, caller, offer)) = offers.prepare(events, std::time::Instant::now()) else {
+            return;
+        };
+        match call_voice::start(
+            self.client.clone(),
+            self.expected_account.clone(),
+            id.clone(),
+            caller,
+            generation,
+            owner,
+            foreground,
+            offer,
+            rules,
+            self.incoming_auth.clone(),
+            true,
+        ) {
             Ok(call) => self.ringing_call = Some(call),
             Err(_) => offers.clear_unsent_preparation(&id),
         }
@@ -965,21 +1112,30 @@ impl NativeSession {
         {
             return DeclineOutcome::NotSubmitted;
         }
-        let Some(offer) = self
-            .call_actions
-            .as_mut()
-            .and_then(|incoming| incoming.claim_kind(
-                generation, id, caller, if video { 1 } else { 2 }, std::time::Instant::now(),
-            ))
-        else {
+        let Some(offer) = self.call_actions.as_mut().and_then(|incoming| {
+            incoming.claim_kind(
+                generation,
+                id,
+                caller,
+                if video { 1 } else { 2 },
+                std::time::Instant::now(),
+            )
+        }) else {
             return DeclineOutcome::NotSubmitted;
         };
-        if let Some(call) = self.ringing_call.as_ref()
+        if let Some(call) = self
+            .ringing_call
+            .as_ref()
             .filter(|call| call.id == id && call.generation == generation && call.video == video)
         {
             return call.decline_prepared(offer.deadline);
         }
-        if offer.prepared || self.ringing_call.as_ref().is_some_and(crate::call_voice::VoiceCall::ringing_busy) {
+        if offer.prepared
+            || self
+                .ringing_call
+                .as_ref()
+                .is_some_and(crate::call_voice::VoiceCall::ringing_busy)
+        {
             return DeclineOutcome::NotSubmitted;
         }
         call_signaling::decline(
@@ -1029,13 +1185,22 @@ impl NativeSession {
         }) else {
             return Phase::NotSubmitted;
         };
-        if self.ringing_call.as_ref().is_some_and(|call| call.id == id && call.generation == generation) {
+        if self
+            .ringing_call
+            .as_ref()
+            .is_some_and(|call| call.id == id && call.generation == generation)
+        {
             let call = self.ringing_call.take().expect("checked prepared call");
             let phase = call.answer_prepared();
             self.voice_call = Some(call);
             return phase;
         }
-        if offer.prepared || self.ringing_call.as_ref().is_some_and(call_voice::VoiceCall::ringing_busy) {
+        if offer.prepared
+            || self
+                .ringing_call
+                .as_ref()
+                .is_some_and(call_voice::VoiceCall::ringing_busy)
+        {
             return Phase::NotSubmitted;
         }
         let Ok(voice) = call_voice::start(
@@ -1091,7 +1256,10 @@ impl NativeSession {
             || self.bound_account() != Ok(account)
             || !owner.load(Ordering::Acquire)
             || !foreground.load(Ordering::Acquire)
-            || self.ringing_call.as_ref().is_some_and(call_voice::VoiceCall::ringing_busy)
+            || self
+                .ringing_call
+                .as_ref()
+                .is_some_and(call_voice::VoiceCall::ringing_busy)
             || self
                 .voice_call
                 .as_ref()
@@ -1143,19 +1311,43 @@ impl NativeSession {
         rules: crate::call_voice::RelayRules,
     ) -> Result<(), &'static str> {
         use crate::call_voice;
-        if rules.empty() { return Err("CALL-RELAY-CONFIG"); }
-        if self.call_actions.is_none() { return Err("CALL-INSTALLATION"); }
-        if self.bound_account() != Ok(account) { return Err("CALL-ACCOUNT"); }
-        if !owner.load(Ordering::Acquire) || !foreground.load(Ordering::Acquire) { return Err("CALL-SCOPE"); }
-        if !call_voice::dial_target(account, peer, confirmed_peer) { return Err("CALL-TARGET"); }
+        if rules.empty() {
+            return Err("CALL-RELAY-CONFIG");
+        }
+        if self.call_actions.is_none() {
+            return Err("CALL-INSTALLATION");
+        }
+        if self.bound_account() != Ok(account) {
+            return Err("CALL-ACCOUNT");
+        }
+        if !owner.load(Ordering::Acquire) || !foreground.load(Ordering::Acquire) {
+            return Err("CALL-SCOPE");
+        }
+        if !call_voice::dial_target(account, peer, confirmed_peer) {
+            return Err("CALL-TARGET");
+        }
         if !call_notifications::unix_seconds()
             .is_some_and(|now| created_at > 0 && created_at <= now && now - created_at <= 15)
-        { return Err("CALL-STALE"); }
-        if self.voice_call.as_ref().is_some_and(call_voice::VoiceCall::busy)
-            || self.ringing_call.as_ref().is_some_and(call_voice::VoiceCall::ringing_busy)
-        { return Err("CALL-BUSY"); }
-        if self.outgoing_calls.len() >= 256 { return Err("CALL-LIMIT"); }
-        if !self.outgoing_calls.insert(id.to_owned()) { return Err("CALL-DUPLICATE"); }
+        {
+            return Err("CALL-STALE");
+        }
+        if self
+            .voice_call
+            .as_ref()
+            .is_some_and(call_voice::VoiceCall::busy)
+            || self
+                .ringing_call
+                .as_ref()
+                .is_some_and(call_voice::VoiceCall::ringing_busy)
+        {
+            return Err("CALL-BUSY");
+        }
+        if self.outgoing_calls.len() >= 256 {
+            return Err("CALL-LIMIT");
+        }
+        if !self.outgoing_calls.insert(id.to_owned()) {
+            return Err("CALL-DUPLICATE");
+        }
         let Ok(call) = call_voice::dial(
             self.client.clone(),
             account.into(),
@@ -1197,7 +1389,10 @@ impl NativeSession {
             || !call_voice::conference_targets(account, group, &invitees)
             || !call_notifications::unix_seconds()
                 .is_some_and(|now| created_at > 0 && created_at <= now && now - created_at <= 15)
-            || self.ringing_call.as_ref().is_some_and(call_voice::VoiceCall::ringing_busy)
+            || self
+                .ringing_call
+                .as_ref()
+                .is_some_and(call_voice::VoiceCall::ringing_busy)
             || self
                 .voice_call
                 .as_ref()
@@ -1267,7 +1462,8 @@ impl NativeSession {
         foreground: Arc<AtomicBool>,
     ) -> Result<crate::foreground_push::FallbackHeartbeat, SessionError> {
         self.ensure_identity()?;
-        if cursor.len() > MAX_CURSOR || (!cursor.is_empty() && wire::decode_cursor(cursor).is_err()) {
+        if cursor.len() > MAX_CURSOR || (!cursor.is_empty() && wire::decode_cursor(cursor).is_err())
+        {
             return Err(SessionError::InvalidPage);
         }
         let current = move || allowed.load(Ordering::Acquire) && foreground.load(Ordering::Acquire);
@@ -1275,10 +1471,13 @@ impl NativeSession {
             return Err(SessionError::Terminal);
         }
         let before = current.clone();
-        let beat = self.client.heartbeat_guarded(cursor, move || {
-            anyhow::ensure!(before(), "Inbox heartbeat scope ended");
-            Ok(())
-        }).await;
+        let beat = self
+            .client
+            .heartbeat_guarded(cursor, move || {
+                anyhow::ensure!(before(), "Inbox heartbeat scope ended");
+                Ok(())
+            })
+            .await;
         if !current() {
             return Err(SessionError::Terminal);
         }
@@ -1317,10 +1516,12 @@ impl NativeSession {
             Ok(batch)
         } else {
             let before = current.clone();
-            self.client.sync_scene_guarded(cursor, 6, move || {
-                anyhow::ensure!(before(), "Inbox scope ended");
-                Ok(())
-            }).await
+            self.client
+                .sync_scene_guarded(cursor, 6, move || {
+                    anyhow::ensure!(before(), "Inbox scope ended");
+                    Ok(())
+                })
+                .await
         };
         if !current() {
             return Err(SessionError::Terminal);
@@ -1434,20 +1635,37 @@ impl NativeSession {
         let row = row.map_err(classify)?;
         let mut joined = false;
         if crate::group_management::valid_room(peer) {
-            let record = directory::one_contact(row.clone(), peer).ok_or(SessionError::InvalidPage)?;
-            joined = match crate::group_management::membership(Some(&record), None, &self.expected_account, peer) {
+            let record =
+                directory::one_contact(row.clone(), peer).ok_or(SessionError::InvalidPage)?;
+            joined = match crate::group_management::membership(
+                Some(&record),
+                None,
+                &self.expected_account,
+                peer,
+            ) {
                 Some(joined) => joined,
                 None => {
                     let guard = current.clone();
-                    let roster = self.client.lookup_room_guarded(peer, 0, move || {
-                        anyhow::ensure!(guard(), "Group contact sync scope ended");
-                        Ok(())
-                    }).await.map_err(classify)?;
-                    crate::group_management::membership(Some(&record), Some(&roster), &self.expected_account, peer) == Some(true)
+                    let roster = self
+                        .client
+                        .lookup_room_guarded(peer, 0, move || {
+                            anyhow::ensure!(guard(), "Group contact sync scope ended");
+                            Ok(())
+                        })
+                        .await
+                        .map_err(classify)?;
+                    crate::group_management::membership(
+                        Some(&record),
+                        Some(&roster),
+                        &self.expected_account,
+                        peer,
+                    ) == Some(true)
                 }
             };
         }
-        if !current() { return Err(SessionError::Terminal); }
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
         crate::contact_changes::observation(row, peer, &self.expected_account, joined)
             .ok_or(SessionError::InvalidPage)
     }
@@ -1521,14 +1739,16 @@ impl NativeSession {
                     if !current() {
                         return Err(SessionError::Terminal);
                     }
-                    let client = self.bind_cdn(
-                        config,
-                        std::time::Duration::from_secs(10),
-                    )
-                    .map_err(|_| SessionError::MediaUnavailable)?;
+                    let client = self
+                        .bind_cdn(config, std::time::Duration::from_secs(10))
+                        .map_err(|_| SessionError::MediaUnavailable)?;
                     let bounded_cdn = PrefetchHttp::new(client.http.as_ref(), source_limit);
                     let http: &dyn wechat_protocol::transport::HttpTransport =
-                        if reservation.is_some() { &bounded_cdn } else { client.http.as_ref() };
+                        if reservation.is_some() {
+                            &bounded_cdn
+                        } else {
+                            client.http.as_ref()
+                        };
                     client
                         .download_with_progress_async(descriptor, http, clock, progress)
                         .await
@@ -1741,38 +1961,66 @@ impl NativeSession {
 
     /// Read one protected type-40 stub on the existing account transport.
     pub(crate) async fn expand_big_xml(
-        &self, thread: &str, server: &str, packet: &[u8],
-        allowed: Arc<AtomicBool>, scope: Arc<AtomicBool>,
+        &self,
+        thread: &str,
+        server: &str,
+        packet: &[u8],
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
     ) -> Result<serde_json::Value, SessionError> {
         use crate::forwarded_card::{self, Transfer, MAX_CHUNKS, MAX_PACKET};
         self.ensure_identity()?;
-        if packet.is_empty() || packet.len() > MAX_PACKET { return Err(SessionError::InvalidPage); }
-        let message = wire::decode_add_message(packet, &self.expected_account).map_err(|_| SessionError::InvalidPage)?;
+        if packet.is_empty() || packet.len() > MAX_PACKET {
+            return Err(SessionError::InvalidPage);
+        }
+        let message = wire::decode_add_message(packet, &self.expected_account)
+            .map_err(|_| SessionError::InvalidPage)?;
         if message.peer != thread || message.server_message_id.as_deref() != Some(server) {
             return Err(SessionError::AccountMismatch);
         }
-        let (mut request, expected) = forwarded_card::expansion_request(&message, &self.expected_account)
-            .ok_or(SessionError::InvalidPage)?;
+        let (mut request, expected) =
+            forwarded_card::expansion_request(&message, &self.expected_account)
+                .ok_or(SessionError::InvalidPage)?;
         let lease = self.client.account_lease().map_err(classify)?;
-        let current = move || lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire);
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let mut transfer = Transfer::default();
             for _ in 0..MAX_CHUNKS {
-                if !current() { return Err(SessionError::Terminal); }
+                if !current() {
+                    return Err(SessionError::Terminal);
+                }
                 let permit = current.clone();
-                let reply = self.client.download_app_attach_chunk_guarded(&request, move || {
-                    anyhow::ensure!(permit(), "Card expansion scope ended");
-                    Ok(())
-                }).await.map_err(classify)?;
-                if !current() { return Err(SessionError::Terminal); }
-                if transfer.take(&mut request, reply).ok_or(SessionError::InvalidPage)? {
+                let reply = self
+                    .client
+                    .download_app_attach_chunk_guarded(&request, move || {
+                        anyhow::ensure!(permit(), "Card expansion scope ended");
+                        Ok(())
+                    })
+                    .await
+                    .map_err(classify)?;
+                if !current() {
+                    return Err(SessionError::Terminal);
+                }
+                if transfer
+                    .take(&mut request, reply)
+                    .ok_or(SessionError::InvalidPage)?
+                {
                     let bytes = transfer.assemble().ok_or(SessionError::InvalidPage)?;
-                    return forwarded_card::expanded_message(&message, &self.expected_account, expected, &bytes)
-                        .ok_or(SessionError::MediaUnavailable);
+                    return forwarded_card::expanded_message(
+                        &message,
+                        &self.expected_account,
+                        expected,
+                        &bytes,
+                    )
+                    .ok_or(SessionError::MediaUnavailable);
                 }
             }
             Err(SessionError::MediaUnavailable)
-        }).await.map_err(|_| SessionError::TransportUnavailable)?
+        })
+        .await
+        .map_err(|_| SessionError::TransportUnavailable)?
     }
 
     /// Fetch one verified file; the untrusted card can never supply a URL.
@@ -1833,7 +2081,8 @@ impl NativeSession {
         let (thread, id, copy, packet) = locator;
         let mut plan = videos::plan_for(packet, &self.expected_account, thread, id, copy)
             .ok_or(SessionError::InvalidPage)?;
-        let representation_cap = videos::permit_standard_representation(&mut plan, copy, standard_cap);
+        let representation_cap =
+            videos::permit_standard_representation(&mut plan, copy, standard_cap);
         let (receipt, kind) = self
             .receive_media_into(
                 &plan,
@@ -1884,9 +2133,15 @@ impl NativeSession {
             return Err(SessionError::MediaUnavailable);
         };
         descriptor.strict_size = false;
-        let (receipt, kind) = self.receive_media_into(
-            &plan, file, authorized, transfer_allowed, ReceivedMedia::TranscodedPicture,
-        ).await?;
+        let (receipt, kind) = self
+            .receive_media_into(
+                &plan,
+                file,
+                authorized,
+                transfer_allowed,
+                ReceivedMedia::TranscodedPicture,
+            )
+            .await?;
         Ok((receipt, kind.ok_or(SessionError::MediaUnavailable)?))
     }
 
@@ -1912,7 +2167,12 @@ impl NativeSession {
         };
         let expected = plan.expected_bytes();
         let limit = match (expected, media) {
-            (_, ReceivedMedia::Video { representation_cap: Some(cap) }) => cap,
+            (
+                _,
+                ReceivedMedia::Video {
+                    representation_cap: Some(cap),
+                },
+            ) => cap,
             (_, ReceivedMedia::TranscodedPicture) => MAX_CDN_TRANSFER_BYTES as u64,
             (Some(n), _) => n,
             (None, ReceivedMedia::OriginalPicture) => MAX_CDN_TRANSFER_BYTES as u64,
@@ -1955,7 +2215,8 @@ impl NativeSession {
                 .await
                 .map_err(|_| SessionError::MediaTimeout)?
                 .map_err(classify_media_error)?;
-                let cdn = self.bind_cdn(config, Duration::from_secs(25))
+                let cdn = self
+                    .bind_cdn(config, Duration::from_secs(25))
                     .map_err(|_| SessionError::MediaUnavailable)?;
                 Route::Cdn(cdn, descriptor)
             }
@@ -1977,50 +2238,89 @@ impl NativeSession {
             let http = self.transport.http.as_ref();
             let clock = self.transport.clock.as_ref();
             let receipt = match route {
-                Route::Cdn(cdn, desc) if matches!(media, ReceivedMedia::TranscodedPicture) => {
-                    cdn.download_verified_jpeg_to_async(desc, cdn.http.as_ref(), clock, progress, &mut sink)
-                        .await.map_err(classify_media_error)?
-                }
-                Route::Cdn(cdn, desc) => {
-                    cdn.download_to_with_progress_async(desc, cdn.http.as_ref(), clock, progress, &mut sink)
-                        .await.map_err(classify_media_error)?
-                }
-                Route::Tp(desc) => {
-                    fetch_tp_media_to_async(desc, http, clock, progress, &mut sink).await.map_err(classify_media_error)?
-                }
+                Route::Cdn(cdn, desc) if matches!(media, ReceivedMedia::TranscodedPicture) => cdn
+                    .download_verified_jpeg_to_async(
+                        desc,
+                        cdn.http.as_ref(),
+                        clock,
+                        progress,
+                        &mut sink,
+                    )
+                    .await
+                    .map_err(classify_media_error)?,
+                Route::Cdn(cdn, desc) => cdn
+                    .download_to_with_progress_async(
+                        desc,
+                        cdn.http.as_ref(),
+                        clock,
+                        progress,
+                        &mut sink,
+                    )
+                    .await
+                    .map_err(classify_media_error)?,
+                Route::Tp(desc) => fetch_tp_media_to_async(desc, http, clock, progress, &mut sink)
+                    .await
+                    .map_err(classify_media_error)?,
             };
-            if !current() { return Err(SessionError::Terminal); }
+            if !current() {
+                return Err(SessionError::Terminal);
+            }
             let verified = match media {
                 ReceivedMedia::File => plan.verifies(&receipt),
                 ReceivedMedia::Video { .. } => videos::verifies(&receipt, plan),
                 ReceivedMedia::OriginalPicture => pictures::verifies_original(&receipt, plan),
                 ReceivedMedia::TranscodedPicture => pictures::verifies_transcoded(&receipt),
             };
-            if !verified { return Err(SessionError::MediaIntegrity); }
-            if expected.is_none() || matches!(media,
-                ReceivedMedia::Video { representation_cap: Some(_) } | ReceivedMedia::TranscodedPicture) {
-                sink.finish_received(receipt.byte_length).await.map_err(|_| SessionError::MediaStorage)?;
+            if !verified {
+                return Err(SessionError::MediaIntegrity);
+            }
+            if expected.is_none()
+                || matches!(
+                    media,
+                    ReceivedMedia::Video {
+                        representation_cap: Some(_)
+                    } | ReceivedMedia::TranscodedPicture
+                )
+            {
+                sink.finish_received(receipt.byte_length)
+                    .await
+                    .map_err(|_| SessionError::MediaStorage)?;
             } else {
-                sink.finish().await.map_err(|_| SessionError::MediaStorage)?;
+                sink.finish()
+                    .await
+                    .map_err(|_| SessionError::MediaStorage)?;
             }
             let media_type = match media {
-                ReceivedMedia::Video { .. } => match sink.inspect_movie(receipt.byte_length).await.map_err(|_| SessionError::MediaFormat)? {
+                ReceivedMedia::Video { .. } => match sink
+                    .inspect_movie(receipt.byte_length)
+                    .await
+                    .map_err(|_| SessionError::MediaFormat)?
+                {
                     "video/mp4" => Some("mp4"),
                     "video/quicktime" => Some("mov"),
                     _ => return Err(SessionError::MediaFormat),
                 },
-                ReceivedMedia::OriginalPicture => {
-                    Some(sink.inspect_original_picture(receipt.byte_length).await.map_err(|_| SessionError::MediaFormat)?)
-                }
+                ReceivedMedia::OriginalPicture => Some(
+                    sink.inspect_original_picture(receipt.byte_length)
+                        .await
+                        .map_err(|_| SessionError::MediaFormat)?,
+                ),
                 ReceivedMedia::TranscodedPicture => {
-                    if sink.inspect_original_picture(receipt.byte_length).await
-                        .map_err(|_| SessionError::MediaFormat)? != "jpg"
-                    { return Err(SessionError::MediaFormat); }
+                    if sink
+                        .inspect_original_picture(receipt.byte_length)
+                        .await
+                        .map_err(|_| SessionError::MediaFormat)?
+                        != "jpg"
+                    {
+                        return Err(SessionError::MediaFormat);
+                    }
                     Some("jpg")
                 }
                 ReceivedMedia::File => None,
             };
-            if !current() { return Err(SessionError::Terminal); }
+            if !current() {
+                return Err(SessionError::Terminal);
+            }
             Ok((receipt, media_type))
         };
         match tokio::time::timeout(Duration::from_secs(120 + limit / (512 * 1024)), transfer).await
@@ -2096,7 +2396,9 @@ impl NativeSession {
         let lease = self.client.account_lease().map_err(classify)?;
         let fence = move || {
             anyhow::ensure!(
-                lease.current() && allowed.load(Ordering::Acquire) && transfer.load(Ordering::Acquire),
+                lease.current()
+                    && allowed.load(Ordering::Acquire)
+                    && transfer.load(Ordering::Acquire),
                 "Channels scope ended"
             );
             Ok(())
@@ -2164,7 +2466,12 @@ impl NativeSession {
     ) -> Result<serde_json::Value, SessionError> {
         self.ensure_identity()?;
         let lease = self.client.account_lease().map_err(classify)?;
-        let current = move || lease.current() && foreground.as_ref().is_none_or(|scope| scope.load(Ordering::Acquire));
+        let current = move || {
+            lease.current()
+                && foreground
+                    .as_ref()
+                    .is_none_or(|scope| scope.load(Ordering::Acquire))
+        };
         let permit = current.clone();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(55),
@@ -2281,11 +2588,18 @@ impl NativeSession {
     ) -> Result<Vec<u8>, stickers::ReadError> {
         use stickers::ReadError;
         self.ensure_identity().map_err(|_| ReadError::NoSource)?;
-        let lease = self.client.account_lease().map_err(|_| ReadError::Cancelled)?;
-        let current = move || lease.current()
-            && authorized.load(Ordering::Acquire)
-            && transfer_allowed.load(Ordering::Acquire);
-        if !current() { return Err(ReadError::Cancelled); }
+        let lease = self
+            .client
+            .account_lease()
+            .map_err(|_| ReadError::Cancelled)?;
+        let current = move || {
+            lease.current()
+                && authorized.load(Ordering::Acquire)
+                && transfer_allowed.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(ReadError::Cancelled);
+        }
 
         let operation = async {
             if recover_length && (!preview_only || reservation.is_none()) {
@@ -2297,29 +2611,60 @@ impl NativeSession {
                 if reservation.is_some_and(|n| n == 0 || n != originals.bounded_reservation(n)) {
                     return Err(ReadError::NoSource);
                 }
-                return originals.download_budgeted(
-                    &*self.transport.http, &*self.transport.clock, &current, Some(trace), reservation,
-                ).await;
+                return originals
+                    .download_budgeted(
+                        &*self.transport.http,
+                        &*self.transport.clock,
+                        &current,
+                        Some(trace),
+                        reservation,
+                    )
+                    .await;
             }
-            let thumbs = stickers::scoped_thumbnails(packet, &self.expected_account, thread, id, recover_length)
-                .ok_or(ReadError::NoSource)?;
+            let thumbs = stickers::scoped_thumbnails(
+                packet,
+                &self.expected_account,
+                thread,
+                id,
+                recover_length,
+            )
+            .ok_or(ReadError::NoSource)?;
             if reservation.is_some_and(|n| n == 0 || n != thumbs.bounded_reservation(n)) {
                 return Err(ReadError::NoSource);
             }
             let mut budget = reservation.unwrap_or_else(|| thumbs.reservation());
             let mut failure = ReadError::NoSource;
-            if let Some((descriptor, cost)) = thumbs.cdn.as_ref().zip(thumbs.cdn_budget()).filter(|(_, n)| *n <= budget) {
+            if let Some((descriptor, cost)) = thumbs
+                .cdn
+                .as_ref()
+                .zip(thumbs.cdn_budget())
+                .filter(|(_, n)| *n <= budget)
+            {
                 budget -= cost;
                 let fetch = async {
                     let allowed = current.clone();
-                    let config = self.client.cdn_config_guarded(move || {
-                        anyhow::ensure!(allowed(), "Sticker preview cancelled");
-                        Ok(())
-                    }).await.map_err(|error| stickers::transport_error(&error))?;
-                    if !current() { return Err(ReadError::Cancelled); }
-                    let cdn = self.bind_cdn(config, std::time::Duration::from_secs(10))
+                    let config = self
+                        .client
+                        .cdn_config_guarded(move || {
+                            anyhow::ensure!(allowed(), "Sticker preview cancelled");
+                            Ok(())
+                        })
+                        .await
                         .map_err(|error| stickers::transport_error(&error))?;
-                    download_sticker_cdn_preview(&cdn, descriptor, &*self.transport.clock, &current, trace).await
+                    if !current() {
+                        return Err(ReadError::Cancelled);
+                    }
+                    let cdn = self
+                        .bind_cdn(config, std::time::Duration::from_secs(10))
+                        .map_err(|error| stickers::transport_error(&error))?;
+                    download_sticker_cdn_preview(
+                        &cdn,
+                        descriptor,
+                        &*self.transport.clock,
+                        &current,
+                        trace,
+                    )
+                    .await
                 };
                 match tokio::time::timeout(std::time::Duration::from_secs(19), fetch).await {
                     Ok(Ok(bytes)) => return Ok(bytes),
@@ -2328,14 +2673,31 @@ impl NativeSession {
                     Err(_) => failure = ReadError::Timeout,
                 }
             }
-            if !current() { return Err(ReadError::Cancelled); }
-            thumbs.fallback_preview(&*self.transport.http, &*self.transport.clock, &current, Some(trace), failure, budget).await
+            if !current() {
+                return Err(ReadError::Cancelled);
+            }
+            thumbs
+                .fallback_preview(
+                    &*self.transport.http,
+                    &*self.transport.clock,
+                    &current,
+                    Some(trace),
+                    failure,
+                    budget,
+                )
+                .await
         };
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(55),
             stickers::STICKER_READ_SCOPE.scope(Arc::new(current.clone()), operation),
-        ).await.unwrap_or(Err(ReadError::Timeout));
-        if current() { result } else { Err(ReadError::Cancelled) }
+        )
+        .await
+        .unwrap_or(Err(ReadError::Timeout));
+        if current() {
+            result
+        } else {
+            Err(ReadError::Cancelled)
+        }
     }
 
     pub(crate) async fn submit_sticker_once(
@@ -2368,7 +2730,10 @@ impl NativeSession {
         let client_id = format!("aw_{}", intent.operation_id.replace('-', ""));
         self.attempted_send.insert(intent.client_id);
         if let Some(foreground) = foreground {
-            if let Some(outcome) = foreground.send_sticker(intent.recipient, &client_id, gif).await {
+            if let Some(outcome) = foreground
+                .send_sticker(intent.recipient, &client_id, gif)
+                .await
+            {
                 return outcome;
             }
         }
@@ -2409,7 +2774,10 @@ impl NativeSession {
         options: voices::DownloadOptions,
     ) -> Result<Vec<u8>, SessionError> {
         use std::time::Duration;
-        let voices::DownloadOptions { reservation, preserve_encoded } = options;
+        let voices::DownloadOptions {
+            reservation,
+            preserve_encoded,
+        } = options;
         self.ensure_identity()?;
         let note = voices::offered(packet, &self.expected_account, thread, id)
             .ok_or(SessionError::InvalidPage)?;
@@ -2430,7 +2798,11 @@ impl NativeSession {
         }
         let verified = |bytes: &[u8]| {
             let decoded = voices::to_wav(bytes)?;
-            Some(if preserve_encoded { bytes.to_vec() } else { decoded })
+            Some(if preserve_encoded {
+                bytes.to_vec()
+            } else {
+                decoded
+            })
         };
         if !current() {
             return Err(SessionError::Terminal);
@@ -2460,14 +2832,20 @@ impl NativeSession {
                 let config = match config {
                     Ok(Ok(config)) => Some(config),
                     Err(_) if reservation.is_some() => return Err(SessionError::MediaTimeout),
-                    Ok(Err(error)) if reservation.is_some() => return Err(classify_media_error(error)),
+                    Ok(Err(error)) if reservation.is_some() => {
+                        return Err(classify_media_error(error))
+                    }
                     _ => None,
                 };
                 if let Some(config) = config {
                     if let Ok(cdn) = self.bind_cdn(config, Duration::from_secs(8)) {
                         let bounded = PrefetchHttp::new(cdn.http.as_ref(), source_limit as u64);
                         let http: &dyn wechat_protocol::transport::HttpTransport =
-                            if reservation.is_some() { &bounded } else { cdn.http.as_ref() };
+                            if reservation.is_some() {
+                                &bounded
+                            } else {
+                                cdn.http.as_ref()
+                            };
                         let cdn_result = tokio::time::timeout(
                             Duration::from_secs(40),
                             cdn.download_voice_with_progress_async(
@@ -2493,15 +2871,21 @@ impl NativeSession {
                         let failure = match cdn_result {
                             Ok(Ok(encoded)) => {
                                 if let Some(output) = (encoded.len() <= source_limit)
-                                    .then(|| verified(&encoded)).flatten() {
-                                    return current().then_some(output).ok_or(SessionError::Terminal);
+                                    .then(|| verified(&encoded))
+                                    .flatten()
+                                {
+                                    return current()
+                                        .then_some(output)
+                                        .ok_or(SessionError::Terminal);
                                 }
                                 SessionError::MediaFormat
                             }
                             Ok(Err(error)) => classify_media_error(error),
                             Err(_) => SessionError::MediaTimeout,
                         };
-                        if reservation.is_some() { return Err(failure); }
+                        if reservation.is_some() {
+                            return Err(failure);
+                        }
                     }
                 }
                 // Do not spend another reservation on a second route. Manual
@@ -2632,7 +3016,8 @@ impl NativeSession {
         if !current() {
             return Err(SessionError::Terminal);
         }
-        let cdn = self.bind_cdn(config, Duration::from_secs(10))
+        let cdn = self
+            .bind_cdn(config, Duration::from_secs(10))
             .map_err(|_| SessionError::MediaUnavailable)?;
         let limit = descriptor
             .expected_bytes
@@ -3025,29 +3410,43 @@ impl NativeSession {
                 }
             })
             .await
-            .ok()?.ok()?;
+            .ok()?
+            .ok()?;
             let download = self.bind_cdn(config, Duration::from_secs(25)).ok()?;
-            tokio::time::timeout(deadline, download.download_to_with_progress_async(
-                &upload.descriptor,
-                download.http.as_ref(),
-                &*self.transport.clock,
-                |pos, total| progress(Stage::Readback, pos, total),
-                &mut DiscardFileBytes,
-            )).await.ok()?.ok()
-        }.await;
+            tokio::time::timeout(
+                deadline,
+                download.download_to_with_progress_async(
+                    &upload.descriptor,
+                    download.http.as_ref(),
+                    &*self.transport.clock,
+                    |pos, total| progress(Stage::Readback, pos, total),
+                    &mut DiscardFileBytes,
+                ),
+            )
+            .await
+            .ok()?
+            .ok()
+        }
+        .await;
         if !current() {
             return stopped;
         }
         if !receipt.as_ref().is_some_and(|receipt| {
             attachments::verified_receipt(receipt, &upload.descriptor)
-                && receipt.sha256 == sha && receipt.md5 == md5
+                && receipt.sha256 == sha
+                && receipt.md5 == md5
         }) {
             // The reserved upload finished, but no final send was even
             // prepared. Only retain this capability on the accepted epoch.
             if upload.file_name == input.name && u64::from(upload.plaintext_bytes) == input.length {
                 if let Some(entry) = reservation.and_then(|ticket| {
                     crate::file_send_reuse::CompletedFile::new(
-                        intent, upload, ticket, &md5, &sha, move || upload_epoch.current()
+                        intent,
+                        upload,
+                        ticket,
+                        &md5,
+                        &sha,
+                        move || upload_epoch.current(),
                     )
                 }) {
                     self.completed_files.put(entry);
@@ -3055,7 +3454,11 @@ impl NativeSession {
             }
             return stopped;
         }
-        if journal.record(&json!({"phase":"sending","sha256":sha})).await.is_err() {
+        if journal
+            .record(&json!({"phase":"sending","sha256":sha}))
+            .await
+            .is_err()
+        {
             return stopped;
         }
         transfer.report(Stage::Sending, input.length);
@@ -3099,14 +3502,25 @@ impl NativeSession {
         }
     }
 
-    pub(crate) fn completed_file_offered(&self, intent: PersistedText<'_>, name: &str, size: u64, sha: &str) -> bool {
+    pub(crate) fn completed_file_offered(
+        &self,
+        intent: PersistedText<'_>,
+        name: &str,
+        size: u64,
+        sha: &str,
+    ) -> bool {
         self.completed_files.offered(intent, name, size, sha)
     }
 
     /// Only re-read the completed upload and perform the first chat submit.
     /// No upload, reservation or replacement client ID is possible here.
     pub(crate) async fn resume_completed_file(
-        &mut self, intent: PersistedText<'_>, name: &str, size: u64, sha: &str, allowed: Arc<AtomicBool>,
+        &mut self,
+        intent: PersistedText<'_>,
+        name: &str,
+        size: u64,
+        sha: &str,
+        allowed: Arc<AtomicBool>,
     ) -> TextOutcome {
         use std::time::Duration;
         use wechat_protocol::media::{LargeCdnRoute, MediaQuality};
@@ -3122,39 +3536,65 @@ impl NativeSession {
         let Some(entry) = self.completed_files.take(intent, name, size, sha) else {
             return TextOutcome::NotSubmitted;
         };
-        let Ok(epoch) = self.client.account_lease() else { return TextOutcome::NotSubmitted };
+        let Ok(epoch) = self.client.account_lease() else {
+            return TextOutcome::NotSubmitted;
+        };
         let current = || allowed.load(Ordering::Acquire) && entry.current() && epoch.current();
         let check = async {
-            if !current() { return None; }
+            if !current() {
+                return None;
+            }
             let epoch = epoch.clone();
             let permitted = allowed.clone();
             let guard = move || {
-                anyhow::ensure!(epoch.current() && permitted.load(Ordering::Acquire), "File reuse scope ended");
+                anyhow::ensure!(
+                    epoch.current() && permitted.load(Ordering::Acquire),
+                    "File reuse scope ended"
+                );
                 Ok(())
             };
             let config = tokio::time::timeout(Duration::from_secs(20), async {
                 if entry.upload.descriptor.quality == MediaQuality::LargeFile {
-                    self.client.large_cdn_config_guarded(LargeCdnRoute::Download, guard).await
+                    self.client
+                        .large_cdn_config_guarded(LargeCdnRoute::Download, guard)
+                        .await
                 } else {
                     self.client.cdn_config_guarded(guard).await
                 }
-            }).await.ok()?.ok()?;
+            })
+            .await
+            .ok()?
+            .ok()?;
             let cdn = self.bind_cdn(config, Duration::from_secs(25)).ok()?;
             let cap = size + 16;
-            tokio::time::timeout(Duration::from_secs(120 + size / (512 * 1024)),
+            tokio::time::timeout(
+                Duration::from_secs(120 + size / (512 * 1024)),
                 cdn.download_to_with_progress_async(
-                    &entry.upload.descriptor, cdn.http.as_ref(), &*self.transport.clock,
+                    &entry.upload.descriptor,
+                    cdn.http.as_ref(),
+                    &*self.transport.clock,
                     |position, total| {
-                        anyhow::ensure!(current() && position <= cap && total.is_none_or(|n| n <= cap), "Invalid file readback");
+                        anyhow::ensure!(
+                            current() && position <= cap && total.is_none_or(|n| n <= cap),
+                            "Invalid file readback"
+                        );
                         Ok(())
-                    }, &mut DiscardFileBytes,
-                )
-            ).await.ok()?.ok()
-        }.await;
-        if !current() { return TextOutcome::NotSubmitted; }
+                    },
+                    &mut DiscardFileBytes,
+                ),
+            )
+            .await
+            .ok()?
+            .ok()
+        }
+        .await;
+        if !current() {
+            return TextOutcome::NotSubmitted;
+        }
         if !check.is_some_and(|receipt| {
             attachments::verified_receipt(&receipt, &entry.upload.descriptor)
-                && receipt.sha256 == entry.upload.sha256 && receipt.md5 == entry.upload.md5
+                && receipt.sha256 == entry.upload.sha256
+                && receipt.md5 == entry.upload.md5
         }) {
             self.completed_files.put(entry);
             return TextOutcome::NotSubmitted;
@@ -3163,14 +3603,26 @@ impl NativeSession {
         // cannot re-admit this operation into the completed upload cache.
         let permit = allowed.clone();
         let deadline = entry.expires;
-        let result = tokio::time::timeout(Duration::from_secs(20),
-            self.client.send_reserved_file_guarded(intent.recipient, &entry.wire_id, entry.created_at,
-                &entry.upload, &entry.reservation, move || {
-                    anyhow::ensure!(permit.load(Ordering::Acquire) && epoch.current() &&
-                        std::time::Instant::now() < deadline, "File reuse scope ended");
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            self.client.send_reserved_file_guarded(
+                intent.recipient,
+                &entry.wire_id,
+                entry.created_at,
+                &entry.upload,
+                &entry.reservation,
+                move || {
+                    anyhow::ensure!(
+                        permit.load(Ordering::Acquire)
+                            && epoch.current()
+                            && std::time::Instant::now() < deadline,
+                        "File reuse scope ended"
+                    );
                     Ok(())
-                })
-        ).await;
+                },
+            ),
+        )
+        .await;
         match result {
             Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => TextOutcome::NotSubmitted,
             Ok(reply) => match classify_quote(reply) {
@@ -3412,19 +3864,19 @@ impl NativeSession {
             let Ok(Ok(copy)) = tokio::time::timeout(
                 deadline,
                 raw_client.upload_video_original_from_source_with_progress_async(
-                        &raw,
-                        task_id,
-                        raw_client.http.as_ref(),
-                        self.transport.clock.as_ref(),
-                        |position, total| {
-                            anyhow::ensure!(
-                                current() && position <= cap && total.is_none_or(|v| v <= cap),
-                                "Video original scope or length changed"
-                            );
-                            transfer.report(Stage::Uploading, position.min(size));
-                            Ok(())
-                        },
-                    ),
+                    &raw,
+                    task_id,
+                    raw_client.http.as_ref(),
+                    self.transport.clock.as_ref(),
+                    |position, total| {
+                        anyhow::ensure!(
+                            current() && position <= cap && total.is_none_or(|v| v <= cap),
+                            "Video original scope or length changed"
+                        );
+                        transfer.report(Stage::Uploading, position.min(size));
+                        Ok(())
+                    },
+                ),
             )
             .await
             else {
@@ -3577,9 +4029,7 @@ impl NativeSession {
         use crate::file_send::{digest_shape, Journal, Source, Stage};
         use sha2::{Digest, Sha256};
         use std::time::Duration;
-        use wechat_protocol::media::{
-            AsyncUploadSource, MediaQuality, MAX_NATIVE_UPLOAD_BYTES,
-        };
+        use wechat_protocol::media::{AsyncUploadSource, MediaQuality, MAX_NATIVE_UPLOAD_BYTES};
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
             || intent.recipient.chars().any(char::is_whitespace)
@@ -3847,7 +4297,9 @@ impl NativeSession {
         current: impl Fn() -> bool + Send + Clone + 'static,
     ) -> Result<serde_json::Value, SessionError> {
         self.ensure_identity()?;
-        if !current() { return Err(SessionError::Terminal); }
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
         let before = current.clone();
         let page = self
             .client
@@ -3857,7 +4309,9 @@ impl NativeSession {
             })
             .await
             .map_err(classify)?;
-        if !current() { return Err(SessionError::Terminal); }
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
         self.ensure_identity()?;
         directory::page(page, &self.expected_account).ok_or(SessionError::InvalidPage)
     }
@@ -4497,24 +4951,43 @@ impl NativeSession {
             return Err(SessionError::InvalidConfiguration);
         }
         let lease = self.client.account_lease().map_err(classify)?;
-        let current = move || lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire);
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
         if !current() {
             return Err(SessionError::Terminal);
         }
         let room_fence = current.clone();
-        let roster = self.client.lookup_room_guarded(room, 0, move || {
-            anyhow::ensure!(room_fence(), "Group membership read authorization ended");
-            Ok(())
-        }).await.map_err(classify)?;
-        if !current() || crate::group_management::membership(None, Some(&roster), &self.expected_account, room) != Some(true) {
+        let roster = self
+            .client
+            .lookup_room_guarded(room, 0, move || {
+                anyhow::ensure!(room_fence(), "Group membership read authorization ended");
+                Ok(())
+            })
+            .await
+            .map_err(classify)?;
+        if !current()
+            || crate::group_management::membership(
+                None,
+                Some(&roster),
+                &self.expected_account,
+                room,
+            ) != Some(true)
+        {
             return Err(SessionError::Terminal);
         }
         let detail_fence = current.clone();
-        let detail = self.client.group_detail_guarded(room, move || {
-            anyhow::ensure!(detail_fence(), "Announcement read authorization ended");
-            Ok(())
-        }).await.map_err(classify)?;
-        if !current() { return Err(SessionError::Terminal); }
+        let detail = self
+            .client
+            .group_detail_guarded(room, move || {
+                anyhow::ensure!(detail_fence(), "Announcement read authorization ended");
+                Ok(())
+            })
+            .await
+            .map_err(classify)?;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
         crate::group_management::announcement_view(&detail, room).ok_or(SessionError::InvalidPage)
     }
 
@@ -5051,6 +5524,54 @@ impl NativeSession {
         directory::name_contacts(result, &peers).ok_or(SessionError::InvalidPage)
     }
 
+    pub(crate) async fn contact_labels(
+        &self,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<Vec<serde_json::Value>, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let before = current.clone();
+        let rows = self
+            .client
+            .contact_labels_guarded(move || {
+                anyhow::ensure!(before(), "Contact labels scope ended");
+                Ok(())
+            })
+            .await
+            .map_err(classify)?;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let labels = rows
+            .into_iter()
+            .filter_map(|row| {
+                let name = row.name.trim();
+                if row.id == 0
+                    || name.is_empty()
+                    || name.len() > 512
+                    || name.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    })
+                {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "id": row.id,
+                    "name": name,
+                }))
+            })
+            .collect();
+        Ok(labels)
+    }
+
     pub(crate) async fn avatar_preview(
         &mut self,
         peer: &str,
@@ -5193,12 +5714,23 @@ impl NativeSession {
             return Err(SessionError::InvalidConfiguration);
         }
         self.avatar_room = None;
-        let roster = self.client.lookup_room_guarded(room, 0, move || {
-            anyhow::ensure!(current(), "Room roster scope ended");
-            Ok(())
-        }).await.map_err(classify)?;
+        let roster = self
+            .client
+            .lookup_room_guarded(room, 0, move || {
+                anyhow::ensure!(current(), "Room roster scope ended");
+                Ok(())
+            })
+            .await
+            .map_err(classify)?;
         self.ensure_identity()?;
-        if require_member && crate::group_management::membership(None, Some(&roster), &self.expected_account, room) != Some(true) {
+        if require_member
+            && crate::group_management::membership(
+                None,
+                Some(&roster),
+                &self.expected_account,
+                room,
+            ) != Some(true)
+        {
             return Err(SessionError::InvalidPage);
         }
         directory::roster(roster, room).ok_or(SessionError::InvalidPage)
@@ -5597,14 +6129,38 @@ mod tests {
     #[test]
     fn media_error_categories_do_not_promote_unknown_or_integrity_failures_to_transport() {
         for (error, expected) in [
-            (anyhow::Error::from(TransportError::Timeout).context("bounded read"), SessionError::MediaTimeout),
-            (TransportError::Interrupted.into(), SessionError::TransportUnavailable),
-            (TransportError::DestinationNotAllowed.into(), SessionError::NotApproved),
-            (anyhow::anyhow!("CDN HTTP status 429"), SessionError::MediaBusy),
-            (anyhow::anyhow!("CDN HTTP status 410"), SessionError::MediaExpired),
-            (anyhow::anyhow!("CDN HTTP status 404"), SessionError::MediaNoSource),
-            (anyhow::anyhow!("Advertised media checksum mismatch"), SessionError::MediaIntegrity),
-            (anyhow::anyhow!("unexpected reply"), SessionError::MediaUnavailable),
+            (
+                anyhow::Error::from(TransportError::Timeout).context("bounded read"),
+                SessionError::MediaTimeout,
+            ),
+            (
+                TransportError::Interrupted.into(),
+                SessionError::TransportUnavailable,
+            ),
+            (
+                TransportError::DestinationNotAllowed.into(),
+                SessionError::NotApproved,
+            ),
+            (
+                anyhow::anyhow!("CDN HTTP status 429"),
+                SessionError::MediaBusy,
+            ),
+            (
+                anyhow::anyhow!("CDN HTTP status 410"),
+                SessionError::MediaExpired,
+            ),
+            (
+                anyhow::anyhow!("CDN HTTP status 404"),
+                SessionError::MediaNoSource,
+            ),
+            (
+                anyhow::anyhow!("Advertised media checksum mismatch"),
+                SessionError::MediaIntegrity,
+            ),
+            (
+                anyhow::anyhow!("unexpected reply"),
+                SessionError::MediaUnavailable,
+            ),
         ] {
             assert_eq!(classify_media_error(error), expected);
         }
@@ -5614,19 +6170,38 @@ mod tests {
     fn pairing_exchange_diagnostics_preserve_stage_and_do_not_emit_raw_errors() {
         let context = |error: anyhow::Error| error.context(LoginCompletionStage::RedirectExchange);
         let blocked = context(EndpointError::NotApproved.into());
-        assert_eq!(PairingDiagnostic::from_exchange(&blocked), PairingDiagnostic {
-            error: "login_region_unapproved", code: "AUTH-ROUTE-REGION".into(),
-        });
+        assert_eq!(
+            PairingDiagnostic::from_exchange(&blocked),
+            PairingDiagnostic {
+                error: "login_region_unapproved",
+                code: "AUTH-ROUTE-REGION".into(),
+            }
+        );
         let timeout = context(TransportError::Timeout.into());
-        assert_eq!(PairingDiagnostic::from_exchange(&timeout).code, "AUTH-NET-REGION");
-        let service = anyhow::Error::from(ServiceRejected::new(wechat_protocol::Service::AccountAuthentication, -301));
-        assert_eq!(PairingDiagnostic::from_exchange(&service), PairingDiagnostic {
-            error: "login_service_error", code: "AUTH-WX--301".into(),
-        });
-        let private = anyhow::anyhow!("secret token and payload").context(LoginCompletionStage::Account);
-        assert_eq!(PairingDiagnostic::from_exchange(&private), PairingDiagnostic {
-            error: "login_exchange_unverified", code: "AUTH-ACCOUNT".into(),
-        });
+        assert_eq!(
+            PairingDiagnostic::from_exchange(&timeout).code,
+            "AUTH-NET-REGION"
+        );
+        let service = anyhow::Error::from(ServiceRejected::new(
+            wechat_protocol::Service::AccountAuthentication,
+            -301,
+        ));
+        assert_eq!(
+            PairingDiagnostic::from_exchange(&service),
+            PairingDiagnostic {
+                error: "login_service_error",
+                code: "AUTH-WX--301".into(),
+            }
+        );
+        let private =
+            anyhow::anyhow!("secret token and payload").context(LoginCompletionStage::Account);
+        assert_eq!(
+            PairingDiagnostic::from_exchange(&private),
+            PairingDiagnostic {
+                error: "login_exchange_unverified",
+                code: "AUTH-ACCOUNT".into(),
+            }
+        );
     }
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -5675,7 +6250,9 @@ mod tests {
             (outcome, events.into_inner())
         };
         use ConnectionStep::{RestoreHeartbeat, RestoreRenew};
-        use SessionError::{AccountMismatch, ServiceRequiresApproval, Terminal, TransportUnavailable};
+        use SessionError::{
+            AccountMismatch, ServiceRequiresApproval, Terminal, TransportUnavailable,
+        };
 
         let probe = Some(&[4, 2][..]);
         assert_eq!(
@@ -5711,10 +6288,19 @@ mod tests {
         }
         assert_eq!(
             run(probe, true, Err(TransportUnavailable), Ok(()), Ok(())),
-            (Err((TransportUnavailable, RestoreHeartbeat)), vec!["heartbeat"])
+            (
+                Err((TransportUnavailable, RestoreHeartbeat)),
+                vec!["heartbeat"]
+            )
         );
         assert_eq!(
-            run(probe, false, Err(ServiceRequiresApproval), Ok(()), Err(Terminal)),
+            run(
+                probe,
+                false,
+                Err(ServiceRequiresApproval),
+                Ok(()),
+                Err(Terminal)
+            ),
             (Ok(()), vec!["heartbeat", "renew"])
         );
         assert_eq!(
@@ -5872,7 +6458,10 @@ mod tests {
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(true)),
         ));
-        assert!(matches!(authorized, Err(SessionError::TransportUnavailable)));
+        assert!(matches!(
+            authorized,
+            Err(SessionError::TransportUnavailable)
+        ));
         assert_eq!(closed.0.load(Ordering::Relaxed), 1);
     }
 
@@ -6503,18 +7092,28 @@ mod tests {
             ("peer", false, true),
             ("peer", true, false),
         ] {
-            assert!(rt.block_on(session.download_channels(
-                peer, "81", &packet,
-                Arc::new(AtomicBool::new(session_allowed)),
-                Arc::new(AtomicBool::new(transfer_allowed)),
-                progress.clone(),
-            )).is_err());
+            assert!(rt
+                .block_on(session.download_channels(
+                    peer,
+                    "81",
+                    &packet,
+                    Arc::new(AtomicBool::new(session_allowed)),
+                    Arc::new(AtomicBool::new(transfer_allowed)),
+                    progress.clone(),
+                ))
+                .is_err());
         }
         assert_eq!(closed.0.load(Ordering::Relaxed), 0);
-        assert!(rt.block_on(session.download_channels(
-            "peer", "81", &packet,
-            Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)), progress.clone(),
-        )).is_err());
+        assert!(rt
+            .block_on(session.download_channels(
+                "peer",
+                "81",
+                &packet,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(true)),
+                progress.clone(),
+            ))
+            .is_err());
         assert_eq!(closed.0.load(Ordering::Relaxed), 1); // Failure before ticket or CDN.
         assert_eq!(progress.load(Ordering::Acquire), 0);
     }
@@ -7443,7 +8042,8 @@ mod tests {
                     pack: "unseen_fixture".into(),
                     added: true,
                 },
-                allowed.clone(), None,
+                allowed.clone(),
+                None,
             ))
             .unwrap();
         assert_eq!(response["mutation"], "not_submitted");
@@ -7454,7 +8054,8 @@ mod tests {
                     id: id.into(),
                     expected_order: None,
                 },
-                allowed.clone(), None,
+                allowed.clone(),
+                None,
             ))
             .unwrap();
         assert_eq!(response["mutation"], "not_submitted");
@@ -7493,7 +8094,12 @@ mod tests {
         let gif = stickers::builtin(0).unwrap();
         let rt = runtime();
         assert_eq!(
-            rt.block_on(session.submit_sticker_once(intent, &gif[..gif.len() - 1], active.clone(), None)),
+            rt.block_on(session.submit_sticker_once(
+                intent,
+                &gif[..gif.len() - 1],
+                active.clone(),
+                None
+            )),
             TextOutcome::NotSubmitted
         );
         assert_eq!(closed.0.load(Ordering::Relaxed), 0);
@@ -7513,8 +8119,10 @@ mod tests {
 
     #[test]
     fn sticker_preview_cdn_bounds_envelope_separately_from_ciphertext() {
-        use wechat_protocol::media::{pack_cdn, unpack_cdn, CdnConfig, CdnFields,
-                                     MediaDescriptor, MediaQuality, PreparedUpload};
+        use wechat_protocol::media::{
+            pack_cdn, unpack_cdn, CdnConfig, CdnFields, MediaDescriptor, MediaQuality,
+            PreparedUpload,
+        };
 
         struct EnvelopeReply {
             ciphertext: Vec<u8>,
@@ -7523,7 +8131,10 @@ mod tests {
         }
 
         impl HttpTransport for EnvelopeReply {
-            fn send<'a>(&'a self, request: HttpRequest) -> TransportFuture<'a, anyhow::Result<HttpResponse>> {
+            fn send<'a>(
+                &'a self,
+                request: HttpRequest,
+            ) -> TransportFuture<'a, anyhow::Result<HttpResponse>> {
                 Box::pin(async move {
                     assert_eq!(request.url.path(), "/download");
                     let fields = unpack_cdn(&request.body)?;
@@ -7533,29 +8144,52 @@ mod tests {
                         ("ver".into(), b"0".to_vec()),
                         ("retcode".into(), b"0".to_vec()),
                         ("rangestart".into(), b"0".to_vec()),
-                        ("rangeend".into(), (self.ciphertext.len() - 1).to_string().into_bytes()),
-                        ("totalsize".into(), self.ciphertext.len().to_string().into_bytes()),
+                        (
+                            "rangeend".into(),
+                            (self.ciphertext.len() - 1).to_string().into_bytes(),
+                        ),
+                        (
+                            "totalsize".into(),
+                            self.ciphertext.len().to_string().into_bytes(),
+                        ),
                         ("seq".into(), fields["seq"].clone()),
                         ("filedata".into(), self.ciphertext.clone()),
                     ]);
                     let substitution = self.substitution.load(Ordering::Relaxed);
                     if substitution != usize::MAX {
-                        reply.insert("substituteftype".into(), substitution.to_string().into_bytes());
+                        reply.insert(
+                            "substituteftype".into(),
+                            substitution.to_string().into_bytes(),
+                        );
                     }
                     if self.extra.load(Ordering::Relaxed) {
                         reply.insert("extra".into(), vec![0; 16 * 1024 + 1]);
                     }
                     let body = pack_cdn(&reply)?;
                     assert!(body.len() > self.ciphertext.len());
-                    anyhow::ensure!(body.len() <= request.max_response_bytes, TransportError::ResponseTooLarge);
-                    Ok(HttpResponse { status: 200, headers: vec![], body })
+                    anyhow::ensure!(
+                        body.len() <= request.max_response_bytes,
+                        TransportError::ResponseTooLarge
+                    );
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body,
+                    })
                 })
             }
         }
 
         let gif = stickers::builtin(0).unwrap();
-        let encrypted = PreparedUpload::with_material(gif, MediaQuality::File, "fixture.gif", "fixture-peer",
-            &[0x31; 16], "0123456789abcdef0123456789abcdef").unwrap();
+        let encrypted = PreparedUpload::with_material(
+            gif,
+            MediaQuality::File,
+            "fixture.gif",
+            "fixture-peer",
+            &[0x31; 16],
+            "0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
         let mut descriptor = MediaDescriptor {
             file_id: "preview-fixture".into(),
             aes_key: encrypted.aes_key.clone(),
@@ -7566,47 +8200,94 @@ mod tests {
             expires_at: None,
         };
         let fixture = Arc::new(EnvelopeReply {
-            ciphertext: encrypted.encrypted.clone(), extra: AtomicBool::new(false),
+            ciphertext: encrypted.encrypted.clone(),
+            extra: AtomicBool::new(false),
             substitution: AtomicUsize::new(usize::MAX),
         });
-        let proto = ProtocolTransport::new(Arc::new(ClosedTransport::default()), fixture.clone(), Arc::new(SystemClock::new()));
-        let cdn = bind_cdn(CdnConfig {
-            version: 1, uin: 12345, client_version: 456, client_os_type: "fixture".into(),
-            auth_key: b"fixture-auth".to_vec(), server_ips: vec!["1.1.1.1".parse().unwrap()],
-            front_id: 0, location: None,
-        }, Duration::from_secs(2), &proto, None).unwrap();
-        let old = stickers::BoundedRead { inner: fixture.as_ref(), exact_length: encrypted.encrypted.len() };
+        let proto = ProtocolTransport::new(
+            Arc::new(ClosedTransport::default()),
+            fixture.clone(),
+            Arc::new(SystemClock::new()),
+        );
+        let cdn = bind_cdn(
+            CdnConfig {
+                version: 1,
+                uin: 12345,
+                client_version: 456,
+                client_os_type: "fixture".into(),
+                auth_key: b"fixture-auth".to_vec(),
+                server_ips: vec!["1.1.1.1".parse().unwrap()],
+                front_id: 0,
+                location: None,
+            },
+            Duration::from_secs(2),
+            &proto,
+            None,
+        )
+        .unwrap();
+        let old = stickers::BoundedRead {
+            inner: fixture.as_ref(),
+            exact_length: encrypted.encrypted.len(),
+        };
         let rt = runtime();
-        let failure = rt.block_on(cdn.download_with_progress_async(&descriptor, &old, &SystemClock::new(), |_, _| Ok(())))
-            .err().expect("the old HTTP cap must reject the envelope");
-        assert_eq!(stickers::transport_error(&failure), stickers::ReadError::Integrity);
+        let failure = rt
+            .block_on(cdn.download_with_progress_async(
+                &descriptor,
+                &old,
+                &SystemClock::new(),
+                |_, _| Ok(()),
+            ))
+            .err()
+            .expect("the old HTTP cap must reject the envelope");
+        assert_eq!(
+            stickers::transport_error(&failure),
+            stickers::ReadError::Integrity
+        );
         let read_traced = |descriptor: &MediaDescriptor, trace: &stickers::ReadTrace| {
-            rt.block_on(download_sticker_cdn_preview(&cdn, descriptor, &SystemClock::new(),
-                                                     || true, trace))
+            rt.block_on(download_sticker_cdn_preview(
+                &cdn,
+                descriptor,
+                &SystemClock::new(),
+                || true,
+                trace,
+            ))
         };
-        let read = |descriptor: &MediaDescriptor| read_traced(descriptor, &stickers::ReadTrace::default());
-        let assert_rejection = |descriptor: &MediaDescriptor, cause: stickers::TraceCause| {
-            let trace = stickers::ReadTrace::default();
-            assert_eq!(read_traced(descriptor, &trace), Err(stickers::ReadError::Integrity));
-            let mut recorded = [0; stickers::TRACE_BYTES];
-            trace.copy_into(&mut recorded);
-            assert!(recorded.chunks_exact(8).any(|event| event[..4] ==
-                [5, stickers::TraceStage::Integrity as u8, cause as u8, 0]));
-        };
+        let read =
+            |descriptor: &MediaDescriptor| read_traced(descriptor, &stickers::ReadTrace::default());
+        let assert_rejection =
+            |descriptor: &MediaDescriptor, cause: stickers::TraceCause| {
+                let trace = stickers::ReadTrace::default();
+                assert_eq!(
+                    read_traced(descriptor, &trace),
+                    Err(stickers::ReadError::Integrity)
+                );
+                let mut recorded = [0; stickers::TRACE_BYTES];
+                trace.copy_into(&mut recorded);
+                assert!(recorded.chunks_exact(8).any(|event| event[..4]
+                    == [5, stickers::TraceStage::Integrity as u8, cause as u8, 0]));
+            };
         let still = read(&descriptor).unwrap();
         assert_eq!(wechat_media::inspect_image(&still).unwrap().frames, 1);
         fixture.extra.store(true, Ordering::Relaxed);
         assert_eq!(read(&descriptor), Err(stickers::ReadError::Integrity));
         fixture.extra.store(false, Ordering::Relaxed);
         fixture.substitution.store(0, Ordering::Relaxed);
-        assert_eq!(read(&descriptor).unwrap(), still, "zero means no substitute");
+        assert_eq!(
+            read(&descriptor).unwrap(),
+            still,
+            "zero means no substitute"
+        );
         fixture.substitution.store(9, Ordering::Relaxed);
         assert_rejection(&descriptor, stickers::TraceCause::InvalidRepresentation);
         fixture.substitution.store(3, Ordering::Relaxed);
 
         let mut wire_length = descriptor.clone();
         wire_length.expected_bytes = Some(encrypted.encrypted.len() as u64);
-        assert_eq!(read(&wire_length).unwrap(), still, "the digest authenticates the thumbnail");
+        assert_eq!(
+            read(&wire_length).unwrap(),
+            still,
+            "the digest authenticates the thumbnail"
+        );
         wire_length.expected_md5 = None;
         assert_rejection(&wire_length, stickers::TraceCause::LengthMismatch);
         descriptor.expected_bytes = Some(gif.len() as u64 + 31);
@@ -7775,7 +8456,10 @@ mod tests {
                 &packet,
                 active.clone(),
                 Arc::new(AtomicBool::new(false)),
-                voices::DownloadOptions { reservation: Some(encoded.len() as u64), preserve_encoded: true },
+                voices::DownloadOptions {
+                    reservation: Some(encoded.len() as u64),
+                    preserve_encoded: true
+                },
             )),
             Err(SessionError::Terminal)
         );
@@ -7786,7 +8470,10 @@ mod tests {
                 &packet,
                 active.clone(),
                 active.clone(),
-                voices::DownloadOptions { reservation: Some(2), ..Default::default() },
+                voices::DownloadOptions {
+                    reservation: Some(2),
+                    ..Default::default()
+                },
             )),
             Err(SessionError::InvalidPage)
         );
@@ -7797,7 +8484,10 @@ mod tests {
                 &packet,
                 active.clone(),
                 active.clone(),
-                voices::DownloadOptions { reservation: Some(encoded.len() as u64), ..Default::default() },
+                voices::DownloadOptions {
+                    reservation: Some(encoded.len() as u64),
+                    ..Default::default()
+                },
             ))
             .unwrap();
         assert_eq!(decoded, voices::to_wav(encoded).unwrap());
@@ -7808,7 +8498,10 @@ mod tests {
                 &packet,
                 active.clone(),
                 active.clone(),
-                voices::DownloadOptions { reservation: None, preserve_encoded: true },
+                voices::DownloadOptions {
+                    reservation: None,
+                    preserve_encoded: true,
+                },
             ))
             .unwrap();
         assert_eq!(original, encoded);
@@ -8406,23 +9099,55 @@ mod tests {
             Err(SessionError::Terminal)
         ));
         assert_eq!(closed.0.load(Ordering::Relaxed), 0);
-        let packet = crate::fixture_message("wxid_fixture_sender", "fixture_account", "controlled inbound", 52, 1_700_000_000);
-        let page = rt.block_on(session.sync_json(
-            &[], Arc::new(AtomicBool::new(true)), Some(Arc::new(AtomicBool::new(true))), None,
-            Some(wire::SyncBatch {
-                code: 0, flags: 0, cursor: vec![], continuation: false,
-                commands: vec![wire::SyncCommand { id: 5, payload: packet }],
-            }), None,
-        )).unwrap();
+        let packet = crate::fixture_message(
+            "wxid_fixture_sender",
+            "fixture_account",
+            "controlled inbound",
+            52,
+            1_700_000_000,
+        );
+        let page = rt
+            .block_on(session.sync_json(
+                &[],
+                Arc::new(AtomicBool::new(true)),
+                Some(Arc::new(AtomicBool::new(true))),
+                None,
+                Some(wire::SyncBatch {
+                    code: 0,
+                    flags: 0,
+                    cursor: vec![],
+                    continuation: false,
+                    commands: vec![wire::SyncCommand {
+                        id: 5,
+                        payload: packet,
+                    }],
+                }),
+                None,
+            ))
+            .unwrap();
         let page: serde_json::Value = serde_json::from_slice(&page).unwrap();
         assert_eq!(page["messages"][0]["id"], "52");
         assert_eq!(page["messages"][0]["outgoing"], false);
-        assert_eq!(closed.0.load(Ordering::Relaxed), 0, "do not fetch the same page again over the short link");
+        assert_eq!(
+            closed.0.load(Ordering::Relaxed),
+            0,
+            "do not fetch the same page again over the short link"
+        );
         assert!(matches!(
-            rt.block_on(session.sync_json(&[], Arc::new(AtomicBool::new(true)), None, None, None, None)),
+            rt.block_on(session.sync_json(
+                &[],
+                Arc::new(AtomicBool::new(true)),
+                None,
+                None,
+                None,
+                None
+            )),
             Err(SessionError::TransportUnavailable)
         ));
         assert_eq!(closed.0.load(Ordering::Relaxed), 1);
         rt.block_on(session.shutdown()).unwrap();
     }
 }
+
+#[path = "native_session_moments.rs"]
+mod moments_runtime;

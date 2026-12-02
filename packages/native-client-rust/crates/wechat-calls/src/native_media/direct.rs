@@ -181,8 +181,7 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
     } else {
         VideoStreamReceiver::new(connected_ms)
     };
-    let mut video_tx =
-        VideoTxPacer::new(selected.own_member, 1, host.outgoing_video_orientation());
+    let mut video_tx = VideoTxPacer::new(selected.own_member, 1, host.outgoing_video_orientation());
     // Outgoing video packets kept briefly so the peer's NACKs can be answered.
     let mut video_arq_cache = (host.video_generation(), VideoArqSendCache::new());
     let mut trace_arq_tx = 0u64;
@@ -333,8 +332,9 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
                                             }) {
                                                 let now_ms = clock();
                                                 let generation = host.video_generation();
-                                                let responses = camera_arq(&mut video_arq_cache, generation)
-                                                    .answer(nack, 1, now_ms);
+                                                let responses =
+                                                    camera_arq(&mut video_arq_cache, generation)
+                                                        .answer(nack, 1, now_ms);
                                                 let mut answered = 0;
                                                 for response in responses {
                                                     // A packet already at the size limit has no room
@@ -343,9 +343,7 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
                                                         epoch, now_ms, 1, true, &response,
                                                     ) {
                                                         if host.submit_video(
-                                                            &socket,
-                                                            endpoint,
-                                                            &datagram,
+                                                            &socket, endpoint, &datagram,
                                                             generation,
                                                         )? {
                                                             answered += 1;
@@ -789,7 +787,8 @@ pub fn run_direct_media_with_preconnected_relay<H: DirectMediaHost>(
                             match channel.seal_video(epoch, sent_ms, 1, true, pkt) {
                                 Ok(datagram) => {
                                     if host.submit_video(&socket, endpoint, &datagram, pkt_gen)? {
-                                        camera_arq(&mut video_arq_cache, pkt_gen).record_sent(pkt, sent_ms);
+                                        camera_arq(&mut video_arq_cache, pkt_gen)
+                                            .record_sent(pkt, sent_ms);
                                         Ok(VideoTxSendAction::Sent)
                                     } else {
                                         Ok(VideoTxSendAction::StaleGeneration)
@@ -983,9 +982,15 @@ mod tests {
         let mut encoder = RsmVideoPacketizer::new(0, 1).with_chunk_bytes(80).unwrap();
         let mut access_unit = vec![0, 0, 0, 1, 0x41];
         access_unit.extend_from_slice(&[0x9a; 300]);
-        let packets = encoder.packetize(VideoWireCodec::H264, &access_unit, 66, 15, 300).unwrap();
-        let seq = parse_rsm_packet_header(&packets[0]).unwrap().pkg_seq.unwrap();
-        let nack = parse_video_nack(&encode_video_nack(1, 0, 1, &[(seq, seq.wrapping_add(1))])).unwrap();
+        let packets = encoder
+            .packetize(VideoWireCodec::H264, &access_unit, 66, 15, 300)
+            .unwrap();
+        let seq = parse_rsm_packet_header(&packets[0])
+            .unwrap()
+            .pkg_seq
+            .unwrap();
+        let nack =
+            parse_video_nack(&encode_video_nack(1, 0, 1, &[(seq, seq.wrapping_add(1))])).unwrap();
         let mut cache = (3, VideoArqSendCache::new());
         camera_arq(&mut cache, 3).record_sent(&packets[0], 10);
         assert_eq!(camera_arq(&mut cache, 3).answer(&nack, 1, 20).len(), 1);

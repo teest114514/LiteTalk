@@ -79,7 +79,12 @@ pub(crate) fn page(batch: ContactSyncBatch, prior: &[u8], own: &str) -> Option<V
     }))
 }
 
-pub(crate) fn observation(result: wire::ContactLookup, peer: &str, own: &str, group_joined: bool) -> Option<Value> {
+pub(crate) fn observation(
+    result: wire::ContactLookup,
+    peer: &str,
+    own: &str,
+    group_joined: bool,
+) -> Option<Value> {
     if !valid_target(peer, own) {
         return None;
     }
@@ -161,13 +166,29 @@ mod tests {
     #[test]
     fn contact_changes_retain_group_versions_from_the_independent_stream() {
         let raw = p::message(&[
-            p::bytes(1, &p::bytes(1, b"room@chatroom")), p::uint(53, 11), p::uint(64, 12),
-        ]).unwrap();
-        let page = page(ContactSyncBatch {
-            cursor: fixture_cursor(3), continuation: vec![], raw: vec![],
-            commands: vec![wire::SyncCommand { id: 2, payload: raw }],
-        }, &[], "self").unwrap();
-        assert_eq!(page["events"], json!([{"kind":"lookup","peer":"room@chatroom"}]));
+            p::bytes(1, &p::bytes(1, b"room@chatroom")),
+            p::uint(53, 11),
+            p::uint(64, 12),
+        ])
+        .unwrap();
+        let page = page(
+            ContactSyncBatch {
+                cursor: fixture_cursor(3),
+                continuation: vec![],
+                raw: vec![],
+                commands: vec![wire::SyncCommand {
+                    id: 2,
+                    payload: raw,
+                }],
+            },
+            &[],
+            "self",
+        )
+        .unwrap();
+        assert_eq!(
+            page["events"],
+            json!([{"kind":"lookup","peer":"room@chatroom"}])
+        );
         assert_eq!(page["rosterVersions"], json!({"room@chatroom":11}));
         assert_eq!(page["announcementVersions"], json!({"room@chatroom":12}));
     }

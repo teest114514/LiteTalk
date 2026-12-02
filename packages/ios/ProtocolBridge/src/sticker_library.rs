@@ -29,7 +29,10 @@ use crate::{pack_archive, stickers, text_send};
 
 /// Recognize only recorded self-addressed service envelopes. Unknown extensions
 /// remain unprojected even if a separate startup refresh obtains current lists.
-pub(crate) fn supported_sticker_control(message: &wechat_protocol::wire::AddMessage, own: &str) -> bool {
+pub(crate) fn supported_sticker_control(
+    message: &wechat_protocol::wire::AddMessage,
+    own: &str,
+) -> bool {
     let parse =
         || -> Result<()> {
             ensure!(
@@ -669,8 +672,11 @@ impl Library {
                     return Ok(status("not_submitted"));
                 };
                 if !list.order.contains(&id) {
-                    if !desc.download(&*transport.http, &*transport.clock, &permit)
-                        .await.is_ok_and(|bytes| stickers::valid_image(&bytes, false)) || !permit()
+                    if !desc
+                        .download(&*transport.http, &*transport.clock, &permit)
+                        .await
+                        .is_ok_and(|bytes| stickers::valid_image(&bytes, false))
+                        || !permit()
                     {
                         return Ok(status("not_submitted"));
                     }
@@ -889,7 +895,8 @@ impl Library {
         if !permit() {
             return reply("needs_review");
         }
-        let fence = direct_cdn.then(|| std::sync::Arc::new(permit.clone()) as crate::native_transport::CdnFence);
+        let fence = direct_cdn
+            .then(|| std::sync::Arc::new(permit.clone()) as crate::native_transport::CdnFence);
         let Ok(Ok(bytes)) = tokio::time::timeout(
             Duration::from_secs(55),
             pack_archive::download(work, config, transport, fence, &permit),
@@ -1140,19 +1147,36 @@ mod tests {
         }
     }
 
-
     #[test]
     fn sticker_reconcile_hint_is_account_owned_and_not_a_chat_row() {
         let xml = "<sysmsg type='EmojiBackup'><EmojiBackup><OpCode>3</OpCode><DeviceID>00000000000000000000000000000000</DeviceID></EmojiBackup></sysmsg>";
-        let decode = |from, to| wechat_protocol::wire::decode_add_message(
-            &crate::fixture_message_kind(from, to, xml, 91, 3, 10002), to).unwrap();
+        let decode = |from, to| {
+            wechat_protocol::wire::decode_add_message(
+                &crate::fixture_message_kind(from, to, xml, 91, 3, 10002),
+                to,
+            )
+            .unwrap()
+        };
         assert!(supported_sticker_control(&decode("weixin", "self"), "self"));
         assert!(!supported_sticker_control(&decode("peer", "self"), "self"));
-        assert!(!supported_sticker_control(&decode("weixin", "self"), "other"));
-        let page = crate::project_batch(wechat_protocol::wire::SyncBatch {
-            code: 0, flags: 0, cursor: vec![], continuation: false,
-            commands: vec![wechat_protocol::wire::SyncCommand { id: 5, payload: decode("weixin", "self").raw }],
-        }, "self").unwrap();
+        assert!(!supported_sticker_control(
+            &decode("weixin", "self"),
+            "other"
+        ));
+        let page = crate::project_batch(
+            wechat_protocol::wire::SyncBatch {
+                code: 0,
+                flags: 0,
+                cursor: vec![],
+                continuation: false,
+                commands: vec![wechat_protocol::wire::SyncCommand {
+                    id: 5,
+                    payload: decode("weixin", "self").raw,
+                }],
+            },
+            "self",
+        )
+        .unwrap();
         let page: Value = serde_json::from_slice(&page).unwrap();
         assert_eq!(page["stickerLibraryChanged"], true);
         assert_eq!(page["messages"], json!([]));

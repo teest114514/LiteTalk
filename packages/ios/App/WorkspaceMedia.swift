@@ -365,13 +365,13 @@ extension NativeWorkspace {
         }
     }
 
-    private struct TrackedDownload {
+    struct TrackedDownload {
         let token: LocalDownloadJournal.Token
         let lease: UUID
         let tracker: Task<Void, Never>?
     }
 
-    private func trackDownload(_ subject: LocalDownloadTask.Subject, staging: AttachmentStaging? = nil)
+    func trackDownload(_ subject: LocalDownloadTask.Subject, staging: AttachmentStaging? = nil)
         -> TrackedDownload? {
         guard phase == .connected, appInForeground,
               let token = manualDownloadJournal.begin(subject, size: staging?.boundary) else { return nil }
@@ -394,7 +394,7 @@ extension NativeWorkspace {
         return .init(token: token, lease: request, tracker: tracker)
     }
 
-    private func finishDownload(_ work: TrackedDownload?, completed: Bool) {
+    func finishDownload(_ work: TrackedDownload?, completed: Bool) {
         guard let work else { return }
         work.tracker?.cancel()
         guard work.lease == lease, phase == .connected else { return }
@@ -851,6 +851,9 @@ extension NativeWorkspace {
     private func cacheAutomaticMedia(_ item: AutomaticMediaItem, copy: AutomaticMediaCopy) {
         automaticMediaCache.insert(item, copy: copy)
         automaticMediaCachedBytes = automaticMediaCache.bytes
+        if item.slot.kind == .sticker {
+            verifiedStickerCacheRevision = UUID()
+        }
     }
 
     private func observePrefetch<T>(_ item: AutomaticMediaItem, token: UUID, staging: AttachmentStaging,
@@ -1619,6 +1622,38 @@ extension NativeWorkspace {
         guard lease == scope, inbox === store, !syncing, thread.destroyCutoff == cutoff else { throw PrivateThread.Issue.unavailable }
         try store.commitPrivateDestruction(selected, thread: thread.peer, through: cutoff, archivedIDs: ids)
         try thread.finishDestruction()
+        downloadQueueRevision = UUID()
+    }
+
+    func deleteConversation(_ thread: String, store: DemoStore) async throws {
+        guard foregroundInboxScope(store: store) != nil,
+              !syncing, !cleaningLocalStorage, activeScopedSends == 0 else {
+            throw InboxError.conflictingReplay
+        }
+        let scope = lease
+        cleaningLocalStorage = true
+        defer { cleaningLocalStorage = false; receptionWake?.signal() }
+        await yieldAutomaticMedia()
+        guard lease == scope, inbox === store, !syncing, activeScopedSends == 0 else {
+            throw InboxError.conflictingReplay
+        }
+        let keys = try store.allConversationKeys(in: thread)
+        automaticMediaQueue.retain { $0.key.threadID != thread }
+        _ = automaticMediaActivity.retain { $0.key.threadID != thread }
+        automaticMediaCache.retain { $0.key.threadID != thread }
+        automaticMediaCachedBytes = automaticMediaCache.bytes
+        mediaStills.removeAll { $0.key.threadID == thread }
+        manualDownloadJournal.removeMessages(keys)
+        try await AccountMediaCache.shared.removePrivateCopies(account: account, keys: keys)
+        if let stickerCache = try? VerifiedStickerCache.appCache(account: account) {
+            for key in keys {
+                try? stickerCache.remove(key)
+            }
+        }
+        guard lease == scope, inbox === store, !syncing, activeScopedSends == 0 else {
+            throw InboxError.conflictingReplay
+        }
+        try store.commitConversationDeletion(thread: thread, removedKeys: keys)
         downloadQueueRevision = UUID()
     }
 

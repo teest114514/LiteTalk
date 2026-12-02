@@ -12,7 +12,8 @@ use std::{
 };
 use wechat_calls::native_media::DirectVideoTx;
 use wechat_protocol::calls::video_packet::{
-    annexb_nalu_types, is_annexb_keyframe, split_annexb_nalus, ReassembledVideoFrame, VideoWireCodec,
+    annexb_nalu_types, is_annexb_keyframe, split_annexb_nalus, ReassembledVideoFrame,
+    VideoWireCodec,
 };
 
 const MAX_FRAME: usize = 512 * 1024;
@@ -163,7 +164,9 @@ impl Camera {
     // Clear the startup bit after receive recovery unless a user intent supersedes it.
     pub(crate) fn arm_direct_startup(&self) {
         if let Ok(mut state) = self.state.lock() {
-            if state.revision == 0 { state.startup = Some(Instant::now()); }
+            if state.revision == 0 {
+                state.startup = Some(Instant::now());
+            }
         }
     }
 
@@ -184,7 +187,9 @@ impl Camera {
             if progress == 2 || start.elapsed() >= grace {
                 state.startup = None;
                 state.revision = state.revision.saturating_add(1);
-                if !state.wanted { state.startup_off = Some(state.revision); }
+                if !state.wanted {
+                    state.startup_off = Some(state.revision);
+                }
             }
         }
         let pending = (state.revision != state.consumed).then_some(CameraIntent {
@@ -205,7 +210,8 @@ impl Camera {
         } else {
             AVC_TIERS
         };
-        if decoder_mask & tier != 0 || (self.legacy && decoder_mask & (HEVC_TIERS | AVC_TIERS) == 0) {
+        if decoder_mask & tier != 0 || (self.legacy && decoder_mask & (HEVC_TIERS | AVC_TIERS) == 0)
+        {
             return;
         }
         if let Ok(mut state) = self.state.lock() {
@@ -238,7 +244,8 @@ impl Camera {
             state.open = 0;
         } else if intent.enabled && state.open == 0 && !state.disabled {
             state.open = intent.revision;
-            state.capture_base_ms = u32::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u32::MAX);
+            state.capture_base_ms =
+                u32::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u32::MAX);
             state.last_ms = None;
             state.needs_idr = true;
             self.force_keyframe.store(true, Ordering::Release);
@@ -400,8 +407,12 @@ fn codec_config(codec: VideoWireCodec, annexb: &[u8]) -> Option<Vec<u8>> {
     };
     let mut sets = [None, None, None];
     for (start, end, prefix) in split_annexb_nalus(annexb) {
-        let nal = &annexb[start+prefix..end];
-        let tag = if codec == VideoWireCodec::H265 { (nal[0] >> 1) & 0x3f } else { nal[0] & 0x1f };
+        let nal = &annexb[start + prefix..end];
+        let tag = if codec == VideoWireCodec::H265 {
+            (nal[0] >> 1) & 0x3f
+        } else {
+            nal[0] & 0x1f
+        };
         if let Some(i) = want.iter().position(|expected| *expected == tag) {
             if sets[i].is_some() || !(2..=4096).contains(&nal.len()) || nal[0] & 0x80 != 0 {
                 return None;
@@ -410,7 +421,9 @@ fn codec_config(codec: VideoWireCodec, annexb: &[u8]) -> Option<Vec<u8>> {
         }
     }
     let mut out = Vec::new();
-    for set in &sets[..want.len()] { out.extend_from_slice((*set)?); }
+    for set in &sets[..want.len()] {
+        out.extend_from_slice((*set)?);
+    }
     Some(out)
 }
 
@@ -484,7 +497,11 @@ impl Ingress {
             // An out-of-band parameter update invalidates the old snapshot.
             queue.config = None;
         } else if frame.is_keyframe {
-            if let Some((_, config)) = queue.config.as_ref().filter(|(binding, _)| *binding == stream) {
+            if let Some((_, config)) = queue
+                .config
+                .as_ref()
+                .filter(|(binding, _)| *binding == stream)
+            {
                 if config.len() + frame.payload.len() <= MAX_FRAME
                     && is_annexb_keyframe(frame.codec, &frame.payload)
                 {
@@ -506,8 +523,13 @@ impl Ingress {
             || queue.bytes + length > MAX_BYTES
         {
             let can_resume = !queue.need_keyframe
-                && queue.binding.is_some_and(|(id, codec, ..)| (id, codec) == stream)
-                && queue.config.as_ref().is_some_and(|(binding, _)| *binding == stream);
+                && queue
+                    .binding
+                    .is_some_and(|(id, codec, ..)| (id, codec) == stream)
+                && queue
+                    .config
+                    .as_ref()
+                    .is_some_and(|(binding, _)| *binding == stream);
             if can_resume {
                 queue.frames.clear();
                 queue.bytes = 0;
@@ -521,7 +543,11 @@ impl Ingress {
         }
         if let Some(camera) = &video.camera {
             camera.peer_video_progress.fetch_max(
-                if frame.is_keyframe && frame.has_codec_config { 2 } else { 1 },
+                if frame.is_keyframe && frame.has_codec_config {
+                    2
+                } else {
+                    1
+                },
                 Ordering::Release,
             );
         }
@@ -540,7 +566,9 @@ impl Ingress {
         } else if queue.loss_recovery.is_some() {
             // Additional gaps while already resuming do not rearm the hold.
             // Only continuing media demands another background request.
-            queue.loss_recovery = Some(LossRecovery::Resumed { prediction_pending: true });
+            queue.loss_recovery = Some(LossRecovery::Resumed {
+                prediction_pending: true,
+            });
         }
         queue.need_keyframe = false;
         queue.binding = Some((
@@ -566,12 +594,21 @@ impl Ingress {
         if !video.active.load(Ordering::Acquire) {
             return None;
         }
-        let elapsed = queue.last_request.map(|last| now.saturating_duration_since(last));
+        let elapsed = queue
+            .last_request
+            .map(|last| now.saturating_duration_since(last));
         let urgent_allowed = elapsed.is_none_or(|t| t >= IMMEDIATE_KEYFRAME_SPACING);
-        let immediate = urgent_allowed && (video.request.swap(false, Ordering::AcqRel)
-            || queue.reset_retry_until.is_some_and(|deadline| now < deadline));
-        let background = matches!(queue.loss_recovery, Some(LossRecovery::Resumed { prediction_pending: true }))
-            && elapsed.is_none_or(|t| t >= RESUMED_KEYFRAME_SPACING);
+        let immediate = urgent_allowed
+            && (video.request.swap(false, Ordering::AcqRel)
+                || queue
+                    .reset_retry_until
+                    .is_some_and(|deadline| now < deadline));
+        let background = matches!(
+            queue.loss_recovery,
+            Some(LossRecovery::Resumed {
+                prediction_pending: true
+            })
+        ) && elapsed.is_none_or(|t| t >= RESUMED_KEYFRAME_SPACING);
         if !immediate && !background {
             return None;
         }
@@ -776,29 +813,45 @@ mod tests {
 
     #[test]
     fn ios_call_video_direct_startup_never_opens_capture_and_respects_user_revision() {
-        for (progress, age, due) in [(0, 0, false), (0, 4, true), (1, 4, false),
-                                      (1, 11, true), (2, 0, true)] {
+        for (progress, age, due) in [
+            (0, 0, false),
+            (0, 4, true),
+            (1, 4, false),
+            (1, 11, true),
+            (2, 0, true),
+        ] {
             let (_, ingress, _) = duplex(7, Arc::new(AtomicBool::new(true)), 0);
             let camera = ingress.camera().unwrap();
             camera.arm_direct_startup();
             assert!(camera.request(false, true, true)); // mic changed during grace
             let mic_only = camera.next().expect("send microphone state during startup");
-            assert!(mic_only.wire_enabled && mic_only.mic && !mic_only.enabled && !mic_only.startup_off);
+            assert!(
+                mic_only.wire_enabled && mic_only.mic && !mic_only.enabled && !mic_only.startup_off
+            );
             camera.complete(mic_only, true);
             assert_eq!(camera.generation(), 0);
             camera.state.lock().unwrap().startup = Some(Instant::now() - Duration::from_secs(age));
             ingress.push(frame(8, 1, true)); // a different peer cannot release startup
-            if progress != 0 { ingress.push(frame(7, 1, progress == 2)); }
+            if progress != 0 {
+                ingress.push(frame(7, 1, progress == 2));
+            }
             let pending = camera.next();
             assert_eq!(pending.is_some(), due);
             if let Some(initial_off) = pending {
-                assert!(!initial_off.enabled && !initial_off.wire_enabled && initial_off.mic && initial_off.startup_off);
+                assert!(
+                    !initial_off.enabled
+                        && !initial_off.wire_enabled
+                        && initial_off.mic
+                        && initial_off.startup_off
+                );
             }
             assert_eq!(camera.generation(), 0);
             assert!(camera.request(true, true, false));
             let user_on = camera.next().unwrap();
             assert!(user_on.enabled && !user_on.startup_off);
-            if let Some(old) = pending { camera.complete(old, true); }
+            if let Some(old) = pending {
+                camera.complete(old, true);
+            }
             assert_eq!(camera.generation(), 0);
             camera.complete(user_on, true);
             assert_eq!(camera.generation(), user_on.revision);
@@ -856,7 +909,10 @@ mod tests {
         // Two asynchronous callbacks in the same tick, but the samples
         // themselves were captured one frame period apart.
         assert!(camera.push(generation, 67, &p_slice));
-        assert_eq!(queue.try_recv().unwrap().timestamp_ms - first_frame.timestamp_ms, 67);
+        assert_eq!(
+            queue.try_recv().unwrap().timestamp_ms - first_frame.timestamp_ms,
+            67
+        );
         assert!(!camera.push(generation, 20, &p_slice));
 
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -901,16 +957,22 @@ mod tests {
     fn ios_call_video_recovers_idr_using_only_current_stream_parameters() {
         let (port, rx) = receive_only(7, Arc::new(AtomicBool::new(true)));
         let mut first = frame(7, 1, true);
-        first.payload = vec![0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce, 0, 0, 1, 0x65, 0x88];
+        first.payload = vec![
+            0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce, 0, 0, 1, 0x65, 0x88,
+        ];
         let expected = first.payload.clone();
         rx.push(first);
-        unsafe { xm_call_video_resync(&*port); }
+        unsafe {
+            xm_call_video_resync(&*port);
+        }
         let mut wrong = frame(7, 2, true);
         wrong.stream_id = 2;
         wrong.has_codec_config = false;
         wrong.payload = vec![0, 0, 1, 0x65, 0x88];
         rx.push(wrong);
-        unsafe { assert_eq!(xm_call_video_pop(&*port).len, 0); }
+        unsafe {
+            assert_eq!(xm_call_video_pop(&*port).len, 0);
+        }
         assert_eq!(rx.keyframe_request(), Some(7));
         rx.0.queue.lock().unwrap().last_request = Some(Instant::now() - Duration::from_secs(2));
         assert_eq!(rx.keyframe_request(), Some(7)); // retry even if the peer is silent
@@ -921,7 +983,10 @@ mod tests {
         unsafe {
             let result = xm_call_video_pop(&*port);
             assert_eq!((result.flags, result.len), (7, expected.len()));
-            assert_eq!(std::slice::from_raw_parts(result.bytes, result.len), &expected);
+            assert_eq!(
+                std::slice::from_raw_parts(result.bytes, result.len),
+                &expected
+            );
             xm_call_video_frame_free(result);
         }
     }
@@ -932,7 +997,9 @@ mod tests {
         let initial = Instant::now();
         let keyframe = |index| {
             let mut unit = frame(7, index, true);
-            unit.payload = vec![0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce, 0, 0, 1, 0x65, 0x88];
+            unit.payload = vec![
+                0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce, 0, 0, 1, 0x65, 0x88,
+            ];
             unit
         };
         let lost_prediction = |index| {
@@ -941,9 +1008,13 @@ mod tests {
             unit
         };
         rx.push_at(keyframe(1), initial);
-        unsafe { xm_call_video_frame_free(xm_call_video_pop(&*port)); }
+        unsafe {
+            xm_call_video_frame_free(xm_call_video_pop(&*port));
+        }
         rx.push_at(lost_prediction(3), initial);
-        unsafe { assert_eq!(xm_call_video_pop(&*port).len, 0); }
+        unsafe {
+            assert_eq!(xm_call_video_pop(&*port).len, 0);
+        }
         assert_eq!(rx.keyframe_request_at(initial), Some(7));
 
         rx.push_at(frame(7, 4, false), initial + PREDICTION_HOLD);
@@ -952,15 +1023,28 @@ mod tests {
             assert_eq!((prediction.len, prediction.flags), (100, 0));
             xm_call_video_frame_free(prediction);
         }
-        assert_eq!(rx.keyframe_request_at(initial + Duration::from_millis(1199)), None);
-        assert_eq!(rx.keyframe_request_at(initial + RESUMED_KEYFRAME_SPACING), Some(7));
+        assert_eq!(
+            rx.keyframe_request_at(initial + Duration::from_millis(1199)),
+            None
+        );
+        assert_eq!(
+            rx.keyframe_request_at(initial + RESUMED_KEYFRAME_SPACING),
+            Some(7)
+        );
         let resumed_at = initial + RESUMED_KEYFRAME_SPACING * 2;
-        assert_eq!(rx.keyframe_request_at(resumed_at), None, "do not retry into peer silence");
+        assert_eq!(
+            rx.keyframe_request_at(resumed_at),
+            None,
+            "do not retry into peer silence"
+        );
 
         rx.push_at(lost_prediction(6), resumed_at);
         unsafe {
             let prediction = xm_call_video_pop(&*port);
-            assert_eq!(prediction.flags, 0, "further loss must not reopen the startup hold");
+            assert_eq!(
+                prediction.flags, 0,
+                "further loss must not reopen the startup hold"
+            );
             assert_eq!(prediction.len, 100);
             xm_call_video_frame_free(prediction);
         }
@@ -968,8 +1052,11 @@ mod tests {
 
         rx.push_at(frame(7, 7, false), resumed_at + Duration::from_millis(20));
         rx.push_at(keyframe(8), resumed_at + Duration::from_millis(40));
-        assert_eq!(rx.keyframe_request_at(resumed_at + RESUMED_KEYFRAME_SPACING), None,
-            "an admitted full keyframe cancels pending background requests");
+        assert_eq!(
+            rx.keyframe_request_at(resumed_at + RESUMED_KEYFRAME_SPACING),
+            None,
+            "an admitted full keyframe cancels pending background requests"
+        );
         unsafe {
             xm_call_video_frame_free(xm_call_video_pop(&*port));
             let clean = xm_call_video_pop(&*port);
@@ -979,7 +1066,9 @@ mod tests {
         }
         assert!(rx.0.queue.lock().unwrap().loss_recovery.is_none());
         rx.push(frame(7, 9, false));
-        unsafe { assert_eq!(xm_call_video_pop(&*port).len, 0); }
+        unsafe {
+            assert_eq!(xm_call_video_pop(&*port).len, 0);
+        }
     }
 
     #[test]

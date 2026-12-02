@@ -172,7 +172,10 @@ impl AsyncPushConnection {
         let result = self
             .connection
             .sticker_chunk_guarded(&mut state, chunk, || {
-                exchange.check().and_then(|()| before_submit()).map_err(|error| error.context(NativeRequestNotSubmitted))
+                exchange
+                    .check()
+                    .and_then(|()| before_submit())
+                    .map_err(|error| error.context(NativeRequestNotSubmitted))
             })
             .await;
         finish_push_exchange(exchange, &state, result)
@@ -184,7 +187,12 @@ impl AsyncPushConnection {
     }
 
     /// Fetch one NewSync page and check the caller's scope at submission.
-    pub async fn sync_guarded<F>(&mut self, cursor: &[u8], scene: u32, allowed: F) -> Result<wire::SyncBatch>
+    pub async fn sync_guarded<F>(
+        &mut self,
+        cursor: &[u8],
+        scene: u32,
+        allowed: F,
+    ) -> Result<wire::SyncBatch>
     where
         F: Fn() -> Result<()>,
     {
@@ -196,7 +204,8 @@ impl AsyncPushConnection {
                 (|| {
                     allowed()?;
                     exchange.check()
-                })().map_err(|error| error.context(NativeRequestNotSubmitted))
+                })()
+                .map_err(|error| error.context(NativeRequestNotSubmitted))
             })
             .await;
         finish_push_exchange(exchange, &state, result)

@@ -195,6 +195,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var attachedSticker: AttachedSticker? = nil
     var localPicture: Bool? = nil
     var originalPhotoSource: OriginalPhotoSource? = nil
+    var imageGroupID: String? = nil
     var attachedLink: LinkCard? = nil
     var attachedForward: ForwardedRecord? = nil
     var attachedContact: SharedContactCard? = nil
@@ -1427,6 +1428,7 @@ struct InboxSnapshot: Codable, Equatable {
     var foregroundRestoreBinding: String?
     var unmutedObservedAt: [String: Date]?
     var composerDrafts: [String: SavedComposerDraft]?
+    var deletedConversations: Set<String>?
 
     static let maxComposerDrafts = 48
     static let maxDeletedFriendRequestIdentities = 8192
@@ -1468,9 +1470,18 @@ struct InboxSnapshot: Codable, Equatable {
                 activeBytes += command.payload.count
                 deferred.append(command)
             } else {
-                guard archive.count < DeferredProjectionBudget.archiveItems,
-                      saved.payload.count <= DeferredProjectionBudget.archiveBytes - archivedBytes
-                else { throw InboxError.overLimit }
+                // A single deferred command larger than the entire overflow budget
+                // cannot be reprojected later; drop it instead of wedging sync.
+                guard saved.payload.count <= DeferredProjectionBudget.archiveBytes else { continue }
+                while archive.count >= DeferredProjectionBudget.archiveItems ||
+                        saved.payload.count > DeferredProjectionBudget.archiveBytes - archivedBytes {
+                    // Evict oldest non-message (kind != 5) deferred records first
+                    // since local projection repair only reprojects kind == 5.
+                    let victimIndex = archive.firstIndex(where: { $0.kind != 5 }) ?? 0
+                    let evicted = archive.remove(at: victimIndex)
+                    indexed.remove(evicted)
+                    archivedBytes -= evicted.payload.count
+                }
                 indexed.insert(saved)
                 archivedBytes += saved.payload.count
                 archive.append(saved)
@@ -1916,6 +1927,7 @@ final class DemoStore {
     }
 
     @ObservationIgnored private var deferredLocalRead = Set<String>()
+    @ObservationIgnored private var deferredVisibleReads = Set<MessageKey>()
     @ObservationIgnored private var scopedChangedThreads: Set<String>?
     @ObservationIgnored private var scopedSummaryChanges: SQLiteInbox.Summary?
     private var fullTimelineRevision = UUID()
@@ -2189,10 +2201,24 @@ final class DemoStore {
     }
 
     var chats: [Chat] {
-        let seed = source == nil ? [] : knownChats
+        let deleted = snapshot.deletedConversations ?? []
+        let seed = (source == nil ? [] : knownChats).filter { !deleted.contains($0.id) }
         let known = Set(seed.map(\.id))
+        let pinnedDirectoryIDs = Set((snapshot.directory?.contacts.keys.map { $0 } ?? [])
+            .filter { id in
+                id != boundAccount && !id.isEmpty && isPinned(id) &&
+                    !deleted.contains(id) && !isContactRemoved(id) && !isGroupDeparted(id)
+            })
+        let pinnedPreferenceIDs = Set((snapshot.threadPreferences?.keys.map { $0 } ?? [])
+            .filter { id in
+                id != boundAccount && !id.isEmpty && isPinned(id) &&
+                    !deleted.contains(id) && !isContactRemoved(id) && !isGroupDeparted(id)
+            })
         let discovered = knownConversationIDs()
-            .union(snapshot.directory?.createdRooms ?? []).subtracting(known)
+            .union((snapshot.directory?.createdRooms ?? []).subtracting(deleted))
+            .union(pinnedDirectoryIDs)
+            .union(pinnedPreferenceIDs)
+            .subtracting(known)
         return seed + discovered.sorted().map(describe)
     }
 
@@ -2302,6 +2328,114 @@ final class DemoStore {
             !isGroupDeparted(id) && !isGroupDeparturePending(id)
     }
 
+    @discardableResult
+    func saveContactLabels(_ labels: [ContactLabel]) -> Bool {
+        guard source == nil, isOpen, labels.count <= 4_096, labels.allSatisfy(\.isValid) else { return false }
+        var seen: Set<UInt32> = []
+        let deduped = labels.filter { seen.insert($0.id).inserted }
+        var directory = snapshot.directory ?? .init()
+        if directory.contactLabels == deduped { return true }
+        directory.contactLabels = deduped
+        return edit { $0.directory = directory }
+    }
+
+    func contactLabels() -> [ContactLabel] {
+        (snapshot.directory?.contactLabels ?? []).sorted {
+            let cmp = $0.name.localizedStandardCompare($1.name)
+            return cmp == .orderedSame ? $0.id < $1.id : cmp == .orderedAscending
+        }
+    }
+
+    func directContactsForPicker(_ query: String = "") -> [Chat] {
+        (categorizedDirectory(query)[.direct] ?? []).filter {
+            !isContactRemoved($0.id) && contactRemovalAttempt(for: $0.id) == nil
+        }
+    }
+
+    func contacts(inLabel labelID: UInt32, query: String = "") -> [Chat] {
+        guard labelID != 0 else { return [] }
+        return directContactsForPicker(query).filter {
+            snapshot.directory?.contacts[$0.id]?.labelIds?.contains(labelID) == true
+        }
+    }
+
+    func contactIDs(inLabels labelIDs: Set<UInt32>) -> Set<String> {
+        guard !labelIDs.isEmpty else { return [] }
+        var result: Set<String> = []
+        for chat in directContactsForPicker() {
+            if let ids = snapshot.directory?.contacts[chat.id]?.labelIds,
+               ids.contains(where: { labelIDs.contains($0) }) {
+                result.insert(chat.id)
+            }
+        }
+        return result
+    }
+
+    func labels(forContact peerID: String) -> [ContactLabel] {
+        guard let ids = snapshot.directory?.contacts[peerID]?.labelIds, !ids.isEmpty else { return [] }
+        let byID = Dictionary(uniqueKeysWithValues: (snapshot.directory?.contactLabels ?? []).map { ($0.id, $0) })
+        return ids.compactMap { byID[$0] }
+    }
+
+    func pendingContactLabelPeers(limit: Int = 2000, excluding: Set<String> = []) -> [String] {
+        guard source == nil, isOpen else { return [] }
+        let directory = snapshot.directory ?? .init()
+        let knownPeers = directoryNamePeers(directory)
+        return directContactsForPicker()
+            .map(\.id)
+            .filter { id in
+                !id.contains("@") && !excluding.contains(id) && directory.contacts[id]?.labelIds == nil &&
+                    permitsDirectoryNameLookup(id, knownPeers: knownPeers)
+            }
+            .prefix(max(0, limit))
+            .map { $0 }
+    }
+
+    @discardableResult
+    func rememberContactLabels(_ rows: [ContactProfile], requested: [String]) -> Bool {
+        let peers = Set(requested)
+        guard source == nil, isOpen, (1...2).contains(peers.count), requested.count == peers.count,
+              Set(rows.map(\.id)).count == rows.count,
+              rows.allSatisfy({ peers.contains($0.id) && $0.hasValidNames }) else { return false }
+        var directory = snapshot.directory ?? .init()
+        let knownPeers = directoryNamePeers(directory)
+        guard peers.allSatisfy({ permitsDirectoryNameLookup($0, knownPeers: knownPeers) }) else { return false }
+        var changed = false
+        for row in rows {
+            let original = directory.contacts[row.id]
+            let nextLabelIds = row.labelIds ?? []
+            let updated: ContactProfile
+            if var preserved = original {
+                if preserved.preferredName != row.id,
+                   preserved.displayName != preserved.alias || preserved.remark != nil {
+                    preserved.businessKind = row.businessKind ?? preserved.businessKind
+                    preserved.labelIds = nextLabelIds
+                    preserved.pinned = row.pinned ?? preserved.pinned
+                    preserved.muted = row.muted ?? preserved.muted
+                    updated = preserved
+                } else {
+                    var next = row
+                    if next.businessKind == nil { next.businessKind = preserved.businessKind }
+                    if next.pinned == nil { next.pinned = preserved.pinned }
+                    if next.muted == nil { next.muted = preserved.muted }
+                    next.labelIds = nextLabelIds
+                    updated = next
+                }
+            } else if directory.contacts.count < 10_000 {
+                var inserted = row
+                inserted.labelIds = nextLabelIds
+                updated = inserted
+            } else {
+                continue
+            }
+            if original != updated {
+                directory.contacts[row.id] = updated
+                changed = true
+            }
+        }
+        return !changed || edit { $0.directory = directory }
+    }
+
     func contactsReappearingInDirectory() -> [String] {
         guard let directory = snapshot.directory else { return [] }
         return (directory.removedContacts ?? []).intersection(directory.identities).sorted()
@@ -2347,7 +2481,8 @@ final class DemoStore {
         let known = directory.contacts[id]
         let legacyAlias = known.map { $0.remark == nil && $0.displayName == $0.alias && $0.displayName != id } ?? false
         let needsType = known?.businessKind == nil && ConversationCategory.peerFamily(id) == 3
-        return (known == nil || known?.preferredName == id || legacyAlias || needsType) &&
+        let needsPinState = known?.pinned == nil && (!id.contains("@") || id.hasSuffix("@chatroom"))
+        return (known == nil || known?.preferredName == id || legacyAlias || needsType || needsPinState) &&
             (known != nil || directory.contacts.count < 10_000) && permitsDirectoryNameLookup(id, knownPeers: knownPeers)
     }
 
@@ -2394,9 +2529,23 @@ final class DemoStore {
                 // A classification-only lookup must not replace a saved name
                 // with a sparse business record.
                 previous.businessKind = row.businessKind ?? previous.businessKind
+                previous.labelIds = row.labelIds ?? previous.labelIds
+                previous.pinned = row.pinned ?? previous.pinned
+                previous.muted = row.muted ?? previous.muted
                 updated = previous
-            } else if updated.businessKind == nil {
-                updated.businessKind = previous?.businessKind
+            } else {
+                if updated.businessKind == nil {
+                    updated.businessKind = previous?.businessKind
+                }
+                if updated.labelIds == nil {
+                    updated.labelIds = previous?.labelIds
+                }
+                if updated.pinned == nil {
+                    updated.pinned = previous?.pinned
+                }
+                if updated.muted == nil {
+                    updated.muted = previous?.muted
+                }
             }
             if previous != updated {
                 directory.contacts[row.id] = updated
@@ -2674,7 +2823,12 @@ final class DemoStore {
                 directory.removedContacts?.remove(peer)
             }
             if row.member == true || isKnownIdentity(peer) {
-                directory.contacts[peer] = row.profile
+                var mergedProfile = row.profile
+                if let preferences = row.preferences {
+                    if let p = preferences.pinned { mergedProfile.pinned = p }
+                    if let m = preferences.muted { mergedProfile.muted = m }
+                }
+                directory.contacts[peer] = mergedProfile
                 state.directory = directory
             }
             if let preferences = row.preferences, directory.removedContacts?.contains(peer) != true,
@@ -2855,6 +3009,11 @@ final class DemoStore {
                 state.threadPreferences = preferences
                 state.recordNotificationPreference(read)
             }
+            if var contact = state.directory?.contacts[id] {
+                if let pinned = read.pinned { contact.pinned = pinned }
+                if let muted = read.muted { contact.muted = muted }
+                state.directory?.contacts[id] = contact
+            }
             if activeThreadPreference?.thread != id {
                 state.threadPreferenceAttempts?.removeAll { $0.thread == id && read.matches($0) }
             }
@@ -2885,6 +3044,14 @@ final class DemoStore {
             if let observed = result.observed {
                 state.threadPreferences?[id] = observed
                 state.recordNotificationPreference(observed)
+                if observed.pinned == true {
+                    state.deletedConversations?.remove(id)
+                }
+                if var contact = state.directory?.contacts[id] {
+                    if let pinned = observed.pinned { contact.pinned = pinned }
+                    if let muted = observed.muted { contact.muted = muted }
+                    state.directory?.contacts[id] = contact
+                }
             }
             if result.status != .needsReview { state.threadPreferenceAttempts?.removeAll { $0 == attempt } }
         }
@@ -3278,12 +3445,12 @@ final class DemoStore {
         return storedRow(row.key)?.delivery?.phase ?? .needsReview
     }
 
-    var mediaDownloadPolicy: MediaDownloadPolicy { (snapshot.mediaDownloadPolicy ?? .init()).wifiOnly }
+    var mediaDownloadPolicy: MediaDownloadPolicy { snapshot.mediaDownloadPolicy ?? .init() }
 
     @discardableResult
     func saveMediaDownloadPolicy(_ policy: MediaDownloadPolicy) -> Bool {
         guard source == nil, policy.isValid else { return false }
-        return edit { $0.mediaDownloadPolicy = policy.wifiOnly }
+        return edit { $0.mediaDownloadPolicy = policy }
     }
 
     private var syncedMessagesByKey: [MessageKey: ChatMessage] {
@@ -3509,7 +3676,10 @@ final class DemoStore {
         var serviceKeys = Set<MessageKey>()
         for row in rows {
             keys.insert(row.key)
-            if let quote = row.quoteKey { keys.insert(quote) }
+            if let quote = row.quoteKey {
+                keys.insert(quote)
+                serviceKeys.insert(quote)
+            }
             if row.outgoing { serviceKeys.insert(row.serviceKey) }
         }
         timelineRows = timelineRows.filter { keys.contains($0.key) }
@@ -3871,12 +4041,25 @@ final class DemoStore {
         var original: ChatMessage?
     }
 
+    private func localQuoteOriginal(_ key: MessageKey, thread: String, cachedOnly: Bool = false) -> ChatMessage? {
+        if let synced = localReadMessage(key, thread: thread, cachedOnly: cachedOnly) {
+            return synced
+        }
+        guard key.threadID == thread, canReadLocalThread(thread), !isRecalled(key) else { return nil }
+        return serviceRows(key, cachedOnly: cachedOnly).first { row in
+            row.threadID == thread && row.isLocal && row.outgoing
+                && row.delivery?.phase == .accepted
+                && row.serviceKey == key
+                && !isRecalled(row.serviceKey)
+        }
+    }
+
     func quoteContext(for message: ChatMessage, cachedOnly: Bool = false) -> QuoteContext? {
         guard let target = message.quoteKey, canReadLocalThread(message.threadID),
               !isRecalled(message.serviceKey) else { return nil }
         if isRecalled(target) { return .init(state: .recalled) }
         if snapshot.quoteBlockedThreads?.contains(target.threadID) == true { return .init(state: .unverified) }
-        let original = localReadMessage(target, thread: message.threadID, cachedOnly: cachedOnly)
+        let original = localQuoteOriginal(target, thread: message.threadID, cachedOnly: cachedOnly)
         if let excerpt = message.embeddedQuote, excerpt.isValid {
             return .init(state: .embedded, excerpt: excerpt, original: original)
         }
@@ -4213,9 +4396,13 @@ final class DemoStore {
     }
 
     func unread(in id: String) -> Int { snapshot.unread[id, default: 0] }
-    func isPinned(_ id: String) -> Bool { threadPreferences(for: id)?.pinned ?? snapshot.pinned.contains(id) }
+    func isPinned(_ id: String) -> Bool {
+        threadPreferences(for: id)?.pinned ?? snapshot.directory?.contacts[id]?.pinned ?? snapshot.pinned.contains(id)
+    }
 
-    func isMuted(_ id: String) -> Bool { threadPreferences(for: id)?.muted == true }
+    func isMuted(_ id: String) -> Bool {
+        threadPreferences(for: id)?.muted ?? (snapshot.directory?.contacts[id]?.muted == true)
+    }
 
     func pendingConversationMetadata(excluding: Set<String> = []) -> [String] {
         chats.lazy.map(\.id).filter {
@@ -4686,6 +4873,72 @@ final class DemoStore {
         invalidateSentMediaPreviews()
     }
 
+    func allConversationKeys(in thread: String) throws -> Set<MessageKey> {
+        if usesIndexedHistory {
+            guard let database = sqliteInbox, let generation = inboxGeneration else {
+                throw InboxError.conflictingReplay
+            }
+            return try database.allMessageKeys(in: thread, account: boundAccount, generation: generation)
+        }
+        var keys: Set<MessageKey> = []
+        for row in snapshot.messages where row.threadID == thread {
+            keys.insert(row.key)
+            keys.insert(row.serviceKey)
+        }
+        return keys
+    }
+
+    func commitConversationDeletion(thread: String, removedKeys: Set<MessageKey>) throws {
+        guard !receiveCommitInProgress, !thread.isEmpty,
+              !activeText.contains(where: { $0.threadID == thread })
+        else { throw InboxError.conflictingReplay }
+        attachmentDrafts.removeValue(forKey: thread)
+        var next = usesIndexedHistory ? snapshot.metadata() : snapshot
+        next.unread.removeValue(forKey: thread)
+        next.readCutoffs?.removeValue(forKey: thread)
+        next.readAttempts?.removeValue(forKey: thread)
+        next.pinned.remove(thread)
+        next.composerDrafts?.removeValue(forKey: thread)
+        next.directory?.createdRooms?.remove(thread)
+        next.unmutedObservedAt?.removeValue(forKey: thread)
+        var deleted = next.deletedConversations ?? []
+        deleted.insert(thread)
+        next.deletedConversations = deleted
+        next.unreadMessageKeys = next.unreadMessageKeys.map { $0.filter { $0.threadID != thread } }
+        next.recalled = next.recalled.map { $0.filter { $0.threadID != thread } }
+        next.localRecallHistory?.remove(removedKeys)
+        next.recallAttempts?.removeAll { $0.key.threadID == thread }
+        Self.storeUnread(Self.exactUnread(in: snapshot).filter { $0.threadID != thread }, in: &next)
+
+        if usesIndexedHistory {
+            guard let database = sqliteInbox, let generation = inboxGeneration else {
+                throw InboxError.conflictingReplay
+            }
+            try next.validate(for: boundAccount, sqlite: true, partialRows: true)
+            let committed = try database.deleteConversation(next, thread: thread, generation: generation)
+            inboxGeneration = committed
+            conversationIndex = nil
+            databaseSummary = nil
+            scopedChangedThreads = [thread]
+            scopedSummaryChanges = nil
+            snapshot = database.deferHistory(next, generation: committed)
+            scopedChangedThreads = nil
+            invalidateSentMediaPreviews()
+        } else {
+            next.messages.removeAll { $0.threadID == thread }
+            try next.validate(for: boundAccount)
+            conversationIndex = nil
+            snapshot = next
+            invalidateSentMediaPreviews()
+        }
+    }
+
+    func deleteLocalConversation(_ thread: String) {
+        guard source != nil, !thread.isEmpty else { return }
+        let keys = (try? allConversationKeys(in: thread)) ?? []
+        try? commitConversationDeletion(thread: thread, removedKeys: keys)
+    }
+
     func privateRecallIDs(in thread: String) -> Set<String> {
         Set((snapshot.recalled ?? []).lazy.filter { $0.threadID == thread }.map(\.serverOrLocalID))
     }
@@ -4810,6 +5063,9 @@ final class DemoStore {
             }
             try apply(page, to: &staged, known: &known, countUnread: true, sqlite: database != nil,
                       partialRows: narrow, knownThreads: knownThreads)
+            for row in page.messages {
+                staged.deletedConversations?.remove(row.threadID)
+            }
         }
         staged.syncContinuation = batch.continuation
         let hasWrite = staged != working
@@ -4845,10 +5101,13 @@ final class DemoStore {
         receiveCommitInProgress = false
         let reads = deferredLocalRead
         deferredLocalRead.removeAll()
+        let visibleReads = deferredVisibleReads
+        deferredVisibleReads.removeAll()
         let drafts = deferredDraftWrites
         deferredDraftWrites.removeAll()
         guard permitLocalEdits else { return }
         for thread in reads { markRead(thread) }
+        for key in visibleReads { _ = markVisibleMessageRead(key) }
         for action in drafts.values { action() }
     }
 
@@ -5157,10 +5416,12 @@ final class DemoStore {
                 if merged.groupSenderID == nil { merged.groupSenderID = message.groupSenderID }
                 if merged.mentionIDs == nil { merged.mentionIDs = message.mentionIDs }
                 if merged.embeddedQuote == nil { merged.embeddedQuote = message.embeddedQuote }
+                if merged.imageGroupID == nil { merged.imageGroupID = message.imageGroupID }
                 var confirmed = message
                 if confirmed.groupSenderID == nil { confirmed.groupSenderID = previous.groupSenderID }
                 if confirmed.mentionIDs == nil { confirmed.mentionIDs = previous.mentionIDs }
                 if confirmed.embeddedQuote == nil { confirmed.embeddedQuote = previous.embeddedQuote }
+                if confirmed.imageGroupID == nil { confirmed.imageGroupID = previous.imageGroupID }
                 if previous.applicationMessage?.subtype == 40, previous.isUnsupportedApplicationMessage,
                    previous.applicationMessage?.expansionPacket == nil, message.pendingCardPacket != nil,
                    message.applicationMessage?.subtype == 40 {
@@ -5636,6 +5897,39 @@ final class DemoStore {
         state.unread = Dictionary(grouping: keys, by: \.threadID).mapValues(\.count)
     }
 
+    /// Visibility acknowledgements are exact message keys, never a conversation-wide cutoff.
+    func retainedMoments() async throws -> [SQLiteInbox.LocalRecord] {
+        guard isOpen, let sqliteInbox else { throw InboxError.missingDatabase }
+        let owner = boundAccount
+        let rows = try await Task.detached(priority: .userInitiated) { try sqliteInbox.momentsRecords(owner) }.value
+        guard isOpen, boundAccount == owner else { throw InboxError.conflictingReplay }
+        return rows
+    }
+    func persistMoments(_ rows: [(SQLiteInbox.LocalRecord, Int64)]) async throws {
+        guard isOpen, let sqliteInbox else { throw InboxError.missingDatabase }
+        let owner = boundAccount
+        try await Task.detached(priority: .utility) { try sqliteInbox.upsertMoments(owner, rows: rows) }.value
+        guard isOpen, boundAccount == owner else { throw InboxError.conflictingReplay }
+    }
+    func deleteMoments(_ ids: [String]) async throws {
+        guard !ids.isEmpty, isOpen, let sqliteInbox else { return }
+        let owner = boundAccount
+        try await Task.detached(priority: .utility) { try sqliteInbox.deleteMoments(owner, ids: ids) }.value
+        guard isOpen, boundAccount == owner else { throw InboxError.conflictingReplay }
+    }
+
+    func isUnreadMessage(_ key: MessageKey) -> Bool { Self.exactUnread(in: snapshot).contains(key) }
+
+    @discardableResult
+    func markVisibleMessageRead(_ key: MessageKey) -> Bool {
+        guard isOpen, isUnreadMessage(key),
+              let row = storedRow(key), !row.outgoing, !row.isLocal, !row.isSystemNotice else { return false }
+        if receiveCommitInProgress { deferredVisibleReads.insert(key); return false }
+        return edit { state in
+            Self.storeUnread(Self.exactUnread(in: state).subtracting([key]), in: &state)
+        }
+    }
+
     func markRead(_ id: String) {
         guard unread(in: id) > 0 else { return }
         if receiveCommitInProgress { deferredLocalRead.insert(id); return }
@@ -5716,7 +6010,11 @@ final class DemoStore {
     func togglePin(_ id: String) {
         guard chats.contains(where: { $0.id == id }) else { return }
         edit {
-            if !$0.pinned.insert(id).inserted { $0.pinned.remove(id) }
+            if !$0.pinned.insert(id).inserted {
+                $0.pinned.remove(id)
+            } else {
+                $0.deletedConversations?.remove(id)
+            }
         }
     }
 
@@ -5794,6 +6092,7 @@ final class DemoStore {
         // must leave both the draft and the old outbox exactly as they were.
         return edit { state in
             state.messages.append(row)
+            state.deletedConversations?.remove(recipient)
             if case .editor = draft { state.composerDrafts?.removeValue(forKey: recipient) }
         } ? row.key : nil
     }
@@ -6275,7 +6574,8 @@ final class DemoStore {
     func sendAttachmentDraft(in thread: String, revision: UUID, order: [UUID], confirmedRecipient: String,
                              using driver: any PictureSubmissionDriver & FileSubmissionDriver & VideoSubmissionDriver,
                              diskDriver: (any DiskFileSubmissionDriver)?, text: AttachmentBatchText? = nil,
-                             textDriver: (any TextSubmissionDriver)? = nil, didQueueText: () -> Void = {},
+                             textDriver: (any TextSubmissionDriver)? = nil, imageGroupID: String? = nil,
+                             didQueueText: () -> Void = {},
                              permits: @escaping () -> Bool) async -> AttachmentBatchResult {
         guard let current = attachmentDraft(in: thread), current.id == revision,
               let selected = current.reviewing(order) else { return .notStarted }
@@ -6306,7 +6606,7 @@ final class DemoStore {
         } else { leadingText = nil }
         return await sendStagedAttachments(selected.items, kind: .mixed, to: thread, confirmed: confirmedRecipient,
                                             account: driver.account, photo: driver, video: driver, file: driver,
-                                            disk: diskDriver, leadingText: leadingText,
+                                            disk: diskDriver, imageGroupID: imageGroupID, leadingText: leadingText,
                                             permits: { canContinue && permits() }) {
             guard self.attachmentDrafts[thread]?.id == revision else { return false }
             if let text {
@@ -6351,6 +6651,7 @@ final class DemoStore {
                                        video: (any VideoSubmissionDriver)? = nil,
                                        file: (any FileSubmissionDriver)? = nil,
                                        disk: (any DiskFileSubmissionDriver)? = nil,
+                                       imageGroupID: String? = nil,
                                        leadingText: (() async -> MediaSendResult)? = nil,
                                        permits: () -> Bool, claim: () -> Bool = { true }) async -> AttachmentBatchResult {
         guard items.allSatisfy({ item in
@@ -6382,7 +6683,11 @@ final class DemoStore {
                 preview = .file(payload)
             }
             return await performMediaSend(to: recipient, confirmed: confirmed, account: account,
-                                          media: media, now: .now, preview: preview) { delivery in
+                                          media: media, now: .now, preview: preview,
+                                          imageGroupID: {
+                                              if case .picture = item { return imageGroupID }
+                                              return nil
+                                          }()) { delivery in
                 guard permits(), !Task.isCancelled else { return .notSubmitted }
                 switch item {
                 case .picture(let payload):
@@ -6815,6 +7120,7 @@ final class DemoStore {
                                   reviewed: ReviewedMediaSend? = nil,
                                   retrying: ManualMediaRetry? = nil, preview: SentMediaSource? = nil,
                                   privateMessage: Bool = false,
+                                  imageGroupID: String? = nil,
                                   submit: (TextDelivery) async -> TextSubmissionOutcome) async -> MediaSendResult {
         let time = now.timeIntervalSince1970.rounded(.down)
         guard source != nil || PrivateThread(account: boundAccount, peer: recipient).enabled == privateMessage else { return .notStarted }
@@ -6857,7 +7163,8 @@ final class DemoStore {
         case .picture(let original, let fingerprint):
             if source == nil, reviewed == nil { record.manualPictureFingerprint = fingerprint }
             row = .init(id: id, threadID: recipient, body: "图片", outgoing: true,
-                        timestamp: time, delivery: record, localPicture: true, originalPhotoSource: original)
+                        timestamp: time, delivery: record, localPicture: true, originalPhotoSource: original,
+                        imageGroupID: imageGroupID)
         case .file(let summary, let manualDigest):
             if source == nil, reviewed == nil, summary.sourceSHA256 == nil { record.manualFileSHA256 = manualDigest }
             row = .init(id: id, threadID: recipient, body: "文件", outgoing: true,
@@ -6880,6 +7187,7 @@ final class DemoStore {
         guard edit({ state in
             if let retryIndex { state.messages[retryIndex].delivery?.retryOperation = record.operation }
             state.messages.append(row)
+            state.deletedConversations?.remove(recipient)
         }) else { return .notStarted }
         let key = row.key
         activeText.insert(key)

@@ -443,6 +443,24 @@ pub(crate) fn generate_rsa_1024_public_pem() -> Result<Vec<u8>> {
     Ok(pem.into_bytes())
 }
 
+pub(crate) fn rsa_pkcs1_v15_encrypt(
+    modulus_be: &[u8],
+    exponent_be: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    use rsa::{traits::PublicKeyParts, BigUint, Pkcs1v15Encrypt, RsaPublicKey};
+    let n = BigUint::from_bytes_be(modulus_be);
+    let e = BigUint::from_bytes_be(exponent_be);
+    let key = RsaPublicKey::new(n, e).map_err(|_| CryptoBackendError)?;
+    ensure!(key.size() == modulus_be.len(), CryptoBackendError);
+    let mut rng = OsGetRandom;
+    let out = key
+        .encrypt(&mut rng, Pkcs1v15Encrypt, plaintext)
+        .map_err(|_| CryptoBackendError)?;
+    ensure!(out.len() == modulus_be.len(), CryptoBackendError);
+    Ok(out)
+}
+
 pub(crate) enum Ecdh {
     P224(p224::SecretKey),
     P256(p256::SecretKey),

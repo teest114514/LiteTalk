@@ -20,7 +20,7 @@ use std::{
 
 const MAX_PARTITIONS: usize = 512;
 const MAX_NAL_UNITS: usize = 2048;
-const MAX_DECODED_PIXELS: u64 = 16_777_216;
+const MAX_DECODED_PIXELS: u64 = 33_554_432;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct WxgfPartition {
@@ -111,8 +111,8 @@ fn partition(bytes: &[u8]) -> Result<WxgfPartition> {
     ensure!(
         width > 0
             && height > 0
-            && width <= 4096
-            && height <= 4096
+            && width <= 16384
+            && height <= 16384
             && u64::from(width) * u64::from(height) <= MAX_DECODED_PIXELS,
         "image_decode_limit"
     );
@@ -427,7 +427,7 @@ mod tests {
             assert!(partition(&bytes).is_err());
         }
         let mut dimensions = FIXTURE.to_vec();
-        dimensions[7..9].copy_from_slice(&4097u16.to_be_bytes());
+        dimensions[7..9].copy_from_slice(&16385u16.to_be_bytes());
         assert_eq!(
             partition(&dimensions).err().unwrap().to_string(),
             "image_decode_limit"

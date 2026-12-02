@@ -163,16 +163,16 @@ fn inspect_jpeg(bytes: &[u8]) -> Result<ImageInspection> {
             .map_err(|_| failed())?;
     let pixels = u64::from(width) * u64::from(height);
     ensure!(
-        width > 0 && height > 0 && width <= 8192 && height <= 8192 && pixels <= 64_000_000,
+        width > 0 && height > 0 && width <= 32768 && height <= 32768 && pixels <= 64_000_000,
         "image_decode_limit"
     );
     if pixels <= FULL_DECODE_PIXELS {
         let mut reader =
             image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Jpeg);
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(64 * 1024 * 1024);
+        limits.max_image_width = Some(32768);
+        limits.max_image_height = Some(32768);
+        limits.max_alloc = Some(128 * 1024 * 1024);
         reader.limits(limits);
         let decoded = reader.decode().map_err(|_| failed())?;
         ensure!(
@@ -215,11 +215,11 @@ pub(crate) fn inspect_standard_image(bytes: &[u8]) -> Result<ImageInspection> {
         return inspect_jpeg(bytes);
     }
     ensure!(bytes.len() <= 16 * 1024 * 1024, "image_size_limit");
-    let limits = || {
+    let still_limits = || {
         let mut l = image::Limits::default();
-        l.max_image_width = Some(4096);
-        l.max_image_height = Some(4096);
-        l.max_alloc = Some(64 * 1024 * 1024);
+        l.max_image_width = Some(32768);
+        l.max_image_height = Some(32768);
+        l.max_alloc = Some(128 * 1024 * 1024);
         l
     };
     let mut frames = 0u32;
@@ -240,11 +240,18 @@ pub(crate) fn inspect_standard_image(bytes: &[u8]) -> Result<ImageInspection> {
         height = height.max(h);
         Ok(())
     };
+    let anim_limits = || {
+        let mut l = image::Limits::default();
+        l.max_image_width = Some(4096);
+        l.max_image_height = Some(4096);
+        l.max_alloc = Some(64 * 1024 * 1024);
+        l
+    };
     let mime = match format {
         image::ImageFormat::Gif => {
             ensure!(gif_has_trailer(bytes), "gif_trailer_missing");
             let mut decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
-            decoder.set_limits(limits())?;
+            decoder.set_limits(anim_limits())?;
             for frame in decoder.into_frames() {
                 count(frame)?;
             }
@@ -262,15 +269,16 @@ pub(crate) fn inspect_standard_image(bytes: &[u8]) -> Result<ImageInspection> {
             ensure!(encoded_length % 2 == 0, "webp_length_invalid");
             let mut decoder =
                 image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes[..encoded_length]))?;
-            decoder.set_limits(limits())?;
             if decoder.has_animation() {
+                decoder.set_limits(anim_limits())?;
                 for frame in decoder.into_frames() {
                     count(frame)?;
                 }
             } else {
+                decoder.set_limits(still_limits())?;
                 let (w, h) = decoder.dimensions();
                 ensure!(
-                    w > 0 && h > 0 && w as u64 * h as u64 <= 4_000_000,
+                    w > 0 && h > 0 && w <= 32768 && h <= 32768 && w as u64 * h as u64 <= 32_000_000,
                     "image_decode_limit"
                 );
                 image::DynamicImage::from_decoder(decoder)
@@ -284,14 +292,18 @@ pub(crate) fn inspect_standard_image(bytes: &[u8]) -> Result<ImageInspection> {
         image::ImageFormat::Png => {
             ensure!(png_has_end_chunk(bytes), "png_trailer_missing");
             let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-            reader.limits(limits());
+            reader.limits(still_limits());
             let decoded = reader
                 .decode()
                 .map_err(|_| anyhow::anyhow!("image_decode_failed"))?;
             width = decoded.width();
             height = decoded.height();
             ensure!(
-                width > 0 && height > 0 && width as u64 * height as u64 <= 16_777_216,
+                width > 0
+                    && height > 0
+                    && width <= 32768
+                    && height <= 32768
+                    && width as u64 * height as u64 <= 32_000_000,
                 "image_decode_limit"
             );
             frames = 1;
@@ -446,19 +458,20 @@ mod tests {
                 .unwrap();
             bytes.into_inner()
         };
-        // Past the 4,096-pixel edge, then past the full-decode pixel count.
-        for (width, height) in [(5000, 16), (8192, 2064)] {
+        // Past the 4,096-pixel edge, then past the full-decode pixel count and tall screenshots.
+        for (width, height) in [(5000, 16), (8192, 2064), (600, 9000)] {
             let inspection = inspect_image(&encode(width, height, image::ImageFormat::Jpeg));
             let inspection = inspection.unwrap();
             assert_eq!((inspection.width, inspection.height), (width, height));
             assert_eq!(inspection.content_type, "image/jpeg");
         }
-        let too_wide = encode(8193, 16, image::ImageFormat::Jpeg);
+        let too_wide = encode(32769, 16, image::ImageFormat::Jpeg);
         assert!(inspect_image(&too_wide).is_err());
         let mut truncated = encode(8192, 2064, image::ImageFormat::Jpeg);
         truncated.truncate(truncated.len() / 2);
         assert!(inspect_image(&truncated).is_err());
-        assert!(inspect_image(&encode(5000, 16, image::ImageFormat::Png)).is_err());
+        let tall_png = inspect_image(&encode(400, 5000, image::ImageFormat::Png)).unwrap();
+        assert_eq!((tall_png.width, tall_png.height), (400, 5000));
     }
     #[test]
     fn jpeg_with_trailing_data_decodes_without_changing_source_bytes() {

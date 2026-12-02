@@ -5,6 +5,7 @@ public final class RustSession: @unchecked Sendable {
     private enum SessionError: Error { case invalidProfile }
     let handle: OpaquePointer
     let queue = DispatchQueue(label: "dev.agentwechat.xiaomei.native-session", qos: .userInitiated)
+    let momentsQueue = DispatchQueue(label: "dev.agentwechat.xiaomei.moments-media", qos: .utility)
 
     public init(profile: Data, installation: UUID? = nil, directVault: Data? = nil, discovery: Bool = false) throws {
         let raw = profile.withUnsafeBytes { profileBytes in

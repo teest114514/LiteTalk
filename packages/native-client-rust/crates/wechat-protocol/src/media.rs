@@ -44,7 +44,9 @@ const MAX_SMALL_VIDEO_REPLY_BYTES: usize = 50 * 1024 * 1024;
 mod large_cdn_config;
 #[path = "large_file.rs"]
 mod large_file;
-pub use large_cdn_config::{decode_large_cdn_config, LargeCdnRoute};
+pub use large_cdn_config::{
+    decode_large_cdn_config, decode_sns_normal_cdn_config, LargeCdnRoute, SnsNormalCdnRoute,
+};
 #[path = "avatar.rs"]
 mod avatar;
 pub use avatar::*;
@@ -1173,9 +1175,7 @@ impl<'a> AsyncCdnSession<'a> {
                     }
                     retried_interruption |= interrupted;
                     let retry_same_ip = interrupted
-                        || (!prefer_failover
-                            && self.had_success_on_current_ip
-                            && !retried_same_ip);
+                        || (!prefer_failover && self.had_success_on_current_ip && !retried_same_ip);
                     if retry_same_ip {
                         retried_same_ip = true;
                     } else if self.endpoints.len() > 1 {
@@ -1395,8 +1395,14 @@ impl CdnClient {
     ) -> Result<DownloadReceipt> {
         let mut session = self.async_session(http, clock);
         self.download_on_route_async(
-            descriptor, DownloadRoute::VerifiedJpeg, clock, progress, &mut session, sink,
-        ).await
+            descriptor,
+            DownloadRoute::VerifiedJpeg,
+            clock,
+            progress,
+            &mut session,
+            sink,
+        )
+        .await
     }
 
     /// Download a storage object, as the official client does for sticker pack
@@ -1835,7 +1841,8 @@ impl<'a> DownloadState<'a> {
         let voice = matches!(route, DownloadRoute::Voice);
         let verified_jpeg = matches!(route, DownloadRoute::VerifiedJpeg);
         ensure!(
-            !verified_jpeg || (descriptor.quality == MediaQuality::Original && !descriptor.strict_size),
+            !verified_jpeg
+                || (descriptor.quality == MediaQuality::Original && !descriptor.strict_size),
             "Invalid JPEG derivative descriptor"
         );
         if let Some(key) = storage_key {
@@ -2056,10 +2063,13 @@ impl<'a> DownloadState<'a> {
         }
         if self.verified_jpeg {
             if reply.contains_key("rawfilemd5") {
-                let digest = response_digest.as_ref()
+                let digest = response_digest
+                    .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("Invalid JPEG derivative digest"))?;
                 ensure!(
-                    self.server_md5.as_ref().is_none_or(|previous| previous == digest),
+                    self.server_md5
+                        .as_ref()
+                        .is_none_or(|previous| previous == digest),
                     "CDN JPEG digest changed during transfer"
                 );
                 self.server_md5 = Some(digest.clone());
@@ -2068,7 +2078,9 @@ impl<'a> DownloadState<'a> {
                 let size = u64::try_from(integer(reply, "rawfilesize")?)?;
                 ensure!(
                     (1..=self.plaintext_limit as u64).contains(&size)
-                        && self.jpeg_response_bytes.is_none_or(|previous| previous == size),
+                        && self
+                            .jpeg_response_bytes
+                            .is_none_or(|previous| previous == size),
                     "Invalid JPEG derivative size"
                 );
                 self.jpeg_response_bytes = Some(size);
@@ -2257,8 +2269,11 @@ impl<'a> DownloadState<'a> {
         }
         if self.verified_jpeg {
             ensure!(
-                transcoded_original_jpeg && self.server_md5.is_some()
-                    && self.jpeg_response_bytes.is_none_or(|size| size == self.plaintext_bytes as u64),
+                transcoded_original_jpeg
+                    && self.server_md5.is_some()
+                    && self
+                        .jpeg_response_bytes
+                        .is_none_or(|size| size == self.plaintext_bytes as u64),
                 "Unverified JPEG derivative"
             );
         }
@@ -4704,7 +4719,9 @@ mod tests {
                 state.into_receipt()
             })();
             assert_eq!(result.is_ok(), passes, "{result:?}");
-            if passes { assert_eq!(result.unwrap().md5, correct); }
+            if passes {
+                assert_eq!(result.unwrap().md5, correct);
+            }
         }
     }
 
@@ -6179,7 +6196,10 @@ mod tests {
             })
         });
         let clock = RecordingClock::new(1_700_000_000);
-        let download = cdn.download_async(&descriptor, &http, &clock).await.unwrap();
+        let download = cdn
+            .download_async(&descriptor, &http, &clock)
+            .await
+            .unwrap();
         assert_eq!(download.bytes, raw);
         let requests = seen.into_inner().unwrap();
         assert_eq!(requests.len(), 3);
@@ -6205,7 +6225,10 @@ mod tests {
             let clock = RecordingClock::new(1_700_000_000);
             let hosts = std::sync::Mutex::new(Vec::new());
             let http = FnHttp(|req: HttpRequest| {
-                hosts.lock().unwrap().push(req.url.host_str().unwrap().to_owned());
+                hosts
+                    .lock()
+                    .unwrap()
+                    .push(req.url.host_str().unwrap().to_owned());
                 Err(TransportError::Interrupted.into())
             });
             let mut fields = CdnFields::new();
@@ -6221,7 +6244,10 @@ mod tests {
             if cancelled {
                 assert_eq!(error.to_string(), "media_cancelled");
             } else {
-                assert_eq!(find_transport_error(&error), Some(TransportError::Interrupted));
+                assert_eq!(
+                    find_transport_error(&error),
+                    Some(TransportError::Interrupted)
+                );
             }
             assert_eq!(hosts.into_inner().unwrap(), expected_hosts, "{path}");
         }

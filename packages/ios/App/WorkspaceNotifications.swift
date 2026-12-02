@@ -138,8 +138,19 @@ extension NativeWorkspace {
         let badge = store.homeUnreadBadgeEnabled ? store.homeUnreadBadgeCount : nil
         if let known, let key = store.newestForegroundChatAlert(excluding: known, since: start) {
             let content = UNMutableNotificationContent()
-            content.title = AppLanguage.text("小而美")
-            content.body = AppLanguage.text("有一条新消息")
+            if let (chat, _) = store.foregroundChatAlertTarget(key) {
+                let resolved = store.currentTitle(chat)
+                if !resolved.isEmpty && resolved != chat.id {
+                    content.title = resolved
+                    content.body = AppLanguage.text("发来一条新消息")
+                } else {
+                    content.title = AppLanguage.text("小而美")
+                    content.body = AppLanguage.text("有一条新消息")
+                }
+            } else {
+                content.title = AppLanguage.text("小而美")
+                content.body = AppLanguage.text("有一条新消息")
+            }
             if let badge { content.badge = NSNumber(value: badge) }
             if store.permitsForegroundChatSound(key) { content.sound = .default }
             center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
@@ -147,5 +158,215 @@ extension NativeWorkspace {
             center.setBadgeCount(badge) { _ in }
         }
     }
+
+    func deliverLockedBackgroundHintNotice() {
+        guard UIApplication.shared.applicationState == .background,
+              passivePhoneReceive, lockedBackgroundAlertsAllowed else { return }
+        let now = Date.now
+        if let last = lastLockedHintNoticeAt, now.timeIntervalSince(last) < 20 { return }
+        lastLockedHintNoticeAt = now
+        let content = UNMutableNotificationContent()
+        content.title = AppLanguage.text("小而美")
+        content.body = AppLanguage.text("收到新消息，解锁后查看")
+        if lockedBackgroundSoundAllowed { content.sound = .default }
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "xiaomei.locked-hint.\(Int(now.timeIntervalSince1970))", content: content, trigger: nil)
+        )
+    }
     #endif
 }
+
+#if os(iOS)
+/// Low-power, conflict-free background keep-alive using mixed zero-volume 8 kHz silent PCM.
+/// Does not claim Now Playing or interrupt external media, and yields cleanly to calls/interruptions.
+@MainActor
+final class BackgroundAudioKeepAlive {
+    static let enabledKey = "xiaomei.background-audio-keepalive.enabled.v1"
+    static let pauseLowPowerKey = "xiaomei.background-audio-keepalive.pause-in-low-power.v1"
+
+    var onResumeCheck: (() -> Void)?
+    private(set) var active = false
+    private(set) var pausedReason: String?
+
+    private var player: AVAudioPlayer?
+    private var sessionOwned = false
+    private var observersInstalled = false
+    private var observerTokens: [NSObjectProtocol] = []
+    private var resumeTask: Task<Void, Never>?
+
+    deinit {
+        for token in observerTokens { NotificationCenter.default.removeObserver(token) }
+    }
+
+    func startIfEligible(lowPowerAware: Bool) {
+        resumeTask?.cancel()
+        resumeTask = nil
+        guard !active else { return }
+        if ProcessInfo.processInfo.thermalState == .critical {
+            pausedReason = "设备温度过高已暂停"
+            return
+        }
+        if lowPowerAware && ProcessInfo.processInfo.isLowPowerModeEnabled {
+            pausedReason = "低电量模式已暂停"
+            return
+        }
+        installObserversIfNeeded()
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            sessionOwned = true
+            let audioPlayer = try preparedPlayer()
+            audioPlayer.numberOfLoops = -1
+            audioPlayer.volume = 0.0
+            audioPlayer.prepareToPlay()
+            if audioPlayer.play() {
+                active = true
+                pausedReason = nil
+            } else {
+                deactivateSessionIfOwned()
+            }
+        } catch {
+            deactivateSessionIfOwned()
+        }
+    }
+
+    func stop() {
+        resumeTask?.cancel()
+        resumeTask = nil
+        player?.pause()
+        player?.currentTime = 0
+        active = false
+        pausedReason = nil
+        deactivateSessionIfOwned()
+    }
+
+    private func deactivateSessionIfOwned() {
+        guard sessionOwned else { return }
+        sessionOwned = false
+        // Omit .notifyOthersOnDeactivation when mixing so external playback is untouched.
+        try? AVAudioSession.sharedInstance().setActive(false)
+    }
+
+    private func preparedPlayer() throws -> AVAudioPlayer {
+        if let player { return player }
+        let created = try AVAudioPlayer(data: Self.makeSilentWav(sampleRate: 8000, seconds: 10),
+                                        fileTypeHint: AVFileType.wav.rawValue)
+        player = created
+        return created
+    }
+
+    private func installObserversIfNeeded() {
+        guard !observersInstalled else { return }
+        observersInstalled = true
+        let center = NotificationCenter.default
+
+        observerTokens.append(center.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let typeRaw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self, let typeRaw,
+                      let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+                switch type {
+                case .began:
+                    self.resumeTask?.cancel()
+                    self.resumeTask = nil
+                    self.player?.pause()
+                    self.active = false
+                    self.sessionOwned = false
+                    self.pausedReason = "音频中断已让出"
+                case .ended:
+                    self.scheduleResume(after: .milliseconds(1500))
+                @unknown default:
+                    break
+                }
+            }
+        })
+
+        observerTokens.append(center.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            let reasonRaw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            Task { @MainActor [weak self] in
+                guard let self, let reasonRaw,
+                      reasonRaw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+                if self.active || self.sessionOwned {
+                    self.active = false
+                    self.scheduleResume(after: .milliseconds(500))
+                }
+            }
+        })
+
+        observerTokens.append(center.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.player = nil
+                self.active = false
+                self.sessionOwned = false
+                self.scheduleResume(after: .milliseconds(500))
+            }
+        })
+
+        observerTokens.append(center.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.onResumeCheck?()
+            }
+        })
+
+        observerTokens.append(center.addObserver(
+            forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.onResumeCheck?()
+            }
+        })
+    }
+
+    private func scheduleResume(after delay: Duration) {
+        resumeTask?.cancel()
+        resumeTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            self?.onResumeCheck?()
+        }
+    }
+
+    private static func makeSilentWav(sampleRate: UInt32, seconds: UInt32) -> Data {
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let dataBytes = sampleRate * seconds * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let chunkSize = 36 + dataBytes
+        let byteRate = sampleRate * UInt32(channels) * UInt32(bitsPerSample / 8)
+        let blockAlign = channels * (bitsPerSample / 8)
+
+        var data = Data(capacity: Int(44 + dataBytes))
+        data.append(contentsOf: "RIFF".utf8)
+        var le = chunkSize.littleEndian
+        withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        var fmtSize = UInt32(16).littleEndian
+        withUnsafeBytes(of: &fmtSize) { data.append(contentsOf: $0) }
+        var audioFormat = UInt16(1).littleEndian
+        withUnsafeBytes(of: &audioFormat) { data.append(contentsOf: $0) }
+        var ch = channels.littleEndian
+        withUnsafeBytes(of: &ch) { data.append(contentsOf: $0) }
+        var sr = sampleRate.littleEndian
+        withUnsafeBytes(of: &sr) { data.append(contentsOf: $0) }
+        var br = byteRate.littleEndian
+        withUnsafeBytes(of: &br) { data.append(contentsOf: $0) }
+        var ba = blockAlign.littleEndian
+        withUnsafeBytes(of: &ba) { data.append(contentsOf: $0) }
+        var bps = bitsPerSample.littleEndian
+        withUnsafeBytes(of: &bps) { data.append(contentsOf: $0) }
+        data.append(contentsOf: "data".utf8)
+        var dSize = dataBytes.littleEndian
+        withUnsafeBytes(of: &dSize) { data.append(contentsOf: $0) }
+        data.append(Data(count: Int(dataBytes)))
+        return data
+    }
+}
+#endif

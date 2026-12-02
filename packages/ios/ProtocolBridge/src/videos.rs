@@ -191,41 +191,67 @@ pub(crate) fn plan_for(
 /// Bounded thumbnail is an independent media variant; never fetch a movie
 /// solely because its advertised thumbnail is missing or malformed.
 pub(crate) fn poster_for(
-    packet: &[u8], account: &str, thread: &str, id: &str,
+    packet: &[u8],
+    account: &str,
+    thread: &str,
+    id: &str,
 ) -> Option<DownloadPlan> {
-    if packet.is_empty() || packet.len() > MAX_PACKET { return None; }
+    if packet.is_empty() || packet.len() > MAX_PACKET {
+        return None;
+    }
     let msg = wire::decode_add_message(packet, account).ok()?;
-    if msg.peer != thread || msg.server_message_id.as_deref() != Some(id) { return None; }
+    if msg.peer != thread || msg.server_message_id.as_deref() != Some(id) {
+        return None;
+    }
     let doc = xml(&msg, account)?;
     let n = node(&doc)?;
     let limit = 512 * 1024;
     let size = |field| match n.attribute(field).filter(|s| !s.is_empty() && *s != "0") {
-        Some(text) => text.parse::<u64>().ok().filter(|n| (1..=limit).contains(n)).map(Some),
+        Some(text) => text
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=limit).contains(n))
+            .map(Some),
         None => Some(None),
     };
     let key = |field| {
         let key = n.attribute(field)?;
-        if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
-        (0..32).step_by(2).map(|i| u8::from_str_radix(&key[i..i + 2], 16).ok()).collect::<Option<Vec<u8>>>()
+        if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        (0..32)
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&key[i..i + 2], 16).ok())
+            .collect::<Option<Vec<u8>>>()
     };
     let expires_at = match n.attribute("expiretime").filter(|s| !s.is_empty()) {
         Some(value) => Some(value.parse::<u64>().ok()?).filter(|n| *n != 0),
         None => None,
     };
     if let Some(file_id) = n.attribute("cdnthumburl").filter(|id| !id.is_empty()) {
-        if file_id.len() > 8192 || !file_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-+=.".contains(&b)) {
+        if file_id.len() > 8192
+            || !file_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-+=.".contains(&b))
+        {
             return None;
         }
         let expected_md5 = match n.attribute("cdnthumbmd5").filter(|s| !s.is_empty()) {
-            Some(s) if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) => Some(s.to_ascii_lowercase()),
+            Some(s) if s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                Some(s.to_ascii_lowercase())
+            }
             Some(_) => return None,
             None => None,
         };
         let expected_bytes = size("cdnthumblength")?;
         return Some(DownloadPlan::Cdn(MediaDescriptor {
-            file_id: file_id.into(), aes_key: key("cdnthumbaeskey")?,
-            quality: MediaQuality::Thumbnail, expected_bytes, expected_md5,
-            strict_size: expected_bytes.is_some(), expires_at,
+            file_id: file_id.into(),
+            aes_key: key("cdnthumbaeskey")?,
+            quality: MediaQuality::Thumbnail,
+            expected_bytes,
+            expected_md5,
+            strict_size: expected_bytes.is_some(),
+            expires_at,
         }));
     }
     let url = n.attribute("tpthumburl")?;
@@ -234,16 +260,23 @@ pub(crate) fn poster_for(
     validate_tp_auth_key(auth_key).ok()?;
     let expected_bytes = size("tpthumblength")?;
     Some(DownloadPlan::Tp(TpMediaDescriptor {
-        url: url.into(), auth_key: auth_key.into(), aes_key: key("tpthumbaeskey")?,
-        quality: MediaQuality::Thumbnail, expected_bytes, expected_md5: None,
-        strict_size: expected_bytes.is_some(), expires_at,
+        url: url.into(),
+        auth_key: auth_key.into(),
+        aes_key: key("tpthumbaeskey")?,
+        quality: MediaQuality::Thumbnail,
+        expected_bytes,
+        expected_md5: None,
+        strict_size: expected_bytes.is_some(),
+        expires_at,
     }))
 }
 
 pub(crate) fn cdn_route(descriptor: &MediaDescriptor) -> Option<LargeCdnRoute> {
     (descriptor.quality == MediaQuality::Video
-        && descriptor.expected_bytes.is_some_and(|bytes| bytes > MAX_CDN_TRANSFER_BYTES as u64))
-        .then_some(LargeCdnRoute::VideoDownload)
+        && descriptor
+            .expected_bytes
+            .is_some_and(|bytes| bytes > MAX_CDN_TRANSFER_BYTES as u64))
+    .then_some(LargeCdnRoute::VideoDownload)
 }
 
 pub(crate) fn permit_standard_representation(
@@ -251,10 +284,13 @@ pub(crate) fn permit_standard_representation(
     copy: CopyKind,
     cap: Option<u64>,
 ) -> Option<u64> {
-    let (CopyKind::Standard, DownloadPlan::Cdn(descriptor), Some(cap)) = (copy, plan, cap)
-        else { return None; };
+    let (CopyKind::Standard, DownloadPlan::Cdn(descriptor), Some(cap)) = (copy, plan, cap) else {
+        return None;
+    };
     let advertised = descriptor.expected_bytes?;
-    if !(advertised..=MAX_VIDEO_DOWNLOAD_BYTES as u64).contains(&cap) { return None; }
+    if !(advertised..=MAX_VIDEO_DOWNLOAD_BYTES as u64).contains(&cap) {
+        return None;
+    }
     descriptor.strict_size = false;
     Some(cap)
 }
@@ -274,12 +310,13 @@ pub(crate) fn verifies(receipt: &DownloadReceipt, plan: &DownloadPlan) -> bool {
         }
     };
     receipt.requested_quality == MediaQuality::Video
-        && receipt
-            .substituted_filetype
-            .is_none_or(|kind| kind == MediaQuality::Video.filetype() || (may_transcode && kind == 9))
-        && (may_transcode || (receipt.advertised_size_matches == Some(true)
-            && Some(receipt.byte_length) == plan.expected_bytes()
-            && expected_md5.is_none_or(|md5| md5 == receipt.md5)))
+        && receipt.substituted_filetype.is_none_or(|kind| {
+            kind == MediaQuality::Video.filetype() || (may_transcode && kind == 9)
+        })
+        && (may_transcode
+            || (receipt.advertised_size_matches == Some(true)
+                && Some(receipt.byte_length) == plan.expected_bytes()
+                && expected_md5.is_none_or(|md5| md5 == receipt.md5)))
         && (1..=MAX_VIDEO_DOWNLOAD_BYTES as u64).contains(&receipt.byte_length)
         && receipt.sha256.len() == 64
         && receipt
@@ -407,18 +444,32 @@ mod tests {
             sha256: "c".repeat(64),
             advertised_size_matches: Some(false),
         };
-        assert!(permit_standard_representation(&mut normal, CopyKind::Standard, Some(cutoff - 1)).is_none());
+        assert!(
+            permit_standard_representation(&mut normal, CopyKind::Standard, Some(cutoff - 1))
+                .is_none()
+        );
         assert!(!verifies(&representation, &normal));
-        assert_eq!(permit_standard_representation(&mut normal, CopyKind::Standard, Some(cutoff)), Some(cutoff));
+        assert_eq!(
+            permit_standard_representation(&mut normal, CopyKind::Standard, Some(cutoff)),
+            Some(cutoff)
+        );
         assert!(verifies(&representation, &normal));
-        assert!(permit_standard_representation(&mut original, CopyKind::Original, Some(cutoff + 1)).is_none());
+        assert!(permit_standard_representation(
+            &mut original,
+            CopyKind::Original,
+            Some(cutoff + 1)
+        )
+        .is_none());
         assert!(!verifies(&representation, &original));
         representation.substituted_filetype = Some(3);
         assert!(!verifies(&representation, &normal));
         representation.substituted_filetype = Some(4);
         representation.byte_length = cutoff + 1;
         representation.advertised_size_matches = Some(true);
-        assert!(!verifies(&representation, &original), "raw checksum remains exact");
+        assert!(
+            !verifies(&representation, &original),
+            "raw checksum remains exact"
+        );
         representation.md5 = "a".repeat(32);
         assert!(verifies(&representation, &original));
     }

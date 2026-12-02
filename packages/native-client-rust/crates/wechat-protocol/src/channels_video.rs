@@ -5,7 +5,10 @@
 //! proxies. The first 128 KiB are decoded while bytes arrive; the rest is stored as received.
 use crate::transport::{HttpBodySink, HttpMethod, HttpRequest, HttpResponseHead, HttpTransport};
 use anyhow::{ensure, Result};
-use std::sync::{atomic::{AtomicU64, Ordering}, Arc};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::{io::Read, net::SocketAddr};

@@ -117,13 +117,14 @@ struct XiaoeMeiApp: App {
                 native?.protectedDataWillLock()
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
-                guard !Self.offlineUITest, scenePhase == .active, !setupDirect else { return }
+                guard !Self.offlineUITest else { return }
+                native?.protectedDataDidUnlock()
+                guard scenePhase == .active, !setupDirect else { return }
                 if native == nil {
                     native = NativeWorkspace.provisioned()
                     directAccounts = NativeWorkspace.configuredPhoneAccounts()
                     native?.setForeground(true)
                 }
-                native?.protectedDataDidUnlock()
             }
             .preferredColorScheme(AppAppearance(saved: appearance).preferredScheme)
             .environment(\.locale, AppLanguage(saved: language).locale)
@@ -204,7 +205,7 @@ struct XiaoeMeiApp: App {
 
 @MainActor
 private struct RootView: View {
-    private enum WorkspaceTab: Hashable { case messages, contacts, settings }
+    private enum WorkspaceTab: Hashable { case messages, contacts, moments, settings }
     @State private var selectedWorkspaceTab: WorkspaceTab = .messages
     let store: DemoStore
     let connection: AccountConnection
@@ -498,6 +499,13 @@ private struct RootView: View {
             .tabItem { Label("通讯录", systemImage: "person.2") }
             .tag(WorkspaceTab.contacts)
 
+            accountTab(title: "朋友圈", symbol: "photo.on.rectangle.angled") { _, workspace in
+                if let workspace { MomentsPanel(workspace: workspace) }
+                else { ContentUnavailableView("朋友圈需要授权连接", systemImage: "photo.on.rectangle.angled") }
+            }
+            .tabItem { Label("朋友圈", systemImage: "photo.on.rectangle.angled") }
+            .tag(WorkspaceTab.moments)
+
             NavigationStack {
                 Form {
                     Section("偏好设置") {
@@ -660,10 +668,25 @@ private struct RootView: View {
                                 failedNoticeSetting = !inbox.setForegroundCallSound(enabled)
                             }))
                         }
+                        if let native, native.isPhoneDirectSetup {
+                            Toggle("后台无声保活推送", systemImage: "antenna.radiowaves.left.and.right", isOn: Binding(get: {
+                                native.backgroundKeepAliveEnabled
+                            }, set: { enabled in
+                                native.backgroundKeepAliveEnabled = enabled
+                                if enabled { requestMessageNotificationPermissions() }
+                            }))
+                            if native.backgroundKeepAliveEnabled {
+                                Toggle("低电量模式自动暂停", systemImage: "battery.25percent", isOn: Binding(get: {
+                                    native.backgroundKeepAlivePauseInLowPower
+                                }, set: { enabled in
+                                    native.backgroundKeepAlivePauseInLowPower = enabled
+                                }))
+                            }
+                        }
                     } header: {
                         Text("消息通知")
                     } footer: {
-                        Text("提示音和来电铃声遵循 iPhone 的静音设置，横幅和角标独立显示。后台通知仅在 iOS 仍让应用运行且原连接可用时送达。")
+                        Text("提示音和来电铃声遵循 iPhone 的静音设置，横幅和角标独立显示。开启后台无声保活推送后，退到后台将以低功耗 8 kHz 静音混音维持长连接，不打断音乐/通话、不占用控制中心，并在低电量模式自动暂停；锁屏期间仅发提示通知，解锁后同步完整内容。")
                     }
                 }
                 .navigationTitle("设置")
@@ -1000,6 +1023,11 @@ private struct ConversationInbox: View {
     @State private var resultLimits: [SearchSection: Int] = [:]
     @State private var messageLimit = 20
     @State private var searchResult: (job: SearchJob, value: InboxSearchResults)?
+    @State private var pinBusyChatID: String?
+    @State private var pinNotice: String?
+    @State private var confirmDeleteChat: Chat?
+    @State private var deleteBusyChatID: String?
+    @State private var deleteNotice: String?
 
     private struct SearchJob: Hashable {
         let request: InboxSearchRequest
@@ -1095,6 +1123,46 @@ private struct ConversationInbox: View {
             let value = await store.searchInboxInBackground(job.request, revision: job.revision) { searchJob == job }
             guard !Task.isCancelled, searchJob == job, let value else { return }
             searchResult = (job, value)
+        }
+        .alert(
+            AppLanguage.text("置顶状态"),
+            isPresented: Binding(
+                get: { pinNotice != nil },
+                set: { if !$0 { pinNotice = nil } }
+            )
+        ) {
+            Button(AppLanguage.text("知道了"), role: .cancel) { pinNotice = nil }
+        } message: {
+            Text(pinNotice ?? "")
+        }
+        .confirmationDialog(
+            confirmDeleteChat.map { "删除与「\(store.currentTitle($0))」的会话？" } ?? "删除会话？",
+            isPresented: Binding(
+                get: { confirmDeleteChat != nil },
+                set: { if !$0 { confirmDeleteChat = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let chat = confirmDeleteChat {
+                Button("删除会话并清理记录与媒体", role: .destructive) {
+                    confirmDeleteChat = nil
+                    Task { await performDeleteConversation(chat) }
+                }
+            }
+            Button(AppLanguage.text("取消"), role: .cancel) { confirmDeleteChat = nil }
+        } message: {
+            Text("将清除该会话的全部本机聊天记录及已保存的图片、视频、语音、文件等媒体缓存，此操作无法恢复。")
+        }
+        .alert(
+            AppLanguage.text("删除会话"),
+            isPresented: Binding(
+                get: { deleteNotice != nil },
+                set: { if !$0 { deleteNotice = nil } }
+            )
+        ) {
+            Button(AppLanguage.text("知道了"), role: .cancel) { deleteNotice = nil }
+        } message: {
+            Text(deleteNotice ?? "")
         }
     }
 
@@ -1354,8 +1422,89 @@ private struct ConversationInbox: View {
                               systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
                     }
                     .tint(.indigo)
+                } else if let workspace, store.canMessageIdentity(chat.id) {
+                    Button {
+                        Task { await toggleLivePin(for: chat.id, workspace: workspace) }
+                    } label: {
+                        Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶"),
+                              systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
+                    }
+                    .tint(.indigo)
+                    .disabled(pinBusyChatID != nil || workspace.phase != .connected)
                 }
             }
+            .contextMenu {
+                if workspace == nil {
+                    Button {
+                        store.togglePin(chat.id)
+                    } label: {
+                        Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶聊天"),
+                              systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
+                    }
+                } else if let workspace, store.canMessageIdentity(chat.id) {
+                    Button {
+                        Task { await toggleLivePin(for: chat.id, workspace: workspace) }
+                    } label: {
+                        Label(store.isPinned(chat.id) ? AppLanguage.text("取消置顶") : AppLanguage.text("置顶聊天"),
+                              systemImage: store.isPinned(chat.id) ? "pin.slash" : "pin")
+                    }
+                    .disabled(pinBusyChatID != nil || workspace.phase != .connected)
+                }
+                Divider()
+                Button(role: .destructive) {
+                    confirmDeleteChat = chat
+                } label: {
+                    Label(AppLanguage.text("删除会话"), systemImage: "trash")
+                }
+                .disabled(deleteBusyChatID != nil)
+            }
+        }
+    }
+
+    @MainActor
+    private func performDeleteConversation(_ chat: Chat) async {
+        guard deleteBusyChatID == nil else { return }
+        deleteBusyChatID = chat.id
+        defer { deleteBusyChatID = nil }
+        if let workspace {
+            do {
+                try await workspace.deleteConversation(chat.id, store: store)
+            } catch {
+                deleteNotice = AppLanguage.text("当前正在同步或发送消息，暂时无法删除该会话，请稍后重试。")
+            }
+        } else {
+            store.deleteLocalConversation(chat.id)
+        }
+    }
+
+    @MainActor
+    private func toggleLivePin(for chatID: String, workspace: NativeWorkspace) async {
+        guard pinBusyChatID == nil,
+              workspace.phase == .connected,
+              workspace.inbox === store,
+              store.canMessageIdentity(chatID)
+        else { return }
+        pinBusyChatID = chatID
+        defer { pinBusyChatID = nil }
+        guard let baseline = try? await workspace.loadThreadPreferences(chatID),
+              baseline.supports(.pin)
+        else {
+            pinNotice = AppLanguage.text("当前暂不支持修改该会话的置顶状态，请确认连接正常后重试。")
+            return
+        }
+        let currentPinned = baseline.value(.pin) ?? store.isPinned(chatID)
+        let target = !currentPinned
+        let result = await store.changeThreadPreference(
+            .pin,
+            to: target,
+            from: baseline,
+            permitted: { workspace.phase == .connected && workspace.inbox === store },
+            using: workspace
+        )
+        if result.status != .confirmed {
+            pinNotice = result.status == .needsReview
+                ? AppLanguage.text("置顶修改结果待核对，请稍后刷新查看。")
+                : AppLanguage.text("置顶设置未能完成，请稍后重试。")
         }
     }
 
@@ -1546,7 +1695,7 @@ struct Avatar: View {
     var store: DemoStore? = nil
     var workspace: NativeWorkspace? = nil
     var room: String? = nil
-    @State private var loaded: (request: ContactAvatarRequest, image: UIImage)?
+    @State private var loaded: (identity: String, image: UIImage)?
 
     private var color: Color {
         switch chat.tint {
@@ -1558,11 +1707,14 @@ struct Avatar: View {
     }
 
     var body: some View {
+        let identity = "\(workspace?.account ?? "")|\(room ?? "")|\(chat.id)"
         let request = store.flatMap { workspace?.avatarRequest(peer: chat.id, room: room, store: $0) }
+        let displayImage = (loaded?.identity == identity ? loaded?.image : nil)
+            ?? store.flatMap { workspace?.cachedAvatarForDisplay(peer: chat.id, room: room, store: $0) }
         let shape = RoundedRectangle(cornerRadius: size * 0.29)
         return Group {
-            if let loaded, loaded.request == request {
-                Image(uiImage: loaded.image).resizable().scaledToFill()
+            if let displayImage {
+                Image(uiImage: displayImage).resizable().scaledToFill()
             } else {
                 Image(systemName: chat.symbol)
                     .font(.system(size: size * 0.38, weight: .semibold))
@@ -1573,19 +1725,23 @@ struct Avatar: View {
             .background(color.opacity(0.14), in: shape)
             .clipShape(shape)
             .accessibilityHidden(true)
-            .task(id: request) {
+            .task(id: "\(identity)|\(request?.epoch.uuidString ?? "offline")") {
                 guard !Task.isCancelled else { return }
-                loaded = nil
+                if loaded?.identity != identity { loaded = nil }
+                if loaded == nil, let store, let workspace,
+                   let cached = workspace.cachedAvatarForDisplay(peer: chat.id, room: room, store: store) {
+                    loaded = (identity, cached)
+                }
                 guard let request, let workspace, let store else { return }
                 if let image = workspace.cachedAvatar(request, store: store) {
-                    loaded = (request, image)
+                    loaded = (identity, image)
                 }
                 while !Task.isCancelled,
                       workspace.avatarRequest(peer: chat.id, room: room, store: store) == request {
                     let result = await workspace.loadAvatar(request, store: store)
                     guard !Task.isCancelled,
                           workspace.avatarRequest(peer: chat.id, room: room, store: store) == request else { return }
-                    if let image = result.image { loaded = (request, image) }
+                    if let image = result.image { loaded = (identity, image) }
                     do { try await Task.sleep(for: result.refreshAfter) }
                     catch { return }
                 }

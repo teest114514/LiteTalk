@@ -18,7 +18,11 @@ impl NativeClient {
 
     /// Request heartbeat hints only while the caller's receive scope remains
     /// valid at transport handoff. This does not fetch or commit messages.
-    pub async fn heartbeat_guarded<F>(&self, cursor: &[u8], before_submit: F) -> Result<crate::Heartbeat>
+    pub async fn heartbeat_guarded<F>(
+        &self,
+        cursor: &[u8],
+        before_submit: F,
+    ) -> Result<crate::Heartbeat>
     where
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
@@ -114,6 +118,28 @@ impl NativeClient {
         .await
     }
 
+    /// Fetch all contact labels for the signed-in account through CGI 639.
+    pub async fn contact_labels_guarded<F>(
+        &self,
+        before_submit: F,
+    ) -> Result<Vec<crate::wire::ContactLabel>>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.account_single_rpc_guarded(
+            |state| {
+                Ok((
+                    639,
+                    Cow::Borrowed("/cgi-bin/micromsg-bin/getcontactlabellist"),
+                    crate::wire::contact_label_list_request(state)?,
+                ))
+            },
+            |_, reply| crate::wire::decode_contact_label_list(&reply),
+            before_submit,
+        )
+        .await
+    }
+
     pub async fn lookup_room(&self, room_id: &str, version: u32) -> Result<crate::RoomRoster> {
         self.lookup_room_guarded(room_id, version, || Ok(())).await
     }
@@ -149,7 +175,8 @@ impl NativeClient {
         contact_sequence: u32,
         room_sequence: u32,
     ) -> Result<crate::InitContactPage> {
-        self.init_contacts_guarded(contact_sequence, room_sequence, || Ok(())).await
+        self.init_contacts_guarded(contact_sequence, room_sequence, || Ok(()))
+            .await
     }
 
     /// Fetch a contact inventory page while the caller's account scope is current.
@@ -1508,8 +1535,14 @@ impl NativeClient {
                         (long, short) = super::super::redirect(&fields)?;
                         allowed()?;
                         exchange.check()?;
-                        ensure!(!cancellation.load(Ordering::Acquire), "Account authentication cancelled");
-                        transport.streams.prepare_authenticated_region(&long, &short).await?;
+                        ensure!(
+                            !cancellation.load(Ordering::Acquire),
+                            "Account authentication cancelled"
+                        );
+                        transport
+                            .streams
+                            .prepare_authenticated_region(&long, &short)
+                            .await?;
                         cookie = next_cookie;
                         continue;
                     }
@@ -2750,14 +2783,20 @@ impl NativeClient {
         room: Option<&str>,
         ticket: Option<&str>,
     ) -> Result<Vec<u8>> {
-        self.lookup_openim_contact_raw_guarded(username, room, ticket, || Ok(())).await
+        self.lookup_openim_contact_raw_guarded(username, room, ticket, || Ok(()))
+            .await
     }
 
     /// Return an authenticated OpenIM reply after checking the caller's read scope.
     pub async fn lookup_openim_contact_raw_guarded<F>(
-        &self, username: &str, room: Option<&str>, ticket: Option<&str>, before_submit: F,
+        &self,
+        username: &str,
+        room: Option<&str>,
+        ticket: Option<&str>,
+        before_submit: F,
     ) -> Result<Vec<u8>>
-    where F: FnOnce() -> Result<()> + MaybeSend + 'static
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
         let mut request = Zeroizing::new(crate::openim::request(username, room, ticket)?);
         self.account_single_rpc_guarded(

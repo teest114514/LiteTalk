@@ -1,0 +1,601 @@
+import Foundation
+
+struct MomentsSnapshot: Codable {
+    let account: String
+    let posts: [MomentPost]
+    let canLoadMore: Bool
+    let limited: Bool
+    var valid: Bool { posts.count <= 500 && Set(posts.map(\.id)).count == posts.count && posts.allSatisfy(\.valid)
+        && posts.allSatisfy { $0.deleteAccepted != true || $0.publisher == account } }
+}
+struct MomentsUserPageReply: Decodable {
+    let username: String
+    let posts: [MomentPost]
+    let canLoadMore: Bool
+    let nextMaxId: String
+    let md5: String
+    let retTips: String?
+    let unchanged: Bool
+    var valid: Bool {
+        posts.count <= 500 && Set(posts.map(\.id)).count == posts.count && posts.allSatisfy(\.valid)
+    }
+}
+
+struct MomentInteraction: Codable, Identifiable, Equatable {
+    let id: String
+    let postId: String
+    let fromUsername: String
+    let fromNickname: String
+    let toUsername: String
+    let toNickname: String
+    let kind: UInt32
+    let content: String
+    let createdAt: UInt32
+    let commentId: Int32?
+    let replyCommentId: Int32?
+    let refContent: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, content
+        case postId = "post_id"
+        case fromUsername = "from_username"
+        case fromNickname = "from_nickname"
+        case toUsername = "to_username"
+        case toNickname = "to_nickname"
+        case createdAt = "created_at"
+        case commentId = "comment_id"
+        case replyCommentId = "reply_comment_id"
+        case refContent = "ref_content"
+    }
+
+    var fallbackAuthor: String { fromNickname.isEmpty ? fromUsername : fromNickname }
+
+    var actionSummary: String {
+        switch kind {
+        case 1: return "赞了你的朋友圈"
+        case 2:
+            if replyCommentId != nil && !toUsername.isEmpty {
+                let target = toNickname.isEmpty ? toUsername : toNickname
+                return "回复 \(target)："
+            }
+            return "评论了你的朋友圈："
+        case 5: return "在朋友圈提到了你"
+        default: return "与你的朋友圈互动"
+        }
+    }
+}
+
+struct MomentsSyncReply: Decodable {
+    let nextKey: String
+    let hasMore: Bool
+    let interactions: [MomentInteraction]
+    let moments: MomentsSnapshot?
+
+    enum CodingKeys: String, CodingKey {
+        case interactions
+        case moments
+        case nextKey = "next_key"
+        case hasMore = "has_more"
+    }
+}
+
+struct MomentsInteractionsState: Codable, Equatable {
+    var syncKey: String = ""
+    var interactions: [MomentInteraction] = []
+    var unreadIds: Set<String> = []
+}
+
+struct MomentsInteractionsLedger {
+    private let url: URL
+
+    init(account: String) {
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let safe = account.utf8.map { String(format: "%02x", $0) }.joined()
+        self.url = root.appendingPathComponent("MomentsInteractions.\(safe).v1.json")
+    }
+
+    func read() -> MomentsInteractionsState {
+        guard FileManager.default.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url),
+              data.count <= 2 * 1024 * 1024,
+              let decoded = try? JSONDecoder().decode(MomentsInteractionsState.self, from: data) else {
+            return .init()
+        }
+        return decoded
+    }
+
+    func write(_ state: MomentsInteractionsState) {
+        var trimmed = state
+        if trimmed.interactions.count > 300 {
+            trimmed.interactions = Array(trimmed.interactions.prefix(300))
+        }
+        let validIds = Set(trimmed.interactions.map(\.id))
+        trimmed.unreadIds = trimmed.unreadIds.intersection(validIds)
+        guard let bytes = try? JSONEncoder().encode(trimmed), bytes.count <= 2 * 1024 * 1024 else { return }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #if os(iOS)
+        try? bytes.write(to: url, options: [.atomic, .completeFileProtection])
+        #else
+        try? bytes.write(to: url, options: .atomic)
+        #endif
+    }
+}
+struct MomentLocation: Codable, Equatable {
+    let city: String
+    let poiName: String
+    let poiAddress: String
+    let latitude: Double?
+    let longitude: Double?
+    enum CodingKeys: String, CodingKey {
+        case city, latitude, longitude
+        case poiName = "poi_name", poiAddress = "poi_address"
+    }
+    var valid: Bool {
+        city.utf8.count <= 128 && poiName.utf8.count <= 256 && poiAddress.utf8.count <= 512 &&
+        !(city.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && poiName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
+        (latitude.map { $0.isFinite && (-90.0...90.0).contains($0) } ?? true) &&
+        (longitude.map { $0.isFinite && (-180.0...180.0).contains($0) } ?? true)
+    }
+    var displayLabel: String {
+        let trimmedCity = city.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPoi = poiName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCity.isEmpty && !trimmedPoi.isEmpty && trimmedCity != trimmedPoi {
+            return "\(trimmedCity) · \(trimmedPoi)"
+        }
+        return trimmedPoi.isEmpty ? trimmedCity : trimmedPoi
+    }
+}
+
+struct MomentPost: Codable, Identifiable {
+    let id: String
+    let publisher: String
+    let nickname: String
+    let createdAt: UInt32
+    let content: String
+    var location: MomentLocation? = nil
+    let mediaCount: Int
+    let media: [MomentMedia]
+    let mediaIssue: String?
+    let share: MomentShare?
+    let liked: Bool?
+    let likeCount: UInt32?
+    let commentCount: UInt32?
+    let likes: [MomentPerson]
+    let comments: [MomentComment]
+    let version: String
+    var deleteAccepted: Bool? = nil
+    var remoteDeleted: Bool? = nil
+    enum CodingKeys: String, CodingKey {
+        case id, publisher, nickname, content, location, liked, likes, comments, version, media, share
+        case deleteAccepted = "delete_accepted"
+        case remoteDeleted = "remote_deleted"
+        case createdAt = "created_at", mediaCount = "media_count", likeCount = "like_count", commentCount = "comment_count", mediaIssue = "media_issue"
+    }
+    var title: String { nickname.isEmpty ? publisher : nickname }
+    var archiveVersion: String {
+        var suffix = ""
+        if deleteAccepted == true { suffix += ":delete_accepted" }
+        if remoteDeleted == true { suffix += ":remote_deleted" }
+        return version + suffix
+    }
+    var valid: Bool {
+        guard let value = UInt64(id), value != 0, String(value) == id else { return false }
+        return !publisher.isEmpty && publisher.utf8.count <= 256 && nickname.utf8.count <= 1024
+            && version.utf8.count == 64 && version.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+            && content.utf8.count <= 65536 && (location?.valid ?? true) && (0...128).contains(mediaCount)
+            && media.count <= 128 && Set(media.map(\.index)).count == media.count && media.allSatisfy(\.valid)
+            && (mediaIssue?.utf8.count ?? 0) <= 256 && (share?.valid ?? true)
+            && likes.count + comments.count <= 4096 && likes.allSatisfy(\.valid) && comments.allSatisfy(\.valid)
+    }
+}
+struct MomentMedia: Codable, Identifiable {
+    let index: UInt32
+    let cacheKey: String?
+    let mediaType: UInt32?
+    let width: UInt32?
+    let height: UInt32?
+    let previewAvailable: Bool
+    let originalAvailable: Bool
+    let sourceHosts: [String]
+    let unavailableReason: String?
+    var id: UInt32 { index }
+    var valid: Bool { (width.map { (1...32768).contains($0) } ?? true) && (height.map { (1...32768).contains($0) } ?? true) && (cacheKey == nil || cacheKey!.utf8.count == 64 && cacheKey!.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }) && index < 128 && sourceHosts.count <= 2 && sourceHosts.allSatisfy(Self.validHost) && (unavailableReason?.count ?? 0) <= 64 }
+    static func validHost(_ host: String) -> Bool { host.utf8.count <= 253 && host.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45,46,95].contains($0) } }
+    var sourceIssue: String {
+        let hosts = sourceHosts.joined(separator: ", ")
+        if !hosts.isEmpty { return "[SRC] 域名/地址未获准：\(hosts)" }
+        return unavailableReason == "invalid_address" ? "[SRC] 媒体地址格式无效" : "[SRC] 未找到媒体链接"
+    }
+    enum CodingKeys: String, CodingKey {
+        case index, width, height
+        case cacheKey = "cache_key"
+        case mediaType = "media_type", previewAvailable = "preview_available", originalAvailable = "original_available"
+        case sourceHosts = "source_hosts", unavailableReason = "unavailable_reason"
+    }
+}
+/// Public share-card text is not a media source or playback credential.
+struct MomentShare: Codable {
+    let kind: String
+    let title: String
+    let source: String
+    let publicURL: String?
+    enum CodingKeys: String, CodingKey { case kind, title, source; case publicURL = "public_url" }
+    var destination: URL? {
+        guard let publicURL, publicURL.utf8.count <= 8192,
+              !publicURL.contains("\\"), !publicURL.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
+              let c = URLComponents(string: publicURL), c.scheme == "https", c.host == "mp.weixin.qq.com",
+              c.user == nil, c.password == nil, c.fragment == nil, c.port == nil || c.port == 443,
+              c.path == "/s" || c.path.hasPrefix("/s/"),
+              (c.queryItems ?? []).allSatisfy({ ["__biz","mid","idx","sn","chksm","scene","subscene","srcid","from","isappinstalled","clicktime","enterid","ascene","wx_header","lang"].contains($0.name) && !($0.value ?? "").unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) }) else { return nil }
+        return c.url
+    }
+    var valid: Bool {
+        ["article", "link", "channels"].contains(kind) && title.utf8.count <= 4096 && source.utf8.count <= 1024 &&
+        !title.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) &&
+        !source.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) &&
+        (publicURL == nil || kind == "article" && destination != nil)
+    }
+    var sourceLabel: String {
+        let prefix = kind == "channels" ? "视频号" : kind == "article" ? "公众号" : "链接分享"
+        return source.isEmpty ? prefix : "\(prefix) · \(source)"
+    }
+}
+
+enum MomentMediaPresentation: Equatable { case grid, single, cardCover }
+enum MomentMediaLayout {
+    static func ratio(width: UInt32?, height: UInt32?, fallback: Double) -> Double {
+        guard let width, let height, (1...32768).contains(width), (1...32768).contains(height) else { return fallback }
+        return Double(width) / Double(height)
+    }
+    static func singleSize(availableWidth: Double, ratio: Double) -> (width: Double, height: Double) {
+        guard availableWidth.isFinite, availableWidth > 0, ratio.isFinite, ratio > 0 else { return (0, 0) }
+        let width = min(300, availableWidth, 360 * ratio)
+        return (width, width / ratio)
+    }
+}
+
+struct MomentMediaDiagnostic: Decodable {
+    let code: String
+    let stage: String
+    let host: String?
+    let httpStatus: UInt16?
+    let cdnErrno: Int32?
+    enum CodingKeys: String, CodingKey { case code, stage, host; case httpStatus = "http_status", cdnErrno = "cdn_errno" }
+    var label: String {
+        let stages = ["url","dns","route","connect","tls","headers","http","body","limit","resolve","decode","format","storage","cancelled","local"]
+        let stage = stages.contains(stage) ? stage.uppercased() : "UNKNOWN"
+        var result = "[M-\(stage)]"
+        if let httpStatus { result += " HTTP \(httpStatus)" }
+        if let cdnErrno { result += " · CDN \(cdnErrno)" }
+        if let host, MomentMedia.validHost(host) { result += " · \(host)" }
+        return result
+    }
+}
+struct MomentPerson: Codable {
+    let username: String
+    let nickname: String
+    var title: String { nickname.isEmpty ? username : nickname }
+    var valid: Bool { !username.isEmpty && username.utf8.count <= 256 && nickname.utf8.count <= 1024 }
+}
+struct MomentCommentImage: Codable, Identifiable {
+    let index: UInt32
+    let cacheKey: String?
+    let width: UInt32?
+    let height: UInt32?
+    let previewAvailable: Bool
+    let originalAvailable: Bool
+    let sourceHosts: [String]
+    let unavailableReason: String?
+    var id: UInt32 { index }
+    var valid: Bool {
+        (width.map { (1...32768).contains($0) } ?? true)
+            && (height.map { (1...32768).contains($0) } ?? true)
+            && (cacheKey == nil || (cacheKey!.utf8.count == 64 && cacheKey!.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }))
+            && index < 16
+            && sourceHosts.count <= 2
+            && sourceHosts.allSatisfy(MomentMedia.validHost)
+            && (unavailableReason?.count ?? 0) <= 64
+    }
+    enum CodingKeys: String, CodingKey {
+        case index, width, height
+        case cacheKey = "cache_key"
+        case previewAvailable = "preview_available"
+        case originalAvailable = "original_available"
+        case sourceHosts = "source_hosts"
+        case unavailableReason = "unavailable_reason"
+    }
+}
+
+struct MomentCommentEmoji: Codable, Identifiable {
+    let index: UInt32
+    let md5: String
+    let width: UInt32?
+    let height: UInt32?
+    let size: UInt32?
+    let desc: String
+    let available: Bool
+    var id: UInt32 { index }
+    var valid: Bool {
+        index < 16
+            && md5.utf8.count <= 128
+            && desc.utf8.count <= 512
+            && (width.map { (1...32768).contains($0) } ?? true)
+            && (height.map { (1...32768).contains($0) } ?? true)
+    }
+}
+
+struct MomentComment: Codable {
+    let id: Int32?
+    let username: String
+    let nickname: String
+    let content: String
+    let createdAt: UInt32
+    let replyUsername: String?
+    let replyCommentId: Int32?
+    var images: [MomentCommentImage] = []
+    var emojis: [MomentCommentEmoji] = []
+    enum CodingKeys: String, CodingKey {
+        case id, username, nickname, content, images, emojis
+        case createdAt = "created_at"
+        case replyUsername = "reply_username"
+        case replyCommentId = "reply_comment_id"
+    }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(Int32.self, forKey: .id)
+        username = try c.decode(String.self, forKey: .username)
+        nickname = try c.decode(String.self, forKey: .nickname)
+        content = try c.decode(String.self, forKey: .content)
+        createdAt = try c.decode(UInt32.self, forKey: .createdAt)
+        replyUsername = try c.decodeIfPresent(String.self, forKey: .replyUsername)
+        replyCommentId = try c.decodeIfPresent(Int32.self, forKey: .replyCommentId)
+        images = try c.decodeIfPresent([MomentCommentImage].self, forKey: .images) ?? []
+        emojis = try c.decodeIfPresent([MomentCommentEmoji].self, forKey: .emojis) ?? []
+    }
+    var title: String { nickname.isEmpty ? username : nickname }
+    var valid: Bool {
+        id != 0
+            && !username.isEmpty
+            && username.utf8.count <= 256
+            && nickname.utf8.count <= 1024
+            && content.utf8.count <= 16384
+            && images.count <= 16
+            && images.allSatisfy(\.valid)
+            && emojis.count <= 16
+            && emojis.allSatisfy(\.valid)
+    }
+}
+struct MomentsReadFailure: Decodable, Error {
+    let reason: String
+    let code: Int32?
+    var message: String {
+        if reason == "service_rejected", let code {
+            return "朋友圈服务返回 \(code)，未取得新列表。请反馈此编号，不要重复点赞或评论。"
+        }
+        switch reason {
+        case "transport_unavailable": return "朋友圈连接失败，已有动态保留。请稍后手动刷新。"
+        case "invalid_page": return "分页游标未推进或已失效，已停止加载。请刷新列表。"
+        default: return "朋友圈读取失败，已有动态保留。请稍后刷新并反馈当时操作。"
+        }
+    }
+}
+struct MomentsOutcome: Decodable {
+    let operation: String
+    let post: String
+    let status: String
+    let reason: String
+
+    func canFinishSubmission(kind: String, archivePersisted: Bool) -> Bool {
+        switch status {
+        case "not_submitted", "rejected": return true
+        case "accepted": return kind != "delete_post" || archivePersisted
+        default: return false
+        }
+    }
+}
+
+struct MomentsPublishOutcome: Decodable {
+    let operation: String
+    let status: String
+    let reason: String
+    let postId: String?
+    let code: Int32?
+
+    func canFinishSubmission(archivePersisted: Bool) -> Bool {
+        switch status {
+        case "not_submitted", "rejected": return true
+        case "accepted": return archivePersisted
+        default: return false
+        }
+    }
+
+    func userMessage(archivePersisted: Bool) -> String {
+        switch status {
+        case "accepted":
+            return archivePersisted ? "朋友圈已发布并同步到本机列表。" : "朋友圈已发布，但本机保存尚未完成；保留待核对记录，不会重复发表。"
+        case "accepted_sync_pending":
+            return "微信已接受发布，动态列表尚待刷新。请勿重复发表。"
+        case "not_submitted":
+            switch reason {
+            case "platform_report_unavailable":
+                return "未提交：当前构建尚无新鲜平台报告提供者（wc_report），已阻止发送。"
+            case "upload_config_unavailable":
+                return "未提交：当前构建尚无 SNS 媒体上传公钥配置，已阻止发送。"
+            case "video_config_unavailable":
+                return "未提交：当前构建尚无视频多规格实验配置，已阻止发送。"
+            case "unsupported_mixed_media":
+                return "未提交：不支持同一条动态同时混发图片和视频。"
+            case "cdn_config_unavailable":
+                return "未提交：未能取得当前账号的朋友圈上传路由配置。"
+            case "media_upload_failed":
+                if let code { return "未提交：媒体上传未完成（错误码 \(code)），未发送动态请求。" }
+                return "未提交：媒体上传未完成，未发送动态请求。"
+            case "scope_ended", "cancelled":
+                return "未提交：前台会话或操作已取消。"
+            default:
+                return "未提交：\(reason)。草稿已保留。"
+            }
+        case "rejected":
+            if let code { return "服务端拒绝本次发布（错误码 \(code)）；不会自动重发。" }
+            return "服务端拒绝本次发布；不会自动重发。"
+        default:
+            return "发布结果不明，请先在官方微信核对是否已发出。已锁定发布入口，不会自动重发。"
+        }
+    }
+}
+
+enum MomentPublishValidation: Equatable {
+    case ready(mediaKind: String)
+    case empty
+    case textTooLong
+    case mediaTooLarge
+    case mixedMediaUnsupported
+    case tooManyImages
+    case tooManyVideos
+
+    var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
+
+    var message: String? {
+        switch self {
+        case .ready: nil
+        case .empty: "请输入正文，或添加图片/视频。"
+        case .textTooLong: "正文超出 16384 字节上限，请精简后再发表。"
+        case .mediaTooLarge: "媒体总大小超出 64 MB 上限，请移除部分素材。"
+        case .mixedMediaUnsupported: "当前支持纯文字、1–9 张图片（可配文字）或单个视频（可配文字）；不支持同一条动态混发图片和视频。"
+        case .tooManyImages: "单条朋友圈最多支持 9 张图片。"
+        case .tooManyVideos: "单条朋友圈仅支持 1 个视频。"
+        }
+    }
+
+    static func evaluate(text: String, images: Int, videos: Int, totalMediaBytes: Int) -> Self {
+        if text.utf8.count > 16384 { return .textTooLong }
+        if totalMediaBytes > 64 * 1024 * 1024 { return .mediaTooLarge }
+        if images > 0 && videos > 0 { return .mixedMediaUnsupported }
+        if images > 9 { return .tooManyImages }
+        if videos > 1 { return .tooManyVideos }
+        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if images > 0 { return .ready(mediaKind: "images") }
+        if videos == 1 { return .ready(mediaKind: "video") }
+        if hasText { return .ready(mediaKind: "none") }
+        return .empty
+    }
+}
+
+/// Only unresolved user submissions, never settled feed data or comment bodies.
+struct MomentsPending: Codable, Identifiable {
+    let id: UUID
+    let account: String
+    let post: String
+    let kind: String
+    let createdAt: Date
+}
+struct MomentsSubmissionLedger {
+    private let url: URL
+    init(url: URL) { self.url = url }
+    static var device: Self {
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return .init(url: root.appendingPathComponent("MomentsSubmissions.v1.json"))
+    }
+    func read() throws -> [MomentsPending] {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max
+        guard size <= 128 * 1024 else { throw CocoaError(.fileReadCorruptFile) }
+        let bytes = try Data(contentsOf: url)
+        guard bytes.count <= 128 * 1024 else { throw CocoaError(.fileReadCorruptFile) }
+        let records = try JSONDecoder().decode([MomentsPending].self, from: bytes)
+        guard records.count <= 128, Set(records.map(\.id)).count == records.count,
+              records.allSatisfy(Self.valid) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return records
+    }
+    private func write(_ records: [MomentsPending]) throws {
+        let bytes = try JSONEncoder().encode(records)
+        guard records.count <= 128, bytes.count <= 128 * 1024 else { throw CocoaError(.fileWriteOutOfSpace) }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #if os(iOS)
+        try bytes.write(to: url, options: [.atomic, .completeFileProtection])
+        #else
+        try bytes.write(to: url, options: .atomic)
+        #endif
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        try file.synchronize()
+    }
+    func reserve(_ pending: MomentsPending) throws {
+        var records = try read()
+        guard Self.valid(pending), !records.contains(where: {
+            $0.id == pending.id
+                || ($0.account == pending.account && $0.post == pending.post)
+                || (pending.kind == "publish" && $0.account == pending.account && $0.kind == "publish")
+        }) else {
+            throw CocoaError(.fileWriteFileExists)
+        }
+        records.append(pending)
+        try write(records)
+    }
+    func finish(_ id: UUID, account: String) throws {
+        try write(read().filter { $0.id != id || $0.account != account })
+    }
+    private static func valid(_ record: MomentsPending) -> Bool {
+        guard !record.account.isEmpty && record.account.utf8.count <= 256 && !record.account.contains("\0") else {
+            return false
+        }
+        if record.kind == "publish" {
+            guard let suffix = record.post.split(separator: ":", maxSplits: 1).last,
+                  record.post.hasPrefix("publish:"),
+                  suffix.utf8.count == 32,
+                  suffix.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                return false
+            }
+            return true
+        }
+        guard let post = UInt64(record.post), post != 0, String(post) == record.post else { return false }
+        return ["like", "unlike", "comment", "delete_comment", "delete_post"].contains(record.kind)
+    }
+}
+
+/// Display metadata contains no download tokens. The native source is AEAD sealed
+/// with an account/profile-scoped Keychain key and never decoded by Swift.
+struct MomentArchiveRecord: Codable {
+    let account: String
+    let post: MomentPost?
+    let sealed: String
+    let schema: Int
+    var valid: Bool { (schema == 1 || schema == 2 || schema == 3) && !account.isEmpty && sealed.utf8.count <= 1_500_000 &&
+        !sealed.isEmpty && (post?.valid ?? true) && (post?.deleteAccepted != true || post?.publisher == account) }
+}
+
+/// UI limits, not server publishing limits. Hidden media do not create tiles.
+enum MomentDisplayPolicy {
+    static func visibleCount(total: Int, expanded: Bool) -> Int {
+        max(0, min(total, expanded ? 128 : 9))
+    }
+    static func timestamp(_ seconds: UInt32, timeZone: TimeZone = .current) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(seconds)))
+    }
+}
+
+enum MomentCompositionKind: String {
+    case empty = "空白", text = "文字", images = "图片", videos = "视频"
+    case textImages = "图文", textVideos = "视频与文字", imagesVideos = "图片与视频", all = "图文视频"
+    static func classify(text: String, images: Int, videos: Int) -> Self {
+        switch (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, images > 0, videos > 0) {
+        case (false, false, false): .empty
+        case (true, false, false): .text
+        case (false, true, false): .images
+        case (false, false, true): .videos
+        case (true, true, false): .textImages
+        case (true, false, true): .textVideos
+        case (false, true, true): .imagesVideos
+        case (true, true, true): .all
+        }
+    }
+}

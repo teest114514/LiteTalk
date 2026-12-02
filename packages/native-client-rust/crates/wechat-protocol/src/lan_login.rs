@@ -56,8 +56,10 @@ pub struct LanLoginPeer {
 #[cfg(not(target_arch = "wasm32"))]
 impl LanLoginPeer {
     pub fn new(local: Ipv4Addr, scanner: Ipv4Addr) -> Result<Self> {
-        ensure!(local.is_private() && scanner.is_private() && local != scanner,
-                "LAN pairing requires distinct private IPv4 addresses");
+        ensure!(
+            local.is_private() && scanner.is_private() && local != scanner,
+            "LAN pairing requires distinct private IPv4 addresses"
+        );
         Ok(Self { local, scanner })
     }
 }
@@ -177,7 +179,9 @@ impl Challenge {
                                 && write_frame(&mut stream, &frame, &shared).is_ok()
                             {
                                 shared.sent.store(true, Ordering::Release);
-                                if scanner.is_some() { break; }
+                                if scanner.is_some() {
+                                    break;
+                                }
                             }
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -219,8 +223,9 @@ impl Challenge {
             .map_err(|_| failure("listener_unavailable"))
     }
     pub(crate) fn active(&self) -> bool {
-        self.state.active() && (!self.state.done.load(Ordering::Acquire)
-            || (self.single_peer && self.state.sent.load(Ordering::Acquire)))
+        self.state.active()
+            && (!self.state.done.load(Ordering::Acquire)
+                || (self.single_peer && self.state.sent.load(Ordering::Acquire)))
     }
     pub(crate) fn status(&self) -> &'static str {
         if !self.active() {

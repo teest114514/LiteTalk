@@ -60,7 +60,14 @@ extension NativeWorkspace {
     }
 
     private func nextReceptionWake(_ plan: ForegroundInboxPlan) -> ContinuousClock.Instant? {
-        if passivePhoneReceive { return nil }
+        if passivePhoneReceive {
+            #if os(iOS)
+            if inbox?.moreMessagesPending == true && canAccessPairingData && !lockedBackgroundHintOnly {
+                return ContinuousClock.now + .seconds(1)
+            }
+            #endif
+            return nil
+        }
         let now = ContinuousClock.now
         if isPhoneDirectSetup, directNetworkAvailable == false { return now + .seconds(20) }
         return plan.nextWake(at: now, busy: syncing || activeScopedSends != 0, storageLimited: inbox?.status == .storageLimit)
@@ -71,17 +78,19 @@ extension NativeWorkspace {
         backgroundReceiveSince = nil
         catchUpOnReusedLinkAt = nil
         foregroundNoticeDrain = .init()
+        #if os(iOS)
+        backgroundAudioKeepAlive.stop()
+        lockedBackgroundHintOnly = false
+        pendingUnlockSync = false
+        lastLockedHintNoticeAt = nil
+        #endif
         if !preservingCall { _ = link?.setPushForeground(false) }
         inbox?.clearNotificationReaders()
         dismissForegroundChatNotice()
         #if os(iOS)
         stopForegroundRinging()
-        avatarCache = ContactAvatarCache<UIImage>(
-            limit: ContactAvatarMemoryPolicy.entries, byteLimit: ContactAvatarMemoryPolicy.bytes
-        )
         channelsCoverCache = .init(limit: 24)
         channelsCoverBudget = 24
-        avatarEpoch = UUID()
         if !preservingCall {
             pictureInPictureReturn?.cancel()
             pictureInPictureReturn = nil
@@ -116,6 +125,7 @@ extension NativeWorkspace {
 
     private func passivelyReceiving(_ owner: NativeLink, _ request: UUID, _ generation: UInt64) -> Bool {
         passivePhoneReceive && !appInForeground && backgroundReceiveSince != nil && canAccessPairingData &&
+            !lockedBackgroundHintOnly &&
             current(owner, request) && phase == .connected && receptionGeneration == generation && !Task.isCancelled
     }
     private func receivePass(
@@ -123,12 +133,23 @@ extension NativeWorkspace {
         nativeSignal: Bool, plan: inout ForegroundInboxPlan
     ) async -> Bool {
         if passivePhoneReceive, current(owner, request), receptionGeneration == generation {
+            #if os(iOS)
+            if lockedBackgroundHintOnly || !canAccessPairingData {
+                if let event = owner.takePushEvents(generation: generation), event.messagesPending {
+                    pendingUnlockSync = true
+                    deliverLockedBackgroundHintNotice()
+                }
+                return true
+            }
+            #endif
             // During the inactive transition leave Rust hints untouched. The
             // actual background event supplies the timestamp and wakes us.
             guard let since = backgroundReceiveSince, passivelyReceiving(owner, request, generation),
                   let inbox, !syncing, activeScopedSends == 0 else { return true }
-            if let event = owner.takePushEvents(generation: generation), event.state == .listening,
-               event.messagesPending, inbox.status != .storageLimit {
+            let event = owner.takePushEvents(generation: generation)
+            let hasPending = (event?.state == .listening && event?.messagesPending == true) || pendingUnlockSync
+            if hasPending, inbox.status != .storageLimit {
+                pendingUnlockSync = false
                 _ = await performRefresh(foreground: generation, messageNoticeSince: since, passive: true)
             }
             return true
