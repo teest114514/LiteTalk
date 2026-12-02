@@ -260,11 +260,13 @@ impl Saved {
             self.urls.retain(|id, _| self.order.contains(id));
             return Ok(None);
         }
-        Ok(Some((
-            page.next_index
-                .ok_or_else(|| anyhow!("Saved cursor unavailable"))?,
-            page.next_data,
-        )))
+        let next_index = match page.next_index {
+            Some(index) => index,
+            // The service can send an opaque continuation without the numeric index.
+            None if !page.next_data.is_empty() => 0,
+            None => return Err(anyhow!("Saved cursor unavailable")),
+        };
+        Ok(Some((next_index, page.next_data)))
     }
 
     fn projection(&self) -> Value {
@@ -1132,6 +1134,63 @@ mod tests {
     use wechat_protocol::custom_stickers::CustomStickerMetadata;
     const DIGEST: &str = "0123456789abcdef0123456789abcdef";
     const ANCHOR: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn saved_reply(
+        id: &str,
+        index: Option<u32>,
+        token: &[u8],
+        complete: bool,
+    ) -> CustomStickerPage {
+        let mut fields = vec![
+            protobuf::bytes(1, &protobuf::uint(1, 0)),
+            protobuf::bytes(3, id.as_bytes()),
+        ];
+        if let Some(index) = index {
+            fields.push(protobuf::uint(2, u64::from(index)));
+        }
+        if !token.is_empty() {
+            fields.push(protobuf::bytes(6, token));
+        }
+        if complete {
+            fields.push(protobuf::uint(4, 1));
+        }
+        let reply = protobuf::message(&fields).unwrap();
+        wechat_protocol::custom_stickers::decode_custom_stickers(&reply).unwrap()
+    }
+
+    #[test]
+    fn saved_pagination_accepts_opaque_only_then_finishes_without_a_cursor() {
+        let mut saved = Saved::default();
+        let token = [0, 128, 255];
+        assert_eq!(
+            saved
+                .take(saved_reply(ANCHOR, None, &token, false))
+                .unwrap(),
+            Some((0, token.to_vec()))
+        );
+        assert_eq!(
+            saved.take(saved_reply(DIGEST, None, &[], true)).unwrap(),
+            None
+        );
+        assert_eq!(saved.projection(), json!({"saved":[ANCHOR,DIGEST]}));
+    }
+
+    #[test]
+    fn saved_pagination_keeps_explicit_index_and_rejects_missing_cursor() {
+        for token in [&[][..], &[9][..]] {
+            let mut saved = Saved::default();
+            assert_eq!(
+                saved
+                    .take(saved_reply(ANCHOR, Some(7), token, false))
+                    .unwrap(),
+                Some((7, token.to_vec()))
+            );
+        }
+        let error = Saved::default()
+            .take(saved_reply(ANCHOR, None, &[], false))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Saved cursor unavailable");
+    }
 
     fn row(id: &str, pack_type: u32, flags: u32, expiry: u32) -> StickerPackSummary {
         StickerPackSummary {
