@@ -65,13 +65,19 @@ fn decode_action(raw: &[u8]) -> Result<MomentsSyncAction> {
     let kind = scalar32(&fields, 5)?.ok_or_else(|| anyhow::anyhow!("Missing action kind"))?;
     ensure!(!from_username.is_empty(), "Missing Moments action sender");
     let reply_comment_id = match p::optional(&fields, 9)? {
-        Some(p::Value::Varint(v)) => Some(i32::try_from(*v as i64)?).filter(|v| *v != 0),
-        None => None,
+        Some(p::Value::Varint(v)) => i32::try_from(*v as i64).ok().filter(|v| *v != 0),
+        None => match p::optional(&fields, 12)? {
+            Some(p::Value::Varint(v)) => i32::try_from(*v as i64).ok().filter(|v| *v != 0),
+            _ => None,
+        },
         _ => anyhow::bail!("Invalid Moments reply comment ID"),
     };
     let comment_id = match p::optional(&fields, 10)? {
-        Some(p::Value::Varint(v)) => Some(i32::try_from(*v as i64)?).filter(|v| *v != 0),
-        None => None,
+        Some(p::Value::Varint(v)) => i32::try_from(*v as i64).ok().filter(|v| *v != 0),
+        None => match p::optional(&fields, 13)? {
+            Some(p::Value::Varint(v)) => i32::try_from(*v as i64).ok().filter(|v| *v != 0),
+            _ => None,
+        },
         _ => anyhow::bail!("Invalid Moments comment ID"),
     };
     Ok(MomentsSyncAction {
@@ -153,17 +159,55 @@ impl MomentsSyncBatch {
     }
 }
 
-/// Build a single ordinary sync read. An absent stored key uses the one-byte
-/// zero bootstrap sentinel on the wire, not an empty buffer or a chat cursor.
-/// The caller owns account/generation admission and storage of the input key.
-pub fn moments_sync_request(state: &AccountState, key: &[u8]) -> Result<Vec<u8>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MomentsSyncWireMode {
+    #[default]
+    StandardEmptyKey,
+    StandardCountZeroKey,
+    SwappedEmptyKey,
+    SwappedCountZeroKey,
+}
+
+/// Build a single ordinary sync read with an explicit wire layout.
+pub fn moments_sync_request_with_mode(
+    state: &AccountState,
+    key: &[u8],
+    mode: MomentsSyncWireMode,
+) -> Result<Vec<u8>> {
     ensure!(key.len() <= MAX_KEY, "Moments sync key too large");
     crate::ordinary_identity(&state.own_username)?;
-    p::message(&[
-        p::bytes(1, &crate::wire::base_request(&state.device, state.uin, 0)?),
-        p::uint(2, MOMENTS_SYNC_SELECTOR.into()),
-        p::bytes(3, &p::buffer(if key.is_empty() { &[0] } else { key })),
-    ])
+    let key_bytes: &[u8] = if key.is_empty() {
+        match mode {
+            MomentsSyncWireMode::StandardEmptyKey | MomentsSyncWireMode::SwappedEmptyKey => &[],
+            MomentsSyncWireMode::StandardCountZeroKey
+            | MomentsSyncWireMode::SwappedCountZeroKey => &[0x08, 0x00],
+        }
+    } else {
+        key
+    };
+    let base = crate::wire::base_request(&state.device, state.uin, 0)?;
+    match mode {
+        MomentsSyncWireMode::StandardEmptyKey | MomentsSyncWireMode::StandardCountZeroKey => {
+            p::message(&[
+                p::bytes(1, &base),
+                p::uint(2, MOMENTS_SYNC_SELECTOR.into()),
+                p::bytes(3, &p::buffer(key_bytes)),
+            ])
+        }
+        MomentsSyncWireMode::SwappedEmptyKey | MomentsSyncWireMode::SwappedCountZeroKey => {
+            p::message(&[
+                p::bytes(1, &base),
+                p::bytes(2, &p::buffer(key_bytes)),
+                p::uint(3, MOMENTS_SYNC_SELECTOR.into()),
+            ])
+        }
+    }
+}
+
+/// Build a single ordinary sync read.
+/// The caller owns account/generation admission and storage of the input key.
+pub fn moments_sync_request(state: &AccountState, key: &[u8]) -> Result<Vec<u8>> {
+    moments_sync_request_with_mode(state, key, MomentsSyncWireMode::StandardEmptyKey)
 }
 
 /// Validate the entire command container before returning its raw receipt.
@@ -174,24 +218,29 @@ pub fn decode_moments_sync(input: &[u8], prior_key: &[u8]) -> Result<MomentsSync
     ensure!(prior_key.len() <= MAX_KEY, "Moments sync key too large");
     let fields = p::decode(input)?;
     ret(&fields)?;
-    let list = p::decode(p::data(&fields, 2)?)?;
-    let count = usize::try_from(p::scalar(&list, 1)?)?;
-    ensure!(count <= MAX_COMMANDS, "Moments sync command limit");
     let mut commands = Vec::new();
-    for field in list.iter().filter(|f| f.number == 2) {
-        let p::Value::Bytes(raw) = &field.value else {
-            anyhow::bail!("Invalid Moments command envelope");
-        };
-        ensure!(commands.len() < count, "Moments sync count mismatch");
-        let envelope = p::decode(raw)?;
-        commands.push(MomentsSyncCommand {
-            id: i32::try_from(p::scalar(&envelope, 1)? as i64)?,
-            payload: p::unbuffer(p::data(&envelope, 2)?)?,
-            raw: raw.clone(),
-        });
+    if let Some(list_raw) = p::optional_data(&fields, 2)? {
+        let list = p::decode(list_raw)?;
+        let count = usize::try_from(p::scalar(&list, 1)?)?;
+        ensure!(count <= MAX_COMMANDS, "Moments sync command limit");
+        for field in list.iter().filter(|f| f.number == 2) {
+            let p::Value::Bytes(raw) = &field.value else {
+                anyhow::bail!("Invalid Moments command envelope");
+            };
+            ensure!(commands.len() < count, "Moments sync count mismatch");
+            let envelope = p::decode(raw)?;
+            commands.push(MomentsSyncCommand {
+                id: i32::try_from(p::scalar(&envelope, 1)? as i64)?,
+                payload: p::unbuffer(p::data(&envelope, 2)?)?,
+                raw: raw.clone(),
+            });
+        }
+        ensure!(commands.len() == count, "Moments sync count mismatch");
     }
-    ensure!(commands.len() == count, "Moments sync count mismatch");
-    let returned_key = p::unbuffer(p::data(&fields, 4)?)?;
+    let returned_key = match p::optional_data(&fields, 4)? {
+        Some(raw_key) => p::unbuffer(raw_key)?,
+        None => Vec::new(),
+    };
     ensure!(returned_key.len() <= MAX_KEY, "Moments sync key too large");
     Ok(MomentsSyncBatch {
         prior_key: prior_key.to_vec(),

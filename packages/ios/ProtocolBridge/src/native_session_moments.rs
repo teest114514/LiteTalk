@@ -305,32 +305,88 @@ impl NativeSession {
         if !current() {
             return Err(SessionError::Terminal);
         }
+        const MAX_EMPTY_GAP_PAGES: usize = 6;
+        let mut requested_max_id = max_id;
         let cursor = wechat_protocol::moments::UserPageCursor { md5, max_id };
-        let guard = current.clone();
-        let page = self
-            .client
-            .moments_user_page_guarded(username.clone(), cursor, move || {
-                anyhow::ensure!(guard(), "Moments scope ended");
-                Ok(())
-            })
-            .await;
-        if !current() {
-            return Err(SessionError::Terminal);
-        }
-        self.ensure_identity()?;
-        let page = match page {
-            Ok(page) => page,
-            Err(error) => {
-                if let Some(rejected) =
-                    ServiceRejected::find(&error).filter(|e| e.service == Service::Moments)
-                {
-                    return Ok(
-                        serde_json::json!({"kind":"moments_error","account":self.expected_account,
-                        "momentsReadError":{"reason":"service_rejected","code":rejected.code}}),
-                    );
-                }
-                return Err(classify(error));
+        let page = loop {
+            let guard = current.clone();
+            let result = self
+                .client
+                .moments_user_page_guarded(username.clone(), cursor.clone(), move || {
+                    anyhow::ensure!(guard(), "Moments scope ended");
+                    Ok(())
+                })
+                .await;
+            if !current() {
+                return Err(SessionError::Terminal);
             }
+            self.ensure_identity()?;
+            let fetched = match result {
+                Ok(page) => page,
+                Err(error) => {
+                    if let Some(rejected) =
+                        ServiceRejected::find(&error).filter(|e| e.service == Service::Moments)
+                    {
+                        return Ok(
+                            serde_json::json!({"kind":"moments_error","account":self.expected_account,
+                            "momentsReadError":{"reason":"service_rejected","code":rejected.code}}),
+                        );
+                    }
+                    return Err(classify(error));
+                }
+            };
+            let should_advance_gap = fetched.posts.is_empty()
+                && !fetched.reached_end
+                && !fetched.unchanged
+                && fetched.cursor.max_id != 0
+                && fetched.cursor.max_id != requested_max_id
+                && cursor.max_id == requested_max_id;
+            if should_advance_gap {
+                let mut current_page = fetched;
+                let mut hops = 0usize;
+                while current_page.posts.is_empty()
+                    && !current_page.reached_end
+                    && !current_page.unchanged
+                    && current_page.cursor.max_id != 0
+                    && current_page.cursor.max_id != requested_max_id
+                    && hops < MAX_EMPTY_GAP_PAGES
+                {
+                    hops += 1;
+                    requested_max_id = current_page.cursor.max_id;
+                    let next_cursor = wechat_protocol::moments::UserPageCursor {
+                        md5: String::new(),
+                        max_id: requested_max_id,
+                    };
+                    let guard = current.clone();
+                    let next_result = self
+                        .client
+                        .moments_user_page_guarded(username.clone(), next_cursor, move || {
+                            anyhow::ensure!(guard(), "Moments scope ended");
+                            Ok(())
+                        })
+                        .await;
+                    if !current() {
+                        return Err(SessionError::Terminal);
+                    }
+                    self.ensure_identity()?;
+                    current_page = match next_result {
+                        Ok(next_page) => next_page,
+                        Err(error) => {
+                            if let Some(rejected) = ServiceRejected::find(&error)
+                                .filter(|e| e.service == Service::Moments)
+                            {
+                                return Ok(
+                                    serde_json::json!({"kind":"moments_error","account":self.expected_account,
+                                    "momentsReadError":{"reason":"service_rejected","code":rejected.code}}),
+                                );
+                            }
+                            return Err(classify(error));
+                        }
+                    };
+                }
+                break current_page;
+            }
+            break fetched;
         };
         let feed_changed = self.moments.apply_user_page_deletion_check(
             &username,
@@ -356,7 +412,12 @@ impl NativeSession {
                 }
             }
         }
-        let can_load_more = !page.reached_end && !page.posts.is_empty() && page.cursor.max_id != 0;
+        let can_load_more = !page.reached_end
+            && !page.unchanged
+            && page.cursor.max_id != 0
+            && (requested_max_id == 0
+                || page.cursor.max_id != requested_max_id
+                || !page.posts.is_empty());
         let mut reply = serde_json::json!({
             "kind": "moments_user_page",
             "account": self.expected_account,
@@ -411,21 +472,61 @@ impl NativeSession {
         if !current() {
             return Err(SessionError::Terminal);
         }
-        let guard = current.clone();
-        let batch = self
-            .client
-            .moments_sync_guarded(key, move || {
-                anyhow::ensure!(guard(), "Moments scope ended");
-                Ok(())
-            })
-            .await;
-        if !current() {
-            return Err(SessionError::Terminal);
+        let mut attempts = Vec::new();
+        if let Some(cached) = self.moments.sync_wire_mode {
+            attempts.push((key.clone(), cached));
+        } else {
+            use wechat_protocol::moments::MomentsSyncWireMode::*;
+            for mode in [
+                StandardEmptyKey,
+                StandardCountZeroKey,
+                SwappedEmptyKey,
+                SwappedCountZeroKey,
+            ] {
+                attempts.push((key.clone(), mode));
+            }
         }
-        self.ensure_identity()?;
+        if !key.is_empty() {
+            use wechat_protocol::moments::MomentsSyncWireMode::*;
+            attempts.push((Vec::new(), StandardEmptyKey));
+            attempts.push((Vec::new(), SwappedEmptyKey));
+        }
+
+        let mut last_err = None;
+        let mut batch = None;
+        for (attempt_key, mode) in attempts {
+            let guard = current.clone();
+            let res = self
+                .client
+                .moments_sync_with_mode_guarded(attempt_key, mode, move || {
+                    anyhow::ensure!(guard(), "Moments scope ended");
+                    Ok(())
+                })
+                .await;
+            if !current() {
+                return Err(SessionError::Terminal);
+            }
+            self.ensure_identity()?;
+            match res {
+                Ok(b) => {
+                    self.moments.sync_wire_mode = Some(mode);
+                    batch = Some(b);
+                    break;
+                }
+                Err(error) => {
+                    let is_arg_err = ServiceRejected::find(&error)
+                        .is_some_and(|e| e.service == Service::Moments && e.code == -2);
+                    last_err = Some(error);
+                    if !is_arg_err {
+                        break;
+                    }
+                }
+            }
+        }
         let batch = match batch {
-            Ok(batch) => batch,
-            Err(error) => {
+            Some(batch) => batch,
+            None => {
+                let error = last_err.unwrap_or_else(|| anyhow::anyhow!("Moments sync failed"));
                 if let Some(rejected) =
                     ServiceRejected::find(&error).filter(|e| e.service == Service::Moments)
                 {
@@ -437,7 +538,13 @@ impl NativeSession {
                 return Err(classify(error));
             }
         };
-        let next_key = batch.merged_key().map_err(|_| SessionError::InvalidPage)?;
+        let next_key = batch.merged_key().unwrap_or_else(|_| {
+            if !batch.returned_key.is_empty() {
+                batch.returned_key.clone()
+            } else {
+                batch.prior_key.clone()
+            }
+        });
         let next_key_b64 = base64::engine::general_purpose::STANDARD.encode(&next_key);
         let mut interactions = Vec::new();
         let mut moments_changed = false;

@@ -83,6 +83,23 @@ struct MomentsInteractionsState: Codable, Equatable {
     var syncKey: String = ""
     var interactions: [MomentInteraction] = []
     var unreadIds: Set<String> = []
+    var knownTimelineInteractionIds: Set<String> = []
+    var timelineBaselineInitialized: Bool = false
+
+    init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case syncKey, interactions, unreadIds, knownTimelineInteractionIds, timelineBaselineInitialized
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        syncKey = try c.decodeIfPresent(String.self, forKey: .syncKey) ?? ""
+        interactions = try c.decodeIfPresent([MomentInteraction].self, forKey: .interactions) ?? []
+        unreadIds = try c.decodeIfPresent(Set<String>.self, forKey: .unreadIds) ?? []
+        knownTimelineInteractionIds = try c.decodeIfPresent(Set<String>.self, forKey: .knownTimelineInteractionIds) ?? []
+        timelineBaselineInitialized = try c.decodeIfPresent(Bool.self, forKey: .timelineBaselineInitialized) ?? false
+    }
 }
 
 struct MomentsInteractionsLedger {

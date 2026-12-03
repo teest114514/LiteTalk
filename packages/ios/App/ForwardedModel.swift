@@ -1,9 +1,32 @@
 import CryptoKit
 import Foundation
 
+struct ForwardedItem: Codable, Identifiable, Equatable, Sendable {
+    var id: String { path }
+    let path: String
+    let depth: UInt8
+    let dataType: UInt32
+    var senderName: String?
+    var senderID: String?
+    var senderAvatarURL: String?
+    var timestampText: String?
+    var timestampEpoch: UInt64?
+    var title: String?
+    var desc: String?
+    var fileExt: String?
+    var fileSize: UInt64?
+    var linkURL: String?
+    var hasMedia: Bool
+    var hasThumb: Bool
+    var nestedItems: [ForwardedItem]?
+}
+
 struct ForwardedText: Codable, Equatable, Sendable {
     let transcript: String
     let truncated: Bool
+    var items: [ForwardedItem]? = nil
+    var hasMedia: Bool? = nil
+    var expandedXml: Data? = nil
 
     var isValid: Bool { ForwardedRecord.safe(transcript, max: 64 * 1024) }
 }
@@ -14,12 +37,24 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
     let title: String?
     let summary: String?
     var transcript: String?
+    var items: [ForwardedItem]? = nil
     var truncated: Bool
+    var needsExpansion: Bool? = nil
+    var hasMedia: Bool? = nil
+    var expandedXml: Data? = nil
     let locatorHash: String?
     var protectedPacket: Data?
 
     var text: ForwardedText? {
-        transcript.map { .init(transcript: $0, truncated: truncated) }
+        transcript.map {
+            .init(
+                transcript: $0,
+                truncated: truncated,
+                items: items,
+                hasMedia: hasMedia,
+                expandedXml: expandedXml
+            )
+        }
     }
 
     var isValid: Bool {
@@ -31,7 +66,12 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
                 (48...57).contains($0) || (97...102).contains($0)
             }) else { return false }
             if let packet = protectedPacket {
-                return transcript == nil && !truncated && !packet.isEmpty && packet.count <= Self.packetLimit &&
+                let expansionOnly = needsExpansion ?? (transcript == nil)
+                if expansionOnly {
+                    return transcript == nil && !truncated && !packet.isEmpty &&
+                        packet.count <= Self.packetLimit && Self.hash(packet) == locatorHash
+                }
+                return !packet.isEmpty && packet.count <= Self.packetLimit &&
                     Self.hash(packet) == locatorHash
             }
             return transcript != nil
@@ -43,8 +83,14 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
         guard isValid, protectedPacket != nil, verified.isValid else { return nil }
         var result = self
         result.transcript = verified.transcript
+        result.items = verified.items
         result.truncated = verified.truncated
-        result.protectedPacket = nil
+        result.needsExpansion = false
+        result.hasMedia = verified.hasMedia
+        result.expandedXml = verified.expandedXml
+        if verified.expandedXml != nil || verified.hasMedia != true {
+            result.protectedPacket = nil
+        }
         return result
     }
 

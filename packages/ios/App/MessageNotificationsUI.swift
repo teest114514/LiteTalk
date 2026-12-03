@@ -84,9 +84,11 @@ final class MessageNotificationDelegate: NSObject, UIApplicationDelegate, UNUser
                                             willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
         // Real chats keep their existing in-app foreground banner. Do not present a duplicate.
         let request = notification.request
-        guard request.identifier == MessageNotificationAccess.testID else { return [] }
+        let isTest = request.identifier == MessageNotificationAccess.testID
+        let isMoments = request.identifier.hasPrefix("xiaomei.moments.")
+        guard isTest || isMoments else { return [] }
         let access = MessageNotificationAccess(await center.notificationSettings())
-        return access.foregroundOptions(isTest: true, requestedSound: request.content.sound != nil)
+        return access.foregroundOptions(isTest: isTest, requestedSound: request.content.sound != nil)
     }
 }
 

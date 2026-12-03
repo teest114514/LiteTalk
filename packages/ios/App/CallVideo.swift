@@ -373,6 +373,9 @@ final class ConferenceVideoPort: @unchecked Sendable {
     func track(_ ticket: UInt32) -> CallVideoPort? {
         xm_conference_video_port(handle, ticket).map { CallVideoPort(owning: $0) }
     }
+    func watch(_ ticket: UInt32?) -> Bool {
+        xm_conference_video_set_watching(handle, ticket ?? 0) == 1
+    }
     var failed: Bool { xm_conference_video_failed(handle) == 1 }
 }
 

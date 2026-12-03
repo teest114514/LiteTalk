@@ -45,8 +45,9 @@ pub(crate) enum PushError {
 const MESSAGE_EVENT: u8 = 0x04;
 const CONTACT_EVENT: u8 = 0x08;
 const CATCH_UP_EVENT: u8 = 0x10;
+const MOMENTS_EVENT: u8 = 0x20;
 const STATE_MASK: u8 = 0x03;
-const ALL_EVENTS: u8 = MESSAGE_EVENT | CONTACT_EVENT | CATCH_UP_EVENT;
+const ALL_EVENTS: u8 = MESSAGE_EVENT | CONTACT_EVENT | CATCH_UP_EVENT | MOMENTS_EVENT;
 
 #[derive(Serialize)]
 pub(crate) struct Snapshot {
@@ -54,12 +55,14 @@ pub(crate) struct Snapshot {
     messages_pending: bool,
     contacts_pending: bool,
     catch_up_pending: bool,
+    moments_pending: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FallbackHeartbeat {
     pub(crate) messages_pending: bool,
+    pub(crate) moments_pending: bool,
     pub(crate) next_seconds: u64,
 }
 
@@ -67,6 +70,7 @@ impl From<wire::Heartbeat> for FallbackHeartbeat {
     fn from(beat: wire::Heartbeat) -> Self {
         Self {
             messages_pending: beat.selector & 7 != 0,
+            moments_pending: beat.selector & 0x300 != 0,
             next_seconds: u64::from(beat.next_interval).clamp(5, 30),
         }
     }
@@ -87,6 +91,11 @@ impl Snapshot {
             }
             | if self.catch_up_pending {
                 CATCH_UP_EVENT
+            } else {
+                0
+            }
+            | if self.moments_pending {
+                MOMENTS_EVENT
             } else {
                 0
             }
@@ -182,7 +191,11 @@ impl Feed {
         if let Some(cursor) = cursor {
             self.set_cursor(cursor)?;
         }
-        let mask = if passive { MESSAGE_EVENT } else { ALL_EVENTS };
+        let mask = if passive {
+            MESSAGE_EVENT | MOMENTS_EVENT
+        } else {
+            ALL_EVENTS
+        };
         let previous = self.events.fetch_and(!mask, Ordering::AcqRel);
         let state = match previous & STATE_MASK {
             kind if kind == PushState::Listening as u8 => PushState::Listening,
@@ -195,6 +208,7 @@ impl Feed {
             messages_pending: previous & mask & MESSAGE_EVENT != 0,
             contacts_pending: previous & mask & CONTACT_EVENT != 0,
             catch_up_pending: previous & mask & CATCH_UP_EVENT != 0,
+            moments_pending: previous & mask & MOMENTS_EVENT != 0,
         })
     }
 
@@ -209,8 +223,13 @@ impl Feed {
     }
 
     fn observe(&self, notice: Notification) {
-        if notice.command == 24 && notice.selector & 7 != 0 {
-            self.hint();
+        if notice.command == 24 {
+            if notice.selector & 7 != 0 {
+                self.hint();
+            }
+            if notice.selector & 0x300 != 0 {
+                self.event(MOMENTS_EVENT);
+            }
         } else if notice.command == 356
             && u64::from(notice.selector) & wechat_protocol::contact_sync::CONTACT_SELECTOR != 0
         {
@@ -1492,7 +1511,7 @@ mod tests {
         assert_eq!((short.next_seconds, long.next_seconds), (5, 30));
         assert_eq!(
             serde_json::to_value(short).unwrap(),
-            serde_json::json!({"messagesPending": false, "nextSeconds": 5})
+            serde_json::json!({"messagesPending": false, "momentsPending": false, "nextSeconds": 5})
         );
     }
 
@@ -1528,9 +1547,18 @@ mod tests {
         feed.hint();
         feed.hint();
         assert_eq!(first.load(Ordering::Relaxed), 3);
+
         assert!(gate.suspend_for_picture_in_picture(generation, "call_fixture"));
         feed.update(PushState::Reconnecting);
         assert_eq!(first.load(Ordering::Relaxed), 3);
+
+        feed.observe(Notification {
+            command: 24,
+            selector: 0x100,
+        });
+        let moments_snapshot = feed.snapshot(None, false).unwrap();
+        assert!(moments_snapshot.moments_pending);
+        assert_eq!(moments_snapshot.event_bits() & MOMENTS_EVENT, MOMENTS_EVENT);
 
         assert_eq!(gate.enable(), Some(generation));
         assert!(gate.set_wake(generation, Some(count), second_ptr));
@@ -1574,7 +1602,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(record).unwrap(),
             serde_json::json!({
-                "state":"starting", "messages_pending":true, "contacts_pending":false, "catch_up_pending":false
+                "state":"starting", "messages_pending":true, "contacts_pending":false, "catch_up_pending":false, "moments_pending":false
             })
         );
         assert_eq!(feed.cursor().unwrap(), durable_cursor);

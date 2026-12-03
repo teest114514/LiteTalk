@@ -5,6 +5,7 @@ struct StickerPackRow: Decodable, Identifiable, Equatable {
     let name: String
     let caption: String
     let eligible: Bool
+    var hasIcon: Bool? = nil
 
     var title: String { name.isEmpty ? "表情包" : name }
     var displayTitle: String { name.isEmpty ? AppLanguage.text("表情包") : name }
@@ -17,6 +18,7 @@ struct StickerPackRow: Decodable, Identifiable, Equatable {
 struct StickerPackEntry: Decodable, Identifiable, Equatable {
     let id: String
     let isLoadable: Bool
+    var caption: String? = nil
 }
 
 enum StickerLibraryReadIssue: Error {

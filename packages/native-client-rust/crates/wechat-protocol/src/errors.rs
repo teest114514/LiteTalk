@@ -88,6 +88,8 @@ pub enum Service {
     ChannelsDetail,
     /// Moments timeline, detail and single-object actions.
     Moments,
+    /// Read or synchronize general favorites.
+    Favorites,
     /// Read the Saved sticker collection or its metadata.
     CustomStickers,
     /// Upload a custom sticker.
@@ -126,6 +128,7 @@ impl Service {
             Self::Channels => "Channels service",
             Self::ChannelsDetail => "Channels detail",
             Self::Moments => "Moments service",
+            Self::Favorites => "Favorites service",
             Self::CustomStickers => "Saved sticker service",
             Self::StickerUpload => "Sticker upload service",
             Self::StickerSend => "Sticker send service",

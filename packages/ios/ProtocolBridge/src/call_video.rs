@@ -469,6 +469,10 @@ impl Ingress {
         self.0.admits_video()
     }
 
+    pub(crate) fn set_watching(&self, watching: bool) -> bool {
+        self.0.set_watching(watching)
+    }
+
     pub(crate) fn port(&self) -> Box<XMCallVideoPort> {
         Box::new(XMCallVideoPort(self.0.clone()))
     }

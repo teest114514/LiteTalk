@@ -23,6 +23,18 @@ pub struct CustomStickerMetadata {
     pub original_url: Option<String>,
     /// Thumbnail source URL, if supplied.
     pub thumbnail_url: Option<String>,
+    /// Encrypted CDN URL (`EncryptUrl`), if supplied.
+    #[serde(default)]
+    pub encrypted_url: Option<String>,
+    /// 32-hex AES key (`AesKey`), if supplied.
+    #[serde(default)]
+    pub aes_key: Option<String>,
+    /// External/WXGF URL (`ExternUrl`), if supplied.
+    #[serde(default)]
+    pub extern_url: Option<String>,
+    /// External/WXGF MD5 (`ExternMd5`), if supplied.
+    #[serde(default)]
+    pub extern_md5: Option<String>,
     /// Full original record, retaining unassigned transport and extension fields.
     pub raw: Vec<u8>,
 }
@@ -102,6 +114,10 @@ pub fn decode_custom_stickers(raw: &[u8]) -> Result<CustomStickerPage> {
                 id,
                 original_url: string(&item, 2)?,
                 thumbnail_url: string(&item, 3)?,
+                encrypted_url: string(&item, 5)?,
+                aes_key: string(&item, 6)?,
+                extern_url: string(&item, 8)?,
+                extern_md5: string(&item, 9)?,
                 raw: bytes.clone(),
             });
         }

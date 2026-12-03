@@ -20,8 +20,9 @@ pub use media::{
 #[path = "moments_sync.rs"]
 mod sync;
 pub use sync::{
-    decode_moments_sync, merge_moments_sync_key, moments_sync_request, MomentsSyncAction,
-    MomentsSyncActionGroup, MomentsSyncBatch, MomentsSyncCommand, MOMENTS_SYNC_SELECTOR,
+    decode_moments_sync, merge_moments_sync_key, moments_sync_request,
+    moments_sync_request_with_mode, MomentsSyncAction, MomentsSyncActionGroup, MomentsSyncBatch,
+    MomentsSyncCommand, MomentsSyncWireMode, MOMENTS_SYNC_SELECTOR,
 };
 
 #[path = "moments_post.rs"]
@@ -381,7 +382,7 @@ pub fn user_page_request(
     } else {
         b""
     };
-    let pull_type = if cursor.max_id == 0 { 0u64 } else { 1u64 };
+    let pull_type = 0u64;
     let body = p::message(&[
         p::bytes(1, &base),
         p::bytes(2, first_page_md5),
@@ -406,7 +407,7 @@ pub fn decode_user_page(raw: &[u8], prior: &UserPageCursor, own: &str) -> Result
     let base = p::decode(p::data(&fields, 1)?)?;
     let code = i32::try_from(p::scalar(&base, 1)? as i64)?;
     let visibility_restricted = matches!(code, 2001 | 2003 | 2004 | 2005);
-    let reached_end = matches!(code, 203 | 207) || visibility_restricted;
+    let reached_end = matches!(code, 202 | 203 | 207) || visibility_restricted;
     if !reached_end {
         crate::ServiceRejected::check(crate::Service::Moments, code)?;
     }
@@ -418,20 +419,52 @@ pub fn decode_user_page(raw: &[u8], prior: &UserPageCursor, own: &str) -> Result
             "Moments user page object count mismatch"
         );
     }
-    let mut posts = Vec::new();
+    let mut regular_posts = Vec::with_capacity(objects.len());
     for object in objects {
         let p::Value::Bytes(bytes) = &object.value else {
             anyhow::bail!("Invalid Moments object");
         };
-        posts.push(decode_post(bytes, own)?);
+        regular_posts.push(decode_post(bytes, own)?);
     }
+    let top_objects: Vec<_> = fields.iter().filter(|f| f.number == 19).collect();
+    ensure!(
+        top_objects.len() <= MAX_OBJECTS,
+        "Too many pinned Moments objects"
+    );
+    let mut posts = Vec::with_capacity(top_objects.len() + regular_posts.len());
+    if prior.max_id == 0 && !top_objects.is_empty() {
+        let mut seen_ids = std::collections::HashSet::with_capacity(regular_posts.len());
+        for post in &regular_posts {
+            seen_ids.insert(post.id.clone());
+        }
+        for object in top_objects {
+            let p::Value::Bytes(bytes) = &object.value else {
+                anyhow::bail!("Invalid pinned Moments object");
+            };
+            let post = decode_post(bytes, own)?;
+            if seen_ids.insert(post.id.clone()) {
+                posts.push(post);
+            }
+        }
+    }
+    let last_regular_id = regular_posts.last().map(|p| p.id.clone());
+    posts.extend(regular_posts);
     let md5 = text(&fields, 2, 4096)?;
     let total_count = scalar32(&fields, 5)?;
-    let continue_id = match p::optional(&fields, 11)? {
+    let primary_continue_id = match p::optional(&fields, 11)? {
         Some(p::Value::Varint(v)) => Some(*v),
         None => None,
         _ => anyhow::bail!("Invalid Moments continue ID"),
     };
+    let secondary_continue_id = match p::optional(&fields, 20)? {
+        Some(p::Value::Varint(v)) => Some(*v),
+        None => None,
+        _ => anyhow::bail!("Invalid Moments secondary continue ID"),
+    };
+    let continue_id = primary_continue_id
+        .filter(|&v| v != 0)
+        .or_else(|| secondary_continue_id.filter(|&v| v != 0))
+        .or(primary_continue_id);
     let ret_tips = p::optional_data(&fields, 12)?
         .map(|b| {
             ensure!(b.len() <= 1024, "Moments tips too large");
@@ -445,8 +478,8 @@ pub fn decode_user_page(raw: &[u8], prior: &UserPageCursor, own: &str) -> Result
     if prior.max_id == 0 {
         cursor.md5 = md5;
     }
-    if let Some(post) = posts.last() {
-        cursor.max_id = post.id.parse()?;
+    if let Some(id) = last_regular_id {
+        cursor.max_id = id.parse()?;
     } else if let Some(cid) = continue_id.filter(|&v| v != 0) {
         cursor.max_id = cid;
     }

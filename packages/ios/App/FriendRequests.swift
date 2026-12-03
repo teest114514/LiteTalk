@@ -18,7 +18,7 @@ struct FriendDiscovery: Codable, Equatable {
     }
 
     static func validQuery(_ value: String) -> Bool {
-        (1...512).contains(value.utf8.count) && value.utf8.allSatisfy(idByte)
+        validIdentity(value)
     }
 
     static func targetKey(_ peer: String) -> String? {

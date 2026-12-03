@@ -2168,6 +2168,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-rustls",
+ "webpki-roots",
  "wechat-calls",
  "wechat-media",
  "wechat-protocol",

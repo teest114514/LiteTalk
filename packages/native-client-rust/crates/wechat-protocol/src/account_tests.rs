@@ -4,6 +4,8 @@
 use super::*;
 use crate::DeviceProfile;
 
+#[path = "favorites_account_tests.rs"]
+mod favorites_account_tests;
 #[path = "moments_account_tests.rs"]
 mod moments_account_tests;
 

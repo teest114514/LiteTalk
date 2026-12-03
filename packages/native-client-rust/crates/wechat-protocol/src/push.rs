@@ -71,7 +71,7 @@ fn notification(packet: &Longlink) -> Result<Option<Notification>> {
     }
     ensure!(packet.payload.len() == 4, "Invalid native push selector");
     let selector = u32::from_be_bytes(packet.payload.as_slice().try_into()?);
-    Ok((selector & 7 != 0).then_some(Notification {
+    Ok((selector & 0x307 != 0).then_some(Notification {
         command: 24,
         selector,
     }))
@@ -458,6 +458,20 @@ mod tests {
             Some(Notification {
                 command: 24,
                 selector: 6
+            })
+        );
+        assert_eq!(
+            notification(&push(0, &0x100u32.to_be_bytes())).unwrap(),
+            Some(Notification {
+                command: 24,
+                selector: 0x100
+            })
+        );
+        assert_eq!(
+            notification(&push(0, &0x200u32.to_be_bytes())).unwrap(),
+            Some(Notification {
+                command: 24,
+                selector: 0x200
             })
         );
         assert!(notification(&push(0, &8u32.to_be_bytes()))

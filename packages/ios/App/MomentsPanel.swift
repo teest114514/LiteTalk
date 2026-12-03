@@ -115,7 +115,7 @@ extension NativeWorkspace {
     }
 
     func syncMomentsInteractions(keyBase64: String) async throws -> MomentsSyncReply {
-        guard !Task.isCancelled, phase == .connected, appInForeground, canAccessPairingData,
+        guard !Task.isCancelled, phase == .connected, appInForeground || passivePhoneReceive, canAccessPairingData,
               let owner = link, receptionGeneration != 0 else { throw NativeIssue.unavailable }
         let request = lease
         let reply = try await owner.call([
@@ -323,6 +323,7 @@ final class MomentsFeedStore {
     var lastVisiblePostID: String?
     var lastSilentRefreshAt: Date?
     var restoredLease: UUID?
+    var lastMomentsSyncError: String?
 
     func reset(for newAccount: String) {
         guard account != newAccount else { return }
@@ -335,6 +336,7 @@ final class MomentsFeedStore {
         lastVisiblePostID = nil
         lastSilentRefreshAt = nil
         restoredLease = nil
+        lastMomentsSyncError = nil
     }
 
     func retainingHistory(_ feed: MomentsSnapshot, removing: Set<String> = []) -> MomentsSnapshot {
@@ -996,6 +998,7 @@ struct MomentsPanel: View {
                 try? await store.deleteMoments(Array(vanishedOwnIDs))
             }
             await persist(retained)
+            workspace.reconcileMomentsFeedInteractions(retained.posts, notify: false)
             if mode == "refresh" {
                 await syncInteractions()
                 if force {
@@ -1076,44 +1079,8 @@ struct MomentsPanel: View {
         }
     }
     private func syncInteractions() async {
-        let owner = workspace.account
-        guard connected, !owner.isEmpty else { return }
-        let storeLedger = MomentsInteractionsLedger(account: owner)
-        var current = storeLedger.read()
-        var existingIds = Set(current.interactions.map(\.id))
-        var nextKey = current.syncKey
-        var newlyAdded: [MomentInteraction] = []
-        var updatedMoments: MomentsSnapshot?
-        for _ in 0..<4 {
-            guard connected, owner == workspace.account else { break }
-            guard let reply = try? await workspace.syncMomentsInteractions(keyBase64: nextKey) else { break }
-            if let feed = reply.moments, feed.account == owner, feed.valid {
-                updatedMoments = feed
-            }
-            for item in reply.interactions where !existingIds.contains(item.id) {
-                existingIds.insert(item.id)
-                newlyAdded.append(item)
-                if item.fromUsername != owner {
-                    current.unreadIds.insert(item.id)
-                }
-            }
-            nextKey = reply.nextKey
-            if !reply.hasMore { break }
-        }
-        if let updatedMoments, owner == workspace.account {
-            let retained = retainingHistory(updatedMoments)
-            snapshot = retained
-            await persist(retained)
-        }
-        if !newlyAdded.isEmpty || nextKey != current.syncKey {
-            let sortedNew = newlyAdded.sorted { $0.createdAt > $1.createdAt }
-            current.interactions = Array((sortedNew + current.interactions).prefix(300))
-            current.syncKey = nextKey
-            storeLedger.write(current)
-            if owner == workspace.account {
-                interactionsState = current
-            }
-        }
+        guard connected else { return }
+        await workspace.syncMomentsInteractionsInBackground(notify: false)
     }
     private func deleteLocalMoment(_ post: MomentPost) async {
         guard !busy, connected else { return }
@@ -1605,8 +1572,10 @@ struct UserMomentsPanel: View {
             if let updatedFeed = reply.moments, workspace.momentsFeed.account == owner {
                 workspace.momentsFeed.snapshot = workspace.momentsFeed.retainingHistory(updatedFeed)
             }
-            nextMaxId = UInt64(page.nextMaxId) ?? 0
-            canLoadMore = page.canLoadMore
+            if !page.unchanged {
+                nextMaxId = UInt64(page.nextMaxId) ?? 0
+                canLoadMore = page.canLoadMore
+            }
             if !silent { notice = nil }
             if !more && !posts.isEmpty {
                 await verifyUserPosts(silent: true)
@@ -1746,6 +1715,13 @@ private struct MomentsInteractionsPanel: View {
     var body: some View {
         NavigationStack {
             List {
+                if let err = workspace.momentsFeed.lastMomentsSyncError, !err.isEmpty {
+                    Section {
+                        Text(verbatim: "同步提示：\(err)")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
                 if state.interactions.isEmpty {
                     ContentUnavailableView(
                         "暂无互动消息",
@@ -1810,6 +1786,11 @@ private struct MomentsInteractionsPanel: View {
                     Button("关闭") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        Task { await workspace.syncMomentsInteractionsInBackground(notify: false) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
                     if !state.unreadIds.isEmpty {
                         Button("全部已读") {
                             var updated = state

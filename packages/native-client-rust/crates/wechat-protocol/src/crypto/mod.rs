@@ -217,6 +217,32 @@ pub fn cbc_decrypt(ciphertext: &[u8], key: &[u8]) -> Result<Vec<u8>> {
     active::aes_128_cbc_decrypt(&normalized, &normalized, ciphertext)
 }
 
+pub fn cbc_decrypt_with_iv(ciphertext: &[u8], key: &[u8], iv: &[u8; 16]) -> Result<Vec<u8>> {
+    ensure!(
+        ciphertext.len() <= MAX_MESSAGE_BYTES + 65536,
+        "CBC body too large"
+    );
+    ensure!(
+        !ciphertext.is_empty() && ciphertext.len().is_multiple_of(16),
+        "Invalid CBC ciphertext"
+    );
+    let normalized = normalized_cbc_key(key)?;
+    active::aes_128_cbc_decrypt(&normalized, iv, ciphertext)
+}
+
+pub fn ecb_decrypt(ciphertext: &[u8], key: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        ciphertext.len() <= MAX_MESSAGE_BYTES + 65536,
+        "ECB body too large"
+    );
+    ensure!(
+        !ciphertext.is_empty() && ciphertext.len().is_multiple_of(16),
+        "Invalid ECB ciphertext"
+    );
+    let normalized = normalized_cbc_key(key)?;
+    active::aes_128_ecb_decrypt(&normalized[..], ciphertext)
+}
+
 // Legacy OpenSSL-typed helper kept only for 3.x compatibility (#701).
 // Prefer `cbc_encrypt` / `cbc_decrypt` in all new code.
 /// Encrypt or decrypt with AES-128-CBC (PKCS#7 padding) using OpenSSL's `Mode`.

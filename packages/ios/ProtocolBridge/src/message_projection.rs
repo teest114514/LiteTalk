@@ -160,7 +160,7 @@ pub(crate) fn static_card(
     message: &AddMessage,
     account: &str,
 ) -> Option<(&'static str, &'static str, serde_json::Value)> {
-    use wechat_media::message_cards::{parse_shared_contact, parse_static_location};
+    use wechat_media::message_cards::parse_static_location;
     if !matches!(message.message_type, 42 | 48 | 66 | 67)
         || (message.from != account && message.to != account)
     {
@@ -178,15 +178,24 @@ pub(crate) fn static_card(
         ))
     };
     if matches!(message.message_type, 42 | 66 | 67) {
-        let card = parse_shared_contact(content)?;
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let (card, ticket) = wechat_media::message_cards::parse_shared_contact_ticket(content)?;
         if !safe(&card.username) || !card.nickname.as_deref().is_none_or(safe) {
             return None;
         }
-        return Some((
-            "联系人名片",
-            "attachedContact",
-            serde_json::to_value(card).ok()?,
-        ));
+        let mut value = serde_json::to_value(&card).ok()?;
+        if message.message_type == 42 && card.can_add_friend {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("hasTicket".into(), serde_json::json!(ticket.is_some()));
+                if !message.raw.is_empty() && message.raw.len() <= crate::pictures::MAX_PACKET {
+                    obj.insert(
+                        "protectedPacket".into(),
+                        serde_json::json!(STANDARD.encode(&message.raw)),
+                    );
+                }
+            }
+        }
+        return Some(("联系人名片", "attachedContact", value));
     }
     let pin = parse_static_location(content)?;
     if [
@@ -544,13 +553,19 @@ fn readonly_payment(
                 5 => "已收款（延迟到账）",
                 _ => return None,
             };
-            let payer = field(pay, "payer_username");
-            let receiver = field(pay, "receiver_username");
+            let payer = non_empty_field(pay, "payer_username");
+            let receiver = non_empty_field(pay, "receiver_username");
             let party_bound = !group(&message.peer)
-                && matches!((payer.as_deref(), receiver.as_deref()),
-                    (Some(a), Some(b)) if (a == account && b == message.peer) || (a == message.peer && b == account));
+                && match (payer.as_deref(), receiver.as_deref()) {
+                    (Some(a), Some(b)) => direct_payment_parties(a, b, account, &message.peer),
+                    _ => true,
+                };
+            let amount = readonly_card_text(pay, "feedesc", 64);
             Some(if party_bound {
-                format!("转账消息\n原消息状态：{status}")
+                match amount {
+                    Some(amount) => format!("转账 {amount}\n原消息状态：{status}"),
+                    None => format!("转账消息\n原消息状态：{status}"),
+                }
             } else {
                 "转账消息".into()
             })
@@ -562,6 +577,28 @@ fn readonly_payment(
         },
         _ => None,
     }
+}
+
+fn non_empty_field(node: Node<'_, '_>, name: &str) -> Option<String> {
+    field(node, name)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Real direct transfers often leave both party tags empty.
+fn direct_parties_ok(
+    pay: Node<'_, '_>,
+    account: &str,
+    peer: &str,
+) -> (bool, Option<String>, Option<String>) {
+    let payer = non_empty_field(pay, "payer_username");
+    let receiver = non_empty_field(pay, "receiver_username");
+    let ok = group(peer)
+        || match (payer.as_deref(), receiver.as_deref()) {
+            (Some(p), Some(r)) => direct_payment_parties(p, r, account, peer),
+            _ => true,
+        };
+    (ok, payer, receiver)
 }
 
 fn payment_identifier(value: &str) -> bool {
@@ -623,20 +660,15 @@ pub(crate) fn payment_binding(
     let pay = child(app, "wcpayinfo")?;
     let tag = |kind, value, update| Some((kind, value, update));
     match subtype {
-        2000 if !group(&message.peer) => {
-            if !direct_payment_parties(
-                &field(pay, "payer_username")?,
-                &field(pay, "receiver_username")?,
-                account,
-                &message.peer,
-            ) {
+        2000 => {
+            if !direct_parties_ok(pay, account, &message.peer).0 {
                 return None;
             }
             let key = payment_fingerprint(
                 account,
                 &message.peer,
                 "transfer",
-                field(pay, "transferid")?.trim(),
+                non_empty_field(pay, "transferid")?.as_str(),
             )?;
             let update = match field(pay, "paysubtype")?.trim().parse::<u8>().ok()? {
                 state @ 2..=5 => payment_evidence(message, key.clone(), "transfer", state, None),
@@ -704,6 +736,226 @@ pub(crate) fn payment_binding(
         },
         _ => None,
     }
+}
+
+pub(crate) fn payment_card(
+    message: &AddMessage,
+    account: &str,
+    subtype: u32,
+) -> Option<serde_json::Value> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let doc = message_xml(message, account)?;
+    let app = link_app(doc.root_element())?;
+    let pay = child(app, "wcpayinfo")?;
+    let packet = (!message.raw.is_empty() && message.raw.len() <= crate::pictures::MAX_PACKET)
+        .then(|| STANDARD.encode(&message.raw));
+    let clean = |node: Node<'_, '_>, name: &str, max: usize| readonly_card_text(node, name, max);
+    let ts = |name: &str| {
+        field(pay, name)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+    };
+    match subtype {
+        2000 => {
+            if !direct_parties_ok(pay, account, &message.peer).0 {
+                return None;
+            }
+            let initial_status = field(pay, "paysubtype")
+                .and_then(|v| v.trim().parse::<u8>().ok())
+                .unwrap_or(1);
+            let amount_text = clean(pay, "feedesc", 64);
+            let title = clean(pay, "pay_memo", 256).or_else(|| {
+                if message.outgoing {
+                    clean(pay, "sendertitle", 256)
+                } else {
+                    clean(pay, "receivertitle", 256)
+                }
+            });
+            let subtitle = if message.outgoing {
+                clean(pay, "senderdes", 256).or_else(|| Some("你发起了一笔转账".into()))
+            } else {
+                clean(pay, "receiverdes", 256).or_else(|| Some("请收款".into()))
+            };
+            Some(serde_json::json!({
+                "kind": "transfer",
+                "amountText": amount_text,
+                "title": title,
+                "subtitle": subtitle,
+                "initialStatus": initial_status,
+                "beginTime": ts("begintransfertime"),
+                "invalidTime": ts("invalidtime"),
+                "protectedPacket": packet,
+            }))
+        }
+        2001 => match field(pay, "sceneid")?.trim().parse::<u32>().ok()? {
+            1001 => {
+                let aa = child(pay, "newaa").or_else(|| child(app, "newaa"));
+                let mut payer_count = 0usize;
+                let mut own = false;
+                if let Some(aa) = aa {
+                    for name in ["payerlist", "customize_payerlist"] {
+                        if let Some(list) = field(aa, name).filter(|v| v.len() <= 16_384) {
+                            for entry in list.split([',', ';', '\n']) {
+                                let party = entry.split_once(':').map_or(entry, |(p, _)| p).trim();
+                                if !party.is_empty() && party.len() <= 256 {
+                                    payer_count += 1;
+                                    own |= party == account;
+                                }
+                            }
+                        }
+                    }
+                }
+                let role = if message.outgoing {
+                    "creator"
+                } else if own {
+                    "payer"
+                } else {
+                    "notInvolved"
+                };
+                let title = clean(app, "title", 256)
+                    .or_else(|| clean(pay, "sendertitle", 256))
+                    .or_else(|| clean(pay, "receivertitle", 256));
+                let subtitle =
+                    clean(pay, "scenetext", 256).or_else(|| clean(pay, "senderdes", 256));
+                Some(serde_json::json!({
+                    "kind": "groupAA",
+                    "title": title,
+                    "subtitle": subtitle,
+                    "groupAARole": role,
+                    "payerCount": payer_count,
+                    "invalidTime": ts("invalidtime"),
+                }))
+            }
+            1002..=1005 => {
+                let title = if message.outgoing {
+                    clean(pay, "sendertitle", 256).or_else(|| clean(pay, "receivertitle", 256))
+                } else {
+                    clean(pay, "receivertitle", 256).or_else(|| clean(pay, "sendertitle", 256))
+                };
+                let subtitle = clean(pay, "scenetext", 256).or_else(|| {
+                    if message.outgoing {
+                        clean(pay, "senderdes", 256)
+                    } else {
+                        clean(pay, "receiverdes", 256)
+                    }
+                });
+                Some(serde_json::json!({
+                    "kind": "redPacket",
+                    "title": title,
+                    "subtitle": subtitle,
+                    "invalidTime": ts("invalidtime"),
+                    "protectedPacket": packet,
+                }))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_red_packet_params(
+    packet: &[u8],
+    account: &str,
+    peer: &str,
+    msg_id: &str,
+) -> Option<(String, String, String, String)> {
+    let msg = wechat_protocol::wire::decode_add_message(packet, account).ok()?;
+    if msg.peer != peer
+        || msg.server_message_id.as_deref() != Some(msg_id)
+        || msg.message_type != 49
+    {
+        return None;
+    }
+    let doc = message_xml(&msg, account)?;
+    let app = link_app(doc.root_element())?;
+    if field(app, "type")?.trim() != "2001" {
+        return None;
+    }
+    let pay = child(app, "wcpayinfo")?;
+    let scene: u32 = field(pay, "sceneid")?.trim().parse().ok()?;
+    if !(1002..=1005).contains(&scene) {
+        return None;
+    }
+    let native_url = field(pay, "nativeurl")?.trim().to_owned();
+    let parsed = reqwest::Url::parse(&native_url).ok();
+    let send_id = parsed
+        .as_ref()
+        .filter(|u| u.scheme() == "wxpay")
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "sendid")
+                .map(|(_, v)| v.into_owned())
+        })
+        .or_else(|| {
+            field(pay, "paymsgid")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })?;
+    let channel_id = parsed
+        .as_ref()
+        .and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "channelid")
+                .map(|(_, v)| v.into_owned())
+        })
+        .unwrap_or_else(|| "1".into());
+    let key = payment_fingerprint(account, peer, "redPacket", &send_id)?;
+    Some((send_id, channel_id, native_url, key))
+}
+
+pub(crate) fn extract_transfer_params(
+    packet: &[u8],
+    account: &str,
+    peer: &str,
+    msg_id: &str,
+) -> Option<(String, String, u64, String, Option<String>, String)> {
+    let msg = wechat_protocol::wire::decode_add_message(packet, account).ok()?;
+    if msg.peer != peer
+        || msg.server_message_id.as_deref() != Some(msg_id)
+        || msg.message_type != 49
+    {
+        return None;
+    }
+    let doc = message_xml(&msg, account)?;
+    let app = link_app(doc.root_element())?;
+    if field(app, "type")?.trim() != "2000" {
+        return None;
+    }
+    let pay = child(app, "wcpayinfo")?;
+    let (ok, payer, receiver) = direct_parties_ok(pay, account, peer);
+    if !ok {
+        return None;
+    }
+    let transfer_id = non_empty_field(pay, "transferid")?;
+    let trans_id = non_empty_field(pay, "transcationid")
+        .or_else(|| non_empty_field(pay, "transactionid"))
+        .unwrap_or_else(|| transfer_id.clone());
+    let invalid_time = field(pay, "invalidtime")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let transfer_attach = non_empty_field(pay, "transfer_attach");
+    let key = payment_fingerprint(account, peer, "transfer", &transfer_id)?;
+    let other_party = match (payer, receiver) {
+        (Some(p), Some(r)) => {
+            if p == account {
+                r
+            } else {
+                p
+            }
+        }
+        _ if !group(peer) => peer.to_owned(),
+        _ => group_sender(&msg, account)
+            .map(str::to_owned)
+            .unwrap_or_else(|| msg.from.clone()),
+    };
+    Some((
+        trans_id,
+        transfer_id,
+        invalid_time,
+        other_party,
+        transfer_attach,
+        key,
+    ))
 }
 
 pub(crate) fn payment_update(message: &AddMessage, account: &str) -> Option<serde_json::Value> {
@@ -1032,6 +1284,144 @@ pub(crate) fn possible_recall(message: &AddMessage) -> bool {
             .any(|piece| piece == b"revokemsg")
 }
 
+fn clean_pat_text(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > max_len
+        || trimmed.contains(['<', '>'])
+        || has_notice_url(trimmed)
+        || trimmed.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn clean_pat_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()
+        && trimmed.len() <= 256
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()))
+    .then(|| trimmed.to_owned())
+}
+
+fn render_pat_fallback(
+    template: &str,
+    from_user: &str,
+    patted_user: &str,
+    account: &str,
+) -> String {
+    let from_label = if from_user == account {
+        "我"
+    } else {
+        from_user
+    };
+    let patted_label = if patted_user == account {
+        "我"
+    } else {
+        patted_user
+    };
+    let mut rendered = template
+        .replace(&format!("${{{from_user}}}"), from_label)
+        .replace(&format!("${{{patted_user}}}"), patted_label);
+    while let Some(start) = rendered.find("${") {
+        if let Some(rel_end) = rendered[start + 2..].find('}') {
+            let inner = rendered[start + 2..start + 2 + rel_end].to_owned();
+            rendered.replace_range(start..start + 2 + rel_end + 1, &inner);
+        } else {
+            break;
+        }
+    }
+    rendered
+}
+
+/// Project both `type = 10002` (`<sysmsg type="pat">`) and `type = 49` (`subtype = 62` `<patMsg>`)
+/// pat notices into a structured `patNotice` + fallback `body`.
+pub(crate) fn pat_notice(
+    message: &AddMessage,
+    account: &str,
+) -> Option<(u32, String, serde_json::Value)> {
+    if !matches!(message.message_type, 10002 | 49)
+        || message.peer == account
+        || message.peer.is_empty()
+        || (message.from != account && message.to != account)
+        || message
+            .peer
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let root = doc.root_element();
+    if root.tag_name().namespace().is_some() {
+        return None;
+    }
+
+    if message.message_type == 10002 {
+        if root.tag_name().name() != "sysmsg" || root.attribute("type") != Some("pat") {
+            return None;
+        }
+        let pat = child(root, "pat")?;
+        let from_user = clean_pat_id(&field(pat, "fromusername")?)?;
+        let patted_user = clean_pat_id(&field(pat, "pattedusername")?)?;
+        let suffix = field(pat, "patsuffix").and_then(|v| clean_pat_text(&v, 512));
+        let template = field(pat, "template")
+            .and_then(|v| clean_pat_text(&v, 2048))
+            .unwrap_or_else(|| {
+                if let Some(s) = &suffix {
+                    format!("\"${{{from_user}}}\" 拍了拍 \"${{{patted_user}}}\" {s}")
+                } else {
+                    format!("\"${{{from_user}}}\" 拍了拍 \"${{{patted_user}}}\"")
+                }
+            });
+        let body = render_pat_fallback(&template, &from_user, &patted_user, account);
+        return Some((
+            10002,
+            body,
+            serde_json::json!({
+                "fromUser": from_user,
+                "pattedUser": patted_user,
+                "template": template,
+                "patSuffix": suffix,
+            }),
+        ));
+    }
+
+    let app = link_app(root)?;
+    if field(app, "type")?.trim() != "62" {
+        return None;
+    }
+    let pat_msg = child(app, "patMsg")?;
+    let records = child(pat_msg, "records")?;
+    let record = records
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "record")
+        .last()?;
+    let from_user = clean_pat_id(&field(record, "fromUser")?)?;
+    let patted_user = clean_pat_id(&field(record, "pattedUser")?)?;
+    let template = field(record, "template")
+        .and_then(|v| clean_pat_text(&v, 2048))
+        .unwrap_or_else(|| format!("\"${{{from_user}}}\" 拍了拍 \"${{{patted_user}}}\""));
+    let body = render_pat_fallback(&template, &from_user, &patted_user, account);
+    Some((
+        62,
+        body,
+        serde_json::json!({
+            "fromUser": from_user,
+            "pattedUser": patted_user,
+            "template": template,
+            "patSuffix": serde_json::Value::Null,
+        }),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1220,5 +1610,60 @@ mod tests {
         )
         .is_none());
         assert!(recall(&make(xml, 10000), "self").is_none());
+    }
+
+    #[test]
+    fn direct_transfer_with_empty_party_tags_projects_card_binding_and_params() {
+        let pending_xml = concat!(
+            "<msg><appmsg><type>2000</type><title>微信转账</title>",
+            "<wcpayinfo>",
+            "<paysubtype>1</paysubtype>",
+            "<feedesc><![CDATA[￥1.00]]></feedesc>",
+            "<transcationid><![CDATA[tx_1001]]></transcationid>",
+            "<transferid><![CDATA[tf_2002]]></transferid>",
+            "<invalidtime>1760000000</invalidtime>",
+            "<begintransfertime>1759913600</begintransfertime>",
+            "<pay_memo><![CDATA[午饭]]></pay_memo>",
+            "<payer_username></payer_username>",
+            "<receiver_username></receiver_username>",
+            "</wcpayinfo></appmsg></msg>"
+        );
+        let settled_xml =
+            pending_xml.replace("<paysubtype>1</paysubtype>", "<paysubtype>3</paysubtype>");
+        let pending_packet = crate::fixture_message_kind("peer", "self", pending_xml, 31, 100, 49);
+        let pending_msg =
+            wechat_protocol::wire::decode_add_message(&pending_packet, "self").unwrap();
+        let settled_packet = crate::fixture_message_kind("peer", "self", &settled_xml, 32, 200, 49);
+        let settled_msg =
+            wechat_protocol::wire::decode_add_message(&settled_packet, "self").unwrap();
+
+        let card = payment_card(&pending_msg, "self", 2000).unwrap();
+        assert_eq!(card["kind"], "transfer");
+        assert_eq!(card["amountText"], "￥1.00");
+        assert_eq!(card["title"], "午饭");
+        assert_eq!(card["initialStatus"], 1);
+        assert!(card["protectedPacket"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+
+        let (field_p, key_p, upd_p) = payment_binding(&pending_msg, "self", 2000).unwrap();
+        assert_eq!(field_p, "paymentKey");
+        assert!(upd_p.is_none());
+
+        let (field_s, key_s, upd_s) = payment_binding(&settled_msg, "self", 2000).unwrap();
+        assert_eq!(field_s, "paymentKey");
+        assert_eq!(key_p, key_s);
+        let upd_s = upd_s.unwrap();
+        assert_eq!(upd_s["status"], 3);
+        assert_eq!(upd_s["kind"], "transfer");
+
+        let (trans_id, transfer_id, invalid_time, other_party, transfer_attach, param_key) =
+            extract_transfer_params(&pending_packet, "self", "peer", "31").unwrap();
+        assert_eq!(trans_id, "tx_1001");
+        assert_eq!(transfer_id, "tf_2002");
+        assert_eq!(invalid_time, 1760000000);
+        assert_eq!(other_party, "peer");
+        assert_eq!(transfer_attach, None);
+        assert_eq!(param_key, key_p);
     }
 }

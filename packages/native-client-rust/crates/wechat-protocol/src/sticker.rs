@@ -46,7 +46,14 @@ pub const STICKER_HOSTS: &[&str] = &[
 /// Tencent CDN domain suffixes accepted for sticker downloads. Each entry
 /// requires at least one non-empty subdomain label before the suffix so bare
 /// apex domains and lookalike suffixes are refused.
-const STICKER_HOST_SUFFIXES: &[&str] = &[".qpic.cn", ".tc.qq.com", ".tc.qq.com.cn", ".wechat.com"];
+const STICKER_HOST_SUFFIXES: &[&str] = &[
+    ".qpic.cn",
+    ".tc.qq.com",
+    ".tc.qq.com.cn",
+    ".wechat.com",
+    ".weixin.qq.com",
+    ".qlogo.cn",
+];
 
 fn matches_host_suffix(host: &str, suffix: &str) -> bool {
     let Some(prefix) = host.strip_suffix(suffix) else {
@@ -59,11 +66,22 @@ fn matches_host_suffix(host: &str, suffix: &str) -> bool {
 }
 
 /// Accepts hosts in [`STICKER_HOSTS`] or valid subdomains matching
-/// `STICKER_HOST_SUFFIXES`.
+/// `STICKER_HOST_SUFFIXES`, excluding MMTLS short-link/long-link RPC routes.
 fn allowed_sticker_source(url: &url::Url) -> bool {
     let Some(url::Host::Domain(host)) = url.host() else {
         return false;
     };
+    if url.path().starts_with("/mmtls/") {
+        return false;
+    }
+    if (host.ends_with(".weixin.qq.com") || host.ends_with(".wechat.com"))
+        && host
+            .split('.')
+            .next()
+            .is_some_and(|label| label.ends_with("short") || label.ends_with("long"))
+    {
+        return false;
+    }
     STICKER_HOSTS.contains(&host)
         || STICKER_HOST_SUFFIXES
             .iter()
@@ -518,5 +536,20 @@ mod tests {
             .to_string(),
             "sticker_response_too_large"
         );
+    }
+
+    #[test]
+    fn mmtls_shortlink_routes_are_not_sticker_sources() {
+        for blocked in [
+            "http://short.weixin.qq.com/mmtls/01020304",
+            "http://szshort.weixin.qq.com/mmtls/01020304",
+            "http://sgshort.wechat.com/mmtls/01020304",
+            "http://short.weixin.qq.com/cgi-bin/micromsg-bin/getloginqrcode",
+            "http://long.weixin.qq.com/mmtls/01020304",
+        ] {
+            assert!(validate_sticker_url(blocked).is_err(), "{blocked}");
+        }
+        assert!(validate_sticker_url("https://emoji.weixin.qq.com/stodownload").is_ok());
+        assert!(validate_sticker_url("https://wx.qlogo.cn/mmhead/abc").is_ok());
     }
 }

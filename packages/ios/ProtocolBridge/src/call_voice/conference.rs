@@ -1,6 +1,6 @@
 //! Bind one confirmed group entry to the shared conference session and Opus
 //! worker.
-use super::conference_video::{self, Sources, XMConferenceVideo};
+use super::conference_video::{self, XMConferenceVideo};
 use super::*;
 use crate::call_audio::{FRAME_SAMPLES, SAMPLE_RATE};
 use anyhow::Context;
@@ -808,8 +808,8 @@ fn run_joined(
                 continue;
             }
             if let Some(video) = &video {
-                let wanted = conference_video::desired(session.members(), expected.0);
-                subscribed.update(video, wanted, |targets, timestamp| {
+                video.sync_choices(&conference_video::desired(session.members(), expected.0));
+                subscribed.update(video, |targets, timestamp| {
                     let task = tasks.next()?;
                     host.subscribe.set(true);
                     let reply =
@@ -840,7 +840,7 @@ fn run_joined(
             }
             let members = session.members();
             if let Some(video) = &video {
-                video.forget_absent(&conference_video::desired(members.clone(), expected.0));
+                video.sync_choices(&conference_video::desired(members.clone(), expected.0));
             }
             let mut snapshot = roster
                 .lock()
@@ -875,7 +875,7 @@ fn run_joined(
 
 #[derive(Default)]
 struct Subscription {
-    attempted: Sources,
+    attempted: conference_video::Watch,
     timestamp: u64,
 }
 
@@ -883,10 +883,11 @@ impl Subscription {
     fn update(
         &mut self,
         video: &XMConferenceVideo,
-        wanted: Sources,
         send: impl FnOnce(&[(u32, u32)], u64) -> Result<()>,
     ) {
-        video.forget_absent(&wanted);
+        let Some(wanted) = video.watch() else {
+            return;
+        };
         if wanted == self.attempted {
             return;
         }
@@ -897,19 +898,16 @@ impl Subscription {
             return;
         };
         self.timestamp = timestamp.max(now);
-        // Send exactly one update for this roster. A failure does not admit
-        // newly requested streams or automatically replay the same request.
+        // Send exactly one update for this viewing intent. A failure does not
+        // admit the stream or automatically replay the same request.
         self.attempted = wanted;
-        let targets = self
+        let target = self
             .attempted
-            .keys()
-            .map(|id| (u32::from(*id), 640))
-            .collect::<Vec<_>>();
-        if send(&targets, self.timestamp).is_ok() {
-            video.subscribed(&self.attempted);
-        } else {
-            video.failed();
-        }
+            .member
+            .as_ref()
+            .map(|(id, _)| (u32::from(*id), 640));
+        let accepted = send(target.as_slice(), self.timestamp).is_ok();
+        video.finish_watch(&self.attempted, accepted);
     }
 }
 
@@ -1139,6 +1137,13 @@ impl DirectMediaHost for Media {
     fn outgoing_video_orientation(&self) -> u8 {
         self.base.outgoing_video_orientation()
     }
+    fn watches_video(&self, member: u16) -> bool {
+        self.current()
+            && self
+                .video
+                .as_ref()
+                .is_some_and(|video| video.watches_video(member))
+    }
     fn on_peer_keyframe_requested(&self) {
         self.base.on_peer_keyframe_requested();
     }
@@ -1324,40 +1329,61 @@ mod tests {
         let video = XMConferenceVideo::new(owner);
         let mut subs = Subscription::default();
         let mut calls = 0;
-        let desired = Sources::from([(2, "member".into())]);
-        subs.update(&video, desired.clone(), |targets, _| {
+        video.sync_choices(&conference_video::Sources::from([
+            (2, "member".into()),
+            (3, "another".into()),
+        ]));
+        subs.update(&video, |_, _| {
+            panic!("roster browsing triggered a subscription")
+        });
+        let grid = video.handle();
+        let mut tickets = [0; 9];
+        unsafe {
+            assert_eq!(
+                conference_video::xm_conference_video_tracks(&*grid, tickets.as_mut_ptr(), 9),
+                2
+            );
+            assert_eq!(
+                conference_video::xm_conference_video_set_watching(&*grid, tickets[0]),
+                1
+            );
+            assert!(conference_video::xm_conference_video_port(&*grid, tickets[0]).is_null());
+        }
+        subs.update(&video, |targets, _| {
             calls += 1;
             assert_eq!(targets, [(2, 640)]);
             anyhow::bail!("synthetic unconfirmed outcome")
         });
-        subs.update(&video, desired, |_, _| {
-            calls += 1;
-            Ok(())
-        });
-        assert_eq!(calls, 1);
-        let grid = video.handle();
-        let mut tickets = [0; 9];
+        subs.update(&video, |_, _| panic!("unconfirmed request was replayed"));
         unsafe {
             assert_eq!(conference_video::xm_conference_video_failed(&*grid), 1);
+            assert!(conference_video::xm_conference_video_port(&*grid, tickets[0]).is_null());
             assert_eq!(
-                conference_video::xm_conference_video_tracks(&*grid, tickets.as_mut_ptr(), 9),
-                0
-            );
-        }
-        subs.update(
-            &video,
-            Sources::from([(3, "another".into())]),
-            |targets, _| {
-                assert_eq!(targets, [(3, 640)]);
-                Ok(())
-            },
-        );
-        unsafe {
-            assert_eq!(
-                conference_video::xm_conference_video_tracks(&*grid, tickets.as_mut_ptr(), 9),
+                conference_video::xm_conference_video_set_watching(&*grid, tickets[1]),
                 1
             );
         }
+        subs.update(&video, |targets, _| {
+            calls += 1;
+            assert_eq!(targets, [(3, 640)]);
+            Ok(())
+        });
+        assert!(video.watches_video(3));
+        assert!(!video.watches_video(2));
+        unsafe {
+            assert_eq!(
+                conference_video::xm_conference_video_set_watching(&*grid, 0),
+                1
+            );
+        }
+        assert!(!video.watches_video(3));
+        subs.update(&video, |targets, _| {
+            calls += 1;
+            assert!(targets.is_empty());
+            Ok(())
+        });
+        subs.update(&video, |_, _| panic!("pause was replayed"));
+        assert_eq!(calls, 3);
     }
 
     #[test]

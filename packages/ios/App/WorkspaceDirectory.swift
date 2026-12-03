@@ -207,6 +207,65 @@ extension NativeWorkspace {
         return result
     }
 
+    func prepareCardFriend(peer: String, messageID: String, packet: Data) async throws -> FriendDiscovery {
+        guard !Task.isCancelled, phase == .connected, appInForeground, canAccessPairingData,
+              let owner = link, receptionGeneration != 0, !discoveringFriend, !submittingFriend else {
+            throw FriendIssue.unavailable
+        }
+        forgetFriendDiscovery()
+        let generation = friendDiscoveryEpoch
+        let request = lease
+        let start = ContinuousClock.now
+        discoveringFriend = true
+        activeScopedSends += 1
+        defer { discoveringFriend = false; activeScopedSends -= 1 }
+        let reply = try await owner.call([
+            "action": "prepare_card_friend",
+            "generation": receptionGeneration,
+            "peer": peer,
+            "message_id": messageID,
+            "packet": packet.base64EncodedString(),
+        ])
+        guard acceptsRead(reply, owner: owner, request: request), generation == friendDiscoveryEpoch else {
+            throw FriendIssue.unavailable
+        }
+        if reply.error == "rejected" { throw FriendIssue.noUsableMatch }
+        guard reply.kind == "discovery", let result = reply.discovery, result.isValid else {
+            throw FriendIssue.unavailable
+        }
+        if result.reference != nil {
+            friendDiscovery = (result, start.advanced(by: .seconds(Int64(result.validForSeconds))))
+        }
+        return result
+    }
+
+    func sendContactCard(to recipient: String, contactUsername: String) async throws -> String? {
+        guard !Task.isCancelled, phase == .connected, appInForeground, canAccessPairingData,
+              let owner = link, receptionGeneration != 0 else {
+            throw NativeIssue.unavailable
+        }
+        let request = lease
+        let operation = UUID().uuidString.lowercased()
+        let clientID = TextDelivery.protocolID(for: operation)
+        let createdAt = UInt32(max(1, Int(Date().timeIntervalSince1970)))
+        let reply = try await owner.call([
+            "action": "send_contact_card",
+            "generation": receptionGeneration,
+            "recipient": recipient,
+            "contact_username": contactUsername,
+            "client_id": clientID,
+            "created_at": createdAt,
+        ])
+        guard acceptsRead(reply, owner: owner, request: request), !Task.isCancelled else {
+            throw NativeIssue.unavailable
+        }
+        guard reply.kind == "contact_card_sent" else {
+            throw NativeIssue.invalidReply
+        }
+        await refresh()
+        return reply.serverID
+    }
+
     func submitFriend(_ selected: FriendDiscovery, greeting: String, privacy: FriendPrivacy) async -> FriendRequestOutcome {
         await submitFriend(selected, greeting: greeting, privacy: privacy, reviewed: nil, permitted: { true })
     }

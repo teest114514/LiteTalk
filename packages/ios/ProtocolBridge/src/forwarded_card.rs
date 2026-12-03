@@ -36,9 +36,17 @@ fn valid_peer(peer: &str) -> bool {
         && !peer.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+fn has_any_media(items: &[forwarded::ForwardedItem]) -> bool {
+    items
+        .iter()
+        .any(|item| item.has_media || item.has_thumb || has_any_media(&item.nested_items))
+}
+
 pub(crate) fn project(message: &wire::AddMessage, account: &str) -> Option<Value> {
     let item = preview(message, account)?;
-    let has_locator = item.download.is_some()
+    let needs_expansion = item.download.is_some();
+    let has_media = has_any_media(&item.items);
+    let has_locator = (needs_expansion || has_media)
         && valid_peer(&message.peer)
         && !message.raw.is_empty()
         && message.raw.len() <= MAX_PACKET;
@@ -46,7 +54,10 @@ pub(crate) fn project(message: &wire::AddMessage, account: &str) -> Option<Value
         "title":visible(item.title),
         "summary":visible(item.summary),
         "transcript":visible(item.transcript),
+        "items":item.items,
         "truncated":item.truncated,
+        "needsExpansion":needs_expansion,
+        "hasMedia":has_media,
         "locatorHash":has_locator.then(|| format!("{:x}", Sha256::digest(&message.raw))),
         "protectedPacket":has_locator.then(|| STANDARD.encode(&message.raw)),
     }))
@@ -122,11 +133,255 @@ impl Transfer {
     pub(crate) fn finish(self) -> Option<Value> {
         let bytes = self.assemble()?;
         let result = forwarded::expanded(&bytes)?;
+        let has_media = has_any_media(&result.items);
         Some(json!({
             "transcript":visible(result.transcript)?,
+            "items":result.items,
             "truncated":result.truncated,
+            "hasMedia":has_media,
+            "expandedXml": has_media.then(|| STANDARD.encode(&bytes)),
         }))
     }
+}
+
+pub(crate) fn media_download_plan(
+    packet: &[u8],
+    account: &str,
+    peer: &str,
+    id: &str,
+    item_path: &str,
+    thumbnail: bool,
+) -> Option<(
+    u32,
+    Option<String>,
+    Option<String>,
+    crate::attachments::DownloadPlan,
+)> {
+    let (data_type, file_ext, title, mut plans) =
+        media_download_plans(packet, account, peer, id, item_path, thumbnail)?;
+    (!plans.is_empty()).then(|| (data_type, file_ext, title, plans.remove(0)))
+}
+
+pub(crate) fn media_download_plans(
+    packet: &[u8],
+    account: &str,
+    peer: &str,
+    id: &str,
+    item_path: &str,
+    thumbnail: bool,
+) -> Option<(
+    u32,
+    Option<String>,
+    Option<String>,
+    Vec<crate::attachments::DownloadPlan>,
+)> {
+    use wechat_protocol::media::{
+        validate_tp_auth_key, validate_tp_media_url, MediaDescriptor, MediaQuality,
+        TpMediaDescriptor, MAX_CDN_TRANSFER_BYTES,
+    };
+    let xml = if let Ok(msg) = wire::decode_add_message(packet, account) {
+        if msg.peer != peer || msg.server_message_id.as_deref() != Some(id) {
+            return None;
+        }
+        let raw = msg.content_text.as_deref()?;
+        crate::message_projection::group_sender(&msg, account)
+            .and_then(|sender| raw.strip_prefix(sender)?.strip_prefix(":\n"))
+            .unwrap_or(raw)
+            .to_owned()
+    } else {
+        let raw_text = std::str::from_utf8(packet).ok()?;
+        let mut text = raw_text.trim_start_matches('\u{feff}').trim_start();
+        if let Some(rest) = text
+            .strip_prefix("<?xml")
+            .filter(|v| v.starts_with(char::is_whitespace))
+        {
+            text = rest.get(rest.find("?>")? + 2..)?.trim_start();
+        }
+        while let Some(rest) = text.strip_prefix("<!--") {
+            text = rest.get(rest.find("-->")? + 3..)?.trim_start();
+        }
+        if text.starts_with("<appmsg") {
+            format!("<msg>{text}</msg>")
+        } else if text.starts_with("<recordinfo") {
+            format!("<msg><appmsg><recorditem>{text}</recorditem></appmsg></msg>")
+        } else if text.starts_with("<msg") {
+            text.to_owned()
+        } else {
+            return None;
+        }
+    };
+    let thumb_loc = forwarded::media_locator(&xml, item_path, true);
+    let full_loc = forwarded::media_locator(&xml, item_path, false);
+    let primary = if thumbnail {
+        thumb_loc.as_ref().or(full_loc.as_ref())?
+    } else {
+        full_loc.as_ref().or(thumb_loc.as_ref())?
+    };
+    let data_type = primary.data_type;
+    let file_ext = primary.file_ext.clone().or_else(|| {
+        full_loc
+            .as_ref()
+            .and_then(|l| l.file_ext.clone())
+            .or_else(|| thumb_loc.as_ref().and_then(|l| l.file_ext.clone()))
+    });
+    let title = primary.title.clone().or_else(|| {
+        full_loc
+            .as_ref()
+            .and_then(|l| l.title.clone())
+            .or_else(|| thumb_loc.as_ref().and_then(|l| l.title.clone()))
+    });
+
+    let parse_aes = |hex_opt: Option<&str>| -> Option<Vec<u8>> {
+        let aes_hex = hex_opt?.trim();
+        if aes_hex.len() != 32 || !aes_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        (0..32)
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&aes_hex[i..i + 2], 16).ok())
+            .collect()
+    };
+
+    let mut plans = Vec::new();
+    let mut tp_plans = Vec::new();
+    let mut seen_cdn: Vec<(String, MediaQuality)> = Vec::new();
+    let mut push_cdn =
+        |file_id: &str, aes_key: &[u8], quality: MediaQuality, expected_bytes: Option<u64>| {
+            if file_id.is_empty()
+                || seen_cdn
+                    .iter()
+                    .any(|(id, q)| id == file_id && *q == quality)
+            {
+                return;
+            }
+            seen_cdn.push((file_id.to_owned(), quality));
+            plans.push(crate::attachments::DownloadPlan::Cdn(MediaDescriptor {
+                file_id: file_id.to_owned(),
+                aes_key: aes_key.to_vec(),
+                quality,
+                expected_bytes: expected_bytes
+                    .filter(|&n| n > 0 && n <= MAX_CDN_TRANSFER_BYTES as u64),
+                expected_md5: None,
+                expires_at: None,
+                strict_size: false,
+            }));
+        };
+    let mut push_tp = |url: &str,
+                       aes_key: &[u8],
+                       auth_key: &str,
+                       quality: MediaQuality,
+                       expected_bytes: Option<u64>| {
+        if url.is_empty()
+            || validate_tp_media_url(url).is_err()
+            || validate_tp_auth_key(auth_key).is_err()
+        {
+            return;
+        }
+        tp_plans.push(crate::attachments::DownloadPlan::Tp(TpMediaDescriptor {
+            url: url.to_owned(),
+            aes_key: aes_key.to_vec(),
+            auth_key: auth_key.to_owned(),
+            quality,
+            expected_bytes: expected_bytes.filter(|&n| n > 0 && n <= MAX_CDN_TRANSFER_BYTES as u64),
+            expected_md5: None,
+            expires_at: None,
+            strict_size: false,
+        }));
+    };
+
+    if data_type == 2 {
+        let thumb_cdn = thumb_loc.as_ref().and_then(|l| {
+            let id = l.file_id.as_deref().filter(|v| !v.is_empty())?;
+            let key = parse_aes(l.aes_key.as_deref())?;
+            Some((id, key))
+        });
+        let full_cdn = full_loc.as_ref().and_then(|l| {
+            let id = l.file_id.as_deref().filter(|v| !v.is_empty())?;
+            let key = parse_aes(l.aes_key.as_deref())?;
+            Some((id, key))
+        });
+        if thumbnail {
+            if let Some((id, key)) = &thumb_cdn {
+                push_cdn(id, key, MediaQuality::Thumbnail, None);
+                push_cdn(id, key, MediaQuality::Standard, None);
+            }
+            if let Some((id, key)) = &full_cdn {
+                push_cdn(id, key, MediaQuality::Standard, None);
+                push_cdn(id, key, MediaQuality::Original, None);
+            }
+        } else {
+            if let Some((id, key)) = &full_cdn {
+                push_cdn(id, key, MediaQuality::Standard, None);
+                push_cdn(id, key, MediaQuality::Original, None);
+                push_cdn(id, key, MediaQuality::File, None);
+            }
+            if let Some((id, key)) = &thumb_cdn {
+                push_cdn(id, key, MediaQuality::Thumbnail, None);
+            }
+        }
+        for (loc, q) in [
+            (
+                thumb_loc.as_ref(),
+                if thumbnail {
+                    MediaQuality::Thumbnail
+                } else {
+                    MediaQuality::Standard
+                },
+            ),
+            (full_loc.as_ref(), MediaQuality::Standard),
+        ] {
+            if let Some(loc) = loc {
+                if let (Some(url), Some(key), Some(auth)) = (
+                    loc.tp_url.as_deref(),
+                    parse_aes(loc.aes_key.as_deref()),
+                    loc.tp_auth_key.as_deref(),
+                ) {
+                    push_tp(url, &key, auth, q, None);
+                }
+            }
+        }
+    } else {
+        let ordered: [Option<(&forwarded::ForwardedMediaLocator, bool)>; 2] = if thumbnail {
+            [
+                thumb_loc.as_ref().map(|l| (l, true)),
+                full_loc.as_ref().map(|l| (l, false)),
+            ]
+        } else {
+            [
+                full_loc.as_ref().map(|l| (l, false)),
+                thumb_loc.as_ref().map(|l| (l, true)),
+            ]
+        };
+        for entry in ordered.into_iter().flatten() {
+            let (loc, is_thumb) = entry;
+            let Some(aes_key) = parse_aes(loc.aes_key.as_deref()) else {
+                continue;
+            };
+            let quality = if is_thumb {
+                MediaQuality::Thumbnail
+            } else if loc.data_type == 4 {
+                MediaQuality::Video
+            } else if loc.data_type == 8 || loc.data_type == 3 {
+                if loc.expected_bytes.unwrap_or(0) > MAX_CDN_TRANSFER_BYTES as u64 {
+                    MediaQuality::LargeFile
+                } else {
+                    MediaQuality::File
+                }
+            } else {
+                MediaQuality::Standard
+            };
+            if let Some(file_id) = loc.file_id.as_deref().filter(|v| !v.is_empty()) {
+                push_cdn(file_id, &aes_key, quality, loc.expected_bytes);
+            } else if let (Some(url), Some(auth)) =
+                (loc.tp_url.as_deref(), loc.tp_auth_key.as_deref())
+            {
+                push_tp(url, &aes_key, auth, quality, loc.expected_bytes);
+            }
+        }
+    }
+
+    plans.extend(tp_plans);
+    (!plans.is_empty()).then_some((data_type, file_ext, title, plans))
 }
 
 #[cfg(test)]
@@ -446,5 +701,57 @@ mod big_xml_checks {
             b"<!DOCTYPE msg><msg><appmsg><type>5</type></appmsg></msg>"
         )
         .is_none());
+    }
+
+    #[test]
+    fn forwarded_image_plans_order_candidates_and_handle_recordinfo_xml() {
+        use wechat_protocol::media::MediaQuality;
+        let xml = concat!(
+            "<?xml version=\"1.0\"?>",
+            "<recordinfo><datalist count=\"1\"><dataitem datatype=\"2\">",
+            "<cdnthumburl>thumb_id</cdnthumburl>",
+            "<cdnthumbkey>00112233445566778899aabbccddeeff</cdnthumbkey>",
+            "<cdndataurl>full_id</cdndataurl>",
+            "<cdndatakey>ffeeddccbbaa99887766554433221100</cdndatakey>",
+            "<datasize>12345</datasize>",
+            "</dataitem></datalist></recordinfo>"
+        );
+        let (_, _, _, thumb_plans) =
+            media_download_plans(xml.as_bytes(), "self", "peer", "1", "0", true).unwrap();
+        let thumb_pairs: Vec<(String, MediaQuality)> = thumb_plans
+            .into_iter()
+            .filter_map(|p| match p {
+                crate::attachments::DownloadPlan::Cdn(d) => Some((d.file_id.clone(), d.quality)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            thumb_pairs,
+            vec![
+                ("thumb_id".into(), MediaQuality::Thumbnail),
+                ("thumb_id".into(), MediaQuality::Standard),
+                ("full_id".into(), MediaQuality::Standard),
+                ("full_id".into(), MediaQuality::Original),
+            ]
+        );
+
+        let (_, _, _, full_plans) =
+            media_download_plans(xml.as_bytes(), "self", "peer", "1", "0", false).unwrap();
+        let full_pairs: Vec<(String, MediaQuality)> = full_plans
+            .into_iter()
+            .filter_map(|p| match p {
+                crate::attachments::DownloadPlan::Cdn(d) => Some((d.file_id.clone(), d.quality)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            full_pairs,
+            vec![
+                ("full_id".into(), MediaQuality::Standard),
+                ("full_id".into(), MediaQuality::Original),
+                ("full_id".into(), MediaQuality::File),
+                ("thumb_id".into(), MediaQuality::Thumbnail),
+            ]
+        );
     }
 }

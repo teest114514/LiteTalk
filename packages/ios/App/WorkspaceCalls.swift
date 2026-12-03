@@ -591,16 +591,23 @@ extension NativeWorkspace {
     }
 
     func canToggleRemoteVideo(for id: String) -> Bool {
-        appInForeground && canAccessPairingData && phase == .connected && receptionGeneration != 0 &&
-            voiceDisplay?.id == id && voiceDisplay?.phase == .ready && voiceDisplay?.video == true &&
-            voiceDisplay?.conference == false && pictureInPictureCallID == nil &&
-            cameraPort?.active == true && callVideoReceiver != nil
+        guard appInForeground, canAccessPairingData, phase == .connected, receptionGeneration != 0,
+              let call = voiceDisplay, call.id == id, call.phase == .ready, call.video,
+              pictureInPictureCallID == nil else { return false }
+        if call.conference { return conferenceVideoFocus != nil }
+        return cameraPort?.active == true && callVideoReceiver != nil
     }
 
     func toggleRemoteVideo(for id: String) {
-        guard canToggleRemoteVideo(for: id), let port = cameraPort,
-              let receiver = callVideoReceiver else { return }
+        guard canToggleRemoteVideo(for: id) else { return }
         let pause = !callRemoteVideoPaused
+        if voiceDisplay?.conference == true {
+            callDownlinkRevision &+= 1
+            callRemoteVideoPaused = pause
+            clearCallVideoSurface()
+            return
+        }
+        guard let port = cameraPort, let receiver = callVideoReceiver else { return }
         guard port.setWatching(!pause) else { return }
         callDownlinkRevision &+= 1
         callRemoteVideoPaused = pause
@@ -661,6 +668,7 @@ extension NativeWorkspace {
               conferenceVideoChoices.contains(where: { $0.id == ticket }),
               conferenceVideoFocus != ticket else { return }
         conferenceVideoFocus = ticket
+        callDownlinkRevision &+= 1
         clearCallVideoSurface()
     }
 
@@ -675,8 +683,11 @@ extension NativeWorkspace {
         videoTask = Task { @MainActor [weak self] in
             guard let self else { return }
             var tickets: [UInt32] = []
+            var identities: [UInt32: String] = [:]
+            var watched: UInt32?
             var selected: UInt32?
             var port: CallVideoPort?
+            defer { _ = grid?.watch(nil) }
             while self.ownsCallMedia(owner, request, generation, id), self.voiceDisplay?.id == id,
                   self.voiceDisplay?.phase == .ready {
                 if let send { self.observeCamera(send, id: id, owner: owner, request: request, foreground: generation) }
@@ -685,33 +696,47 @@ extension NativeWorkspace {
                 if self.conferenceVideoUnavailable != failed { self.conferenceVideoUnavailable = failed }
                 if latest != tickets {
                     tickets = latest
+                    let previous = self.conferenceVideoFocus.flatMap { identities[$0] }
+                    identities.removeAll(keepingCapacity: true)
                     let names = self.inbox?.roster(for: group)?.members
                     self.conferenceVideoChoices = latest.enumerated().compactMap { offset, ticket in
                         guard let identity = grid?.identity(ticket) else { return nil }
+                        identities[ticket] = identity
                         let name = names?.first(where: { $0.id == identity && $0.displayName != identity })?.displayName
                             ?? self.inbox?.snapshot.directory?.contacts[identity]?.displayName
                         let label = name.flatMap { $0 == identity ? nil : $0 } ?? AppLanguage.text("call.member.number", defaultValue: "成员 \(offset + 1)")
                         return .init(id: ticket, name: label)
                     }
-                    if self.conferenceVideoFocus.map({ !latest.contains($0) }) ?? true {
-                        self.conferenceVideoFocus = self.conferenceVideoChoices.first?.id
+                    if self.conferenceVideoFocus.flatMap({ identities[$0] }) == nil {
+                        self.conferenceVideoFocus = self.conferenceVideoChoices.first {
+                            previous != nil && identities[$0.id] == previous
+                        }?.id ?? self.conferenceVideoChoices.first?.id
                     }
                 }
-                if selected != self.conferenceVideoFocus || port?.active == false {
-                    selected = self.conferenceVideoFocus
-                    port = selected.flatMap { grid?.track($0) }
+                let target = !self.callRemoteVideoPaused && (self.appInForeground || self.systemPictureInPicture != nil)
+                    ? self.conferenceVideoFocus : nil
+                if target != watched, grid?.watch(target) == true { watched = target }
+                if selected != target || port?.active == false {
+                    selected = target
+                    port = nil
                     self.clearCallVideoSurface()
-                    if port != nil { self.callVideoReceiver = CallVideoReceiver() }
+                }
+                if port == nil, let selected, let ready = grid?.track(selected) {
+                    port = ready
+                    self.callVideoReceiver = CallVideoReceiver()
                 }
                 if let selected, let port, let receiver = self.callVideoReceiver {
                     self.refreshCallVideoIfNeeded(port)
                     for _ in 0..<3 {
-                        guard self.appInForeground || self.systemPictureInPicture != nil else { break }
+                        guard !self.callRemoteVideoPaused,
+                              self.appInForeground || self.systemPictureInPicture != nil else { break }
                         guard let frame = port.next() else { break }
+                        let downlinkRevision = self.callDownlinkRevision
                         do {
                             try await receiver.render(frame, inline: self.appInForeground, pictureInPicture: self.systemPictureInPicture) {
                                 port.active && self.ownsCallMedia(owner, request, generation, id) &&
                                     self.voiceDisplay?.id == id && self.voiceDisplay?.phase == .ready &&
+                                    !self.callRemoteVideoPaused && self.callDownlinkRevision == downlinkRevision &&
                                     self.conferenceVideoFocus == selected && self.callVideoReceiver === receiver
                             }
                             if !self.callHasPicture { self.callHasPicture = true }

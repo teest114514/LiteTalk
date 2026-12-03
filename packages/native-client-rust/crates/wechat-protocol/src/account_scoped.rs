@@ -487,6 +487,52 @@ impl AsyncAccountRequest {
             .await
     }
 
+    /// Submit one "Pat" (拍一拍) request (`/cgi-bin/micromsg-bin/sendpat`, CGI 849).
+    pub async fn send_pat_guarded<F>(
+        &mut self,
+        input: crate::pat::SendPatRequestInput,
+        before_submit: F,
+    ) -> Result<crate::pat::SendPatReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.client
+            .send_pat_guarded_impl(input, before_submit)
+            .await
+    }
+
+    /// Submit one type-42 contact card message (`/cgi-bin/micromsg-bin/newsendmsg`, CGI 522).
+    pub async fn send_contact_card_guarded<F>(
+        &mut self,
+        destination: &str,
+        card_xml: &str,
+        options: TextSendOptions,
+        before_submit: F,
+    ) -> Result<crate::TextSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.client
+            .send_contact_card_guarded_impl(destination, card_xml, options, before_submit)
+            .await
+    }
+
+    /// Execute one Red Packet (`receivewxhb`/`openwxhb`/`qrydetailwxhb`) or Transfer (`tenpay`) RPC.
+    pub async fn payment_rpc_guarded<F>(
+        &mut self,
+        cgi: u16,
+        path: &'static str,
+        build: impl FnOnce(&AccountState) -> Result<Vec<u8>> + MaybeSend + 'static,
+        before_submit: F,
+    ) -> Result<crate::payments::PaymentJsonReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.client
+            .payment_rpc_guarded_impl(cgi, path, build, before_submit)
+            .await
+    }
+
     /// Execute one call request, retaining the verified reply before its
     /// cookie is adopted. See [`NativeClient::call_rpc_observed`].
     pub async fn call_rpc<F, O>(

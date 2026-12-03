@@ -5,7 +5,9 @@ public final class RustSession: @unchecked Sendable {
     private enum SessionError: Error { case invalidProfile }
     let handle: OpaquePointer
     let queue = DispatchQueue(label: "dev.agentwechat.xiaomei.native-session", qos: .userInitiated)
-    let momentsQueue = DispatchQueue(label: "dev.agentwechat.xiaomei.moments-media", qos: .utility)
+    let forwardedMediaQueue = DispatchQueue(label: "dev.agentwechat.xiaomei.forwarded-media", qos: .userInitiated, attributes: .concurrent)
+    let mediaQueue = DispatchQueue(label: "dev.agentwechat.xiaomei.media-download", qos: .userInitiated, attributes: .concurrent)
+    let momentsQueue = DispatchQueue(label: "dev.agentwechat.xiaomei.moments-media", qos: .utility, attributes: .concurrent)
 
     public init(profile: Data, installation: UUID? = nil, directVault: Data? = nil, discovery: Bool = false) throws {
         let raw = profile.withUnsafeBytes { profileBytes in
@@ -99,6 +101,27 @@ public final class RustSession: @unchecked Sendable {
                     }
                     defer { xm_session_reply_free(data) }
                     guard let bytes = data.bytes, data.len > 0, data.len <= 2 * 1024 * 1024 else {
+                        throw SessionReplyError.invalidReply
+                    }
+                    let reply = try JSONDecoder().decode(Response.self, from: Data(bytes: bytes, count: data.len))
+                    continuation.resume(returning: reply)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    public func callForwarded<Response: Decodable>(_ request: Data, as type: Response.Type) async throws -> Response {
+        return try await withCheckedThrowingContinuation { continuation in
+            forwardedMediaQueue.async { [self] in
+                do {
+                    let data = request.withUnsafeBytes {
+                        let control = $0.bindMemory(to: UInt8.self)
+                        return xm_session_call_forwarded(handle, control.baseAddress, control.count)
+                    }
+                    defer { xm_session_reply_free(data) }
+                    guard let bytes = data.bytes, data.len > 0, data.len <= 32 * 1024 * 1024 else {
                         throw SessionReplyError.invalidReply
                     }
                     let reply = try JSONDecoder().decode(Response.self, from: Data(bytes: bytes, count: data.len))

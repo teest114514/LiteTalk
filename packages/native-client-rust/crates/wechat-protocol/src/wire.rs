@@ -534,9 +534,19 @@ pub fn decode_heartbeat(input: &[u8]) -> Result<Heartbeat> {
     let f = p::decode(input)?;
     let code = p::base_code(&f)?;
     ServiceRejected::check(Service::Heartbeat, code)?;
+    let next_interval = match p::optional(&f, 2)? {
+        Some(p::Value::Varint(v)) => u32::try_from(*v)?,
+        None => 0,
+        _ => bail!("Invalid heartbeat next_interval field"),
+    };
+    let selector = match p::optional(&f, 3)? {
+        Some(p::Value::Varint(v)) => u32::try_from(*v)?,
+        None => 0,
+        _ => bail!("Invalid heartbeat selector field"),
+    };
     Ok(Heartbeat {
-        next_interval: u32::try_from(p::scalar(&f, 2)?)?,
-        selector: u32::try_from(p::scalar(&f, 3)?)?,
+        next_interval,
+        selector,
     })
 }
 
@@ -556,6 +566,26 @@ pub fn text_send_request_with_source(
     client_id: u32,
     source: Option<&str>,
 ) -> Result<Vec<u8>> {
+    message_send_request_with_type(destination, content, 1, created_at, client_id, source)
+}
+
+pub fn contact_card_send_request(
+    destination: &str,
+    content: &str,
+    created_at: u32,
+    client_id: u32,
+) -> Result<Vec<u8>> {
+    message_send_request_with_type(destination, content, 42, created_at, client_id, None)
+}
+
+pub fn message_send_request_with_type(
+    destination: &str,
+    content: &str,
+    message_type: u32,
+    created_at: u32,
+    client_id: u32,
+    source: Option<&str>,
+) -> Result<Vec<u8>> {
     ensure!(
         created_at > 0 && client_id > 0,
         "Invalid send timestamp/client ID"
@@ -563,7 +593,7 @@ pub fn text_send_request_with_source(
     let mut fields = vec![
         p::bytes(1, &p::bytes(1, text(destination, 256, false)?)),
         p::bytes(2, text(content, 64 * 1024, false)?),
-        p::uint(3, 1),
+        p::uint(3, u64::from(message_type)),
         p::uint(4, created_at as u64),
         p::uint(5, client_id as u64),
     ];
@@ -2013,5 +2043,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn decode_heartbeat_allows_omitted_zero_default_fields() {
+        let ok_base = p::bytes(1, &p::int32(1, 0));
+        let only_next_time = p::message(&[ok_base.clone(), p::uint(2, 60)]).unwrap();
+        let decoded = decode_heartbeat(&only_next_time).unwrap();
+        assert_eq!(decoded.next_interval, 60);
+        assert_eq!(decoded.selector, 0);
+
+        let neither = p::message(&[ok_base]).unwrap();
+        let decoded = decode_heartbeat(&neither).unwrap();
+        assert_eq!(decoded.next_interval, 0);
+        assert_eq!(decoded.selector, 0);
     }
 }

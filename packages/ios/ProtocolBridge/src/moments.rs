@@ -244,6 +244,7 @@ pub(crate) struct State {
     pub delete_accepted: HashSet<u64>,
     /// Posts deleted remotely (either via DeleteFlag != 0, detail error, or refresh-window absence).
     pub remote_deleted: HashSet<u64>,
+    pub sync_wire_mode: Option<wechat_protocol::moments::MomentsSyncWireMode>,
 }
 impl State {
     pub fn request_cursor(&self, mode: ReadMode) -> Option<TimelineCursor> {

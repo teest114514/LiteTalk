@@ -27,20 +27,119 @@ struct MessageCardTile: View {
 
     private let card: Card
     private let permitsLocationAction: () -> Bool
+    private let onAddFriend: (() -> Void)?
     @State private var expanded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
-    init(contact: SharedContactCard) {
+    init(contact: SharedContactCard, onAddFriend: (() -> Void)? = nil) {
         card = .contact(contact)
         permitsLocationAction = { false }
+        self.onAddFriend = onAddFriend
     }
 
     init(location: StaticLocationCard, permits: @escaping () -> Bool) {
         card = .pin(location)
         permitsLocationAction = permits
+        self.onAddFriend = nil
     }
 
     var body: some View {
+        switch card {
+        case .contact(let contact):
+            contactCardBody(contact)
+        case .pin(let location):
+            locationCardBody(location)
+        }
+    }
+
+    @ViewBuilder
+    private func contactCardBody(_ contact: SharedContactCard) -> some View {
+        let cardBg = colorScheme == .dark ? Color(white: 0.17) : Color(uiColor: .secondarySystemGroupedBackground)
+        Button {
+            if let onAddFriend, contact.canAddFriend != false {
+                onAddFriend()
+            } else if reduceMotion {
+                expanded.toggle()
+            } else {
+                withAnimation(.easeInOut(duration: 0.18)) { expanded.toggle() }
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 12) {
+                    contactAvatar(contact)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: contact.headline)
+                            .font(.body)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if expanded, contact.nickname != nil {
+                            Text(verbatim: contact.alias ?? contact.username)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 12)
+
+                Divider().opacity(0.45)
+
+                HStack {
+                    Text("个人名片")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if onAddFriend != nil, contact.canAddFriend != false {
+                        Text("添加到通讯录")
+                            .font(.caption2)
+                            .foregroundStyle(.teal)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+            }
+            .frame(width: 236, alignment: .leading)
+            .background(cardBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func contactAvatar(_ contact: SharedContactCard) -> some View {
+        if let raw = contact.avatarUrl, let url = URL(string: raw) {
+            AsyncImage(url: url) { phase in
+                if let image = phase.image {
+                    image.resizable().scaledToFill()
+                } else {
+                    contactAvatarPlaceholder(contact)
+                }
+            }
+            .frame(width: 42, height: 42)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        } else {
+            contactAvatarPlaceholder(contact)
+        }
+    }
+
+    private func contactAvatarPlaceholder(_ contact: SharedContactCard) -> some View {
+        let initial = String(contact.headline.prefix(1))
+        return Text(verbatim: initial.isEmpty ? "?" : initial)
+            .font(.headline.weight(.semibold))
+            .foregroundStyle(.teal)
+            .frame(width: 42, height: 42)
+            .background(.teal.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private func locationCardBody(_ value: StaticLocationCard) -> some View {
         VStack(alignment: .leading, spacing: 9) {
             Button {
                 if reduceMotion { expanded.toggle() }
@@ -71,23 +170,14 @@ struct MessageCardTile: View {
 
             if expanded {
                 Divider().accessibilityHidden(true)
-                switch card {
-                case .contact(let value):
-                    if value.nickname != nil {
-                        detail("微信标识", value.username)
-                    }
-                    Text("由聊天消息提供，未验证联系人身份。")
-                        .font(.caption).foregroundStyle(.secondary)
-                case .pin(let value):
-                    if let address = value.address, address != value.headline {
-                        detail("地址", address)
-                    }
-                    detail("纬度", String(value.latitude), numeric: true)
-                    detail("经度", String(value.longitude), numeric: true)
-                    Text("坐标系未知，地图图钉可能偏离实际位置。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    LocationCardActions(card: value, permits: permitsLocationAction)
+                if let address = value.address, address != value.headline {
+                    detail("地址", address)
                 }
+                detail("纬度", String(value.latitude), numeric: true)
+                detail("经度", String(value.longitude), numeric: true)
+                Text("坐标系未知，地图图钉可能偏离实际位置。")
+                    .font(.caption).foregroundStyle(.secondary)
+                LocationCardActions(card: value, permits: permitsLocationAction)
             }
         }
         .frame(maxWidth: 280, alignment: .leading)

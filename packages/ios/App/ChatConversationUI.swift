@@ -201,6 +201,9 @@ private struct ConversationScreen: View {
     @State private var confirmRecall = false
     @State private var pendingRecall: RecallPrompt?
     @State private var recallNotice = false
+    @State private var favoriteNotice: String?
+    @State private var cloudFavoriteSelection: CloudFavoriteSelection?
+    @State private var unavailableCloudFavorite = false
     @State private var pending: PendingSend?
     @State private var highlightedOrigin: String?
     @State private var dismissedSearchTarget = false
@@ -259,7 +262,22 @@ private struct ConversationScreen: View {
     @State private var expandedImageGroupIDs: Set<String> = []
     @State private var savingImageGroupID: String?
     @State private var imageGroupSaveNotice: String?
+    @State private var patWiggleKey: MessageKey?
+    @State private var lastPatAtByTarget: [String: Date] = [:]
+    @State private var chooseContactCard = false
+    @State private var pendingContactCardTarget: Chat?
+    @State private var confirmSendContactCard = false
+    @State private var cardFriendTarget: CardFriendSelection?
+    @State private var paymentSelection: PaymentSelection?
     @FocusState private var composerFocused: Bool
+
+    private struct CardFriendSelection: Identifiable {
+        let id = UUID()
+        let card: SharedContactCard
+        let peer: String
+        let messageID: String
+        let packet: Data
+    }
 
     private struct TimelineJump: Identifiable {
         enum Placement { case top, center, latest }
@@ -318,6 +336,48 @@ private struct ConversationScreen: View {
     }
 
     private var canView: Bool { native.map { $0.messageInboxForDisplay === store } ?? true }
+
+    private struct CloudFavoriteScope: Equatable {
+        let account: String
+        let thread: String
+        let workspace: ObjectIdentifier
+        let inbox: ObjectIdentifier
+        let owner: ObjectIdentifier
+        let lease: UUID
+        let generation: UInt64
+    }
+
+    private struct CloudFavoriteSelection: Identifiable {
+        let id = UUID()
+        let scope: CloudFavoriteScope
+        let copy: ChatCloudFavoriteCopy
+    }
+
+    private var cloudFavoriteScope: CloudFavoriteScope? {
+        guard scenePhase == .active, canView, isReadingForNotification, let native,
+              native.displayedFavoritesInbox === store, native.phase == .connected,
+              let owner = native.link, native.receptionGeneration > 0,
+              !PrivateThread(account: native.account, peer: chat.id).enabled else { return nil }
+        return .init(account: native.account, thread: chat.id, workspace: .init(native), inbox: .init(store),
+                     owner: .init(owner), lease: native.lease, generation: native.receptionGeneration)
+    }
+
+    private func canShowCloudFavorite(_ selection: CloudFavoriteSelection) -> Bool {
+        cloudFavoriteSelection?.id == selection.id && cloudFavoriteScope == selection.scope &&
+            selection.copy.key.threadID == chat.id &&
+            !store.isRecalled(selection.copy.key) && !store.isRecalled(selection.copy.serviceKey)
+    }
+
+    private func reviewCloudFavorite(_ message: ChatMessage) {
+        guard let native, let scope = cloudFavoriteScope, message.threadID == scope.thread else { return }
+        guard !native.cloudFavoritesWriting, let copy = native.cloudFavoriteCopy(for: message, in: store),
+              native.isCurrentCloudFavoriteCopy(copy, in: store) else {
+            unavailableCloudFavorite = true
+            return
+        }
+        composerFocused = false
+        cloudFavoriteSelection = .init(scope: scope, copy: copy)
+    }
     private var canSend: Bool {
         canView && store.canMessageIdentity(chat.id) &&
             (native.map { $0.connectedInboxLease(store: store) != nil } ?? true)
@@ -866,7 +926,12 @@ private struct ConversationScreen: View {
             saveComposerDraft()
             saveReadingPosition()
             isReadingForNotification = false
+            cloudFavoriteSelection = nil
+            unavailableCloudFavorite = false
             store.removeNotificationReader(notificationReader)
+        }
+        .onChange(of: cloudFavoriteSelection.map(canShowCloudFavorite) ?? false) { _, visible in
+            if !visible { cloudFavoriteSelection = nil }
         }
         .onChange(of: scenePhase) {
             updateNotificationReader()
@@ -876,6 +941,8 @@ private struct ConversationScreen: View {
                 pending = nil
                 confirmEveryoneSend = false
                 queuedCancellationError = nil
+                cloudFavoriteSelection = nil
+                unavailableCloudFavorite = false
             }
         }
         .navigationTitle(store.currentTitle(chat))
@@ -948,6 +1015,12 @@ private struct ConversationScreen: View {
                         composerFocused = false
                         shareLink = true
                     } label: { Label("分享链接", systemImage: "link") }
+                    if native != nil {
+                        Button {
+                            composerFocused = false
+                            chooseContactCard = true
+                        } label: { Label("发送名片", systemImage: "person.crop.rectangle") }
+                    }
                     Button {
                         composerFocused = false
                         chooseSticker = true
@@ -1033,7 +1106,8 @@ private struct ConversationScreen: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { confirmReadSync = false; readBoundary = nil }
         }
-        let composerView = timelineView.safeAreaInset(edge: .bottom) {
+        let timelineBase = AnyView(timelineView)
+        let baseView = AnyView(timelineBase.safeAreaInset(edge: .bottom) {
             if canSend {
             VStack(alignment: .leading, spacing: 3) {
                 if let draft = store.attachmentDraft(in: chat.id) {
@@ -1231,7 +1305,8 @@ private struct ConversationScreen: View {
             case .success(let urls): readFiles(urls, mode: fileImportMode)
             case .failure: fileError = AppLanguage.text("无法从「文件」读取附件。")
             }
-        }
+        })
+        let midSheets = AnyView(baseView
         .sheet(isPresented: $showAttachmentPaste) {
             VStack(alignment: .center, spacing: 14) {
                 Text("粘贴附件").font(.headline)
@@ -1250,6 +1325,47 @@ private struct ConversationScreen: View {
         }
         .sheet(item: $forwardedSelection) { entry in
             ForwardedPanel(key: entry.id, store: store, workspace: native)
+        }
+        .sheet(item: $paymentSelection) { selected in
+            PaymentDetailSheet(selection: selected, store: store, workspace: native)
+        }
+        .sheet(isPresented: $chooseContactCard) {
+            if let native {
+                ContactCardPickerSheet(store: store, workspace: native, currentThreadID: chat.id) { selected in
+                    pendingContactCardTarget = selected
+                    confirmSendContactCard = true
+                }
+            }
+        }
+        .sheet(item: $cardFriendTarget) { target in
+            if let native {
+                ContactCardAddFriendSheet(
+                    card: target.card,
+                    peer: target.peer,
+                    messageID: target.messageID,
+                    packet: target.packet,
+                    workspace: native,
+                    store: store
+                )
+            }
+        }
+        .alert("发送联系人名片？", isPresented: $confirmSendContactCard, presenting: pendingContactCardTarget) { target in
+            Button("发送") {
+                pendingContactCardTarget = nil
+                guard let native, canSend, scenePhase == .active else { return }
+                Task { @MainActor in
+                    do {
+                        _ = try await native.sendContactCard(to: chat.id, contactUsername: target.id)
+                    } catch {
+                        linkNotice = "发送名片失败，请稍后重试。"
+                    }
+                }
+            }
+            Button(AppLanguage.text("取消"), role: .cancel) {
+                pendingContactCardTarget = nil
+            }
+        } message: { target in
+            Text("将把「\(target.title)」的名片发送给「\(store.currentTitle(chat))」。")
         }
         .sheet(isPresented: $shareLink) {
             LinkComposePanel(recipient: store.currentTitle(chat), simulated: native == nil) { card in
@@ -1284,6 +1400,17 @@ private struct ConversationScreen: View {
                 ContentUnavailableView("此链接已不可打开", systemImage: "lock")
             }
         }
+        .sheet(item: $cloudFavoriteSelection) { selection in
+            if let native, canShowCloudFavorite(selection) {
+                ChatCloudFavoriteCopyReview(account: selection.scope.account, copy: selection.copy,
+                                            permitted: { canShowCloudFavorite(selection) }) {
+                    guard !Task.isCancelled, canShowCloudFavorite(selection),
+                          native.isCurrentCloudFavoriteCopy(selection.copy, in: store)
+                    else { return .init(outcome: .notSubmitted, id: nil) }
+                    return try await native.writeCloudFavoriteReceipt(selection.copy.content.command, in: store)
+                }
+            }
+        }
         .sheet(isPresented: $chooseSticker) {
             StickerComposePanel(recipient: store.currentTitle(chat), simulated: native == nil, workspace: native) { sticker in
                 guard chooseSticker, canSend else { return }
@@ -1297,7 +1424,8 @@ private struct ConversationScreen: View {
                     if canView { returnToLatest(messages, endingSearch: readingSearchTarget) }
                 }
             }
-        }
+        })
+        let composerView = midSheets
         .sheet(item: $stickerPreview) { selection in
             StickerPreviewPanel(key: selection.key, store: store, workspace: native)
         }
@@ -1381,7 +1509,7 @@ private struct ConversationScreen: View {
         .sheet(isPresented: $chooseMembers) {
             MemberPicker(chat: chat, store: store, workspace: native, chosen: $mentioning, everyone: $mentioningEveryone)
         }
-        return conversationDialogs(for: composerView)
+        return conversationDialogs(for: AnyView(composerView))
     }
 
     private func composerInput(importing: Bool) -> some View {
@@ -1412,7 +1540,19 @@ private struct ConversationScreen: View {
                 }
             }
             composerEditor
-            composerAction
+            HStack(spacing: 4) {
+                Button {
+                    composerFocused = false
+                    chooseSticker = true
+                } label: {
+                    Image(systemName: "face.smiling")
+                        .font(.title3.weight(.semibold))
+                        .frame(minWidth: 36, minHeight: 44)
+                }
+                .accessibilityLabel(AppLanguage.text("表情"))
+                .disabled(!canSend)
+                composerAction
+            }
         }
     }
 
@@ -1460,8 +1600,8 @@ private struct ConversationScreen: View {
         }
     }
 
-    private func conversationDialogs<Content: View>(for content: Content) -> some View {
-        content.alert(AppLanguage.text("提醒群内所有人？"),
+    private func conversationDialogs(for content: AnyView) -> AnyView {
+        let firstAlerts = AnyView(content.alert(AppLanguage.text("提醒群内所有人？"),
                             isPresented: $confirmEveryoneSend) {
             Button(AppLanguage.text("发送并提醒所有人")) {
                 let intent = pending
@@ -1496,11 +1636,22 @@ private struct ConversationScreen: View {
         } message: {
             Text(AppLanguage.text("chat.recall.scope", defaultValue: "「\(store.currentTitle(chat))」中的消息将尝试撤回。如果超出微信允许的时间，可能无法撤回。"))
         }
+        .alert("本机收藏", isPresented: Binding(get: { favoriteNotice != nil }, set: { if !$0 { favoriteNotice = nil } })) {
+            Button(AppLanguage.text("好"), role: .cancel) { favoriteNotice = nil }
+        } message: {
+            Text(favoriteNotice ?? "")
+        }
+        .alert("无法另存到微信云端收藏", isPresented: $unavailableCloudFavorite) {
+            Button(AppLanguage.text("好"), role: .cancel) {}
+        } message: {
+            Text("未提交保存。请确认所选消息仍可读取，且没有其他正在进行的收藏操作。")
+        }
         .alert("链接卡片", isPresented: Binding(get: { linkNotice != nil }, set: { if !$0 { linkNotice = nil } })) {
             Button(AppLanguage.text("好"), role: .cancel) { linkNotice = nil }
         } message: {
             Text(linkNotice ?? "")
-        }
+        })
+        return AnyView(firstAlerts
         .alert(AppLanguage.text("未能提交撤回"), isPresented: $recallNotice) {
             Button(AppLanguage.text("好"), role: .cancel) {}
         } message: {
@@ -1540,19 +1691,26 @@ private struct ConversationScreen: View {
             Button(AppLanguage.text("好"), role: .cancel) {}
         } message: {
             Text(AppLanguage.text("请检查本机存储和引用状态，或缩短消息后重试。"))
-        }
+        })
     }
 
     private func systemNoticeRow(_ message: ChatMessage, highlighted: Bool) -> some View {
-        VStack(spacing: 5) {
-            Text(verbatim: WeChatEmojiDisplay.bundled.render(message.body))
-                .font(.footnote)
+        let isPat = message.patNotice != nil || message.systemNoticeType == 10_002 || message.systemNoticeType == 62
+        let displayText = message.patNotice.map { store.resolvedPatText($0, in: chat.id) } ?? message.body
+        let involvesSelf = message.patNotice.map {
+            $0.fromUser == store.snapshot.account || $0.pattedUser == store.snapshot.account
+        } ?? false
+        return VStack(spacing: 4) {
+            Text(verbatim: WeChatEmojiDisplay.bundled.render(displayText))
+                .font(.footnote.weight(isPat && involvesSelf ? .medium : .regular))
+                .foregroundStyle(isPat && involvesSelf ? Color.primary.opacity(0.75) : Color.secondary)
                 .multilineTextAlignment(.center)
-            messageTimestamp(message.date)
+            if !isPat {
+                messageTimestamp(message.date)
+            }
         }
-        .foregroundStyle(.secondary)
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.vertical, isPat ? 4 : 7)
         .background(highlighted ? Color.teal.opacity(0.16) : Color.clear, in: RoundedRectangle(cornerRadius: 12))
         .frame(maxWidth: .infinity)
     }
@@ -1564,6 +1722,26 @@ private struct ConversationScreen: View {
     }
 
     @ViewBuilder private func messageActions(_ message: ChatMessage) -> some View {
+        if let native, message.threadID == chat.id, native.favoriteContent(for: message, in: store) != nil {
+            Button {
+                guard scenePhase == .active, canView, message.threadID == chat.id else { return }
+                do {
+                    favoriteNotice = try native.saveLocalFavorite(message.key, in: store)
+                        ? AppLanguage.text("已加入本机收藏") : AppLanguage.text("这条消息已在本机收藏中")
+                } catch {
+                    favoriteNotice = AppLanguage.text("未能加入本机收藏，请确认原消息仍可读取。")
+                }
+            } label: {
+                Label(AppLanguage.text("添加到本机收藏"), systemImage: "bookmark")
+            }
+        }
+        if let native, message.threadID == chat.id, cloudFavoriteScope != nil,
+           native.cloudFavoriteCopy(for: message, in: store) != nil {
+            Button { reviewCloudFavorite(message) } label: {
+                Label("另存到微信云端收藏", systemImage: "bookmark.circle")
+            }
+            .disabled(native.cloudFavoritesWriting)
+        }
         if store.copyableChatText(message) != nil {
             Button {
                 guard scenePhase == .active, canView, message.threadID == chat.id,
@@ -1581,6 +1759,13 @@ private struct ConversationScreen: View {
                 composerFocused = true
             } label: {
                 Label(AppLanguage.text("引用回复"), systemImage: "quote.bubble")
+            }
+        }
+        if native != nil, canSend, let targetUserID = patTargetID(for: message) {
+            Button {
+                triggerPat(targetUserID: targetUserID, animateKey: message.key)
+            } label: {
+                Label(AppLanguage.text("拍一拍"), systemImage: "hand.tap")
             }
         }
         if native != nil, canSend, let target = store.recallTarget(message.key, cachedOnly: true) {
@@ -1624,10 +1809,93 @@ private struct ConversationScreen: View {
         }
     }
 
+    private func patTargetID(for message: ChatMessage) -> String? {
+        if message.outgoing {
+            return store.snapshot.account
+        }
+        if chat.group {
+            return message.groupSenderID ?? store.verifiedSender(message)?.id
+        }
+        return chat.id
+    }
+
+    private func bubbleAvatarChat(for message: ChatMessage) -> Chat? {
+        guard let targetID = patTargetID(for: message) else { return nil }
+        if let existing = store.chats.first(where: { $0.id == targetID }) {
+            return existing
+        }
+        let title = message.outgoing ? "我" : (store.verifiedSender(message)?.displayName ?? chat.title)
+        return Chat(id: targetID, title: title, symbol: "person.fill", tint: chat.tint, group: false)
+    }
+
+    private func triggerPat(targetUserID: String, animateKey: MessageKey?) {
+        guard let native, canSend, scenePhase == .active else { return }
+        let now = Date()
+        if let last = lastPatAtByTarget[targetUserID], now.timeIntervalSince(last) < 2.0 {
+            return
+        }
+        lastPatAtByTarget[targetUserID] = now
+        #if os(iOS)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
+        if let animateKey {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.35)) {
+                patWiggleKey = animateKey
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(350))
+                if patWiggleKey == animateKey { patWiggleKey = nil }
+            }
+        }
+        Task { @MainActor in
+            if let reply = try? await native.sendPat(chatID: chat.id, targetUserID: targetUserID) {
+                if reply.serviceCode == 0 {
+                    store.appendLocalPatNotice(
+                        chatID: chat.id,
+                        targetUserID: targetUserID,
+                        patSuffix: reply.patSuffix,
+                        serverMessageID: reply.serverMessageId
+                    )
+                }
+                await native.refresh()
+            }
+        }
+    }
+
+    private func isStandaloneCard(_ message: ChatMessage) -> Bool {
+        if message.callHistory != nil || message.isUnsupportedApplicationMessage { return false }
+        if store.sentMediaReference(for: message, cachedOnly: true) != nil { return false }
+        if message.applicationMessage?.paymentCard != nil { return true }
+        if let app = message.applicationMessage, !app.placeholder, app.subtype == 2000 || app.subtype == 2001 {
+            return true
+        }
+        return message.attachedContact != nil || message.attachedForward != nil
+    }
+
     private func conversationBubble(_ message: ChatMessage, history: [ChatMessage],
                                     searchAnchor: MessageKey?) -> some View {
-        HStack {
+        let senderAvatar = bubbleAvatarChat(for: message)
+        let patTarget = patTargetID(for: message)
+        let standalone = isStandaloneCard(message) &&
+            store.preview(for: message, cachedOnly: true) == nil &&
+            !store.mentionsThisAccount(message)
+        return HStack(alignment: .top, spacing: 8) {
             if message.outgoing { Spacer(minLength: 40) }
+            if !message.outgoing, let avatarChat = senderAvatar {
+                Avatar(
+                    chat: avatarChat,
+                    size: 34,
+                    store: store,
+                    workspace: native,
+                    room: chat.group ? chat.id : nil
+                )
+                .offset(x: patWiggleKey == message.key ? 5 : 0)
+                .onTapGesture(count: 2) {
+                    if let patTarget {
+                        triggerPat(targetUserID: patTarget, animateKey: message.key)
+                    }
+                }
+            }
             VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {
                 VStack(alignment: .leading, spacing: 7) {
                     if let preview = store.preview(for: message, cachedOnly: true) {
@@ -1682,20 +1950,22 @@ private struct ConversationScreen: View {
                     }
                 }
                 .contextMenu { messageActions(message) }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, standalone ? 0 : 14)
+                .padding(.vertical, standalone ? 0 : 10)
                 .background(
-                    AppPalette.bubble(outgoing: message.outgoing),
-                    in: RoundedRectangle(cornerRadius: 17)
+                    standalone ? Color.clear : AppPalette.bubble(outgoing: message.outgoing),
+                    in: RoundedRectangle(cornerRadius: standalone ? 10 : 17)
                 )
                 .overlay {
-                    RoundedRectangle(cornerRadius: 17)
-                        .strokeBorder(.primary.opacity(0.07), lineWidth: 1)
-                        .allowsHitTesting(false)
+                    if !standalone {
+                        RoundedRectangle(cornerRadius: 17)
+                            .strokeBorder(.primary.opacity(0.07), lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
                 }
                 .overlay {
                     if highlightedOrigin == message.id || searchAnchor == message.key {
-                        RoundedRectangle(cornerRadius: 17)
+                        RoundedRectangle(cornerRadius: standalone ? 10 : 17)
                             .strokeBorder(Color.teal.opacity(0.7), lineWidth: 1.5)
                             .allowsHitTesting(false)
                     }
@@ -1742,6 +2012,21 @@ private struct ConversationScreen: View {
                 messageTimestamp(message.date)
             }
             .font(.body)
+            if message.outgoing, let avatarChat = senderAvatar {
+                Avatar(
+                    chat: avatarChat,
+                    size: 34,
+                    store: store,
+                    workspace: native,
+                    room: chat.group ? chat.id : nil
+                )
+                .offset(x: patWiggleKey == message.key ? -5 : 0)
+                .onTapGesture(count: 2) {
+                    if let patTarget {
+                        triggerPat(targetUserID: patTarget, animateKey: message.key)
+                    }
+                }
+            }
             if !message.outgoing { Spacer(minLength: 40) }
         }
     }
@@ -1755,8 +2040,51 @@ private struct ConversationScreen: View {
                 .background(.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
         } else if let record = message.callHistory {
             callHistoryBubble(record)
+        } else if let paymentCard = message.applicationMessage?.paymentCard {
+            Button {
+                paymentSelection = PaymentSelection(message: message, card: paymentCard)
+            } label: {
+                PaymentCardBubbleView(
+                    message: message,
+                    card: paymentCard,
+                    state: message.applicationMessage?.paymentState
+                )
+            }
+            .buttonStyle(.plain)
+        } else if let app = message.applicationMessage, !app.placeholder, app.subtype == 2000 || app.subtype == 2001 {
+            let fallbackKind = app.subtype == 2000 ? "transfer" : (app.paymentRole != nil ? "groupAA" : "redPacket")
+            let fallbackCard = PaymentCardProjection(
+                kind: fallbackKind,
+                amountText: nil,
+                title: nil,
+                subtitle: nil,
+                initialStatus: app.paymentState?.status ?? 1,
+                beginTime: nil,
+                invalidTime: nil,
+                groupAARole: app.paymentRole,
+                payerCount: nil,
+                protectedPacket: app.expansionPacket
+            )
+            Button {
+                paymentSelection = PaymentSelection(message: message, card: fallbackCard)
+            } label: {
+                PaymentCardBubbleView(
+                    message: message,
+                    card: fallbackCard,
+                    state: app.paymentState
+                )
+            }
+            .buttonStyle(.plain)
         } else if let contact = message.attachedContact {
-            MessageCardTile(contact: contact)
+            let canOfferAdd = native != nil && contact.canAddFriend != false &&
+                contact.username != store.snapshot.account &&
+                !store.chats.contains(where: { !$0.group && $0.id == contact.username }) &&
+                contact.protectedPacket != nil
+            MessageCardTile(contact: contact, onAddFriend: canOfferAdd ? {
+                if let packet = contact.protectedPacket {
+                    cardFriendTarget = .init(card: contact, peer: chat.id, messageID: message.id, packet: packet)
+                }
+            } : nil)
         } else if let pin = message.attachedLocation {
             MessageCardTile(location: pin) {
                 scenePhase == .active && canView &&
@@ -1878,11 +2206,8 @@ private struct ConversationScreen: View {
             .accessibilityHint("先查看实际地址，再选择是否打开")
         } else {
             let source = store.displayBody(message)
-            let rendered = WeChatEmojiDisplay.bundled.render(source)
-            if rendered == source {
-                Text(verbatim: source).textSelection(.enabled)
-            } else {
-                Text(verbatim: rendered)
+            RichMessageContentView(source: source, outgoing: message.outgoing) { url in
+                showWebLink(ChatWebLink(id: message.key, source: .plain(url.absoluteString), address: url))
             }
         }
     }
@@ -1940,11 +2265,38 @@ private struct ConversationScreen: View {
             abs(current.timestamp - first.timestamp) <= 60
     }
 
+    private func isSupersededTransferReceipt(_ message: ChatMessage, earlierKeys: Set<String>) -> Bool {
+        guard let app = message.applicationMessage, !app.placeholder, app.subtype == 2000,
+              let key = app.paymentKey, earlierKeys.contains(key) else {
+            return false
+        }
+        if let initial = app.paymentCard?.initialStatus, [2, 3, 4, 5].contains(initial) {
+            return true
+        }
+        return message.body.contains("已收款") || message.body.contains("已拒收") ||
+               message.body.contains("已过期") || message.body.contains("已退还")
+    }
+
     private func groupedTimelineItems(rows: [ChatMessage], startIndex: Int) -> [TimelineDisplayItem] {
+        var earlierTransferKeys = Set<String>()
+        for i in 0..<min(startIndex, rows.count) {
+            if let app = rows[i].applicationMessage, !app.placeholder, app.subtype == 2000,
+               let key = app.paymentKey {
+                earlierTransferKeys.insert(key)
+            }
+        }
         var result: [TimelineDisplayItem] = []
         var idx = startIndex
         while idx < rows.count {
             let msg = rows[idx]
+            if isSupersededTransferReceipt(msg, earlierKeys: earlierTransferKeys) {
+                idx += 1
+                continue
+            }
+            if let app = msg.applicationMessage, !app.placeholder, app.subtype == 2000,
+               let key = app.paymentKey {
+                earlierTransferKeys.insert(key)
+            }
             if isGroupablePicture(msg) {
                 var group = [msg]
                 var next = idx + 1
@@ -3090,6 +3442,14 @@ private struct VideoPlaybackPanel: View {
                             if copy.kind == .original, let workspace {
                                 KeepLocalOriginalButton(staging: verified.staging, url: verified.url, key: key,
                                                         kind: .originalVideo, store: store, workspace: workspace)
+                                if verified.url.pathExtension == "mp4" {
+                                    ChatCloudFavoriteVisualAction(workspace: workspace, inbox: store, key: key,
+                                        staging: verified.staging, url: verified.url, format: .mp4) {
+                                        scene == .active && available == video && self.verified === verified &&
+                                            exportSelection == nil
+                                    }
+                                    .id(verified.id)
+                                }
                             }
                             if playback != nil, let source = PhotosMediaSource(video: verified) {
                                 PhotosMediaSaveButton(source: source) {
@@ -4069,6 +4429,14 @@ private struct PicturePreviewPanel: View {
                 if let workspace {
                     KeepLocalOriginalButton(staging: original.staging, url: original.url, key: key,
                                             kind: .originalImage, quoted: quoted, store: store, workspace: workspace)
+                    if !quoted, let format = CloudFavoriteMixedNote.Format(extension: original.format.rawValue, kind: .image) {
+                        ChatCloudFavoriteVisualAction(workspace: workspace, inbox: store, key: key,
+                            staging: original.staging, url: original.url, format: format) {
+                            scene == .active && permits() && checkedOriginal?.id == original.id && original.ready &&
+                                workspace.originalPictureOffer(key) == originalOffer && exportingOriginal == nil
+                        }
+                        .id(original.id)
+                    }
                 }
                 if let source = PhotosMediaSource(picture: original), let currentOffer = offer {
                     PhotosMediaSaveButton(source: source) {
@@ -4410,6 +4778,7 @@ private struct ImageGroupBubble: View {
     let onQuote: (ChatMessage) -> Void
 
     @State private var currentIndex: Int
+    @State private var loadedSlides: [MessageKey: (presentation: PicturePresentation, isClear: Bool)] = [:]
 
     init(groupID: String, messages: [ChatMessage], initialIndex: Int, highlighted: Bool,
          saving: Bool, senderName: String?, store: DemoStore, workspace: NativeWorkspace?,
@@ -4459,11 +4828,39 @@ private struct ImageGroupBubble: View {
                                     message: msg,
                                     store: store,
                                     workspace: workspace,
-                                    canView: canView
+                                    canView: canView,
+                                    loadedSlide: loadedSlides[msg.key]
                                 ) {
                                     onOpenMessage(msg)
                                 }
                                 .tag(index)
+                            }
+                        }
+                        .task(id: messages.map(\.key)) {
+                            guard canView, let workspace else { return }
+                            let ordered = messages.enumerated().sorted { lhs, rhs in
+                                abs(lhs.offset - currentIndex) < abs(rhs.offset - currentIndex)
+                            }.map(\.element)
+                            await withTaskGroup(of: Void.self) { group in
+                                var iter = ordered.makeIterator()
+                                for _ in 0..<min(4, ordered.count) {
+                                    if let next = iter.next() {
+                                        group.addTask { @MainActor in
+                                            await workspace.loadImageGroupPicture(next.key, in: store) { presentation, isClear in
+                                                loadedSlides[next.key] = (presentation, isClear)
+                                            }
+                                        }
+                                    }
+                                }
+                                while await group.next() != nil {
+                                    if let next = iter.next() {
+                                        group.addTask { @MainActor in
+                                            await workspace.loadImageGroupPicture(next.key, in: store) { presentation, isClear in
+                                                loadedSlides[next.key] = (presentation, isClear)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         .tabViewStyle(.page(indexDisplayMode: .never))
@@ -4582,6 +4979,7 @@ private struct ImageGroupSlideView: View {
     let store: DemoStore
     let workspace: NativeWorkspace?
     let canView: Bool
+    let loadedSlide: (presentation: PicturePresentation, isClear: Bool)?
     let onTap: () -> Void
 
     @Environment(\.scenePhase) private var scene
@@ -4594,20 +4992,34 @@ private struct ImageGroupSlideView: View {
     }
 
     var body: some View {
-        let cached = workspace?.cachedConversationPicture(message.key, in: store, cachedOnly: true)
+        let cached = workspace?.cachedConversationPictureWithQuality(message.key, in: store, cachedOnly: true)
+        let resolved = loadedSlide ?? cached
+        let isUpgrading = resolved != nil && resolved?.isClear == false && message.attachedImage?.variants.contains(.standard) == true
         Button(action: onTap) {
             ZStack {
                 Color.primary.opacity(0.05)
-                if let frame = (cached ?? sentPicture)?.images.first {
+                if let frame = (resolved?.presentation ?? sentPicture)?.images.first {
                     Image(decorative: frame, scale: 1)
                         .resizable()
                         .scaledToFill()
+                    if isUpgrading {
+                        VStack {
+                            Spacer()
+                            HStack {
+                                Spacer()
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(.white)
+                                    .padding(6)
+                                    .background(.black.opacity(0.45), in: Circle())
+                                    .padding(8)
+                            }
+                        }
+                    }
                 } else {
-                    VStack(spacing: 6) {
-                        Image(systemName: "photo")
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
-                        Text("轻点查看图片")
+                    VStack(spacing: 8) {
+                        ProgressView()
+                        Text("正在加载图片…")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

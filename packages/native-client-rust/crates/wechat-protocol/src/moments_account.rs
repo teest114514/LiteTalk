@@ -16,13 +16,31 @@ impl NativeClient {
     where
         F: FnOnce() -> Result<()> + crate::transport::MaybeSend + 'static,
     {
+        self.moments_sync_with_mode_guarded(
+            key,
+            moments::MomentsSyncWireMode::StandardEmptyKey,
+            before_submit,
+        )
+        .await
+    }
+
+    /// Fetch one Moments notification batch with an explicit wire layout.
+    pub async fn moments_sync_with_mode_guarded<F>(
+        &self,
+        key: Vec<u8>,
+        mode: moments::MomentsSyncWireMode,
+        before_submit: F,
+    ) -> Result<moments::MomentsSyncBatch>
+    where
+        F: FnOnce() -> Result<()> + crate::transport::MaybeSend + 'static,
+    {
         let prior = key.clone();
         self.account_single_rpc_guarded(
             move |state| {
                 Ok((
                     214,
                     Cow::Borrowed("/cgi-bin/micromsg-bin/mmsnssync"),
-                    moments::moments_sync_request(state, &key)?,
+                    moments::moments_sync_request_with_mode(state, &key, mode)?,
                 ))
             },
             move |_, reply| moments::decode_moments_sync(&reply, &prior),

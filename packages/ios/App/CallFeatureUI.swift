@@ -438,8 +438,11 @@ private struct CallVideoViewport: View {
     }
 
     private var status: String {
+        if native.callRemoteVideoPaused {
+            return call.conference ? AppLanguage.text("已暂停接收群视频") : AppLanguage.text("已暂停接收对方视频")
+        }
         guard call.conference else {
-            return native.callRemoteVideoPaused ? AppLanguage.text("已暂停接收对方视频") : AppLanguage.text("等待对方视频…")
+            return AppLanguage.text("等待对方视频…")
         }
         if native.conferenceVideoUnavailable { return compact ? AppLanguage.text("视频不可用") : AppLanguage.text("部分视频不可用，仍可语音通话") }
         return native.conferenceVideoChoices.isEmpty ? AppLanguage.text("暂无成员开启摄像头") : AppLanguage.text("正在接收视频…")
@@ -613,14 +616,14 @@ struct FullscreenVideoCall: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
                 .overlay(alignment: .topTrailing) {
-                    if !call.conference {
-                        VideoLayoutButton(
-                            title: native.callRemoteVideoPaused ? AppLanguage.text("恢复接收对方视频") : AppLanguage.text("暂停接收对方视频"),
-                            systemImage: native.callRemoteVideoPaused ? "play.fill" : "pause.fill"
-                        ) { native.toggleRemoteVideo(for: call.id) }
-                        .disabled(!native.canToggleRemoteVideo(for: call.id))
-                        .padding(12)
-                    }
+                    VideoLayoutButton(
+                        title: call.conference
+                            ? (native.callRemoteVideoPaused ? AppLanguage.text("恢复接收群视频") : AppLanguage.text("暂停接收群视频"))
+                            : (native.callRemoteVideoPaused ? AppLanguage.text("恢复接收对方视频") : AppLanguage.text("暂停接收对方视频")),
+                        systemImage: native.callRemoteVideoPaused ? "play.fill" : "pause.fill"
+                    ) { native.toggleRemoteVideo(for: call.id) }
+                    .disabled(!native.canToggleRemoteVideo(for: call.id))
+                    .padding(12)
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if let preview = native.callCameraPreview, native.callCameraStatus == .on {

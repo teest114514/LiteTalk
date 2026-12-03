@@ -19,7 +19,7 @@ use wechat_protocol::{
 use zeroize::Zeroizing;
 
 pub(crate) const MAX_PACKET: usize = 24 * 1024;
-pub(crate) const MAX_GIF: usize = 512 * 1024;
+pub(crate) const MAX_GIF: usize = 1024 * 1024;
 pub(crate) const MAX_DOWNLOAD: usize = 2 * 1024 * 1024;
 /// The verified original limit excludes the final AES-PKCS#7 block.
 pub(crate) const MAX_WIRE_DOWNLOAD: usize = MAX_DOWNLOAD + 16;
@@ -62,31 +62,37 @@ pub(crate) fn valid_image(bytes: &[u8], sending: bool) -> bool {
             || bytes.starts_with(b"GIF89a")
             || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
             || bytes.starts_with(&[0xff, 0xd8, 0xff])
-            || (!sending && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")))
+            || (!sending && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+            || bytes.starts_with(b"wxgf"))
     {
         return false;
     }
     let Ok(info) = wechat_media::inspect_image(bytes) else {
         return false;
     };
-    (!sending || info.content_type == "image/gif")
-        && matches!(
+    if info.content_type == "image/x-wxgf" {
+        return (1..=4096).contains(&info.width)
+            && (1..=4096).contains(&info.height)
+            && u64::from(info.width) * u64::from(info.height) <= 16_000_000;
+    }
+    matches!(
+        info.content_type.as_str(),
+        "image/gif" | "image/png" | "image/jpeg" | "image/webp"
+    ) && if sending {
+        matches!(
             info.content_type.as_str(),
-            "image/gif" | "image/png" | "image/jpeg" | "image/webp"
-        )
-        && if sending {
-            (1..=512).contains(&info.width)
-                && (1..=512).contains(&info.height)
-                && (1..=60).contains(&info.frames)
-                && u64::from(info.width) * u64::from(info.height) * u64::from(info.frames)
-                    <= 12_000_000
-        } else {
-            // The shared inspector already verifies the complete GIF/WebP
-            // and bounds the decoded animation. Playback has its own limits.
-            (1..=4096).contains(&info.width)
-                && (1..=4096).contains(&info.height)
-                && u64::from(info.width) * u64::from(info.height) <= 16_000_000
-        }
+            "image/gif" | "image/png" | "image/jpeg"
+        ) && (1..=512).contains(&info.width)
+            && (1..=512).contains(&info.height)
+            && (1..=60).contains(&info.frames)
+            && u64::from(info.width) * u64::from(info.height) * u64::from(info.frames) <= 12_000_000
+    } else {
+        // The shared inspector already verifies the complete GIF/WebP
+        // and bounds the decoded animation. Playback has its own limits.
+        (1..=4096).contains(&info.width)
+            && (1..=4096).contains(&info.height)
+            && u64::from(info.width) * u64::from(info.height) <= 16_000_000
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

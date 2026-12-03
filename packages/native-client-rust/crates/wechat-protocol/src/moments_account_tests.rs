@@ -124,7 +124,7 @@ fn moments_user_page_request_encodes_first_and_next_pages() {
     let decoded_more = p::decode(&more_req).unwrap();
     assert_eq!(p::data(&decoded_more, 2).unwrap(), b"");
     assert_eq!(p::scalar(&decoded_more, 4).unwrap(), 900);
-    assert_eq!(p::scalar(&decoded_more, 9).unwrap(), 1);
+    assert_eq!(p::scalar(&decoded_more, 9).unwrap(), 0);
 }
 
 #[test]

@@ -175,6 +175,27 @@ impl PhoneRegions {
             .unwrap_or(previous)
     }
 
+    fn has_recovery_entry(&self, host: &str, port: u16) -> bool {
+        self.recovery
+            .lock()
+            .ok()
+            .is_some_and(|routes| routes.contains_key(&(host.into(), port)))
+    }
+
+    fn record_initial_route(&self, host: &str, address: SocketAddr) {
+        if let Ok(mut routes) = self.recovery.lock() {
+            if self.check_owner().is_ok() && routes.len() < 32 {
+                routes.insert(
+                    (host.into(), address.port()),
+                    Recovery {
+                        checked: Instant::now(),
+                        replacement: Some(address),
+                    },
+                );
+            }
+        }
+    }
+
     fn remember(&self, host: &str, address: SocketAddr) {
         if let Ok(mut routes) = self.recovery.lock() {
             if let Some(route) = routes.get_mut(&(host.into(), address.port())) {
@@ -1003,6 +1024,8 @@ impl MediaHttp {
         }
         if self.tcp.phone_regions.is_some()
             && request.url.scheme() == "http"
+            && matches!(request.method, HttpMethod::Get)
+            && !request.url.path().starts_with("/mmtls/")
             && Self::approved_sticker_host(request).is_ok()
         {
             request
@@ -1761,6 +1784,10 @@ async fn read_media_body(
     Ok(())
 }
 
+fn is_fake_ip(address: SocketAddr) -> bool {
+    matches!(address.ip(), IpAddr::V4(ip) if matches!(ip.octets(), [198, 18 | 19, _, _]))
+}
+
 async fn connect_phone_route<T, F, D, R, A>(
     phone: &PhoneRegions,
     host: &str,
@@ -1779,6 +1806,29 @@ where
     anyhow::ensure!(usable_login_address(saved, 80), EndpointError::NotApproved);
     let end = Instant::now() + wait;
     let current = phone.route(host, saved);
+    if is_fake_ip(current) && !phone.has_recovery_entry(host, current.port()) {
+        if let Ok(answers) = resolve(host.into(), current.port(), wait.min(ROUTE_DNS_LIMIT)).await {
+            phone.check_owner()?;
+            if (1..=32).contains(&answers.len())
+                && answers
+                    .iter()
+                    .copied()
+                    .all(|pin| usable_login_address(pin, 80))
+            {
+                let fresh = answers[0];
+                phone.record_initial_route(host, fresh);
+                let remaining = end.saturating_duration_since(Instant::now());
+                let value = dial(fresh, remaining.min(ROUTE_CONNECT_LIMIT)).await?;
+                phone.check_owner()?;
+                return Ok(value);
+            }
+        }
+        phone.check_owner()?;
+        let remaining = end.saturating_duration_since(Instant::now());
+        let value = dial(current, remaining.min(ROUTE_CONNECT_LIMIT)).await?;
+        phone.check_owner()?;
+        return Ok(value);
+    }
     let failure = match dial(current, wait.min(ROUTE_CONNECT_LIMIT)).await {
         Ok(value) => {
             phone.check_owner()?;
@@ -2661,6 +2711,55 @@ mod tests {
     }
 
     #[test]
+    fn phone_main_route_resolves_stale_fake_ip_before_dialing() {
+        let owner = Arc::new(AtomicBool::new(true));
+        let tcp = ApprovedTcp::new([(
+            "long.weixin.qq.com".into(),
+            "198.18.0.15:80".parse().unwrap(),
+        )])
+        .unwrap()
+        .with_phone_regions(owner);
+        let phone = tcp.phone_regions.as_deref().unwrap();
+        let host = "long.weixin.qq.com";
+        let saved = tcp.resolve(host, 80).unwrap();
+        let fresh: SocketAddr = "198.18.1.76:80".parse().unwrap();
+        let dialed = std::cell::RefCell::new(Vec::new());
+        let dial = |address, _| {
+            dialed.borrow_mut().push(address);
+            std::future::ready(Ok(address))
+        };
+        let rt = runtime();
+        assert_eq!(
+            rt.block_on(connect_phone_route(
+                phone,
+                host,
+                saved,
+                Duration::from_secs(10),
+                dial,
+                |name, port, _| async move {
+                    assert_eq!((name.as_str(), port), (host, 80));
+                    Ok(vec![fresh])
+                },
+            ))
+            .unwrap(),
+            fresh
+        );
+        assert_eq!(
+            rt.block_on(connect_phone_route(
+                phone,
+                host,
+                saved,
+                Duration::from_secs(10),
+                dial,
+                |_, _, _| async { panic!("recorded fresh route must not resolve again") },
+            ))
+            .unwrap(),
+            fresh
+        );
+        assert_eq!(dialed.borrow().as_slice(), &[fresh, fresh]);
+    }
+
+    #[test]
     fn phone_media_route_retries_only_before_response_on_valid_replacement() {
         let tcp = ApprovedTcp::new([("wxapp.tc.qq.com".into(), "9.9.9.9:443".parse().unwrap())])
             .unwrap()
@@ -3205,6 +3304,51 @@ mod tests {
             assert_eq!(byte, [b'y']);
             next.close().await.unwrap();
         });
+    }
+
+    #[test]
+    fn phone_shortlink_mmtls_post_is_never_upgraded_as_sticker() {
+        let tcp = ApprovedTcp::new([
+            (
+                "short.weixin.qq.com".into(),
+                "198.18.1.77:80".parse().unwrap(),
+            ),
+            ("wxapp.tc.qq.com".into(), "1.1.1.1:443".parse().unwrap()),
+        ])
+        .unwrap()
+        .with_phone_regions(Arc::new(AtomicBool::new(true)));
+        let clock = Arc::new(SystemClock::new());
+        let streams = Arc::new(tcp.clone());
+        let media = MediaHttp {
+            tcp,
+            plain: HttpOverStream::new(streams, clock),
+        };
+        for host in [
+            "short.weixin.qq.com",
+            "szshort.weixin.qq.com",
+            "sgshort.wechat.com",
+        ] {
+            let mut rpc = HttpRequest {
+                method: HttpMethod::Post,
+                url: reqwest::Url::parse(&format!("http://{host}/mmtls/01020304")).unwrap(),
+                headers: vec![("Upgrade".into(), "mmtls".into())],
+                body: vec![1, 2, 3],
+                timeout: Duration::from_secs(5),
+                max_response_bytes: 1024,
+            };
+            media.upgrade_phone_sticker_url(&mut rpc).unwrap();
+            assert_eq!(rpc.url.scheme(), "http", "{host}");
+        }
+        let mut sticker = HttpRequest {
+            method: HttpMethod::Get,
+            url: reqwest::Url::parse("http://wxapp.tc.qq.com/sticker").unwrap(),
+            headers: vec![("Accept-Encoding".into(), "identity".into())],
+            body: vec![],
+            timeout: Duration::from_secs(5),
+            max_response_bytes: 1024,
+        };
+        media.upgrade_phone_sticker_url(&mut sticker).unwrap();
+        assert_eq!(sticker.url.scheme(), "https");
     }
 }
 

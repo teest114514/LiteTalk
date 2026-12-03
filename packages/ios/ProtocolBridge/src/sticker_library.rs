@@ -21,7 +21,7 @@ use wechat_protocol::{
         decode_sticker_pack_acquisition, StickerPackDetail, StickerPackFeed, StickerPackPage,
         StickerPackSummary,
     },
-    transport::ProtocolTransport,
+    transport::{HttpTransport, ProtocolTransport},
     NativeClient, NativeRequestNotSubmitted,
 };
 
@@ -227,13 +227,56 @@ pub(crate) enum Command {
 pub(crate) struct Asset {
     id: String,
     pack: Option<String>,
+    #[serde(default)]
+    pack_icon: bool,
+}
+
+#[derive(Clone, Default)]
+struct SavedStickerSource {
+    original_url: Option<String>,
+    thumbnail_url: Option<String>,
+    encrypted_url: Option<String>,
+    aes_key: Option<String>,
+    extern_url: Option<String>,
+    extern_md5: Option<String>,
+}
+
+impl SavedStickerSource {
+    fn from_meta(row: &wechat_protocol::custom_stickers::CustomStickerMetadata) -> Option<Self> {
+        let valid_url = |u: &Option<String>| {
+            u.as_ref()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| validate_sticker_url(s).is_ok())
+        };
+        let source = Self {
+            original_url: valid_url(&row.original_url),
+            thumbnail_url: valid_url(&row.thumbnail_url),
+            encrypted_url: valid_url(&row.encrypted_url),
+            aes_key: row
+                .aes_key
+                .as_ref()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())),
+            extern_url: valid_url(&row.extern_url),
+            extern_md5: row
+                .extern_md5
+                .as_ref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| valid_digest(s)),
+        };
+        (source.original_url.is_some()
+            || source.extern_url.is_some()
+            || (source.encrypted_url.is_some() && source.aes_key.is_some())
+            || source.thumbnail_url.is_some())
+        .then_some(source)
+    }
 }
 
 #[derive(Default)]
 struct Saved {
     order: Vec<String>,
     version: Option<String>,
-    urls: HashMap<String, String>,
+    urls: HashMap<String, SavedStickerSource>,
 }
 
 impl Saved {
@@ -246,12 +289,9 @@ impl Saved {
             self.order.push(id);
         }
         for row in page.metadata {
-            if let Some(url) = row
-                .original_url
-                .filter(|url| validate_sticker_url(url).is_ok())
-            {
+            if let Some(source) = SavedStickerSource::from_meta(&row) {
                 if self.urls.len() < ITEM_LIMIT {
-                    self.urls.insert(row.id, url);
+                    self.urls.insert(row.id, source);
                 }
             }
         }
@@ -290,7 +330,10 @@ impl Saved {
 }
 
 #[derive(Clone, Default)]
-struct Packs(Vec<StickerPackSummary>);
+struct Packs {
+    list: Vec<StickerPackSummary>,
+    icons: HashMap<String, String>,
+}
 
 impl Packs {
     fn take(&mut self, page: StickerPackPage) -> Result<Option<Vec<u8>>> {
@@ -300,16 +343,25 @@ impl Packs {
                 continue;
             }
             ensure!(
-                self.0.len() < ITEM_LIMIT && valid_product(&item.id) && !self.contains(&item.id),
+                self.list.len() < ITEM_LIMIT && valid_product(&item.id) && !self.contains(&item.id),
                 "Pack feed inconsistent"
             );
+            let icon = [item.icon_url.as_str(), item.cover_url.as_str()]
+                .into_iter()
+                .find(|u| !u.is_empty() && validate_sticker_url(u).is_ok())
+                .map(str::to_owned);
+            if let Some(url) = icon {
+                if self.icons.len() < ITEM_LIMIT {
+                    self.icons.insert(item.id.clone(), url);
+                }
+            }
             // Membership needs only display metadata and the product ID.
             item.name = display(&item.name, 128);
             item.description = display(&item.description, 512);
             item.icon_url = String::new();
             item.cover_url = String::new();
             item.raw = Vec::new();
-            self.0.push(item);
+            self.list.push(item);
         }
         if page.complete {
             return Ok(None);
@@ -318,10 +370,10 @@ impl Packs {
         Ok(Some(page.next_cursor))
     }
     fn contains(&self, id: &str) -> bool {
-        self.0.iter().any(|p| p.id == id)
+        self.list.iter().any(|p| p.id == id)
     }
     fn projection(&self, added: bool, complete: bool, now: u32) -> Value {
-        json!({"packs": self.0.iter().map(|p| summary(p, now)).collect::<Vec<_>>(), "addedFeed":added, "complete":complete})
+        json!({"packs": self.list.iter().map(|p| summary(p, now, self.icons.contains_key(&p.id))).collect::<Vec<_>>(), "addedFeed":added, "complete":complete})
     }
 }
 
@@ -395,15 +447,116 @@ fn display(value: &str, max: usize) -> String {
         .collect()
 }
 
-fn summary(meta: &StickerPackSummary, now: u32) -> Value {
-    json!({"id":meta.id,"name":display(&meta.name,128),"caption":display(&meta.description,512),"eligible":eligible(meta,now)})
+fn summary(meta: &StickerPackSummary, now: u32, has_icon: bool) -> Value {
+    json!({
+        "id": meta.id,
+        "name": display(&meta.name, 128),
+        "caption": display(&meta.description, 512),
+        "eligible": eligible(meta, now),
+        "hasIcon": has_icon
+    })
 }
 
-fn detail(value: &StickerPackDetail, added: bool, now: u32) -> Value {
-    json!({"detail":summary(&value.summary,now),"isAdded":added,
+fn detail(
+    value: &StickerPackDetail,
+    added: bool,
+    now: u32,
+    captions: &HashMap<String, String>,
+) -> Value {
+    let has_icon = [&value.summary.icon_url, &value.summary.cover_url]
+        .into_iter()
+        .any(|u| !u.is_empty() && validate_sticker_url(u).is_ok());
+    json!({"detail":summary(&value.summary,now,has_icon),"isAdded":added,
         "entries":value.items.iter().filter(|item| valid_digest(&item.id)).map(|item| {
-            json!({"id":item.id,"isLoadable":added && validate_sticker_url(&item.original_url).is_ok()})
+            json!({
+                "id": item.id,
+                "isLoadable": validate_sticker_url(&item.original_url).is_ok(),
+                "caption": captions.get(&item.id)
+            })
         }).collect::<Vec<_>>()})
+}
+
+async fn pack_captions(
+    client: &NativeClient,
+    pack: &str,
+    ids: &[String],
+) -> HashMap<String, String> {
+    client
+        .sticker_pack_captions(pack)
+        .await
+        .ok()
+        .map(|caption| {
+            caption
+                .items
+                .into_iter()
+                .filter_map(|entry| {
+                    if !ids.contains(&entry.id) {
+                        return None;
+                    }
+                    let preferred = |prefix: &str| {
+                        entry
+                            .captions
+                            .iter()
+                            .find(|(lang, _)| lang.starts_with(prefix))
+                    };
+                    let (_, text) = preferred("zh")
+                        .or_else(|| preferred("en"))
+                        .or_else(|| entry.captions.first())?;
+                    Some((entry.id, display(text, 80)))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn require_added_pack(added: &Packs, pack: &str) -> Result<()> {
+    ensure!(pack != BUILTIN && added.contains(pack), "Pack is not added");
+    Ok(())
+}
+
+async fn restore_pack_items(
+    detail: &StickerPackDetail,
+    http: &dyn HttpTransport,
+    permit: &impl Fn() -> bool,
+) -> Result<Vec<pack_archive::RestoredItem>> {
+    ensure!(
+        (1..=pack_archive::MAX_ITEMS).contains(&detail.items.len()),
+        "Invalid pack item count"
+    );
+    let mut seen = HashSet::new();
+    for item in &detail.items {
+        ensure!(
+            valid_digest(&item.id) && seen.insert(item.id.as_str()),
+            "Invalid pack item identity"
+        );
+        validate_sticker_url(&item.original_url)?;
+    }
+    let mut remaining = pack_archive::MAX_PAYLOAD;
+    let mut items = Vec::with_capacity(detail.items.len());
+    for item in &detail.items {
+        fresh(permit)?;
+        let http = stickers::BoundedRead {
+            inner: http,
+            exact_length: remaining.min(stickers::MAX_DOWNLOAD),
+        };
+        let (original, _) =
+            fetch_sticker_original_async(&item.original_url, &item.id, &http, |_, _| fresh(permit))
+                .await?;
+        fresh(permit)?;
+        let thumbnail =
+            stickers::still_preview(&original).map_err(|_| anyhow!("Cannot preview pack item"))?;
+        // The first thumbnail is also the icon in the private cache bundle.
+        let cost = original.len() + thumbnail.len() * if items.is_empty() { 2 } else { 1 };
+        remaining = remaining
+            .checked_sub(cost)
+            .ok_or_else(|| anyhow!("Pack exceeds mobile cache budget"))?;
+        items.push(pack_archive::RestoredItem {
+            id: item.id.clone(),
+            original,
+            thumbnail,
+        });
+    }
+    Ok(items)
 }
 
 fn fresh(permit: &impl Fn() -> bool) -> Result<()> {
@@ -481,6 +634,7 @@ pub(crate) struct Library {
     catalog: Catalog,
     added: Packs,
     added_known: bool,
+    pack_icons: HashMap<String, String>,
     details: HashMap<String, HashMap<String, String>>,
     attempted: HashSet<String>,
     archives: HashMap<String, pack_archive::Work>,
@@ -561,7 +715,27 @@ impl Library {
                 let card = client.sticker_pack_detail(&pack).await?;
                 fresh(&permit)?;
                 ensure!(card.items.len() <= ITEM_LIMIT, "Too many pack entries");
-                let mapped = detail(&card, self.added.contains(&pack), now);
+                if let Some(icon) = [
+                    card.summary.icon_url.as_str(),
+                    card.summary.cover_url.as_str(),
+                ]
+                .into_iter()
+                .find(|u| !u.is_empty() && validate_sticker_url(u).is_ok())
+                {
+                    if self.pack_icons.len() >= ITEM_LIMIT {
+                        self.pack_icons.clear();
+                    }
+                    self.pack_icons.insert(pack.clone(), icon.to_owned());
+                }
+                let item_ids: Vec<String> = card
+                    .items
+                    .iter()
+                    .filter(|item| valid_digest(&item.id))
+                    .map(|item| item.id.clone())
+                    .collect();
+                let captions = pack_captions(client, &pack, &item_ids).await;
+                fresh(&permit)?;
+                let mapped = detail(&card, self.added.contains(&pack), now, &captions);
                 if self.details.len() >= 16 {
                     self.details.clear();
                 }
@@ -795,6 +969,33 @@ impl Library {
                 "not_submitted"
             });
         }
+        if request.restore_only {
+            if request.resume
+                || self.archives.contains_key(operation)
+                || text_send::client_id(operation.as_bytes()) == 0
+            {
+                return reply("not_submitted");
+            }
+            // This is a separate read-only path: never fall through to a free
+            // activation if membership is stale or cannot be confirmed.
+            let restore = async {
+                require_added_pack(&read_added(client, &permit).await?, pack)?;
+                fresh(&permit)?;
+                let detail = client.sticker_pack_detail(pack).await?;
+                fresh(&permit)?;
+                ensure!(detail.summary.id == *pack, "Pack identity changed");
+                let items = restore_pack_items(&detail, &*transport.http, &permit).await?;
+                let ids = items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+                let captions = pack_captions(client, pack, &ids).await;
+                require_added_pack(&read_added(client, &permit).await?, pack)?;
+                fresh(&permit)?;
+                pack_archive::restored_bundle(account, pack, operation, &items, &captions)
+            };
+            return match tokio::time::timeout(Duration::from_secs(85), restore).await {
+                Ok(Ok(wire)) if permit() => Ok(wire),
+                _ => reply("not_submitted"),
+            };
+        }
         if request.resume {
             if self
                 .archives
@@ -830,32 +1031,7 @@ impl Library {
             if !ids.iter().all(|id| valid_digest(id)) {
                 return reply("not_submitted");
             }
-            let captions = client
-                .sticker_pack_captions(pack)
-                .await
-                .ok()
-                .map(|caption| {
-                    caption
-                        .items
-                        .into_iter()
-                        .filter_map(|entry| {
-                            if !ids.contains(&entry.id) {
-                                return None;
-                            }
-                            let preferred = |prefix: &str| {
-                                entry
-                                    .captions
-                                    .iter()
-                                    .find(|(lang, _)| lang.starts_with(prefix))
-                            };
-                            let (_, text) = preferred("zh")
-                                .or_else(|| preferred("en"))
-                                .or_else(|| entry.captions.first())?;
-                            Some((entry.id, display(text, 80)))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let captions = pack_captions(client, pack, &ids).await;
             if !permit() || !self.admit(operation) {
                 return reply("not_submitted");
             }
@@ -1065,6 +1241,62 @@ impl Library {
         with_status(view, outcome)
     }
 
+    pub(crate) fn prepare_asset(
+        &self,
+        client: &NativeClient,
+        transport: &ProtocolTransport,
+        asset: Asset,
+    ) -> Result<PreparedLibraryAsset> {
+        if asset.pack_icon {
+            let pack = asset
+                .pack
+                .as_deref()
+                .filter(|p| !p.is_empty() && p.len() <= 256)
+                .ok_or_else(|| anyhow!("Pack icon unavailable"))?;
+            let url = self
+                .pack_icons
+                .get(pack)
+                .or_else(|| self.added.icons.get(pack))
+                .or_else(|| self.catalog.packs.icons.get(pack))
+                .cloned()
+                .ok_or_else(|| anyhow!("Pack icon unavailable"))?;
+            validate_sticker_url(&url)?;
+            return Ok(PreparedLibraryAsset {
+                client: client.clone(),
+                transport: transport.clone(),
+                kind: PreparedLibraryAssetKind::PackIcon { url },
+            });
+        }
+        ensure!(valid_digest(&asset.id), "Invalid sticker identity");
+        if let Some(pack) = asset.pack {
+            let url = self
+                .details
+                .get(&pack)
+                .and_then(|entries| entries.get(&asset.id))
+                .cloned()
+                .ok_or_else(|| anyhow!("Unknown pack item"))?;
+            validate_sticker_url(&url)?;
+            return Ok(PreparedLibraryAsset {
+                client: client.clone(),
+                transport: transport.clone(),
+                kind: PreparedLibraryAssetKind::PackItem { id: asset.id, url },
+            });
+        }
+        let list = self
+            .saved
+            .as_ref()
+            .ok_or_else(|| anyhow!("Saved list unavailable"))?;
+        ensure!(list.order.contains(&asset.id), "Unknown Saved sticker");
+        Ok(PreparedLibraryAsset {
+            client: client.clone(),
+            transport: transport.clone(),
+            kind: PreparedLibraryAssetKind::Saved {
+                id: asset.id.clone(),
+                cached_source: list.urls.get(&asset.id).cloned(),
+            },
+        })
+    }
+
     pub(crate) async fn asset(
         &self,
         client: &NativeClient,
@@ -1073,54 +1305,307 @@ impl Library {
         permit: impl Fn() -> bool,
     ) -> Result<Vec<u8>> {
         fresh(&permit)?;
-        ensure!(valid_digest(&item.id), "Invalid sticker identity");
-        let url = match item.pack {
-            Some(pack) => {
-                ensure!(self.added.contains(&pack), "Pack is not added");
-                self.details
-                    .get(&pack)
-                    .and_then(|entries| entries.get(&item.id))
-                    .cloned()
-                    .ok_or_else(|| anyhow!("Unknown pack item"))?
-            }
-            None => {
-                let list = self
-                    .saved
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("Saved list unavailable"))?;
-                ensure!(list.order.contains(&item.id), "Unknown Saved sticker");
-                if let Some(url) = list.urls.get(&item.id) {
-                    url.clone()
-                } else {
-                    let page = client
-                        .custom_sticker_metadata(std::slice::from_ref(&item.id))
-                        .await?;
-                    fresh(&permit)?;
-                    page.metadata
-                        .into_iter()
-                        .find(|m| m.id == item.id)
-                        .and_then(|m| m.original_url)
-                        .ok_or_else(|| anyhow!("Sticker source unavailable"))?
-                }
-            }
-        };
-        validate_sticker_url(&url)?;
         let http = stickers::BoundedRead {
             inner: &*transport.http,
             exact_length: stickers::MAX_DOWNLOAD,
         };
-        let (media, _) = tokio::time::timeout(
-            Duration::from_secs(23),
-            fetch_sticker_original_async(&url, &item.id, &http, |_, _| fresh(&permit)),
-        )
-        .await??;
+        if item.pack_icon {
+            let pack = item
+                .pack
+                .as_deref()
+                .ok_or_else(|| anyhow!("Missing pack for icon"))?;
+            ensure!(valid_product(pack), "Invalid pack");
+            let url = self
+                .pack_icons
+                .get(pack)
+                .or_else(|| self.added.icons.get(pack))
+                .or_else(|| self.catalog.packs.icons.get(pack))
+                .cloned()
+                .ok_or_else(|| anyhow!("Pack icon unavailable"))?;
+            validate_sticker_url(&url)?;
+            let media = download_plain_sticker_bytes(&url, &http, &permit).await?;
+            fresh(&permit)?;
+            ensure!(
+                stickers::valid_image(&media, false),
+                "Unsupported sticker icon"
+            );
+            return Ok(media);
+        }
+        ensure!(valid_digest(&item.id), "Invalid sticker identity");
+        if let Some(pack) = item.pack {
+            let url = self
+                .details
+                .get(&pack)
+                .and_then(|entries| entries.get(&item.id))
+                .cloned()
+                .ok_or_else(|| anyhow!("Unknown pack item"))?;
+            validate_sticker_url(&url)?;
+            let (media, _) = tokio::time::timeout(
+                Duration::from_secs(23),
+                fetch_sticker_original_async(&url, &item.id, &http, |_, _| fresh(&permit)),
+            )
+            .await??;
+            fresh(&permit)?;
+            ensure!(
+                stickers::valid_image(&media, false),
+                "Unsupported sticker media"
+            );
+            return Ok(media);
+        }
+
+        let list = self
+            .saved
+            .as_ref()
+            .ok_or_else(|| anyhow!("Saved list unavailable"))?;
+        ensure!(list.order.contains(&item.id), "Unknown Saved sticker");
+        if let Some(cached_source) = list.urls.get(&item.id) {
+            if let Some(media) =
+                try_download_saved_source(cached_source, &item.id, &http, &permit).await?
+            {
+                return Ok(media);
+            }
+        }
+        let page = client
+            .custom_sticker_metadata(std::slice::from_ref(&item.id))
+            .await?;
         fresh(&permit)?;
-        ensure!(
-            stickers::valid_image(&media, false),
-            "Unsupported sticker media"
-        );
-        Ok(media)
+        let fresh_source = page
+            .metadata
+            .iter()
+            .find(|m| m.id == item.id)
+            .and_then(SavedStickerSource::from_meta)
+            .ok_or_else(|| anyhow!("Sticker source unavailable"))?;
+        try_download_saved_source(&fresh_source, &item.id, &http, &permit)
+            .await?
+            .ok_or_else(|| anyhow!("Sticker source unavailable"))
     }
+}
+
+pub(crate) struct PreparedLibraryAsset {
+    client: NativeClient,
+    transport: ProtocolTransport,
+    kind: PreparedLibraryAssetKind,
+}
+
+enum PreparedLibraryAssetKind {
+    PackIcon {
+        url: String,
+    },
+    PackItem {
+        id: String,
+        url: String,
+    },
+    Saved {
+        id: String,
+        cached_source: Option<SavedStickerSource>,
+    },
+}
+
+impl PreparedLibraryAsset {
+    pub(crate) async fn run(self, permit: impl Fn() -> bool) -> Result<Vec<u8>> {
+        let lease = self.client.account_lease()?;
+        let current = || lease.current() && permit();
+        fresh(&current)?;
+        let http = stickers::BoundedRead {
+            inner: &*self.transport.http,
+            exact_length: stickers::MAX_WIRE_DOWNLOAD,
+        };
+        match self.kind {
+            PreparedLibraryAssetKind::PackIcon { url } => {
+                let media = download_plain_sticker_bytes(&url, &http, &current).await?;
+                fresh(&current)?;
+                ensure!(
+                    stickers::valid_image(&media, false),
+                    "Unsupported sticker icon"
+                );
+                Ok(media)
+            }
+            PreparedLibraryAssetKind::PackItem { id, url } => {
+                let (media, _) = tokio::time::timeout(
+                    Duration::from_secs(23),
+                    fetch_sticker_original_async(&url, &id, &http, |_, _| fresh(&current)),
+                )
+                .await??;
+                fresh(&current)?;
+                ensure!(
+                    stickers::valid_image(&media, false),
+                    "Unsupported sticker media"
+                );
+                Ok(media)
+            }
+            PreparedLibraryAssetKind::Saved { id, cached_source } => {
+                if let Some(source) = cached_source.as_ref() {
+                    if let Some(media) =
+                        try_download_saved_source(source, &id, &http, &current).await?
+                    {
+                        return Ok(media);
+                    }
+                }
+                let page = self
+                    .client
+                    .custom_sticker_metadata(std::slice::from_ref(&id))
+                    .await?;
+                fresh(&current)?;
+                let fresh_source = page
+                    .metadata
+                    .iter()
+                    .find(|m| m.id == id)
+                    .and_then(SavedStickerSource::from_meta)
+                    .ok_or_else(|| anyhow!("Sticker source unavailable"))?;
+                try_download_saved_source(&fresh_source, &id, &http, &current)
+                    .await?
+                    .ok_or_else(|| anyhow!("Sticker source unavailable"))
+            }
+        }
+    }
+}
+
+async fn try_download_saved_source(
+    source: &SavedStickerSource,
+    id: &str,
+    http: &stickers::BoundedRead<'_>,
+    permit: &impl Fn() -> bool,
+) -> Result<Option<Vec<u8>>> {
+    // 1. Plain URLs: original_url (verified or valid image), then extern_url.
+    for (maybe_url, expected_md5) in [
+        (source.original_url.as_deref(), Some(id)),
+        (source.extern_url.as_deref(), source.extern_md5.as_deref()),
+    ] {
+        let Some(url) = maybe_url else { continue };
+        if validate_sticker_url(url).is_err() {
+            continue;
+        }
+        let verified = if let Some(md5) = expected_md5 {
+            tokio::time::timeout(
+                Duration::from_secs(23),
+                fetch_sticker_original_async(url, md5, http, |_, _| fresh(permit)),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .map(|(b, _)| b)
+        } else {
+            None
+        };
+        if let Some(media) = verified {
+            fresh(permit)?;
+            if stickers::valid_image(&media, false) {
+                return Ok(Some(media));
+            }
+        }
+        if let Ok(media) = download_plain_sticker_bytes(url, http, permit).await {
+            fresh(permit)?;
+            if stickers::valid_image(&media, false) {
+                return Ok(Some(media));
+            }
+        }
+    }
+
+    // 2. Encrypted URL + AES key (`encrypturl` + `aeskey`).
+    if let (Some(enc_url), Some(aes_hex)) =
+        (source.encrypted_url.as_deref(), source.aes_key.as_deref())
+    {
+        if validate_sticker_url(enc_url).is_ok() {
+            if let Ok(ciphertext) = download_plain_sticker_bytes(enc_url, http, permit).await {
+                fresh(permit)?;
+                if let Some(media) = decrypt_aes_sticker_candidates(&ciphertext, aes_hex) {
+                    return Ok(Some(media));
+                }
+            }
+        }
+    }
+
+    // 3. Thumbnail URL fallback.
+    if let Some(thumb_url) = source.thumbnail_url.as_deref() {
+        if validate_sticker_url(thumb_url).is_ok() {
+            if let Ok(media) = download_plain_sticker_bytes(thumb_url, http, permit).await {
+                fresh(permit)?;
+                if stickers::valid_image(&media, false) {
+                    return Ok(Some(media));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+async fn download_plain_sticker_bytes(
+    url: &str,
+    http: &stickers::BoundedRead<'_>,
+    permit: &impl Fn() -> bool,
+) -> Result<Vec<u8>> {
+    use wechat_protocol::transport::{HttpMethod, HttpRequest, HttpTransport};
+    fresh(permit)?;
+    let mut candidates = vec![url.to_owned()];
+    if let Some(rest) = url.strip_prefix("http://") {
+        candidates.push(format!("https://{rest}"));
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        candidates.push(format!("http://{rest}"));
+    }
+    let mut last_err = anyhow::anyhow!("sticker_fetch_failed");
+    for candidate in candidates {
+        fresh(permit)?;
+        let Ok(parsed) = validate_sticker_url(&candidate) else {
+            continue;
+        };
+        match tokio::time::timeout(
+            Duration::from_secs(23),
+            http.send(HttpRequest {
+                method: HttpMethod::Get,
+                url: parsed,
+                headers: vec![("Accept-Encoding".into(), "identity".into())],
+                body: Vec::new(),
+                max_response_bytes: stickers::MAX_WIRE_DOWNLOAD,
+                timeout: Duration::from_secs(23),
+            }),
+        )
+        .await
+        {
+            Ok(Ok(resp)) if resp.status == 200 => {
+                fresh(permit)?;
+                return Ok(resp.body);
+            }
+            Ok(Ok(resp)) => {
+                last_err = anyhow::anyhow!("sticker_http_{}", resp.status);
+            }
+            Ok(Err(err)) => {
+                last_err = err;
+            }
+            Err(_) => {
+                last_err = anyhow::anyhow!("sticker_timeout");
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn decrypt_aes_sticker_candidates(ciphertext: &[u8], aes_hex: &str) -> Option<Vec<u8>> {
+    if aes_hex.len() != 32 || !aes_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut key = [0u8; 16];
+    for (i, slot) in key.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&aes_hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    if let Ok(plain) = wechat_protocol::crypto::cbc_decrypt(ciphertext, &key) {
+        if stickers::valid_image(&plain, false) {
+            return Some(plain);
+        }
+    }
+    if let Ok(plain) = wechat_protocol::crypto::cbc_decrypt_with_iv(ciphertext, &key, &[0u8; 16]) {
+        if stickers::valid_image(&plain, false) {
+            return Some(plain);
+        }
+    }
+    if let Ok(plain) = wechat_protocol::crypto::ecb_decrypt(ciphertext, &key) {
+        if stickers::valid_image(&plain, false) {
+            return Some(plain);
+        }
+    }
+    if stickers::valid_image(ciphertext, false) {
+        return Some(ciphertext.to_vec());
+    }
+    None
 }
 
 fn with_status(mut payload: Value, outcome: &str) -> Value {
@@ -1207,6 +1692,98 @@ mod tests {
     }
 
     #[test]
+    fn restoring_requires_added_membership_not_free_catalog_eligibility() {
+        let paid = row("paid.fixture", 4, 8, 1);
+        let free = row("free.fixture", 4, 0, 0);
+        assert!(!eligible(&paid, 2));
+        assert!(eligible(&free, 2));
+        let added = Packs {
+            list: vec![paid, row(BUILTIN, 4, 0, 0)],
+            icons: HashMap::new(),
+        };
+        assert!(require_added_pack(&added, "paid.fixture").is_ok());
+        assert!(require_added_pack(&added, "free.fixture").is_err());
+        assert!(require_added_pack(&added, BUILTIN).is_err());
+        assert!(require_added_pack(&Packs::default(), "paid.fixture").is_err());
+    }
+
+    #[test]
+    fn restoring_reads_exact_originals_and_only_builds_a_verified_bundle() {
+        use std::sync::atomic::AtomicUsize;
+        use wechat_protocol::transport::{HttpMethod, HttpRequest, HttpResponse, TransportFuture};
+        struct Fixture {
+            bytes: Vec<u8>,
+            reads: AtomicUsize,
+        }
+        impl HttpTransport for Fixture {
+            fn send<'a>(&'a self, req: HttpRequest) -> TransportFuture<'a, Result<HttpResponse>> {
+                assert_eq!(req.method, HttpMethod::Get);
+                assert!(req.body.is_empty());
+                assert!(req.max_response_bytes <= stickers::MAX_DOWNLOAD);
+                self.reads.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async {
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: self.bytes.clone(),
+                    })
+                })
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let bytes = stickers::builtin(0).unwrap().to_vec();
+        let id = stickers::digest(&bytes);
+        let http = Fixture {
+            bytes,
+            reads: AtomicUsize::new(0),
+        };
+        let mut detail = StickerPackDetail {
+            summary: row("owned.fixture", 4, 8, 0),
+            items: vec![wechat_protocol::sticker_packs::StickerPackItem {
+                id: id.clone(),
+                original_url: "https://wxapp.tc.qq.com/fixture-original".into(),
+                thumbnail_url: "https://example.invalid/untrusted-thumb".into(),
+                raw: vec![],
+            }],
+            raw: vec![],
+        };
+        assert!(rt
+            .block_on(restore_pack_items(&detail, &http, &|| false))
+            .is_err());
+        assert_eq!(http.reads.load(Ordering::Relaxed), 0);
+        let items = rt
+            .block_on(restore_pack_items(&detail, &http, &|| true))
+            .unwrap();
+        assert_eq!(items[0].original, http.bytes);
+        let wire = pack_archive::restored_bundle(
+            "owner",
+            &detail.summary.id,
+            "550e8400-e29b-41d4-a716-446655440008",
+            &items,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let size = u32::from_le_bytes(wire[4..8].try_into().unwrap()) as usize;
+        let value: Value = serde_json::from_slice(&wire[8..8 + size]).unwrap();
+        assert_eq!(value["status"], "ready");
+        assert_eq!(value["account"], "owner");
+        assert_eq!(value["items"][0]["id"], id);
+        assert_eq!(http.reads.load(Ordering::Relaxed), 1);
+        detail.items[0].id = ANCHOR.into();
+        assert!(rt
+            .block_on(restore_pack_items(&detail, &http, &|| true))
+            .is_err());
+        assert_eq!(http.reads.load(Ordering::Relaxed), 2);
+        detail.items[0].original_url = "https://example.invalid/wrong-host".into();
+        assert!(rt
+            .block_on(restore_pack_items(&detail, &http, &|| true))
+            .is_err());
+        assert_eq!(http.reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
     fn sticker_reconcile_hint_is_account_owned_and_not_a_chat_row() {
         let xml = "<sysmsg type='EmojiBackup'><EmojiBackup><OpCode>3</OpCode><DeviceID>00000000000000000000000000000000</DeviceID></EmojiBackup></sysmsg>";
         let decode = |from, to| {
@@ -1252,12 +1829,20 @@ mod tests {
                         id: DIGEST.into(),
                         original_url: Some("https://wxapp.tc.qq.com/secret".into()),
                         thumbnail_url: None,
+                        encrypted_url: None,
+                        aes_key: None,
+                        extern_url: None,
+                        extern_md5: None,
                         raw: vec![5],
                     },
                     CustomStickerMetadata {
                         id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
                         original_url: Some("https://wxapp.tc.qq.com/foreign".into()),
                         thumbnail_url: None,
+                        encrypted_url: None,
+                        aes_key: None,
+                        extern_url: None,
+                        extern_md5: None,
                         raw: vec![],
                     },
                 ],
@@ -1323,7 +1908,7 @@ mod tests {
         }
         assert!(!view.to_string().contains("secret"));
         assert!(packs
-            .0
+            .list
             .iter()
             .all(|item| item.raw.is_empty() && item.icon_url.is_empty()));
         assert!(packs

@@ -93,6 +93,58 @@ impl AttachmentSink {
         })
         .await?
     }
+
+    pub(crate) async fn inspect_favorite_silk(&mut self, expected: u64) -> anyhow::Result<()> {
+        use std::io::Read;
+        anyhow::ensure!(
+            expected >= 10 && self.written == expected,
+            "SILK staging length changed"
+        );
+        let mut source = self.file.try_clone().await?.into_std().await;
+        tokio::task::spawn_blocking(move || {
+            source.seek(SeekFrom::Start(0))?;
+            let mut prefix = [0; 10];
+            source.read_exact(&mut prefix)?;
+            anyhow::ensure!(
+                prefix.starts_with(b"#!SILK_V3") || prefix == *b"\x02#!SILK_V3",
+                "Favorite recording has an unsupported container"
+            );
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Verify the bounded framing for an independently authenticated cloud
+    /// standalone or embedded chat recording. Observed native encoders use
+    /// a 0/2/3 lead byte; a bare V3 stream is also supported. Do not widen
+    /// the old authored-note voice path.
+    pub(crate) async fn inspect_original_favorite_silk(
+        &mut self,
+        expected: u64,
+    ) -> anyhow::Result<()> {
+        use std::io::Read;
+        anyhow::ensure!(
+            (11..=2 * 1024 * 1024).contains(&expected) && self.written == expected,
+            "Favorite original SILK length is invalid"
+        );
+        let mut source = self.file.try_clone().await?.into_std().await;
+        tokio::task::spawn_blocking(move || {
+            source.seek(SeekFrom::Start(0))?;
+            let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(expected as usize));
+            source.take(expected + 1).read_to_end(&mut bytes)?;
+            let marker = b"#!SILK_V3";
+            anyhow::ensure!(
+                bytes.len() as u64 == expected
+                    && (bytes.starts_with(marker)
+                        || (matches!(bytes.first(), Some(0 | 2 | 3))
+                            && bytes[1..].starts_with(marker))),
+                "Favorite original SILK header is invalid"
+            );
+            wechat_protocol::silk::validate_framing(&bytes)?;
+            Ok(())
+        })
+        .await?
+    }
 }
 
 impl AsyncDownloadSink for AttachmentSink {
@@ -184,6 +236,72 @@ pub(crate) mod tests {
             output.discard().await;
         });
         assert_eq!(tmp.size(), 0);
+    }
+
+    #[test]
+    fn favorites_voice_staging_accepts_only_exact_silk_container_prefixes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for (data, valid) in [
+                (&b"#!SILK_V3\x01\x00x"[..], true),
+                (&b"\x02#!SILK_V3\x01\x00x"[..], true),
+                (&b"\xff#!SILK_V3\x01\x00x"[..], false),
+                (&b"#!SPEEX__\x01\x00x"[..], false),
+                (&b"#!SILK_V3"[..], false),
+            ] {
+                let (_tmp, file) = Temporary::new();
+                let mut output = AttachmentSink::new(file, 64).unwrap();
+                output.write_all(data).await.unwrap();
+                output.finish_received(data.len() as u64).await.unwrap();
+                assert_eq!(
+                    output
+                        .inspect_favorite_silk(data.len() as u64)
+                        .await
+                        .is_ok(),
+                    valid
+                );
+                assert!(output
+                    .inspect_favorite_silk(data.len() as u64 + 1)
+                    .await
+                    .is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn favorites_original_voice_staging_checks_native_prefixes_and_full_packet_lengths() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for (data, valid) in [
+                (&b"#!SILK_V3\x00\x00"[..], true),
+                (&b"\x00#!SILK_V3\x01\x00x"[..], true),
+                (&b"\x02#!SILK_V3\x01\x00x"[..], true),
+                (&b"\x03#!SILK_V3\x01\x00x"[..], true),
+                (&b"\xff#!SILK_V3\x01\x00x"[..], false),
+                (&b"\x02#!SILK_V3\x04\x00x"[..], false),
+                (&b"\x02#!SILK_V3\xff\xff"[..], false),
+            ] {
+                let (_temp, file) = Temporary::new();
+                let mut output = AttachmentSink::new(file, 64).unwrap();
+                output.write_all(data).await.unwrap();
+                let size = data.len() as u64;
+                output.finish_received(size).await.unwrap();
+                assert_eq!(
+                    output.inspect_original_favorite_silk(size).await.is_ok(),
+                    valid
+                );
+                assert!(output
+                    .inspect_original_favorite_silk(size + 1)
+                    .await
+                    .is_err());
+            }
+        });
     }
 
     #[test]

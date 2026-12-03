@@ -152,6 +152,9 @@ extension NativeWorkspace {
                 pendingUnlockSync = false
                 _ = await performRefresh(foreground: generation, messageNoticeSince: since, passive: true)
             }
+            if event?.momentsPending == true, passivelyReceiving(owner, request, generation) {
+                await syncMomentsInteractionsInBackground(notify: true)
+            }
             return true
         }
         func mayContinue() -> Bool {
@@ -161,6 +164,7 @@ extension NativeWorkspace {
         if let resumedAt = catchUpOnReusedLinkAt {
             catchUpOnReusedLinkAt = nil
             plan.resumeExistingLink(at: resumedAt)
+            momentsSyncHinted = true
         }
         if nativeSignal { plan.needsPushSnapshot = true }
         if isPhoneDirectSetup, directNetworkAvailable == false { return true }
@@ -204,6 +208,7 @@ extension NativeWorkspace {
             }
         }
         receptionState = current.state
+        if current.momentsPending == true { momentsSyncHinted = true }
         plan.observe(current, backlog: inbox.moreMessagesPending, hasCursor: !inbox.snapshot.cursor.isEmpty, at: .now)
         if inbox.status != .storageLimit, plan.shouldHeartbeat(at: .now, busy: syncing || activeScopedSends != 0) {
             let reply = try? await owner.receive(.init(.heartbeat, generation: generation, cursor: inbox.snapshot.cursor))
@@ -218,6 +223,7 @@ extension NativeWorkspace {
                 #if os(iOS)
                 directRenewedAfterSessionRejection = false
                 #endif
+                if heartbeat.momentsPending == true { momentsSyncHinted = true }
                 result = .received(heartbeat)
             } else if reply?.kind == "heartbeat_not_needed" {
                 result = .notNeeded
@@ -338,6 +344,22 @@ extension NativeWorkspace {
             }
         }
         if mayContinue() {
+            if !syncing, activeScopedSends == 0 {
+                let checkNow = ContinuousClock.now
+                let nextDueAt = (lastMomentsSyncAt ?? checkNow) + .seconds(20)
+                let due = momentsSyncHinted || lastMomentsSyncAt == nil || checkNow >= nextDueAt
+                if due {
+                    momentsSyncHinted = false
+                    lastMomentsSyncAt = checkNow
+                    await syncMomentsInteractionsInBackground(notify: true)
+                    guard mayContinue() else { return false }
+                    plan.scheduleMaintenance(at: checkNow + .seconds(20))
+                } else {
+                    plan.scheduleMaintenance(at: nextDueAt)
+                }
+            } else {
+                plan.scheduleMaintenance(at: .now + .seconds(5))
+            }
             _ = inbox.settlePendingVoices()
             startAutomaticMediaIfAllowed()
             if automaticMediaWaiting > 0, automaticMediaTask == nil,

@@ -21,15 +21,24 @@ private func safeCardText(_ value: String, max: Int) -> Bool {
 struct SharedContactCard: Codable, Equatable {
     let username: String
     let nickname: String?
+    var alias: String? = nil
+    var avatarUrl: String? = nil
+    var canAddFriend: Bool? = nil
+    var hasTicket: Bool? = nil
+    var protectedPacket: Data? = nil
 
     var headline: String { nickname ?? username }
     var isValid: Bool {
         safeCardText(username, max: 256) && !username.unicodeScalars.contains { $0.properties.isWhitespace } &&
-            (nickname.map { safeCardText($0, max: 4096) } ?? true)
+            (nickname.map { safeCardText($0, max: 4096) } ?? true) &&
+            (alias.map { safeCardText($0, max: 256) } ?? true) &&
+            (avatarUrl.map { $0.utf8.count <= 2048 && ($0.hasPrefix("https://") || $0.hasPrefix("http://")) } ?? true) &&
+            (protectedPacket.map { !$0.isEmpty && $0.count <= 24 * 1024 } ?? true)
     }
 
     func matches(_ term: String) -> Bool {
-        username.localizedStandardContains(term) || nickname?.localizedStandardContains(term) == true
+        username.localizedStandardContains(term) || nickname?.localizedStandardContains(term) == true ||
+            alias?.localizedStandardContains(term) == true
     }
 }
 
@@ -223,6 +232,24 @@ struct PaymentUpdate: Codable, Equatable, Sendable {
     }
 }
 
+struct PaymentCardProjection: Codable, Equatable, Sendable {
+    let kind: String
+    let amountText: String?
+    let title: String?
+    let subtitle: String?
+    let initialStatus: UInt8?
+    let beginTime: UInt64?
+    let invalidTime: UInt64?
+    let groupAARole: String?
+    let payerCount: Int?
+    let protectedPacket: Data?
+
+    var isValid: Bool {
+        ["transfer", "redPacket", "groupAA"].contains(kind) &&
+            (protectedPacket.map { !$0.isEmpty && $0.count <= 32 * 1024 } ?? true)
+    }
+}
+
 struct ApplicationMessageProjection: Codable, Equatable {
     static let unsupportedBody = "暂不支持的消息"
 
@@ -232,9 +259,11 @@ struct ApplicationMessageProjection: Codable, Equatable {
     var paymentKey: String? = nil
     var paymentState: PaymentUpdate? = nil
     var paymentRole: String? = nil
+    var paymentCard: PaymentCardProjection? = nil
 
     func validates(body: String) -> Bool {
         guard (1...UInt32(Int32.max)).contains(subtype) else { return false }
+        if let paymentCard, !paymentCard.isValid { return false }
         if let expansionPacket {
             guard placeholder, subtype == 40, !expansionPacket.isEmpty, expansionPacket.count <= 32 * 1024 else { return false }
         }
@@ -263,6 +292,13 @@ struct ApplicationMessageProjection: Codable, Equatable {
     }
 }
 
+struct PatNotice: Codable, Equatable, Sendable {
+    let fromUser: String
+    let pattedUser: String
+    let template: String
+    let patSuffix: String?
+}
+
 struct ChatMessage: Codable, Identifiable, Equatable {
     let id: String
     let threadID: String
@@ -288,6 +324,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var attachedContact: SharedContactCard? = nil
     var attachedLocation: StaticLocationCard? = nil
     var systemNoticeType: Int? = nil
+    var patNotice: PatNotice? = nil
     var callHistory: CallHistorySummary? = nil
     var applicationMessage: ApplicationMessageProjection? = nil
     var expandedFromBigXML: Bool? = nil
@@ -320,7 +357,9 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var isSystemNotice: Bool { systemNoticeType != nil }
     var validSystemNotice: Bool {
         guard let type = systemNoticeType else { return true }
-        guard [10_000, 11_000].contains(type), !outgoing, !isLocal, TextDelivery.validServerID(id),
+        guard [10_000, 11_000, 10_002, 62].contains(type),
+              (!outgoing || patNotice != nil),
+              !isLocal, TextDelivery.validServerID(id),
               DirectoryCache.validID(threadID), delivery == nil, quoteServerID == nil, mentionIDs == nil,
               groupSenderID == nil, localMentionEveryone == nil, localPicture == nil, originalPhotoSource == nil,
               attachedImage == nil, attachedFile == nil, attachedVideo == nil, attachedVoice == nil,
@@ -3666,18 +3705,10 @@ final class DemoStore {
     var occupiedSendSlots: Int {
         let local = snapshot.messages.lazy.filter(\.isLocal)
         guard source == nil else { return local.count }
-        var synced: [MessageKey: ChatMessage]?
         var occupied = 0
         for row in local {
             switch row.delivery?.phase {
-            case .accepted:
-                if synced == nil { synced = syncedMessagesByKey }
-                if let canonical = synced?[row.serviceKey],
-                   Self.matchesSendProjection(row, canonical) ||
-                       (canonical.outgoing && isRecalled(row.serviceKey)) {
-                    continue
-                }
-            case .rejected, .cancelled:
+            case .accepted, .rejected, .cancelled:
                 continue
             case .notSubmitted:
                 // Keep capacity reserved for every part of the active plan,
@@ -4196,6 +4227,72 @@ final class DemoStore {
 
     func displayBody(_ message: ChatMessage) -> String {
         Self.baseDisplayBody(message, verifiedSenderID: verifiedSender(message)?.id)
+    }
+
+    func resolvedPatText(_ notice: PatNotice, in threadID: String) -> String {
+        func displayName(for userID: String) -> String {
+            if userID == boundAccount { return "我" }
+            if let group = roster(for: threadID),
+               let member = group.members.first(where: { $0.id == userID }),
+               !member.displayName.isEmpty {
+                return member.displayName
+            }
+            if let chat = chats.first(where: { $0.id == userID }), !chat.title.isEmpty {
+                return chat.title
+            }
+            return userID
+        }
+        var rendered = notice.template
+        if rendered.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let suffix = (notice.patSuffix ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if notice.fromUser == boundAccount && notice.pattedUser == boundAccount {
+                rendered = "我拍了拍自己" + suffix
+            } else if notice.fromUser == boundAccount {
+                rendered = "我拍了拍 \"\(displayName(for: notice.pattedUser))\"" + suffix
+            } else if notice.pattedUser == boundAccount {
+                rendered = "\"\(displayName(for: notice.fromUser))\" 拍了拍我" + suffix
+            } else {
+                rendered = "\"\(displayName(for: notice.fromUser))\" 拍了拍 \"\(displayName(for: notice.pattedUser))\"" + suffix
+            }
+            return rendered
+        }
+        for userID in [notice.fromUser, notice.pattedUser] {
+            rendered = rendered.replacingOccurrences(of: "${\(userID)}", with: displayName(for: userID))
+        }
+        while let start = rendered.range(of: "${"),
+              let end = rendered.range(of: "}", range: start.upperBound..<rendered.endIndex) {
+            let tokenID = String(rendered[start.upperBound..<end.lowerBound])
+            rendered.replaceSubrange(start.lowerBound..<end.upperBound, with: displayName(for: tokenID))
+        }
+        return rendered
+    }
+
+    func appendLocalPatNotice(chatID: String, targetUserID: String, patSuffix: String?, serverMessageID: String?) {
+        guard isOpen else { return }
+        let notice = PatNotice(
+            fromUser: boundAccount,
+            pattedUser: targetUserID,
+            template: "",
+            patSuffix: patSuffix
+        )
+        let body = resolvedPatText(notice, in: chatID)
+        let messageID = serverMessageID.flatMap { $0.isEmpty ? nil : $0 } ?? "local-pat-\(UUID().uuidString.lowercased())"
+        _ = edit { state in
+            if state.messages.contains(where: { $0.threadID == chatID && $0.id == messageID }) {
+                return
+            }
+            state.messages.append(
+                ChatMessage(
+                    id: messageID,
+                    threadID: chatID,
+                    body: body,
+                    outgoing: false,
+                    timestamp: Date().timeIntervalSince1970,
+                    systemNoticeType: 10_002,
+                    patNotice: notice
+                )
+            )
+        }
     }
 
     static func baseDisplayBody(_ message: ChatMessage, verifiedSenderID: String? = nil) -> String {
@@ -5570,6 +5667,7 @@ final class DemoStore {
                     enriched.paymentKey = old.paymentKey ?? new.paymentKey
                     enriched.paymentRole = old.paymentRole ?? new.paymentRole
                     enriched.paymentState = old.paymentState
+                    enriched.paymentCard = new.paymentCard ?? old.paymentCard
                     if enriched.validates(body: confirmed.body) {
                         merged.applicationMessage = enriched
                         confirmed.applicationMessage = enriched
@@ -5679,6 +5777,22 @@ final class DemoStore {
         }
         staged.cursor = page.cursor
         try staged.validate(for: boundAccount, sqlite: sqlite, partialRows: partialRows)
+    }
+
+    func recordLocalPaymentObservation(_ update: PaymentUpdate) {
+        guard isOpen, update.isValid(for: boundAccount) else { return }
+        _ = edit { state in
+            var observations = state.paymentObservations ?? [:]
+            let key = update.indexKey
+            observations[key] = observations[key].map { $0.merging(update) } ?? update
+            state.paymentObservations = observations
+            for index in state.messages.indices where state.messages[index].threadID == update.thread {
+                if state.messages[index].applicationMessage?.paymentKey == update.key {
+                    let merged = state.messages[index].applicationMessage?.paymentState.map { $0.merging(update) } ?? update
+                    state.messages[index].applicationMessage?.paymentState = merged
+                }
+            }
+        }
     }
 
     private static func applyPaymentUpdates(_ updates: [PaymentUpdate], to state: inout InboxSnapshot,
@@ -6566,8 +6680,10 @@ final class DemoStore {
         guard row.isLocal, row.outgoing, let delivery = row.delivery, delivery.account == boundAccount,
               delivery.recipient == row.threadID, let phase = displayPhase(row) else { return nil }
         let recalled = isRecalled(row.serviceKey)
-        let syncedKey = !recalled && synced[row.serviceKey].map { Self.matchesSendProjection(row, $0) } == true
-            ? row.serviceKey : nil
+        let matchedInMemory = synced[row.serviceKey].map { Self.matchesSendProjection(row, $0) } == true
+        let matchedInSQLite = !matchedInMemory && !recalled && usesIndexedHistory &&
+            serviceRows(row.serviceKey, cachedOnly: true).contains { !$0.isLocal && Self.matchesSendProjection(row, $0) }
+        let syncedKey = !recalled && (matchedInMemory || matchedInSQLite) ? row.serviceKey : nil
         return .init(key: row.key, title: describe(row.threadID).title, kind: LocalSendTask.describe(row),
                      mediaKind: recalled ? "message" : LocalSendTask.classify(row),
                      phase: phase, date: row.date, syncedKey: syncedKey, recalled: recalled,

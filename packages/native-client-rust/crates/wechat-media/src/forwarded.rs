@@ -1,6 +1,7 @@
 //! Display-only rendering of appmsg subtype 19 (Combine and Forward).
 //! Parse each XML layer once; message text is never searched for metadata.
 use roxmltree::{Document, Node, ParsingOptions};
+use serde::Serialize;
 
 const MAX_XML_BYTES: usize = 1024 * 1024;
 const MAX_PARSED_BYTES: usize = 2 * MAX_XML_BYTES;
@@ -295,6 +296,53 @@ pub fn render_big_xml(content: &str) -> Option<String> {
 /// Maximum expanded payload supported by the direct attachment protocol.
 pub const MAX_FORWARDED_XML_BYTES: usize = MAX_XML_BYTES;
 
+/// Structured item decoded from `<recordinfo><datalist><dataitem>` for rich UI rendering.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardedItem {
+    pub path: String,
+    pub depth: u8,
+    pub data_type: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sender_avatar_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_epoch: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_ext: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_url: Option<String>,
+    pub has_media: bool,
+    pub has_thumb: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_items: Vec<ForwardedItem>,
+}
+
+/// Rust-internal media locator for one `<dataitem>` inside an authenticated forwarded message.
+#[derive(Clone, Debug)]
+pub struct ForwardedMediaLocator {
+    pub data_type: u32,
+    pub file_id: Option<String>,
+    pub aes_key: Option<String>,
+    pub tp_url: Option<String>,
+    pub tp_auth_key: Option<String>,
+    pub expected_bytes: Option<u64>,
+    pub file_ext: Option<String>,
+    pub title: Option<String>,
+    pub is_thumb: bool,
+}
+
 /// Metadata from a recognized forwarding record. No nested attachment locator
 /// or link is emitted for display.
 pub struct ForwardedPreview {
@@ -304,6 +352,8 @@ pub struct ForwardedPreview {
     pub summary: Option<String>,
     /// Entries rendered as plain text in original order.
     pub transcript: Option<String>,
+    /// Structured items with sender, timestamp, and media availability flags.
+    pub items: Vec<ForwardedItem>,
     /// Whether entries were clipped to the portable renderer's resource limits.
     pub truncated: bool,
     /// Present only on an unambiguous subtype-40 stub with subtype-19 content.
@@ -417,6 +467,14 @@ fn inspect(content: &str, direct_only: bool) -> Option<ForwardedPreview> {
         ..Default::default()
     };
     let valid = record.is_some_and(|node| renderer.embedded_record(node, 0));
+    let mut items = Vec::new();
+    if let Some(node) = record {
+        let mut collector = ItemCollector {
+            total_items: 0,
+            parsed_bytes: content.len(),
+        };
+        collector.collect_embedded(node, 0, "", &mut items);
+    }
     let has_entries = renderer.truncated || (valid && renderer.items > 0);
     let transcript = has_entries
         .then(|| {
@@ -436,8 +494,296 @@ fn inspect(content: &str, direct_only: bool) -> Option<ForwardedPreview> {
         title: bounded_metadata(app, "title"),
         summary: bounded_metadata(app, "des"),
         transcript,
+        items,
         truncated: renderer.truncated,
         download,
+    })
+}
+
+struct ItemCollector {
+    total_items: usize,
+    parsed_bytes: usize,
+}
+
+fn safe_https_url(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    if trimmed.len() <= 2048
+        && !trimmed.chars().any(char::is_control)
+        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn clean_sender_id(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()
+        && trimmed.len() <= 256
+        && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()))
+    .then(|| trimmed.to_owned())
+}
+
+fn parse_u64_field(node: Node<'_, '_>, name: &str) -> Option<u64> {
+    field(node, name)?.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+impl ItemCollector {
+    fn collect_embedded(
+        &mut self,
+        container: Node<'_, '_>,
+        depth: usize,
+        prefix: &str,
+        out: &mut Vec<ForwardedItem>,
+    ) {
+        if let Some(record) = child(container, "recordinfo") {
+            self.collect_record(record, depth, prefix, out);
+            return;
+        }
+        let Some(xml) = text(container) else {
+            return;
+        };
+        if xml.len() > MAX_XML_BYTES || self.parsed_bytes + xml.len() > MAX_PARSED_BYTES {
+            return;
+        }
+        self.parsed_bytes += xml.len();
+        if let Some(doc) = parse(&xml) {
+            self.collect_record(doc.root_element(), depth, prefix, out);
+        }
+    }
+
+    fn collect_record(
+        &mut self,
+        record: Node<'_, '_>,
+        depth: usize,
+        prefix: &str,
+        out: &mut Vec<ForwardedItem>,
+    ) {
+        if !record.has_tag_name("recordinfo") || record.tag_name().namespace().is_some() {
+            return;
+        }
+        let Some(list) = child(record, "datalist") else {
+            return;
+        };
+        for (idx, item) in list
+            .children()
+            .filter(|n| n.has_tag_name("dataitem") && n.tag_name().namespace().is_none())
+            .enumerate()
+        {
+            if self.total_items >= MAX_ITEMS {
+                break;
+            }
+            self.total_items += 1;
+            let path = if prefix.is_empty() {
+                idx.to_string()
+            } else {
+                format!("{prefix}.{idx}")
+            };
+            let data_type = item
+                .attribute("datatype")
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .unwrap_or(1);
+            let source_node = child(item, "dataitemsource");
+            let sender_name = field(item, "sourcename")
+                .or_else(|| field(item, "displayname"))
+                .or_else(|| {
+                    source_node
+                        .and_then(|s| field(s, "sourcename").or_else(|| field(s, "displayname")))
+                });
+            let sender_id = clean_sender_id(source_node.and_then(|s| {
+                field(s, "realchatname")
+                    .or_else(|| field(s, "fromusr"))
+                    .or_else(|| field(s, "username"))
+            }));
+            let sender_avatar_url = safe_https_url(
+                field(item, "sourceheadurl")
+                    .or_else(|| source_node.and_then(|s| field(s, "sourceheadurl")))
+                    .filter(|u| u.starts_with("https://")),
+            );
+            let timestamp_text = field(item, "sourcetime");
+            let timestamp_epoch = parse_u64_field(item, "srcMsgCreateTime")
+                .or_else(|| source_node.and_then(|s| parse_u64_field(s, "createTime")))
+                .map(|v| if v > 10_000_000_000 { v / 1000 } else { v });
+            let title = field(item, "datatitle").map(|v| utf8_prefix(&v, 4096).to_owned());
+            let desc = field(item, "datadesc").map(|v| utf8_prefix(&v, 8192).to_owned());
+            let file_ext = field(item, "datafmt");
+            let file_size = parse_u64_field(item, "datasize");
+            let link_url = safe_https_url(
+                child(item, "weburlitem")
+                    .and_then(|w| field(w, "link"))
+                    .or_else(|| field(item, "streamweburl")),
+            );
+            let has_media = (field(item, "cdndataurl").is_some()
+                && field(item, "cdndatakey").is_some())
+                || (field(item, "tpdataurl").is_some() && field(item, "tpaeskey").is_some());
+            let has_thumb = (field(item, "cdnthumburl").is_some()
+                && (field(item, "cdnthumbkey").is_some() || field(item, "cdndatakey").is_some()))
+                || (field(item, "tpthumburl").is_some()
+                    && (field(item, "tpthumbaeskey").is_some()
+                        || field(item, "tpaeskey").is_some()));
+
+            let mut nested_items = Vec::new();
+            if depth < MAX_DEPTH {
+                if let Some(nested) = child(item, "recordxml") {
+                    self.collect_embedded(nested, depth + 1, &path, &mut nested_items);
+                }
+            }
+            out.push(ForwardedItem {
+                path,
+                depth: depth as u8,
+                data_type,
+                sender_name,
+                sender_id,
+                sender_avatar_url,
+                timestamp_text,
+                timestamp_epoch,
+                title,
+                desc,
+                file_ext,
+                file_size,
+                link_url,
+                has_media,
+                has_thumb,
+                nested_items,
+            });
+        }
+    }
+}
+
+/// Extract a media locator for the item at `item_path` (e.g. `"0"` or `"2.1"`).
+pub fn media_locator(
+    content: &str,
+    item_path: &str,
+    thumbnail: bool,
+) -> Option<ForwardedMediaLocator> {
+    let indices: Vec<usize> = item_path
+        .split('.')
+        .map(|part| part.parse::<usize>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if indices.is_empty() || indices.len() > MAX_DEPTH + 1 {
+        return None;
+    }
+    let mut trimmed = content.trim_start_matches('\u{feff}').trim_start();
+    if let Some(rest) = trimmed
+        .strip_prefix("<?xml")
+        .filter(|v| v.starts_with(char::is_whitespace))
+    {
+        trimmed = rest.get(rest.find("?>")? + 2..)?.trim_start();
+    }
+    while let Some(rest) = trimmed.strip_prefix("<!--") {
+        trimmed = rest.get(rest.find("-->")? + 3..)?.trim_start();
+    }
+    let doc = parse(trimmed)?;
+    let root = doc.root_element();
+    if root.tag_name().name() == "recordinfo" {
+        return find_locator_in_record(root, &indices, thumbnail, trimmed.len());
+    }
+    let app = match root.tag_name().name() {
+        "msg" => strict_child(root, "appmsg")??,
+        "appmsg" => root,
+        _ => return None,
+    };
+    let record = strict_child(app, "recorditem")??;
+    find_locator_in_container(record, &indices, thumbnail, trimmed.len())
+}
+
+/// Extract both thumbnail and full media locators (deduplicated) for `item_path`.
+pub fn media_locators(content: &str, item_path: &str) -> Vec<ForwardedMediaLocator> {
+    let mut out = Vec::new();
+    if let Some(thumb) = media_locator(content, item_path, true) {
+        out.push(thumb);
+    }
+    if let Some(full) = media_locator(content, item_path, false) {
+        out.push(full);
+    }
+    out
+}
+
+fn find_locator_in_container(
+    container: Node<'_, '_>,
+    indices: &[usize],
+    thumbnail: bool,
+    parsed_bytes: usize,
+) -> Option<ForwardedMediaLocator> {
+    if let Some(record) = child(container, "recordinfo") {
+        return find_locator_in_record(record, indices, thumbnail, parsed_bytes);
+    }
+    let xml = text(container)?;
+    if xml.len() > MAX_XML_BYTES || parsed_bytes + xml.len() > MAX_PARSED_BYTES {
+        return None;
+    }
+    let doc = parse(&xml)?;
+    find_locator_in_record(
+        doc.root_element(),
+        indices,
+        thumbnail,
+        parsed_bytes + xml.len(),
+    )
+}
+
+fn find_locator_in_record(
+    record: Node<'_, '_>,
+    indices: &[usize],
+    thumbnail: bool,
+    parsed_bytes: usize,
+) -> Option<ForwardedMediaLocator> {
+    if !record.has_tag_name("recordinfo") || record.tag_name().namespace().is_some() {
+        return None;
+    }
+    let list = child(record, "datalist")?;
+    let target_idx = *indices.first()?;
+    let item = list
+        .children()
+        .filter(|n| n.has_tag_name("dataitem") && n.tag_name().namespace().is_none())
+        .nth(target_idx)?;
+    if indices.len() > 1 {
+        let nested = child(item, "recordxml")?;
+        return find_locator_in_container(nested, &indices[1..], thumbnail, parsed_bytes);
+    }
+    let data_type = item
+        .attribute("datatype")
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    let (file_id, aes_key, tp_url, tp_auth_key, expected_bytes) = if thumbnail {
+        (
+            field(item, "cdnthumburl"),
+            field(item, "cdnthumbkey").or_else(|| field(item, "cdndatakey")),
+            field(item, "tpthumburl"),
+            field(item, "tpauthkey"),
+            parse_u64_field(item, "thumbsize"),
+        )
+    } else {
+        (
+            field(item, "cdndataurl"),
+            field(item, "cdndatakey"),
+            field(item, "tpdataurl"),
+            field(item, "tpauthkey"),
+            parse_u64_field(item, "datasize"),
+        )
+    };
+    let aes_key = aes_key.or_else(|| {
+        if thumbnail {
+            field(item, "tpthumbaeskey").or_else(|| field(item, "tpaeskey"))
+        } else {
+            field(item, "tpaeskey")
+        }
+    });
+    if file_id.is_none() && tp_url.is_none() {
+        return None;
+    }
+    Some(ForwardedMediaLocator {
+        data_type,
+        file_id,
+        aes_key,
+        tp_url,
+        tp_auth_key,
+        expected_bytes,
+        file_ext: field(item, "datafmt"),
+        title: field(item, "datatitle"),
+        is_thumb: thumbnail,
     })
 }
 

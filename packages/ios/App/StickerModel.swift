@@ -102,40 +102,53 @@ struct VerifiedStickerCache: Sendable {
     static let maxAge: TimeInterval = 14 * 24 * 3600
 
     let root: URL
+    private let legacyRoot: URL?
+
+    init(root: URL, legacyRoot: URL? = nil) {
+        self.root = root
+        self.legacyRoot = legacyRoot
+    }
 
     static func appCache(account: String) throws -> Self {
-        let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
-                                                 appropriateFor: nil, create: false)
-        return .init(root: caches.appendingPathComponent("XiaoeMeiVerifiedStickers", isDirectory: true)
-            .appendingPathComponent(hash(account), isDirectory: true))
+        let appSupport = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                     appropriateFor: nil, create: false)
+        let caches = try? FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
+                                                  appropriateFor: nil, create: false)
+        let h = hash(account)
+        return .init(
+            root: appSupport.appendingPathComponent("XiaoeMeiVerifiedStickers", isDirectory: true).appendingPathComponent(h, isDirectory: true),
+            legacyRoot: caches?.appendingPathComponent("XiaoeMeiVerifiedStickers", isDirectory: true).appendingPathComponent(h, isDirectory: true)
+        )
     }
 
     private static func hash(_ value: String) -> String {
         SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    private func url(_ key: MessageKey) -> URL {
-        root.appendingPathComponent(Self.hash("\(key.threadID.utf8.count):\(key.threadID)\(key.serverOrLocalID)"))
+    private func url(_ key: MessageKey, under base: URL? = nil) -> URL {
+        (base ?? root).appendingPathComponent(Self.hash("\(key.threadID.utf8.count):\(key.threadID)\(key.serverOrLocalID)"))
             .appendingPathExtension("xms")
     }
 
     func load(_ key: MessageKey, digest: String, length: UInt64, now: Date = .now) -> Data? {
         guard AttachedSticker.validDigest(digest), (1...UInt64(StickerFrames.receiveLimit)).contains(length) else { return nil }
-        let file = url(key)
-        let fd = file.withUnsafeFileSystemRepresentation { path in
-            path.map { Darwin.open($0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) } ?? -1
+        for base in [root, legacyRoot].compactMap({ $0 }) {
+            let file = url(key, under: base)
+            let fd = file.withUnsafeFileSystemRepresentation { path in
+                path.map { Darwin.open($0, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) } ?? -1
+            }
+            guard fd >= 0 else { continue }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+            var info = stat()
+            guard Darwin.fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_size == Int64(length) else { continue }
+            if let bytes = try? handle.read(upToCount: Int(length) + 1), bytes.count == Int(length),
+               AttachedSticker.identity(bytes) == digest {
+                return bytes
+            }
         }
-        guard fd >= 0 else { return nil }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? handle.close() }
-        var info = stat()
-        guard Darwin.fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_size == Int64(length) else { return nil }
-        let age = now.timeIntervalSince1970 - Double(info.st_mtimespec.tv_sec)
-        guard (0...Self.maxAge).contains(age),
-              let bytes = try? handle.read(upToCount: Int(length) + 1), bytes.count == Int(length),
-              AttachedSticker.identity(bytes) == digest else { return nil }
-        return bytes
+        return nil
     }
 
     func save(_ bytes: Data, key: MessageKey, digest: String, length: UInt64) throws {
@@ -147,22 +160,29 @@ struct VerifiedStickerCache: Sendable {
         #if os(iOS)
         try fm.createDirectory(at: root, withIntermediateDirectories: true,
                                attributes: [.posixPermissions: 0o700, .protectionKey: FileProtectionType.complete])
+        var parent = root.deletingLastPathComponent()
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        try? parent.setResourceValues(rv)
         try bytes.write(to: url(key), options: [.atomic, .completeFileProtection])
         #else
         try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try bytes.write(to: url(key), options: .atomic)
         #endif
-        prune(now: .now)
     }
 
     func remove(_ key: MessageKey) throws {
-        do { try FileManager.default.removeItem(at: url(key)) }
-        catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
+        for base in [root, legacyRoot].compactMap({ $0 }) {
+            do { try FileManager.default.removeItem(at: url(key, under: base)) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
+        }
     }
 
     func clear() throws {
-        do { try FileManager.default.removeItem(at: root) }
-        catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
+        for base in [root, legacyRoot].compactMap({ $0 }) {
+            do { try FileManager.default.removeItem(at: base) }
+            catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {}
+        }
     }
 
     private func prune(now: Date) {
@@ -305,14 +325,38 @@ struct StickerFrames: @unchecked Sendable {
 }
 
 struct OutgoingSticker: Identifiable, Sendable {
-    static let maxBytes = 512 * 1024
+    static let maxBytes = 1024 * 1024
     let id: String
     let original: Data
     let frames: StickerFrames
 
+    static func prepare(_ bytes: Data) async throws -> OutgoingSticker {
+        guard !bytes.isEmpty, bytes.count <= Self.maxBytes else {
+            throw StickerIssue.unsupported
+        }
+        if StickerFrames.isWXGF(bytes) {
+            let frames = try await StickerFrames.presentation(bytes)
+            return OutgoingSticker(id: AttachedSticker.identity(bytes), original: bytes, frames: frames)
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            try OutgoingSticker(bytes)
+        }.value
+    }
+
+    private init(id: String, original: Data, frames: StickerFrames) {
+        self.id = id
+        self.original = original
+        self.frames = frames
+    }
+
     init(_ bytes: Data) throws {
-        guard bytes.count <= Self.maxBytes, bytes.last == 0x3b else { throw StickerIssue.unsupported }
-        frames = try StickerFrames.decode(bytes, onlyGIF: true)
+        let isGIF = (bytes.starts(with: Data("GIF87a".utf8)) || bytes.starts(with: Data("GIF89a".utf8))) && bytes.last == 0x3b
+        let isPNG = bytes.starts(with: Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
+        let isJPEG = bytes.starts(with: Data([0xFF, 0xD8, 0xFF]))
+        guard !bytes.isEmpty, bytes.count <= Self.maxBytes, isGIF || isPNG || isJPEG else {
+            throw StickerIssue.unsupported
+        }
+        frames = try StickerFrames.decode(bytes, onlyGIF: false)
         id = AttachedSticker.identity(bytes)
         original = bytes
     }

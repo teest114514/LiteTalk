@@ -12,6 +12,7 @@ use wechat_protocol::{
 pub(crate) const MAX_WIRE: usize = 24 * 1024 * 1024;
 pub(crate) const MAX_ITEMS: usize = 500;
 const MAX_HEADER: usize = 512 * 1024;
+pub(crate) const MAX_PAYLOAD: usize = MAX_WIRE - MAX_HEADER - 8;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,6 +20,8 @@ pub(crate) struct Download {
     pub(crate) pack: String,
     pub(crate) operation: String,
     pub(crate) resume: bool,
+    #[serde(default)]
+    pub(crate) restore_only: bool,
 }
 
 /// Retained only by the account session. An explicit retry can fetch from
@@ -30,6 +33,14 @@ pub(crate) struct Work {
     pub(crate) captions: HashMap<String, String>,
     pub(crate) expires: u32,
 }
+
+pub(crate) struct RestoredItem {
+    pub(crate) id: String,
+    pub(crate) original: Vec<u8>,
+    pub(crate) thumbnail: Vec<u8>,
+}
+
+type VerifiedItem<'a> = (&'a str, &'a [u8], &'a [u8]);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,26 +120,77 @@ pub(crate) fn verified_bundle(
         "Invalid archive product"
     );
     let archive = wechat_media::decode_sticker_archive(bytes, pack, ids)?;
-    let size = archive.items.iter().fold(archive.icon.len(), |n, item| {
-        n + item.original.len() + item.thumbnail.len()
-    });
-    ensure!(
-        size <= MAX_WIRE - MAX_HEADER - 8,
-        "Pack exceeds mobile cache budget"
-    );
-    let mut payload = Vec::with_capacity(size);
-    payload.extend_from_slice(&archive.icon);
-    let items = archive
+    let verified = archive
         .items
         .iter()
         .map(|item| {
-            payload.extend_from_slice(&item.original);
-            payload.extend_from_slice(&item.thumbnail);
+            (
+                item.id.as_str(),
+                item.original.as_slice(),
+                item.thumbnail.as_slice(),
+            )
+        })
+        .collect::<Vec<_>>();
+    encode_verified_items(account, pack, operation, &archive.icon, &verified, captions)
+}
+
+/// Package items already verified as originals from a current pack detail.
+/// The first local thumbnail is also the icon; no unverified cover is fetched.
+pub(crate) fn restored_bundle(
+    account: &str,
+    pack: &str,
+    operation: &str,
+    items: &[RestoredItem],
+    captions: &HashMap<String, String>,
+) -> Result<Vec<u8>> {
+    let icon = items
+        .first()
+        .map_or(&[][..], |item| item.thumbnail.as_slice());
+    let verified = items
+        .iter()
+        .map(|item| {
+            (
+                item.id.as_str(),
+                item.original.as_slice(),
+                item.thumbnail.as_slice(),
+            )
+        })
+        .collect::<Vec<_>>();
+    encode_verified_items(account, pack, operation, icon, &verified, captions)
+}
+
+fn encode_verified_items(
+    account: &str,
+    pack: &str,
+    operation: &str,
+    icon: &[u8],
+    verified: &[VerifiedItem<'_>],
+    captions: &HashMap<String, String>,
+) -> Result<Vec<u8>> {
+    ensure!(
+        valid_archive_product(pack)
+            && !icon.is_empty()
+            && (1..=MAX_ITEMS).contains(&verified.len()),
+        "Invalid archive product"
+    );
+    let size = verified
+        .iter()
+        .fold(icon.len(), |n, (_, original, thumbnail)| {
+            n + original.len() + thumbnail.len()
+        });
+    ensure!(size <= MAX_PAYLOAD, "Pack exceeds mobile cache budget");
+    let mut payload = Vec::with_capacity(size);
+    payload.extend_from_slice(icon);
+    let items = verified
+        .iter()
+        .map(|&(id, original, thumbnail)| {
+            payload.extend_from_slice(original);
+            payload.extend_from_slice(thumbnail);
             Member {
-                id: &item.id,
-                original_len: item.original.len(),
-                thumbnail_len: item.thumbnail.len(),
-                caption: captions.get(&item.id).map_or("", String::as_str),
+                id,
+                original_len: original.len(),
+                thumbnail_len: thumbnail.len(),
+                caption: captions.get(id).map_or("", String::as_str),
             }
         })
         .collect();
@@ -138,7 +200,7 @@ pub(crate) fn verified_bundle(
             pack,
             status: "ready",
             operation,
-            icon_len: archive.icon.len(),
+            icon_len: icon.len(),
             payload_sha256: body_hash(&payload),
             items,
         },

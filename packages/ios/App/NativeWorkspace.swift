@@ -15,12 +15,143 @@ import UserNotifications
 
 typealias ForegroundReceiveWake = WeChatTransport.ForegroundReceiveWake
 
+struct PatSendReply: Decodable {
+    let serviceCode: Int32
+    let patSuffix: String?
+    let serverMessageId: String?
+}
+
+private extension KeyedDecodingContainer {
+    func decodeFlexInt(forKey key: Key) -> Int? {
+        if let v = try? decodeIfPresent(Int.self, forKey: key) { return v }
+        if let s = try? decodeIfPresent(String.self, forKey: key), let v = Int(s.trimmingCharacters(in: .whitespaces)) { return v }
+        return nil
+    }
+
+    func decodeFlexInt64(forKey key: Key) -> Int64? {
+        if let v = try? decodeIfPresent(Int64.self, forKey: key) { return v }
+        if let s = try? decodeIfPresent(String.self, forKey: key), let v = Int64(s.trimmingCharacters(in: .whitespaces)) { return v }
+        return nil
+    }
+
+    func decodeFlexString(forKey key: Key) -> String? {
+        if let s = try? decodeIfPresent(String.self, forKey: key) { return s }
+        if let v = try? decodeIfPresent(Int64.self, forKey: key) { return String(v) }
+        return nil
+    }
+}
+
+struct PaymentServiceRecord: Decodable, Identifiable {
+    var id: String { "\(receiveOpenId ?? "")-\(receiveName ?? "")-\(receiveTime ?? "")-\(receiveAmount ?? 0)" }
+    let receiveName: String?
+    let receiveHeadImg: String?
+    let receiveAmount: Int64?
+    let receiveTime: String?
+    let receiveOpenId: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case receiveName, receiveHeadImg, receiveAmount, receiveTime, receiveOpenId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        receiveName = c.decodeFlexString(forKey: .receiveName)
+        receiveHeadImg = c.decodeFlexString(forKey: .receiveHeadImg)
+        receiveAmount = c.decodeFlexInt64(forKey: .receiveAmount)
+        receiveTime = c.decodeFlexString(forKey: .receiveTime)
+        receiveOpenId = c.decodeFlexString(forKey: .receiveOpenId)
+    }
+}
+
+struct PaymentServiceReply: Decodable {
+    let retcode: Int?
+    let retmsg: String?
+    let sendId: String?
+    let wishing: String?
+    let isSender: Int?
+    let sendUserName: String?
+    let sendNick: String?
+    let receiveStatus: Int?
+    let hbStatus: Int?
+    let statusMess: String?
+    let hbType: Int?
+    let timingIdentifier: String?
+    let recNum: Int?
+    let totalNum: Int?
+    let totalAmount: Int64?
+    let amount: Int64?
+    let recAmount: Int64?
+    let record: [PaymentServiceRecord]?
+    let trans_status: Int?
+    let status_desc: String?
+    let fee: Int64?
+    let payer_name: String?
+    let receiver_name: String?
+    let pay_time: String?
+    let modify_time: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case retcode, retmsg, sendId, wishing, isSender, sendUserName, sendNick
+        case receiveStatus, hbStatus, statusMess, hbType, timingIdentifier
+        case recNum, totalNum, totalAmount, amount, recAmount, record
+        case trans_status, status_desc, fee, payer_name, receiver_name, pay_time, modify_time
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        retcode = c.decodeFlexInt(forKey: .retcode)
+        retmsg = c.decodeFlexString(forKey: .retmsg)
+        sendId = c.decodeFlexString(forKey: .sendId)
+        wishing = c.decodeFlexString(forKey: .wishing)
+        isSender = c.decodeFlexInt(forKey: .isSender)
+        sendUserName = c.decodeFlexString(forKey: .sendUserName)
+        sendNick = c.decodeFlexString(forKey: .sendNick)
+        receiveStatus = c.decodeFlexInt(forKey: .receiveStatus)
+        hbStatus = c.decodeFlexInt(forKey: .hbStatus)
+        statusMess = c.decodeFlexString(forKey: .statusMess)
+        hbType = c.decodeFlexInt(forKey: .hbType)
+        timingIdentifier = c.decodeFlexString(forKey: .timingIdentifier)
+        recNum = c.decodeFlexInt(forKey: .recNum)
+        totalNum = c.decodeFlexInt(forKey: .totalNum)
+        totalAmount = c.decodeFlexInt64(forKey: .totalAmount)
+        amount = c.decodeFlexInt64(forKey: .amount)
+        recAmount = c.decodeFlexInt64(forKey: .recAmount)
+        record = try? c.decodeIfPresent([PaymentServiceRecord].self, forKey: .record)
+        trans_status = c.decodeFlexInt(forKey: .trans_status)
+        status_desc = c.decodeFlexString(forKey: .status_desc)
+        fee = c.decodeFlexInt64(forKey: .fee)
+        payer_name = c.decodeFlexString(forKey: .payer_name)
+        receiver_name = c.decodeFlexString(forKey: .receiver_name)
+        pay_time = c.decodeFlexString(forKey: .pay_time)
+        modify_time = c.decodeFlexString(forKey: .modify_time)
+    }
+}
+
+struct CloudFavoriteUploadProfile: Decodable {
+    let normalCandidate: Bool
+    let safeCandidate: Bool
+    let additionalConfiguration: Bool
+    let textNoteUploadReady: Bool?
+    let mixedNoteUploadReady: Bool?
+    let mixedNoteVideoUploadReady: Bool?
+
+    var hasCandidate: Bool { normalCandidate || safeCandidate }
+}
+
 struct NativeReply: Decodable {
     let verifiedFile: AttachmentReceipt?
     let verifiedVideo: VideoFileReceipt?
     let verifiedPicture: OriginalPictureReceipt?
     let verifiedTranscodedPicture: OriginalPictureReceipt?
     let kind: String
+    let cloudFavoritesPage: CloudFavoritesPage?
+    let cloudFavoriteTagIndex: CloudFavoriteTagIndex?
+    let cloudFavoriteDetail: CloudFavoriteRecord?
+    let cloudFavoriteChatRecord: CloudFavoriteChatRecord?
+    let cloudFavoriteNoteBody: CloudFavoriteNoteBody?
+    let cloudFavoriteNoteMedia: CloudFavoriteNoteMedia?
+    let cloudFavoriteWrite: CloudFavoriteReceipt?
+    let cloudFavoriteUploadProfile: CloudFavoriteUploadProfile?
     let momentsRecord: String?
     let moments: MomentsSnapshot?
     let momentsUserPage: MomentsUserPageReply?
@@ -63,6 +194,13 @@ struct NativeReply: Decodable {
     let stickerServiceCode: Int32?
     let forwarded: ForwardedText?
     let expanded: ChatMessage?
+    let patReply: PatSendReply?
+    let paymentKey: String?
+    let paymentReply: PaymentServiceReply?
+    let dataType: UInt32?
+    let fileExt: String?
+    let title: String?
+    let mediaBytes: Data?
     let discovery: FriendDiscovery?
     let remark: ContactRemarkSnapshot?
     let remarkOutcome: ContactRemarkResult?
@@ -86,6 +224,7 @@ struct NativeReply: Decodable {
     let voiceCall: VoiceCallReceipt?
 
     private enum CodingKeys: String, CodingKey {
+        case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteDetail, cloudFavoriteChatRecord, cloudFavoriteNoteBody, cloudFavoriteNoteMedia, cloudFavoriteWrite, cloudFavoriteUploadProfile
         case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, directory, directoryNames, labels, contact, roster, avatar, channelsCover, conversationContacts,
              imagePreview, previewLimited, pictureMotion, library, stickerServiceCode, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
              qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, pairingSeconds, lanState,
@@ -94,6 +233,7 @@ struct NativeReply: Decodable {
         case contactChanges = "contact_changes"
         case contactObservation = "contact_observation"
         case syncTransport
+        case patReply, paymentKey, paymentReply, dataType, fileExt, title, mediaBytes
     }
 }
 
@@ -215,17 +355,20 @@ struct ForegroundPushSnapshot: Decodable {
     let messagesPending: Bool
     var contactsPending: Bool? = nil
     var catchUpPending: Bool? = nil
+    var momentsPending: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
         case state
         case messagesPending = "messages_pending"
         case contactsPending = "contacts_pending"
         case catchUpPending = "catch_up_pending"
+        case momentsPending = "moments_pending"
     }
 }
 
 struct ForegroundHeartbeatReply: Decodable {
     let messagesPending: Bool
+    var momentsPending: Bool? = nil
     let nextSeconds: Int
 }
 
@@ -406,6 +549,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         set { accountSession.lease = newValue }
     }
     @ObservationIgnored private var accountStore: DemoStore?
+    @ObservationIgnored lazy var localFavorites = FavoritesLibrary(account: account)
+    var cloudFavoritesWriting = false
     @ObservationIgnored var libraryJournal: StickerLibraryJournal?
     @ObservationIgnored var libraryMutationRunning = false
     var refreshedStickerLibrary: StickerLibraryResult?
@@ -551,7 +696,10 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     #endif
     @ObservationIgnored var mediaMonitor: NWPathMonitor?
     @ObservationIgnored var mediaMonitorToken = UUID()
-    @ObservationIgnored var automaticMediaTask: Task<Void, Never>?
+    static let maxConcurrentAutomaticMedia = 4
+    @ObservationIgnored var automaticMediaTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored var activeAutomaticSlots: Set<AutomaticMediaItem.Slot> = []
+    var automaticMediaTask: Task<Void, Never>? { automaticMediaTasks.values.first }
     @ObservationIgnored var mediaResumeWake: (at: ContinuousClock.Instant, task: Task<Void, Never>)?
     @ObservationIgnored var mediaClearingPending = false
     @ObservationIgnored var mediaQueueBlockedAccount: String?
@@ -570,6 +718,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var verifiedStickerCacheRevision = UUID()
     var automaticMediaCachedBytes: UInt64 = 0
     let momentsFeed = MomentsFeedStore()
+    @ObservationIgnored var syncingMomentsInteractions = false
+    @ObservationIgnored var lastMomentsSyncAt: ContinuousClock.Instant?
+    @ObservationIgnored var momentsSyncHinted = false
     var diskFileProgress: DiskFileProgress?
     var completedUploadOffers: [(operation: String, deadline: ContinuousClock.Instant)] = []
     var manualDownloadJournal = LocalDownloadJournal()
@@ -728,6 +879,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         self.directRouteCoverage = routeCoverage
         self.logoutDisk = logoutDisk
         self.account = binding.account
+        self.momentsFeed.reset(for: binding.account)
         self.voiceAnswerConfigured = installation != nil && (phoneVault != nil || !(binding.callRelayEndpoints ?? []).isEmpty)
         let avatarHosts: Set<String> = ["wx.qlogo.cn", "mmhead.c2c.wechat.com", "mmhead.hk.wechat.com", "wework.qpic.cn"]
         if phoneVault != nil {
@@ -745,6 +897,24 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
 
     private func newNativeLink() throws -> NativeLink {
         try NativeLink(profile: profile, installation: installation, directVault: phoneVault, discovery: phoneDiscovery)
+    }
+
+    private func newFreshNativeLink(lease request: UUID, expectedPhase: NativeConnectionPhase) async throws -> NativeLink? {
+        var effectiveProfile = profile
+        #if os(iOS)
+        if isPhoneDirectSetup, !phoneDiscovery, let currentProfile = DirectPhoneProfile(profile) {
+            let refreshed = await Task.detached(priority: .userInitiated) {
+                try? currentProfile.refreshAddresses()
+            }.value
+            guard lease == request, phase == expectedPhase, appInForeground, !Task.isCancelled else {
+                return nil
+            }
+            if let refreshed, refreshed.matchesIdentity(currentProfile) {
+                effectiveProfile = refreshed.data
+            }
+        }
+        #endif
+        return try NativeLink(profile: effectiveProfile, installation: installation, directVault: phoneVault, discovery: phoneDiscovery)
     }
 
     private func permitsPairingWiFi(_ scope: NativePairingLAN?) -> Bool {
@@ -776,7 +946,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         phase = .requesting
         let request = lease
         do {
-            let owner = try newNativeLink()
+            guard let owner = try await newFreshNativeLink(lease: request, expectedPhase: .requesting) else { return }
             link = owner
             var input: [String: Any] = ["action": "begin", "qr_refreshes": qrRenewals]
             if let lan { input["lan"] = ["local": lan.local, "scanner": lan.scanner] }
@@ -789,12 +959,18 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                   let bytes = reply.qr, !bytes.isEmpty, bytes.count <= 192 * 1024,
                   let window = NativePairingWindow(scan: reply.qrScanSeconds, approval: reply.qrApprovalSeconds,
                                                    renewals: qrRenewals)
-            else { retire(as: .failed(issue(reply.error))); return }
+            else {
+                connectionDiagnosticCode = Self.diagnosticCode(reply.connectionDiagnosticCode) ?? "AUTH-QR-RESPONSE"
+                retire(as: .failed(issue(reply.error))); return
+            }
             qr = Data(bytes)
             pairingWindow = window
             phase = .waiting
         } catch {
-            if lease == request && phase == .requesting { retire(as: .failed(AppLanguage.text("无法启动授权连接"))) }
+            if lease == request && phase == .requesting {
+                connectionDiagnosticCode = "AUTH-QR-LOCAL"
+                retire(as: .failed(AppLanguage.text("无法启动授权连接")))
+            }
         }
     }
 
@@ -820,7 +996,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         phase = .requesting
         let request = lease
         do {
-            let owner = try newNativeLink()
+            guard let owner = try await newFreshNativeLink(lease: request, expectedPhase: .requesting) else { return }
             link = owner
             await beginSavedDeviceApproval(owner, lease: request)
         } catch {
@@ -1097,7 +1273,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         #endif
         let request = lease
         do {
-            let owner = try newNativeLink()
+            guard let owner = try await newFreshNativeLink(lease: request, expectedPhase: .resuming) else { return }
             link = owner
             var attempt = 0
             let input: [String: Any] = ["action": "resume", "cursor": accountStore?.snapshot.cursor ?? []]
@@ -1967,6 +2143,322 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             self.startAutomaticForegroundRestoreIfReady()
             #endif
         }
+    }
+
+    func sendPat(chatID: String, targetUserID: String) async throws -> PatSendReply {
+        guard !Task.isCancelled, phase == .connected, appInForeground, canAccessPairingData,
+              let owner = link, receptionGeneration != 0 else { throw NativeIssue.unavailable }
+        let request = lease
+        let reply = try await owner.call([
+            "action": "send_pat",
+            "generation": receptionGeneration,
+            "chat_username": chatID,
+            "patted_username": targetUserID,
+        ])
+        guard acceptsRead(reply, owner: owner, request: request), !Task.isCancelled else {
+            throw NativeIssue.unavailable
+        }
+        guard reply.kind == "pat_sent", let patReply = reply.patReply else {
+            throw NativeIssue.invalidReply
+        }
+        return patReply
+    }
+
+    func redPacketCheck(peer: String, messageID: String, packet: Data) async throws -> (key: String, reply: PaymentServiceReply) {
+        try await callPaymentRPC([
+            "action": "red_packet_check",
+            "generation": receptionGeneration,
+            "peer": peer,
+            "message_id": messageID,
+            "packet": packet.base64EncodedString(),
+        ])
+    }
+
+    func redPacketOpen(peer: String, messageID: String, packet: Data, timingIdentifier: String) async throws -> (key: String, reply: PaymentServiceReply) {
+        try await callPaymentRPC([
+            "action": "red_packet_open",
+            "generation": receptionGeneration,
+            "peer": peer,
+            "message_id": messageID,
+            "packet": packet.base64EncodedString(),
+            "timing_identifier": timingIdentifier,
+        ])
+    }
+
+    func redPacketDetail(peer: String, messageID: String, packet: Data) async throws -> (key: String, reply: PaymentServiceReply) {
+        try await callPaymentRPC([
+            "action": "red_packet_detail",
+            "generation": receptionGeneration,
+            "peer": peer,
+            "message_id": messageID,
+            "packet": packet.base64EncodedString(),
+        ])
+    }
+
+    func transferQuery(peer: String, messageID: String, packet: Data, signingKey: String?) async throws -> (key: String, reply: PaymentServiceReply) {
+        var payload: [String: Any] = [
+            "action": "transfer_query",
+            "generation": receptionGeneration,
+            "peer": peer,
+            "message_id": messageID,
+            "packet": packet.base64EncodedString(),
+        ]
+        if let signingKey, !signingKey.isEmpty { payload["signing_key"] = signingKey }
+        return try await callPaymentRPC(payload)
+    }
+
+    func transferAction(peer: String, messageID: String, packet: Data, op: String, signingKey: String?) async throws -> (key: String, reply: PaymentServiceReply) {
+        var payload: [String: Any] = [
+            "action": "transfer_action",
+            "generation": receptionGeneration,
+            "peer": peer,
+            "message_id": messageID,
+            "packet": packet.base64EncodedString(),
+            "op": op,
+        ]
+        if let signingKey, !signingKey.isEmpty { payload["signing_key"] = signingKey }
+        return try await callPaymentRPC(payload)
+    }
+
+    private func callPaymentRPC(_ payload: [String: Any]) async throws -> (key: String, reply: PaymentServiceReply) {
+        guard !Task.isCancelled, phase == .connected, appInForeground, canAccessPairingData,
+              let owner = link, receptionGeneration != 0 else { throw NativeIssue.unavailable }
+        let request = lease
+        let reply = try await owner.call(payload)
+        guard acceptsRead(reply, owner: owner, request: request), !Task.isCancelled else {
+            throw NativeIssue.unavailable
+        }
+        if reply.error == "signing_key_not_configured" {
+            throw PaymentRPCError.signingKeyNotConfigured
+        }
+        if reply.kind == "error", let err = reply.error, !err.isEmpty {
+            throw PaymentRPCError.serviceError(err)
+        }
+        guard reply.kind == "payment_reply", let key = reply.paymentKey, let pay = reply.paymentReply else {
+            throw NativeIssue.invalidReply
+        }
+        return (key, pay)
+    }
+
+    func loadForwardedMedia(
+        peer: String,
+        messageID: String,
+        packet: Data,
+        itemPath: String,
+        thumbnail: Bool
+    ) async throws -> (image: UIImage?, data: Data?, fileExt: String?, title: String?) {
+        guard !Task.isCancelled, phase == .connected, appInForeground, canAccessPairingData,
+              let owner = link, receptionGeneration != 0 else { throw NativeIssue.unavailable }
+        let request = lease
+        let reply = try await owner.callForwarded([
+            "action": "load_forwarded_media",
+            "generation": receptionGeneration,
+            "peer": peer,
+            "message_id": messageID,
+            "packet": packet.base64EncodedString(),
+            "item_path": itemPath,
+            "thumbnail": thumbnail,
+        ])
+        guard acceptsRead(reply, owner: owner, request: request), !Task.isCancelled else {
+            throw NativeIssue.unavailable
+        }
+        if reply.kind == "error", let err = reply.error, !err.isEmpty {
+            throw PaymentRPCError.serviceError(err)
+        }
+        guard reply.kind == "forwarded_media" else {
+            throw NativeIssue.invalidReply
+        }
+        let img = reply.imagePreview.flatMap { UIImage(data: $0) }
+        return (img, reply.mediaBytes, reply.fileExt, reply.title)
+    }
+
+    func loadForwardedAvatar(url: String) async throws -> UIImage {
+        guard !Task.isCancelled, phase == .connected, appInForeground, canAccessPairingData,
+              let owner = link, receptionGeneration != 0 else { throw NativeIssue.unavailable }
+        let request = lease
+        let reply = try await owner.callForwarded([
+            "action": "load_forwarded_avatar",
+            "generation": receptionGeneration,
+            "url": url,
+        ])
+        guard acceptsRead(reply, owner: owner, request: request), !Task.isCancelled else {
+            throw NativeIssue.unavailable
+        }
+        guard reply.kind == "forwarded_avatar",
+              let data = reply.imagePreview,
+              let img = UIImage(data: data) else {
+            throw NativeIssue.invalidReply
+        }
+        return img
+    }
+
+    @MainActor
+    func syncMomentsInteractionsInBackground(notify: Bool) async {
+        let owner = account
+        guard !syncingMomentsInteractions, phase == .connected, !owner.isEmpty,
+              appInForeground || passivePhoneReceive, canAccessPairingData else { return }
+        syncingMomentsInteractions = true
+        defer { syncingMomentsInteractions = false }
+
+        if momentsFeed.account != owner {
+            momentsFeed.reset(for: owner)
+        }
+        let storeLedger = MomentsInteractionsLedger(account: owner)
+        var current = storeLedger.read()
+        let hadSyncKey = !current.syncKey.isEmpty
+        var existingIds = Set(current.interactions.map(\.id))
+        var nextKey = current.syncKey
+        var newlyAdded: [MomentInteraction] = []
+        var updatedMoments: MomentsSnapshot?
+        var syncError: String?
+
+        for _ in 0..<4 {
+            guard phase == .connected, owner == account,
+                  appInForeground || passivePhoneReceive else { break }
+            do {
+                let reply = try await syncMomentsInteractions(keyBase64: nextKey)
+                syncError = nil
+                if let feed = reply.moments, feed.account == owner, feed.valid {
+                    updatedMoments = feed
+                }
+                for item in reply.interactions where !existingIds.contains(item.id) {
+                    existingIds.insert(item.id)
+                    newlyAdded.append(item)
+                    if item.fromUsername != owner {
+                        current.unreadIds.insert(item.id)
+                    }
+                }
+                nextKey = reply.nextKey
+                if !reply.hasMore { break }
+            } catch let failure as MomentsReadFailure {
+                syncError = failure.message
+                break
+            } catch {
+                syncError = error.localizedDescription
+                break
+            }
+        }
+        guard owner == account else { return }
+        momentsFeed.lastMomentsSyncError = syncError
+        if let updatedMoments {
+            let retained = momentsFeed.retainingHistory(updatedMoments)
+            momentsFeed.snapshot = retained
+        }
+        if !newlyAdded.isEmpty || nextKey != current.syncKey {
+            let sortedNew = newlyAdded.sorted { $0.createdAt > $1.createdAt }
+            current.interactions = Array((sortedNew + current.interactions).prefix(300))
+            current.syncKey = nextKey
+            storeLedger.write(current)
+            momentsFeed.interactionsState = current
+        }
+        if let updatedMoments {
+            reconcileMomentsFeedInteractions(updatedMoments.posts, notify: notify)
+        }
+        #if os(iOS)
+        if notify {
+            let cutoff = UInt32(max(0, Int(Date().timeIntervalSince1970) - 900))
+            let alertable = newlyAdded.filter {
+                $0.fromUsername != owner && (hadSyncKey || $0.createdAt >= cutoff)
+            }
+            if !alertable.isEmpty {
+                deliverMomentsInteractionNotice(alertable)
+            }
+        }
+        #endif
+    }
+
+    @MainActor
+    func reconcileMomentsFeedInteractions(_ posts: [MomentPost], notify: Bool) {
+        let owner = account
+        guard !owner.isEmpty, !posts.isEmpty else { return }
+        if momentsFeed.account != owner {
+            momentsFeed.reset(for: owner)
+        }
+        let storeLedger = MomentsInteractionsLedger(account: owner)
+        var current = storeLedger.read()
+        var existingIds = Set(current.interactions.map(\.id))
+        var newlyObserved: [MomentInteraction] = []
+        let initialized = current.timelineBaselineInitialized
+
+        for post in posts where post.remoteDeleted != true && post.deleteAccepted != true {
+            if post.publisher == owner {
+                for person in post.likes where person.username != owner {
+                    let tlID = "tl-like-\(post.id)-\(person.username)"
+                    if current.knownTimelineInteractionIds.insert(tlID).inserted && initialized && !existingIds.contains(tlID) {
+                        let dupFromSync = current.interactions.contains {
+                            $0.postId == post.id && $0.kind == 1 && $0.fromUsername == person.username
+                        }
+                        if !dupFromSync {
+                            existingIds.insert(tlID)
+                            newlyObserved.append(MomentInteraction(
+                                id: tlID,
+                                postId: post.id,
+                                fromUsername: person.username,
+                                fromNickname: person.nickname,
+                                toUsername: owner,
+                                toNickname: "",
+                                kind: 1,
+                                content: "",
+                                createdAt: post.createdAt,
+                                commentId: nil,
+                                replyCommentId: nil,
+                                refContent: nil
+                            ))
+                        }
+                    }
+                }
+            }
+            for comment in post.comments where comment.username != owner {
+                let involvesMe = post.publisher == owner || comment.replyUsername == owner
+                guard involvesMe else { continue }
+                let cid = comment.id.map(String.init) ?? "\(comment.createdAt)"
+                let tlID = "tl-cmt-\(post.id)-\(cid)-\(comment.username)"
+                if current.knownTimelineInteractionIds.insert(tlID).inserted && initialized && !existingIds.contains(tlID) {
+                    let dupFromSync = current.interactions.contains {
+                        $0.postId == post.id && $0.kind == 2 && $0.fromUsername == comment.username &&
+                        ((comment.id != nil && $0.commentId == comment.id) || ($0.createdAt == comment.createdAt && $0.content == comment.content))
+                    }
+                    if !dupFromSync {
+                        existingIds.insert(tlID)
+                        newlyObserved.append(MomentInteraction(
+                            id: tlID,
+                            postId: post.id,
+                            fromUsername: comment.username,
+                            fromNickname: comment.nickname,
+                            toUsername: comment.replyUsername ?? owner,
+                            toNickname: "",
+                            kind: 2,
+                            content: comment.content,
+                            createdAt: comment.createdAt,
+                            commentId: comment.id,
+                            replyCommentId: comment.replyCommentId,
+                            refContent: nil
+                        ))
+                    }
+                }
+            }
+        }
+
+        if !initialized {
+            current.timelineBaselineInitialized = true
+            storeLedger.write(current)
+            momentsFeed.interactionsState = current
+            return
+        }
+
+        guard !newlyObserved.isEmpty else { return }
+        for item in newlyObserved {
+            current.unreadIds.insert(item.id)
+        }
+        let sortedNew = newlyObserved.sorted { $0.createdAt > $1.createdAt }
+        current.interactions = Array((sortedNew + current.interactions).prefix(300))
+        storeLedger.write(current)
+        momentsFeed.interactionsState = current
+        #if os(iOS)
+        if notify {
+            deliverMomentsInteractionNotice(sortedNew)
+        }
+        #endif
     }
 
     func issue(_ code: String?) -> String {

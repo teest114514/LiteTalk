@@ -389,7 +389,7 @@ fn user_page_response_decodes_ret_tips_and_cursor() {
     assert!(!page.unchanged);
     assert!(!page.reached_end);
 
-    for code in [207u64, 203u64] {
+    for code in [202u64, 207u64, 203u64] {
         let terminal = p::message(&[
             p::bytes(1, &p::message(&[p::uint(1, code)]).unwrap()),
             p::bytes(2, b"md5_end"),
@@ -400,6 +400,44 @@ fn user_page_response_decodes_ret_tips_and_cursor() {
         assert!(page.posts.is_empty());
         assert!(page.reached_end);
     }
+
+    let top_obj = post(100, xml(), &[]);
+    let regular_obj = post(555, xml(), &[]);
+    let with_top = p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
+        p::bytes(2, b"md5_top"),
+        p::uint(3, 1),
+        p::bytes(4, &regular_obj),
+        p::bytes(19, &top_obj),
+        p::uint(20, 444),
+    ])
+    .unwrap();
+    let page = decode_user_page(&with_top, &UserPageCursor::default(), "fixture_self").unwrap();
+    assert_eq!(page.posts.len(), 2);
+    assert_eq!(page.posts[0].id, "100");
+    assert_eq!(page.posts[1].id, "555");
+    assert_eq!(page.cursor.max_id, 555);
+    assert_eq!(page.continue_id, Some(444));
+
+    let gap_page = p::message(&[
+        p::bytes(1, &p::message(&[p::uint(1, 0)]).unwrap()),
+        p::bytes(2, b""),
+        p::uint(3, 0),
+        p::uint(20, 321),
+    ])
+    .unwrap();
+    let page = decode_user_page(
+        &gap_page,
+        &UserPageCursor {
+            md5: String::new(),
+            max_id: 555,
+        },
+        "fixture_self",
+    )
+    .unwrap();
+    assert!(page.posts.is_empty());
+    assert!(!page.reached_end);
+    assert_eq!(page.cursor.max_id, 321);
 
     let rejected = p::message(&[
         p::bytes(1, &p::message(&[p::uint(1, (-1i64) as u64)]).unwrap()),

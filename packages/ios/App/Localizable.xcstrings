@@ -25598,6 +25598,831 @@
           }
         }
       }
+    },
+    "本机收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On This Device"
+          }
+        }
+      }
+    },
+    "本机收藏暂不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Favorites Unavailable"
+          }
+        }
+      }
+    },
+    "搜索内容或标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search content or tags"
+          }
+        }
+      }
+    },
+    "新建收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Favorite"
+          }
+        }
+      }
+    },
+    "添加到本机收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add to Local Favorites"
+          }
+        }
+      }
+    },
+    "已加入本机收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Added to Local Favorites"
+          }
+        }
+      }
+    },
+    "这条消息已在本机收藏中": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This message is already in Local Favorites."
+          }
+        }
+      }
+    },
+    "未能加入本机收藏，请确认原消息仍可读取。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not add this favorite. Check that the original message is still available."
+          }
+        }
+      }
+    },
+    "只保存在这台设备，不与微信同步。媒体、位置、视频号和聊天记录保留原消息入口，不另存附件。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stored on this device only, without WeChat sync. Media, locations, Channels and chat records link to the original message without saving attachments."
+          }
+        }
+      }
+    },
+    "收藏需要授权账号": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorites require an authorized account"
+          }
+        }
+      }
+    },
+    "全部标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Tags"
+          }
+        }
+      }
+    },
+    "重命名此标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename This Tag"
+          }
+        }
+      }
+    },
+    "重命名标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename Tag"
+          }
+        }
+      }
+    },
+    "编辑标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Tags"
+          }
+        }
+      }
+    },
+    "无法读取本机收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could Not Read Local Favorites"
+          }
+        }
+      }
+    },
+    "不会覆盖原有记录。解锁设备后可下拉重试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Existing items will not be overwritten. Unlock the device, then pull to retry."
+          }
+        }
+      }
+    },
+    "还没有收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Favorites Yet"
+          }
+        }
+      }
+    },
+    "没有匹配的收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No Matching Favorites"
+          }
+        }
+      }
+    },
+    "长按聊天消息收藏，或用右上角新建。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Touch and hold a chat message to save it, or create a favorite using Add."
+          }
+        }
+      }
+    },
+    "试试其他关键词、类型或标签。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try another search term, type, or tag."
+          }
+        }
+      }
+    },
+    "全选当前结果": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select All Results"
+          }
+        }
+      }
+    },
+    "加标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add Tags"
+          }
+        }
+      }
+    },
+    "收藏已不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorite No Longer Available"
+          }
+        }
+      }
+    },
+    "编辑笔记": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Note"
+          }
+        }
+      }
+    },
+    "笔记": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Note"
+          }
+        }
+      }
+    },
+    "这条收藏只记录来源，没有另存原始附件。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This favorite links to the source. It does not keep a copy of the attachment."
+          }
+        }
+      }
+    },
+    "查看原消息": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "View Original Message"
+          }
+        }
+      }
+    },
+    "原消息不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original Message Unavailable"
+          }
+        }
+      }
+    },
+    "核对并打开网页": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review and Open Web Page"
+          }
+        }
+      }
+    },
+    "收藏操作": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Favorite Actions"
+          }
+        }
+      }
+    },
+    "新标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New Tag"
+          }
+        }
+      }
+    },
+    "标签，用逗号分隔": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tags, separated by commas"
+          }
+        }
+      }
+    },
+    "标题（可选）": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Title (Optional)"
+          }
+        }
+      }
+    },
+    "内容超限、格式无效或本机保存失败。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not save. Check the size, format, and available storage."
+          }
+        }
+      }
+    },
+    "删除本机收藏？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete Local Favorites?"
+          }
+        }
+      }
+    },
+    "仅从这台设备删除，不会修改微信收藏，也不会删除原聊天消息。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Removes the favorites only from this device. WeChat favorites and the original chat messages are unchanged."
+          }
+        }
+      }
+    },
+    "未能保存收藏改动": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could Not Save Changes"
+          }
+        }
+      }
+    },
+    "项目可能已变更，或本机存储暂时不可用。请刷新后再试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Items may have changed or local storage may be unavailable. Refresh and try again."
+          }
+        }
+      }
+    },
+    "微信收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat Favorites"
+          }
+        }
+      }
+    },
+    "微信云端收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat Cloud Favorites"
+          }
+        }
+      }
+    },
+    "微信收藏暂不可用": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat Favorites Unavailable"
+          }
+        }
+      }
+    },
+    "正在同步微信收藏…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Syncing WeChat Favorites…"
+          }
+        }
+      }
+    },
+    "继续同步": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume Sync"
+          }
+        }
+      }
+    },
+    "同步微信收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync WeChat Favorites"
+          }
+        }
+      }
+    },
+    "微信连接恢复后可同步": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync will be available when WeChat reconnects"
+          }
+        }
+      }
+    },
+    "无法读取这台设备上的云端收藏缓存。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not read the cached cloud favorites on this device."
+          }
+        }
+      }
+    },
+    "同步未完成，已保留上次成功读取的收藏。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync did not finish. Previously read favorites were kept."
+          }
+        }
+      }
+    },
+    "云端收藏缓存已满，已保留此前结果。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The cloud favorites cache is full. Previously read items were kept."
+          }
+        }
+      }
+    },
+    "还有更多收藏未同步": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "More favorites have not been synced"
+          }
+        }
+      }
+    },
+    "仅从当前微信账号读取。这里不会修改微信收藏；富媒体暂只显示类型和已有摘要。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reads from the current WeChat account without changing its favorites. Rich media displays its type and available summary only."
+          }
+        }
+      }
+    },
+    "搜索云端收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search cloud favorites"
+          }
+        }
+      }
+    },
+    "微信云端暂未返回收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No favorites returned from WeChat"
+          }
+        }
+      }
+    },
+    "更新日期": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Date Updated"
+          }
+        }
+      }
+    },
+    "这项收藏暂没有可显示的摘要。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This favorite has no available preview."
+          }
+        }
+      }
+    },
+    "显示当前微信账号的云端收藏。可编辑标签和本人创建的纯文字、删除或新建文字；富媒体暂不下载原件。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows cloud favorites for the current WeChat account. Edit tags and supported text you created, delete items, or save new text. Rich-media originals are not downloaded."
+          }
+        }
+      }
+    },
+    "新建微信收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New WeChat Favorite"
+          }
+        }
+      }
+    },
+    "新建微信文字收藏": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New WeChat Text Favorite"
+          }
+        }
+      }
+    },
+    "从微信云端删除这条收藏？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete This WeChat Favorite?"
+          }
+        }
+      }
+    },
+    "从微信云端删除": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete from WeChat"
+          }
+        }
+      }
+    },
+    "只删除当前微信账号下选中的这一条收藏。其他设备上的微信收藏也会同步这次删除。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deletes only the selected favorite from the current WeChat account. This also syncs the deletion to other devices."
+          }
+        }
+      }
+    },
+    "这条微信收藏已删除": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This WeChat Favorite Was Deleted"
+          }
+        }
+      }
+    },
+    "编辑微信收藏文字": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit Favorite Text"
+          }
+        }
+      }
+    },
+    "编辑微信收藏标签": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Edit WeChat Favorite Tags"
+          }
+        }
+      }
+    },
+    "未能获取最新详情，当前只显示缓存。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not fetch current details. Showing cached content."
+          }
+        }
+      }
+    },
+    "正在读取云端详情…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading cloud details…"
+          }
+        }
+      }
+    },
+    "保存到微信": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save to WeChat"
+          }
+        }
+      }
+    },
+    "确认写入当前微信账号？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save Changes to the Current WeChat Account?"
+          }
+        }
+      }
+    },
+    "上次写入待确认": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous WeChat Change Needs Verification"
+          }
+        }
+      }
+    },
+    "已在微信核对上次结果？": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checked the Previous Result in WeChat?"
+          }
+        }
+      }
+    },
+    "已核对，解除锁定": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verified; Unlock Changes"
+          }
+        }
+      }
+    },
+    "请先在官方微信确认是否已成功。解除锁定只清除本机的待确认记录，不会重发。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check whether it succeeded in the official WeChat app first. Unlocking only clears the local review record and does not resubmit."
+          }
+        }
+      }
+    },
+    "微信已接受操作": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat Accepted the Change"
+          }
+        }
+      }
+    },
+    "微信拒绝了操作。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WeChat declined the change."
+          }
+        }
+      }
+    },
+    "未提交。请重新读取详情后再试。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not submitted. Refresh the favorite details and try again."
+          }
+        }
+      }
+    },
+    "写入结果待确认。请在官方微信核对，不要重复提交。": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The result is unknown. Verify it in the official WeChat app before sending again."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

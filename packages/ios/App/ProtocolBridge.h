@@ -55,6 +55,7 @@ XMNativeSession *xm_session_new(const uint8_t *input, size_t len);
 XMNativeSession *xm_session_new_with_installation(const uint8_t *input, size_t len,
                                                    const uint8_t *installation, size_t installation_len);
 XMNativeReply xm_session_call(const XMNativeSession *session, const uint8_t *input, size_t len);
+XMNativeReply xm_session_call_forwarded(const XMNativeSession *session, const uint8_t *input, size_t len);
 /// Separate, bounded JPEG input; returns an owned delivery receipt.
 XMNativeReply xm_session_send_picture(const XMNativeSession *session, const uint8_t *input, size_t len,
                                      const uint8_t *jpeg, size_t jpeg_len);
@@ -73,6 +74,7 @@ XMNativeReply xm_session_send_original_picture(const XMNativeSession *session, c
                                                int32_t journal_fd, const XMFileTransfer *transfer);
 XMNativeReply xm_session_fetch_file_into(const XMNativeSession *session, const uint8_t *input, size_t len, int32_t fd, const XMFileTransfer *transfer);
 XMNativeReply xm_session_fetch_video_into(const XMNativeSession *session, const uint8_t *input, size_t len, int32_t fd, const XMFileTransfer *transfer);
+XMNativeReply xm_session_fetch_favorite_note_media_into(const XMNativeSession *session, const uint8_t *input, size_t len, int32_t fd, const XMFileTransfer *transfer);
 /// 0: unavailable; UINT64_MAX: available, no size announced; otherwise exact bytes.
 uint64_t xm_original_picture_offer(const uint8_t *input, size_t len);
 uint64_t xm_media_prefetch_reservation(const uint8_t *input, size_t len);
@@ -102,6 +104,9 @@ void xm_moments_media_job_free(XMMomentsMediaJob *job);
 XMNativeReply xm_session_publish_moment(const XMNativeSession *session, const uint8_t *control, size_t len,
                                         const uint8_t *const *media_ptrs, const size_t *media_lens,
                                         size_t media_count, const XMFileTransfer *transfer);
+XMNativeReply xm_session_send_favorite_mixed_note(const XMNativeSession *session, const uint8_t *control, size_t len,
+                                                 const uint8_t *const *media_ptrs, const size_t *media_lens,
+                                                 size_t media_count, const XMFileTransfer *transfer);
 XMNativeReply xm_session_fetch_video(const XMNativeSession *session, const uint8_t *input, size_t len);
 XMNativeReply xm_session_send_voice(const XMNativeSession *session, const uint8_t *input, size_t len,
                                     const uint8_t *pcm, size_t pcm_len);
@@ -197,6 +202,7 @@ typedef struct XMConferenceVideo XMConferenceVideo;
 XMConferenceVideo *xm_session_take_conference_video(const XMNativeSession *session, uint64_t generation,
                                                     const uint8_t *id, size_t len);
 size_t xm_conference_video_tracks(const XMConferenceVideo *grid, uint32_t *out, size_t capacity);
+uint8_t xm_conference_video_set_watching(const XMConferenceVideo *grid, uint32_t ticket);
 size_t xm_conference_video_identity(const XMConferenceVideo *grid, uint32_t ticket, uint8_t *out, size_t capacity);
 XMCallVideoPort *xm_conference_video_port(const XMConferenceVideo *grid, uint32_t ticket);
 uint8_t xm_conference_video_failed(const XMConferenceVideo *grid);

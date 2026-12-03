@@ -130,6 +130,47 @@ impl Friends {
         Ok(display)
     }
 
+    pub(crate) fn remember_contact_card(
+        &mut self,
+        account: &str,
+        target: ContactRequestTarget,
+        display_query: String,
+        lease: AccountLease,
+        now: Instant,
+    ) -> anyhow::Result<Value> {
+        self.clear_discovery();
+        anyhow::ensure!(
+            lease.current() && safe_id(&target.username),
+            "Invalid contact card target"
+        );
+        let can_request = target_key(&target.username)
+            .is_some_and(|peer| peer != account.to_lowercase() && !self.attempted.contains(&peer))
+            && !target.ticket.trim().is_empty()
+            && matches!(target.scene, 3 | 17)
+            && self.attempted.len() < MAX_PEERS
+            && self.operations.len() < MAX_OPERATIONS;
+        let reference = if can_request {
+            Some(URL_SAFE_NO_PAD.encode(wechat_protocol::crypto::random::<24>()?))
+        } else {
+            None
+        };
+        let display = json!({
+            "query": display_query,
+            "peer": target.username,
+            "reference": reference,
+            "validForSeconds": if reference.is_some() { VALIDITY.as_secs() } else { 0 },
+        });
+        if let Some(reference) = reference {
+            self.discovery = Some(Discovery {
+                reference,
+                target,
+                fresh_until: now + VALIDITY,
+                lease,
+            });
+        }
+        Ok(display)
+    }
+
     pub(crate) fn admit(
         &mut self,
         account: &str,

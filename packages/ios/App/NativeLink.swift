@@ -54,9 +54,22 @@ final class NativeLink: @unchecked Sendable {
         catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
     }
 
+    func callForwarded(_ object: [String: Any]) async throws -> NativeReply {
+        let request = try JSONSerialization.data(withJSONObject: object)
+        do { return try await session.callForwarded(request, as: NativeReply.self) }
+        catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
+    }
+
     func publishMoment(_ object: [String: Any], media: [Data], signal: FileTransferSignal? = nil) async throws -> NativeReply {
         let request = try JSONSerialization.data(withJSONObject: object)
         do { return try await session.publishMoment(request, media: media, as: NativeReply.self, signal: signal) }
+        catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
+        catch RustSession.OperationError.unavailable { throw NativeIssue.unavailable }
+    }
+
+    func sendFavoriteMixedNote(control: [String: Any], media: [Data], signal: FileTransferSignal) async throws -> NativeReply {
+        let request = try JSONSerialization.data(withJSONObject: control)
+        do { return try await session.sendFavoriteMixedNote(request, media: media, as: NativeReply.self, signal: signal) }
         catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
         catch RustSession.OperationError.unavailable { throw NativeIssue.unavailable }
     }
@@ -151,7 +164,8 @@ final class NativeLink: @unchecked Sendable {
     func takePushEvents(generation: UInt64) -> ForegroundPushSnapshot? {
         session.takePushEvents(generation: generation).map {
             .init(state: $0.state, messagesPending: $0.messagesPending,
-                  contactsPending: $0.contactsPending, catchUpPending: $0.catchUpPending)
+                  contactsPending: $0.contactsPending, catchUpPending: $0.catchUpPending,
+                  momentsPending: $0.momentsPending)
         }
     }
 

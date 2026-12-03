@@ -173,6 +173,36 @@ extension NativeWorkspace {
             UNNotificationRequest(identifier: "xiaomei.locked-hint.\(Int(now.timeIntervalSince1970))", content: content, trigger: nil)
         )
     }
+
+    func deliverMomentsInteractionNotice(_ items: [MomentInteraction]) {
+        guard UIApplication.shared.isProtectedDataAvailable, !items.isEmpty else { return }
+        let content = UNMutableNotificationContent()
+        if let first = items.first {
+            let resolvedAuthor: String = {
+                if let store = inbox, let chat = store.chats.first(where: { $0.id == first.fromUsername }) {
+                    let title = store.currentTitle(chat)
+                    if !title.isEmpty && title != first.fromUsername { return title }
+                }
+                return first.fallbackAuthor
+            }()
+            if items.count == 1 {
+                content.title = resolvedAuthor
+                if first.kind == 2 && !first.content.isEmpty {
+                    content.body = "\(first.actionSummary)\(first.content)"
+                } else {
+                    content.body = first.actionSummary
+                }
+            } else {
+                content.title = AppLanguage.text("朋友圈新互动")
+                content.body = "\(resolvedAuthor) 等 \(items.count) 条新互动消息"
+            }
+            content.sound = .default
+            let suffix = String(first.id.prefix(16))
+            UNUserNotificationCenter.current().add(
+                UNNotificationRequest(identifier: "xiaomei.moments.\(suffix)", content: content, trigger: nil)
+            )
+        }
+    }
     #endif
 }
 

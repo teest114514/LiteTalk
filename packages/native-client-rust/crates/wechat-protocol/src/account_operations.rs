@@ -1690,6 +1690,129 @@ impl NativeClient {
         .await
     }
 
+    /// Submit one "Pat" (拍一拍) request (`/cgi-bin/micromsg-bin/sendpat`, CGI 849).
+    pub async fn send_pat_guarded<F>(
+        &self,
+        input: crate::pat::SendPatRequestInput,
+        before_submit: F,
+    ) -> Result<crate::pat::SendPatReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.send_pat_guarded_impl(input, before_submit).await
+    }
+
+    /// Submit one type-42 contact card message (`/cgi-bin/micromsg-bin/newsendmsg`, CGI 522).
+    pub async fn send_contact_card_guarded<F>(
+        &self,
+        destination: &str,
+        card_xml: &str,
+        options: TextSendOptions,
+        before_submit: F,
+    ) -> Result<crate::TextSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.send_contact_card_guarded_impl(destination, card_xml, options, before_submit)
+            .await
+    }
+
+    /// Execute one Red Packet (`receivewxhb`/`openwxhb`/`qrydetailwxhb`) or Transfer (`tenpay`) RPC.
+    pub async fn payment_rpc_guarded<F>(
+        &self,
+        cgi: u16,
+        path: &'static str,
+        build: impl FnOnce(&AccountState) -> Result<Vec<u8>> + MaybeSend + 'static,
+        before_submit: F,
+    ) -> Result<crate::payments::PaymentJsonReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.payment_rpc_guarded_impl(cgi, path, build, before_submit)
+            .await
+    }
+
+    pub(super) async fn send_pat_guarded_impl<F>(
+        &self,
+        input: crate::pat::SendPatRequestInput,
+        before_submit: F,
+    ) -> Result<crate::pat::SendPatReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.account_single_rpc_guarded(
+            move |state| {
+                Ok((
+                    849,
+                    Cow::Borrowed("/cgi-bin/micromsg-bin/sendpat"),
+                    crate::pat::send_pat_request(state, &input)?,
+                ))
+            },
+            move |_, reply| crate::pat::decode_send_pat_response(&reply),
+            before_submit,
+        )
+        .await
+    }
+
+    pub(super) async fn send_contact_card_guarded_impl<F>(
+        &self,
+        destination: &str,
+        card_xml: &str,
+        options: TextSendOptions,
+        before_submit: F,
+    ) -> Result<crate::TextSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        let destination_req = destination.to_owned();
+        let destination_dec = destination.to_owned();
+        let card_xml = card_xml.to_owned();
+        let client_message_id = options.client_message_id;
+        self.account_single_rpc_guarded(
+            move |_| {
+                Ok((
+                    522,
+                    Cow::Borrowed("/cgi-bin/micromsg-bin/newsendmsg"),
+                    crate::wire::contact_card_send_request(
+                        &destination_req,
+                        &card_xml,
+                        options.created_at,
+                        options.client_message_id,
+                    )?,
+                ))
+            },
+            move |_, reply| {
+                crate::wire::decode_text_send(&reply, &destination_dec, client_message_id)
+            },
+            before_submit,
+        )
+        .await
+    }
+
+    pub(super) async fn payment_rpc_guarded_impl<F>(
+        &self,
+        cgi: u16,
+        path: &'static str,
+        build: impl FnOnce(&AccountState) -> Result<Vec<u8>> + MaybeSend + 'static,
+        before_submit: F,
+    ) -> Result<crate::payments::PaymentJsonReply>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.account_single_rpc_guarded(
+            move |state| Ok((cgi, Cow::Borrowed(path), build(state)?)),
+            move |_, reply| {
+                if cgi == 385 {
+                    crate::payments::decode_tenpay_response(&reply)
+                } else {
+                    crate::payments::decode_hongbao_response(&reply)
+                }
+            },
+            before_submit,
+        )
+        .await
+    }
+
     /// Execute one call request using this client's account. No automatic retry.
     pub async fn call_rpc(
         &self,

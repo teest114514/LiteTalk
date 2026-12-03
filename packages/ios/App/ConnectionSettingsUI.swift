@@ -833,6 +833,9 @@ private struct MediaDownloadSettings: View {
                         Text("每次连接最多自动下载 64 MiB，内存暂存上限为 32 MiB。本机磁盘缓存可重复使用，但不是长期备份。")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
+                    Section("转账签名密钥 (本机 Keychain)") {
+                        WCPaySignKeySettingsRow()
+                    }
                 }
             } else {
                 ContentUnavailableView("账户已断开", systemImage: "lock")

@@ -411,6 +411,20 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 recalls.push(json!({"threadID":msg.peer, "serverOrLocalID":recall}));
                 continue;
             }
+            if let Some((notice_type, body, pat)) = message_projection::pat_notice(&msg, account) {
+                if let Some(id) = msg.server_message_id.as_deref() {
+                    messages.push(json!({
+                        "id": id,
+                        "threadID": msg.peer,
+                        "body": body,
+                        "outgoing": false,
+                        "timestamp": msg.created_at,
+                        "systemNoticeType": notice_type,
+                        "patNotice": pat,
+                    }));
+                    continue;
+                }
+            }
             if message_projection::possible_recall(&msg) {
                 quote_blocked.insert(msg.peer.clone());
             }
@@ -593,6 +607,10 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                                     );
                                 }
                             }
+                        }
+                        if let Some(card) = message_projection::payment_card(&msg, account, subtype)
+                        {
+                            row["applicationMessage"]["paymentCard"] = card;
                         }
                     }
                     emit(row);
@@ -1117,10 +1135,9 @@ mod tests {
             serde_json::from_slice(&decode_page(&packet, &[], "self").unwrap()).unwrap();
         let rows = projected["messages"].as_array().unwrap();
         assert_eq!(rows.len(), 3);
-        assert_eq!(
-            rows[0]["attachedContact"],
-            json!({"username":"sample_user", "nickname":"Sample & Friend"})
-        );
+        assert_eq!(rows[0]["attachedContact"]["username"], "sample_user");
+        assert_eq!(rows[0]["attachedContact"]["nickname"], "Sample & Friend");
+        assert_eq!(rows[0]["attachedContact"]["canAddFriend"], true);
         assert_eq!(rows[0]["body"], "联系人名片");
         assert_eq!(rows[1]["groupSenderID"], "wxid_member");
         assert_eq!(rows[1]["threadID"], "group@chatroom");
@@ -1173,8 +1190,12 @@ mod tests {
         let page: Value = serde_json::from_slice(&data).unwrap();
         assert_eq!(page["cursor"], json!([]));
         assert_eq!(
-            page["messages"][0]["attachedContact"],
-            json!({"username":"sample_user","nickname":"Sample & Friend"})
+            page["messages"][0]["attachedContact"]["username"],
+            "sample_user"
+        );
+        assert_eq!(
+            page["messages"][0]["attachedContact"]["nickname"],
+            "Sample & Friend"
         );
         assert_eq!(page["messages"][0]["groupSenderID"], "wxid_member");
         assert_eq!(page["messages"][1]["attachedVideo"]["seconds"], 5);
@@ -1312,12 +1333,7 @@ mod tests {
         ]) {
             assert_eq!(row["body"], body);
             assert!(row.get("attachedLink").is_none());
-            for private in [
-                "private-transfer",
-                "private-url",
-                "private-memo",
-                "expansionPacket",
-            ] {
+            for private in ["private-transfer", "private-url", "expansionPacket"] {
                 assert!(!row.to_string().contains(private));
             }
         }

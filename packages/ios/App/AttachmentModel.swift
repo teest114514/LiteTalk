@@ -1567,7 +1567,7 @@ enum SentMediaSource: Sendable {
 }
 
 enum DownloadCacheCategory: String, CaseIterable, Codable, Sendable, Identifiable {
-    case pictures, videos, files, voice, stickers, uncategorized, avatars, temporary
+    case pictures, videos, files, voice, stickers, forwarded, uncategorized, avatars, temporary
 
     var id: Self { self }
     var title: String {
@@ -1577,6 +1577,7 @@ enum DownloadCacheCategory: String, CaseIterable, Codable, Sendable, Identifiabl
         case .files: AppLanguage.text("文件")
         case .voice: AppLanguage.text("语音")
         case .stickers: AppLanguage.text("表情")
+        case .forwarded: AppLanguage.text("合并转发媒体")
         case .uncategorized: AppLanguage.text("旧版未分类缓存")
         case .avatars: AppLanguage.text("头像")
         case .temporary: AppLanguage.text("遗留临时文件")
@@ -1591,12 +1592,13 @@ enum DownloadCacheCategory: String, CaseIterable, Codable, Sendable, Identifiabl
         case .files: 1 << 0
         case .voice: 1 << 8
         case .stickers: (1 << 9) | (1 << 10)
-        case .uncategorized, .avatars, .temporary: 0
+        case .forwarded, .uncategorized, .avatars, .temporary: 0
         }
     }
 
     static func fromVariant(_ variant: String) -> Self {
         let name = variant.hasPrefix("quote-") ? String(variant.dropFirst(6)) : variant
+        if name.hasPrefix("forwarded-") { return .forwarded }
         if name.hasPrefix("picture") || name == "sent-picture" { return .pictures }
         if name.hasPrefix("video") || name == "channels-video" || name.hasPrefix("sent-video") { return .videos }
         if name.hasPrefix("voice") || name == "sent-voice" { return .voice }
@@ -1675,6 +1677,13 @@ actor AccountMediaCache {
         let root = try testRoot ?? FileManager.default.url(for: .applicationSupportDirectory,
             in: .userDomainMask, appropriateFor: nil, create: false)
         return root.appendingPathComponent("XiaoeMeiKeptMedia-v1", isDirectory: true)
+            .appendingPathComponent(account, isDirectory: true)
+    }
+
+    private func persistentFolder(_ account: String) throws -> URL {
+        let root = try testRoot ?? FileManager.default.url(for: .applicationSupportDirectory,
+            in: .userDomainMask, appropriateFor: nil, create: false)
+        return root.appendingPathComponent("XiaoeMeiPersistentMedia-v1", isDirectory: true)
             .appendingPathComponent(account, isDirectory: true)
     }
 
@@ -1795,14 +1804,14 @@ actor AccountMediaCache {
         return Self.date(info.st_mtimespec)
     }
 
-    private func entry(_ slot: Slot, formats: Set<String>, cap: UInt64, kept: Bool = false) -> (URL, Receipt, Date)? {
+    private func entry(_ slot: Slot, formats: Set<String>, cap: UInt64, kept: Bool = false, persistent: Bool = false) -> (URL, Receipt, Date)? {
         guard !Task.isCancelled,
-              let root = try? (kept ? keptFolder(slot.account) : folder(slot.account)) else { return nil }
+              let root = try? (persistent ? persistentFolder(slot.account) : (kept ? keptFolder(slot.account) : folder(slot.account))) else { return nil }
         let dir = root.appendingPathComponent(slot.name)
         guard let info = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
               info.isDirectory == true, info.isSymbolicLink == false else { return nil }
-        guard let (receipt, written) = receipt(in: dir, at: Date(), allowExpired: kept) else {
-            if !kept { indexedRoots.removeValue(forKey: root) }
+        guard let (receipt, written) = receipt(in: dir, at: Date(), allowExpired: kept || persistent) else {
+            if !kept && !persistent { indexedRoots.removeValue(forKey: root) }
             return nil
         }
         guard receipt.bytes <= cap, formats.contains(receipt.format) else { return nil }
@@ -1885,6 +1894,23 @@ actor AccountMediaCache {
         return data
     }
 
+    func loadPersistent(_ slot: Slot, format: String, maximum: Int) -> Data? {
+        guard maximum > 0, maximum <= 32 * 1024 * 1024,
+              let (path, info, _) = entry(slot, formats: [format], cap: UInt64(maximum), persistent: true),
+              let handle = open(path, count: info.bytes),
+              let data = try? handle.read(upToCount: Int(info.bytes) + 1), data.count == Int(info.bytes),
+              MCPFileIdentity.digest(data) == info.sha256, !Task.isCancelled else { return nil }
+        return data
+    }
+
+    func savePersistent(_ slot: Slot, data: Data, format: String) {
+        guard (1...32 * 1024 * 1024).contains(data.count) else { return }
+        try? write(slot, bytes: UInt64(data.count), format: format, persistent: true) { output in
+            try output.write(contentsOf: data)
+            return MCPFileIdentity.digest(data)
+        }
+    }
+
     func restore(_ slot: Slot, to staging: AttachmentStaging, formats: Set<String>) -> Receipt? {
         guard staging.currentBytes == 0 else { return nil }
         for kept in [true, false] {
@@ -1926,21 +1952,21 @@ actor AccountMediaCache {
         }
     }
 
-    private func write(_ slot: Slot, bytes: UInt64, format: String, kept: Bool = false,
+    private func write(_ slot: Slot, bytes: UInt64, format: String, kept: Bool = false, persistent: Bool = false,
                        copy: (FileHandle) throws -> String) throws {
         try Task.checkCancellation()
         guard (1...AttachedFile.maxDownloadBytes).contains(bytes) else { throw FileChoiceError.tooLarge }
         let limit = byteLimit(slot.account)
-        guard kept || bytes <= limit else { return }
-        let directory = try kept ? keptFolder(slot.account) : folder(slot.account)
+        guard kept || persistent || bytes <= limit else { return }
+        let directory = try persistent ? persistentFolder(slot.account) : (kept ? keptFolder(slot.account) : folder(slot.account))
         let manager = FileManager.default
         try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: attributes)
         let index: MediaCacheIndex?
-        if kept {
+        if kept || persistent {
             var backupRoot = directory.deletingLastPathComponent()
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
-            try backupRoot.setResourceValues(values)
+            try? backupRoot.setResourceValues(values)
             index = nil
         } else {
             do { index = try self.index(directory) }
@@ -1972,7 +1998,7 @@ actor AccountMediaCache {
         #endif
         try Task.checkCancellation()
         let target = directory.appendingPathComponent(slot.name)
-        if kept {
+        if kept || persistent {
             if manager.fileExists(atPath: target.path) {
                 _ = try manager.replaceItemAt(target, withItemAt: temporary)
             } else {
@@ -2098,8 +2124,22 @@ actor AccountMediaCache {
         try? folder(Slot.hash(Data(account.utf8)))
     }
 
+    func persistentStorageDirectory(account: String) -> URL? {
+        try? persistentFolder(Slot.hash(Data(account.utf8)))
+    }
+
     func storageUsage(account: String) -> LocalStorageFootprint? {
-        storageDirectory(account: account).flatMap { LocalStorageFootprint.read(at: $0) }
+        var total = LocalStorageFootprint()
+        var any = false
+        if let reg = storageDirectory(account: account).flatMap({ LocalStorageFootprint.read(at: $0) }) {
+            total.merge(reg)
+            any = true
+        }
+        if let per = persistentStorageDirectory(account: account).flatMap({ LocalStorageFootprint.read(at: $0) }) {
+            total.merge(per)
+            any = true
+        }
+        return any ? total : nil
     }
 
     private func categoryOfCacheEntry(_ item: URL) -> (DownloadCacheCategory, UInt64)? {
@@ -2111,14 +2151,15 @@ actor AccountMediaCache {
     }
 
     func categoryBytes(account: String) -> [DownloadCacheCategory: UInt64] {
-        guard let root = storageDirectory(account: account),
-              let info = try? root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
-              info.isDirectory == true, info.isSymbolicLink == false,
-              let entries = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-        else { return [:] }
         var totals: [DownloadCacheCategory: UInt64] = [:]
-        for item in entries {
-            if let (category, bytes) = categoryOfCacheEntry(item) { totals[category, default: 0] += bytes }
+        for root in [storageDirectory(account: account), persistentStorageDirectory(account: account)].compactMap({ $0 }) {
+            guard let info = try? root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  info.isDirectory == true, info.isSymbolicLink == false,
+                  let entries = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            else { continue }
+            for item in entries {
+                if let (category, bytes) = categoryOfCacheEntry(item) { totals[category, default: 0] += bytes }
+            }
         }
         return totals
     }
@@ -2126,33 +2167,36 @@ actor AccountMediaCache {
     func clear(account: String, preserving slots: [Slot] = [], category: DownloadCacheCategory? = nil) -> Bool {
         let accountKey = Slot.hash(Data(account.utf8))
         let retained = Set(slots.lazy.filter { $0.account == accountKey }.map(\.name))
-        do {
-            let root = try folder(accountKey)
+        let clearRoot: (URL, Bool) -> Bool = { root, hasIndex in
             let manager = FileManager.default
-            indexedRoots.removeValue(forKey: root)
+            if hasIndex { self.indexedRoots.removeValue(forKey: root) }
             if retained.isEmpty && category == nil {
-                try manager.removeItem(at: root)
-                return true
+                do { try manager.removeItem(at: root); return true }
+                catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile { return true }
+                catch { return false }
             }
-            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-            let values = try root.resourceValues(forKeys: keys)
-            guard values.isDirectory == true, values.isSymbolicLink == false else { return false }
+            guard let values = try? root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink == false,
+                  let contents = try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else {
+                return !manager.fileExists(atPath: root.path)
+            }
             var complete = true
-            for item in try manager.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            for item in contents
                 where item.lastPathComponent != MediaCacheIndex.directoryName && !retained.contains(item.lastPathComponent) {
-                if let category, categoryOfCacheEntry(item)?.0 != category { continue }
+                if let category, self.categoryOfCacheEntry(item)?.0 != category { continue }
                 do { try manager.removeItem(at: item) }
                 catch let error as CocoaError where error.code == .fileNoSuchFile { continue }
                 catch { complete = false }
             }
-            // Reconcile retained media and remove stale rows on the same clear.
-            if manager.fileExists(atPath: root.appendingPathComponent(MediaCacheIndex.directoryName).path) {
-                _ = try? index(root)
+            if hasIndex && manager.fileExists(atPath: root.appendingPathComponent(MediaCacheIndex.directoryName).path) {
+                _ = try? self.index(root)
             }
             return complete
-        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
-            return true
-        } catch { return false }
+        }
+        var ok = true
+        if let reg = try? folder(accountKey) { ok = clearRoot(reg, true) && ok }
+        if let per = try? persistentFolder(accountKey) { ok = clearRoot(per, false) && ok }
+        return ok
     }
 }
 

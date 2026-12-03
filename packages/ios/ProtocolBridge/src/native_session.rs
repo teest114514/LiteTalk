@@ -106,24 +106,125 @@ impl ConnectionStep {
     }
 }
 
+fn is_transient_transport_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        if let Some(transport) = cause.downcast_ref::<TransportError>() {
+            return matches!(
+                transport,
+                TransportError::Disconnected
+                    | TransportError::Interrupted
+                    | TransportError::Timeout
+            );
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            return matches!(
+                io.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+            );
+        }
+        let message = cause.to_string();
+        matches!(
+            message.as_str(),
+            "MMTLS deadline exceeded"
+                | "MMTLS connection closed"
+                | "Server returned MMTLS alert"
+                | "Empty transport stream read"
+                | "Unexpected MMTLS header"
+                | "Invalid shortlink header"
+                | "Invalid shortlink sequence"
+                | "Shortlink Finished failed"
+        ) || message
+            .strip_prefix("Native shortlink HTTP status ")
+            .and_then(|s| s.parse::<u16>().ok())
+            .is_some_and(|status| matches!(status, 408 | 429 | 500 | 502 | 503 | 504))
+    })
+}
+
 fn classify(error: anyhow::Error) -> SessionError {
-    if let Some(reason) = login_lan_error_reason(&error) {
+    classify_error(&error)
+}
+
+fn classify_error(error: &anyhow::Error) -> SessionError {
+    if let Some(reason) = login_lan_error_reason(error) {
         return if reason == "unsupported_transport" {
             SessionError::UnsupportedConfirmation
         } else {
             SessionError::LanConfirmationFailed
         };
     }
-    if is_session_rejected(&error) {
+    if is_session_rejected(error) {
         return SessionError::ServiceRequiresApproval;
     }
-    if matches!(
-        error.downcast_ref::<TransportError>(),
-        Some(TransportError::Disconnected | TransportError::Interrupted | TransportError::Timeout)
-    ) {
+    if is_transient_transport_error(error) {
         return SessionError::TransportUnavailable;
     }
     SessionError::Rejected
+}
+
+fn qr_begin_diagnostic(error: &anyhow::Error, failure: SessionError) -> String {
+    if let Some(rejected) = ServiceRejected::find(error) {
+        return format!("AUTH-QR-WX-{}", rejected.code);
+    }
+    for cause in error.chain() {
+        let message = cause.to_string();
+        if let Some(status) = message
+            .strip_prefix("Native shortlink HTTP status ")
+            .and_then(|s| s.parse::<u16>().ok())
+        {
+            return format!("AUTH-QR-HTTP-{status}");
+        }
+        if cause
+            .downcast_ref::<crate::native_transport::EndpointError>()
+            .is_some()
+        {
+            return "AUTH-QR-ROUTE".into();
+        }
+    }
+    match failure {
+        SessionError::TransportUnavailable => "AUTH-QR-NETWORK".into(),
+        SessionError::Terminal => "AUTH-QR-CANCELLED".into(),
+        _ => "AUTH-QR-REPLY".into(),
+    }
+}
+
+fn payment_rpc_error_detail(error: &anyhow::Error) -> String {
+    if let Some(rejected) = ServiceRejected::find(error) {
+        return format!("service_code_{}", rejected.code);
+    }
+    if error
+        .chain()
+        .any(|cause| cause.to_string().contains("Unsupported native route"))
+    {
+        return "unsupported_route".into();
+    }
+    if let Some(transport) = error.downcast_ref::<TransportError>() {
+        return match transport {
+            TransportError::Timeout => "transport_timeout".into(),
+            TransportError::Disconnected | TransportError::Interrupted => {
+                "transport_unavailable".into()
+            }
+            _ => "transport_error".into(),
+        };
+    }
+    let summary = error
+        .to_string()
+        .lines()
+        .next()
+        .unwrap_or("rpc_failed")
+        .trim()
+        .to_owned();
+    if summary.is_empty() {
+        "rpc_failed".into()
+    } else {
+        summary.chars().take(120).collect()
+    }
 }
 
 fn classify_sticker_library(error: anyhow::Error) -> SessionError {
@@ -228,7 +329,7 @@ async fn prepare_restored_connection(
         match heartbeat(cursor).await {
             Ok(()) if !call_policy_missing => return Ok(()),
             Ok(()) => verified_cursor = Some(cursor),
-            Err(SessionError::ServiceRequiresApproval) => {}
+            Err(SessionError::ServiceRequiresApproval | SessionError::Rejected) => {}
             Err(error) => return Err((error, ConnectionStep::RestoreHeartbeat)),
         }
     }
@@ -315,12 +416,30 @@ impl NativeConnector {
     /// Make one request for a private user-approved QR challenge. This
     /// initial request is never retried on failure.
     pub async fn request_pairing(self, label: &str) -> Result<NativePairing, SessionError> {
+        self.request_pairing_diagnosed(label)
+            .await
+            .map_err(|(error, _)| error)
+    }
+
+    pub(crate) async fn request_pairing_diagnosed(
+        self,
+        label: &str,
+    ) -> Result<NativePairing, (SessionError, String)> {
         let client = NativeClient::with_transport(self.options.clone(), self.transport.clone())
-            .map_err(|_| SessionError::InvalidConfiguration)?;
+            .map_err(|_| {
+                (
+                    SessionError::InvalidConfiguration,
+                    "AUTH-QR-CONFIG".to_string(),
+                )
+            })?;
         let attempt = client
             .start_qr_login_async(self.device, label)
             .await
-            .map_err(classify)?;
+            .map_err(|error| {
+                let failure = classify_error(&error);
+                let diagnostic = qr_begin_diagnostic(&error, failure);
+                (failure, diagnostic)
+            })?;
         Ok(NativePairing {
             client,
             options: self.options,
@@ -911,6 +1030,7 @@ impl RecallOutcome {
 /// The caller also owns the durable outbox; this session admits a client ID at
 /// most once, even if a submitted operation has an ambiguous result.
 pub struct NativeSession {
+    favorites_writes: HashSet<String>,
     client: NativeClient,
     transport: ProtocolTransport,
     expected_account: String,
@@ -979,6 +1099,7 @@ impl NativeSession {
             transport,
             expected_account: expected.into(),
             sticker_library: crate::sticker_library::Library::default(),
+            favorites_writes: HashSet::new(),
             moments: crate::moments::State::default(),
             moments_http_profile,
             attempted_send: HashSet::new(),
@@ -1001,6 +1122,40 @@ impl NativeSession {
             outgoing_calls: HashSet::new(),
             avatar_room: None,
             direct_cdn: None,
+        })
+    }
+
+    /// Lightweight, lock-free clone for concurrent read-only media downloads.
+    pub(crate) fn media_view(&self) -> Result<Self, SessionError> {
+        self.ensure_identity()?;
+        Ok(Self {
+            client: self.client.clone(),
+            transport: self.transport.clone(),
+            expected_account: self.expected_account.clone(),
+            direct_cdn: self.direct_cdn.clone(),
+            moments_http_profile: self.moments_http_profile.clone(),
+            sticker_library: crate::sticker_library::Library::default(),
+            favorites_writes: HashSet::new(),
+            moments: crate::moments::State::default(),
+            attempted_send: HashSet::new(),
+            completed_files: crate::file_send_reuse::CompletedFiles::default(),
+            attempted_recall: HashSet::new(),
+            friends: crate::friends::Friends::default(),
+            friend_accepts: crate::friend_inbox::Attempts::default(),
+            contact_remarks: crate::contact_remark::State::default(),
+            contact_privacy: crate::contact_privacy::State::default(),
+            contact_removals: crate::contact_removal::State::default(),
+            group_creations: crate::group_creation::State::default(),
+            group_management: crate::group_management::State::default(),
+            thread_preferences: crate::thread_preferences::State::default(),
+            read_notifications: crate::read_sync::State::default(),
+            call_notice_nonce: None,
+            call_actions: None,
+            voice_call: None,
+            ringing_call: None,
+            incoming_auth: Default::default(),
+            outgoing_calls: HashSet::new(),
+            avatar_room: None,
         })
     }
 
@@ -2568,6 +2723,17 @@ impl NativeSession {
         .await
         .map_err(|_| SessionError::TransportUnavailable)?
         .map_err(|_| SessionError::MediaUnavailable)
+    }
+
+    pub(crate) fn prepare_library_asset(
+        &self,
+        asset: crate::sticker_library::Asset,
+    ) -> Result<crate::sticker_library::PreparedLibraryAsset, SessionError> {
+        self.ensure_identity()?;
+        self.client.account_lease().map_err(classify)?;
+        self.sticker_library
+            .prepare_asset(&self.client, &self.transport, asset)
+            .map_err(|_| SessionError::MediaUnavailable)
     }
 
     pub(crate) async fn sticker_library_asset(
@@ -5812,6 +5978,535 @@ impl NativeSession {
 
     /// The app durably claims an accepted local outbox row before calling.
     /// Its recorded source ID and timestamp supply the local fields expected
+    pub(crate) async fn send_pat(
+        &mut self,
+        chat_username: String,
+        patted_username: String,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        if !valid_account(&chat_username)
+            || chat_username.chars().any(char::is_whitespace)
+            || !valid_account(&patted_username)
+            || patted_username.chars().any(char::is_whitespace)
+        {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let lease = self.client.account_lease().map_err(classify)?;
+        if !lease.current() || !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let client_message_id = format!("{}_{}_{}", self.expected_account, patted_username, now_ms);
+        let input = wechat_protocol::pat::SendPatRequestInput {
+            chat_username,
+            patted_username,
+            client_message_id,
+            scene: 0,
+        };
+        let reply = self
+            .client
+            .send_pat_guarded(input, move || {
+                if lease.current()
+                    && allowed.load(Ordering::Acquire)
+                    && scope.load(Ordering::Acquire)
+                {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Pat authorization has ended")
+                        .context(NativeRequestNotSubmitted))
+                }
+            })
+            .await
+            .map_err(classify)?;
+        self.ensure_identity()?;
+        Ok(serde_json::json!({
+            "kind": "pat_sent",
+            "patReply": {
+                "serviceCode": reply.service_code,
+                "patSuffix": reply.pat_suffix,
+                "serverMessageId": reply.server_message_id.map(|v| v.to_string()),
+            }
+        }))
+    }
+
+    pub(crate) async fn send_contact_card(
+        &mut self,
+        recipient: String,
+        contact_username: String,
+        client_id: u32,
+        created_at: u32,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        if !valid_account(&recipient)
+            || recipient.chars().any(char::is_whitespace)
+            || wechat_protocol::ordinary_identity(&contact_username).is_err()
+            || client_id == 0
+            || created_at == 0
+        {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let lookup = self
+            .client
+            .lookup_contacts(&[contact_username.clone()])
+            .await
+            .map_err(classify)?;
+        self.ensure_identity()?;
+        let Some(record) = lookup
+            .contacts
+            .into_iter()
+            .find(|c| c.username == contact_username)
+        else {
+            return Err(SessionError::InvalidPage);
+        };
+        let card_xml = wechat_media::message_cards::build_shared_contact_xml(
+            &record.username,
+            record.nickname.as_deref().unwrap_or(&record.username),
+            record.alias.as_deref().unwrap_or(""),
+            record.large_avatar_url.as_deref().unwrap_or(""),
+            record.small_avatar_url.as_deref().unwrap_or(""),
+            "",
+        )
+        .ok_or(SessionError::InvalidConfiguration)?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        if !lease.current() || !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        let options = wechat_protocol::TextSendOptions {
+            client_message_id: client_id,
+            created_at,
+            source: None,
+        };
+        let reply = self
+            .client
+            .send_contact_card_guarded(&recipient, &card_xml, options, move || {
+                if lease.current()
+                    && allowed.load(Ordering::Acquire)
+                    && scope.load(Ordering::Acquire)
+                {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Contact card authorization has ended")
+                        .context(NativeRequestNotSubmitted))
+                }
+            })
+            .await
+            .map_err(classify)?;
+        self.ensure_identity()?;
+        Ok(serde_json::json!({
+            "kind": "contact_card_sent",
+            "serverID": reply.server_message_id,
+            "accepted": reply.accepted,
+            "serviceCode": reply.item_code,
+        }))
+    }
+
+    pub(crate) async fn prepare_card_friend(
+        &mut self,
+        peer: String,
+        message_id: String,
+        packet_b64: String,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        self.ensure_identity()?;
+        let packet = STANDARD
+            .decode(&packet_b64)
+            .map_err(|_| SessionError::InvalidConfiguration)?;
+        if packet.is_empty() || packet.len() > crate::pictures::MAX_PACKET {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let msg = wire::decode_add_message(&packet, &self.expected_account)
+            .map_err(|_| SessionError::InvalidConfiguration)?;
+        if msg.peer != peer
+            || msg.server_message_id.as_deref() != Some(message_id.as_str())
+            || !matches!(msg.message_type, 42 | 66 | 67)
+        {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let raw = msg
+            .content_text
+            .as_deref()
+            .ok_or(SessionError::InvalidPage)?;
+        let content = crate::message_projection::group_sender(&msg, &self.expected_account)
+            .and_then(|sender| raw.strip_prefix(sender)?.strip_prefix(":\n"))
+            .unwrap_or(raw);
+        let (card, ticket) = wechat_media::message_cards::parse_shared_contact_ticket(content)
+            .ok_or(SessionError::InvalidPage)?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        if !lease.current() || !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        if let Some(ticket) = ticket {
+            let query = card.alias.clone().unwrap_or_else(|| card.username.clone());
+            let discovery = self
+                .friends
+                .remember_contact_card(
+                    &self.expected_account,
+                    wechat_protocol::ContactRequestTarget {
+                        username: card.username,
+                        ticket,
+                        scene: 17,
+                    },
+                    query,
+                    lease,
+                    std::time::Instant::now(),
+                )
+                .map_err(|_| SessionError::InvalidPage)?;
+            return Ok(serde_json::json!({
+                "kind": "discovery",
+                "discovery": discovery,
+            }));
+        }
+        let query = card
+            .alias
+            .filter(|a| crate::friends::valid_query(a))
+            .unwrap_or(card.username);
+        if !crate::friends::valid_query(&query) {
+            return Ok(serde_json::json!({
+                "kind": "error",
+                "error": "rejected",
+            }));
+        }
+        let found = match self.client.search_contact(&query).await {
+            Ok(found) => found,
+            Err(error)
+                if error
+                    .downcast_ref::<wechat_protocol::ServiceRejected>()
+                    .is_some() =>
+            {
+                return Ok(serde_json::json!({
+                    "kind": "error",
+                    "error": "rejected",
+                }));
+            }
+            Err(error) => return Err(classify(error)),
+        };
+        self.ensure_identity()?;
+        let discovery = self
+            .friends
+            .remember(
+                &self.expected_account,
+                found,
+                lease,
+                std::time::Instant::now(),
+            )
+            .map_err(|_| SessionError::InvalidPage)?;
+        Ok(serde_json::json!({
+            "kind": "discovery",
+            "discovery": discovery,
+        }))
+    }
+
+    pub(crate) async fn red_packet_rpc(
+        &mut self,
+        op: &str,
+        peer: String,
+        message_id: String,
+        packet_b64: String,
+        timing_identifier: Option<String>,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        self.ensure_identity()?;
+        let packet = STANDARD
+            .decode(&packet_b64)
+            .map_err(|_| SessionError::InvalidConfiguration)?;
+        if packet.is_empty() || packet.len() > crate::pictures::MAX_PACKET {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let (send_id, channel_id, native_url, payment_key) =
+            crate::message_projection::extract_red_packet_params(
+                &packet,
+                &self.expected_account,
+                &peer,
+                &message_id,
+            )
+            .ok_or(SessionError::InvalidConfiguration)?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        if !lease.current() || !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        let is_group = peer.ends_with("@chatroom") || peer.ends_with("@im.chatroom");
+        let (cgi, path): (u16, &'static str) = match op {
+            "check" => (1581, "/cgi-bin/mmpay-bin/receivewxhb"),
+            "open" => (1685, "/cgi-bin/mmpay-bin/openwxhb"),
+            "detail" => (1585, "/cgi-bin/mmpay-bin/qrydetailwxhb"),
+            _ => return Err(SessionError::InvalidConfiguration),
+        };
+        let peer_req = peer.clone();
+        let timing = timing_identifier.unwrap_or_default();
+        let op_owned = op.to_owned();
+        let reply = match self
+            .client
+            .payment_rpc_guarded(
+                cgi,
+                path,
+                move |state| match op_owned.as_str() {
+                    "check" => wechat_protocol::payments::hongbao_receive_request(
+                        state,
+                        &send_id,
+                        &channel_id,
+                        &native_url,
+                        &peer_req,
+                        is_group.then_some(peer_req.as_str()),
+                    ),
+                    "open" => wechat_protocol::payments::hongbao_open_request(
+                        state,
+                        &send_id,
+                        &channel_id,
+                        &native_url,
+                        &peer_req,
+                        &timing,
+                    ),
+                    _ => wechat_protocol::payments::hongbao_detail_request(
+                        state,
+                        &send_id,
+                        &channel_id,
+                        &native_url,
+                    ),
+                },
+                move || {
+                    if lease.current()
+                        && allowed.load(Ordering::Acquire)
+                        && scope.load(Ordering::Acquire)
+                    {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("Red packet authorization ended")
+                            .context(NativeRequestNotSubmitted))
+                    }
+                },
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                if is_session_rejected(&error) {
+                    return Err(SessionError::ServiceRequiresApproval);
+                }
+                return Ok(serde_json::json!({
+                    "kind": "error",
+                    "error": payment_rpc_error_detail(&error),
+                }));
+            }
+        };
+        self.ensure_identity()?;
+        Ok(serde_json::json!({
+            "kind": "payment_reply",
+            "paymentKey": payment_key,
+            "paymentReply": reply.json,
+        }))
+    }
+
+    pub(crate) async fn transfer_rpc(
+        &mut self,
+        op: &str,
+        peer: String,
+        message_id: String,
+        packet_b64: String,
+        signing_key: Option<String>,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        self.ensure_identity()?;
+        let resolved_key = signing_key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| !k.is_empty())
+            .or_else(|| {
+                std::env::var("XIAOMEI_WCPAY_SIGN_KEY")
+                    .ok()
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty())
+            })
+            .unwrap_or_else(|| wechat_protocol::payments::DEFAULT_WCPAY_SIGN_KEY.to_owned());
+        let packet = STANDARD
+            .decode(&packet_b64)
+            .map_err(|_| SessionError::InvalidConfiguration)?;
+        if packet.is_empty() || packet.len() > crate::pictures::MAX_PACKET {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let (_trans_id, transfer_id, invalid_time, _other_party, transfer_attach, payment_key) =
+            crate::message_projection::extract_transfer_params(
+                &packet,
+                &self.expected_account,
+                &peer,
+                &message_id,
+            )
+            .ok_or(SessionError::InvalidConfiguration)?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        if !lease.current() || !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire) {
+            return Err(SessionError::Terminal);
+        }
+        let action_op = match op {
+            "query" => None,
+            "confirm" => Some(wechat_protocol::payments::TransferActionOp::Confirm),
+            "refuse" => Some(wechat_protocol::payments::TransferActionOp::Refuse),
+            _ => return Err(SessionError::InvalidConfiguration),
+        };
+        let is_group = peer.ends_with("@chatroom") || peer.ends_with("@im.chatroom");
+        let group_username = is_group.then_some(peer);
+        let self_username = self.expected_account.clone();
+        let reply = match self
+            .client
+            .payment_rpc_guarded(
+                385,
+                "/cgi-bin/micromsg-bin/tenpay",
+                move |state| match action_op {
+                    None => wechat_protocol::payments::tenpay_transfer_query_request(
+                        state,
+                        &transfer_id,
+                        invalid_time,
+                        group_username.as_deref(),
+                        transfer_attach.as_deref(),
+                        &resolved_key,
+                    ),
+                    Some(act) => wechat_protocol::payments::tenpay_transfer_action_request(
+                        state,
+                        &transfer_id,
+                        invalid_time,
+                        &self_username,
+                        group_username.as_deref(),
+                        transfer_attach.as_deref(),
+                        act,
+                        &resolved_key,
+                    ),
+                },
+                move || {
+                    if lease.current()
+                        && allowed.load(Ordering::Acquire)
+                        && scope.load(Ordering::Acquire)
+                    {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("Transfer authorization ended")
+                            .context(NativeRequestNotSubmitted))
+                    }
+                },
+            )
+            .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                if is_session_rejected(&error) {
+                    return Err(SessionError::ServiceRequiresApproval);
+                }
+                return Ok(serde_json::json!({
+                    "kind": "error",
+                    "error": payment_rpc_error_detail(&error),
+                }));
+            }
+        };
+        self.ensure_identity()?;
+        Ok(serde_json::json!({
+            "kind": "payment_reply",
+            "paymentKey": payment_key,
+            "paymentReply": reply.json,
+        }))
+    }
+
+    pub(crate) fn prepare_forwarded_media(
+        &self,
+        peer: &str,
+        message_id: &str,
+        packet_b64: &str,
+        item_path: &str,
+        thumbnail: bool,
+    ) -> Result<Result<PreparedForwardedMedia, serde_json::Value>, SessionError> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        self.ensure_identity()?;
+        let packet = STANDARD
+            .decode(packet_b64)
+            .map_err(|_| SessionError::InvalidConfiguration)?;
+        if packet.is_empty() || packet.len() > 1024 * 1024 {
+            return Err(SessionError::InvalidConfiguration);
+        }
+        let Some((data_type, file_ext, title, plans)) = crate::forwarded_card::media_download_plans(
+            &packet,
+            &self.expected_account,
+            peer,
+            message_id,
+            item_path,
+            thumbnail,
+        ) else {
+            return Ok(Err(serde_json::json!({
+                "kind": "error",
+                "error": "no_media_locator",
+            })));
+        };
+        self.client.account_lease().map_err(classify)?;
+        Ok(Ok(PreparedForwardedMedia {
+            client: self.client.clone(),
+            transport: self.transport.clone(),
+            direct_cdn: self.direct_cdn.clone(),
+            data_type,
+            file_ext,
+            title,
+            plans,
+            thumbnail,
+        }))
+    }
+
+    pub(crate) fn prepare_forwarded_avatar(
+        &self,
+        url: String,
+    ) -> Result<PreparedForwardedAvatar, SessionError> {
+        self.ensure_identity()?;
+        let parsed = wechat_protocol::media::validate_avatar_url(&url)
+            .map_err(|_| SessionError::MediaUnavailable)?;
+        if parsed.scheme() != "https" {
+            return Err(SessionError::NotApproved);
+        }
+        Ok(PreparedForwardedAvatar {
+            transport: self.transport.clone(),
+            url,
+        })
+    }
+
+    pub(crate) async fn load_forwarded_media(
+        &mut self,
+        peer: String,
+        message_id: String,
+        packet_b64: String,
+        item_path: String,
+        thumbnail: bool,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        let prepared = match self.prepare_forwarded_media(
+            &peer,
+            &message_id,
+            &packet_b64,
+            &item_path,
+            thumbnail,
+        )? {
+            Ok(job) => job,
+            Err(err_json) => return Ok(err_json),
+        };
+        let (value, _) = prepared.run(None, allowed, scope).await?;
+        self.ensure_identity()?;
+        Ok(value)
+    }
+
+    pub(crate) async fn load_forwarded_avatar(
+        &mut self,
+        url: String,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        let prepared = self.prepare_forwarded_avatar(url)?;
+        prepared.run(allowed, scope).await
+    }
+
     /// by the upstream builder. A service receipt is not a sync cursor.
     pub(crate) async fn recall_once(
         &mut self,
@@ -6259,6 +6954,32 @@ mod tests {
             classify(TransportError::Interrupted.into()),
             SessionError::TransportUnavailable
         );
+        assert_eq!(
+            classify(anyhow::Error::new(TransportError::Timeout).context("wrapped timeout")),
+            SessionError::TransportUnavailable
+        );
+        for transient in [
+            "MMTLS deadline exceeded",
+            "MMTLS connection closed",
+            "Server returned MMTLS alert",
+            "Empty transport stream read",
+            "Native shortlink HTTP status 502",
+            "Native shortlink HTTP status 503",
+        ] {
+            assert_eq!(
+                classify(anyhow::anyhow!(transient)),
+                SessionError::TransportUnavailable,
+                "{transient}"
+            );
+        }
+        assert_eq!(
+            classify(ServiceRejected::new(wechat_protocol::Service::Heartbeat, -1).into()),
+            SessionError::Rejected
+        );
+        assert_eq!(
+            classify(ServiceRejected::new(wechat_protocol::Service::Heartbeat, -13).into()),
+            SessionError::ServiceRequiresApproval
+        );
     }
 
     #[test]
@@ -6343,6 +7064,29 @@ mod tests {
         assert_eq!(
             run(None, false, Err(Terminal), Ok(()), Err(Terminal)),
             (Ok(()), vec!["renew"])
+        );
+        assert_eq!(
+            run(
+                probe,
+                false,
+                Err(SessionError::Rejected),
+                Ok(()),
+                Err(Terminal)
+            ),
+            (Ok(()), vec!["heartbeat", "renew"])
+        );
+        assert_eq!(
+            run(
+                probe,
+                false,
+                Err(SessionError::Rejected),
+                Err(ServiceRequiresApproval),
+                Err(Terminal)
+            ),
+            (
+                Err((ServiceRequiresApproval, RestoreRenew)),
+                vec!["heartbeat", "renew"]
+            )
         );
     }
 
@@ -7989,10 +8733,12 @@ mod tests {
         let rt = runtime();
         let allowed = Arc::new(AtomicBool::new(true));
         let op = "550e8400-e29b-41d4-a716-446655440008";
-        for (pack, resume, status) in [
-            ("unknown.fixture", false, "not_submitted"),
-            ("unknown.fixture", true, "needs_review"),
-            ("../foreign", false, "not_submitted"),
+        for (pack, resume, restore_only, status) in [
+            ("unknown.fixture", false, false, "not_submitted"),
+            ("unknown.fixture", true, false, "needs_review"),
+            ("../foreign", false, false, "not_submitted"),
+            ("unknown.fixture", false, true, "not_submitted"),
+            ("../foreign", false, true, "not_submitted"),
         ] {
             let wire = rt
                 .block_on(session.sticker_pack_archive(
@@ -8000,6 +8746,7 @@ mod tests {
                         pack: pack.into(),
                         operation: op.into(),
                         resume,
+                        restore_only,
                     },
                     allowed.clone(),
                 ))
@@ -9186,5 +9933,247 @@ mod tests {
     }
 }
 
+#[path = "native_session_favorites.rs"]
+mod native_session_favorites;
+pub(crate) use native_session_favorites::{
+    CloudFavoriteBinaryWrite, CloudFavoriteTagIndexTarget, CloudFavoriteWrite,
+    FAVORITE_MIXED_MAX_INPUT, FAVORITE_VIDEO_CAP,
+};
+
 #[path = "native_session_moments.rs"]
 mod moments_runtime;
+
+pub(crate) struct PreparedForwardedMedia {
+    client: NativeClient,
+    transport: ProtocolTransport,
+    direct_cdn: Option<Arc<AtomicBool>>,
+    data_type: u32,
+    file_ext: Option<String>,
+    title: Option<String>,
+    plans: Vec<attachments::DownloadPlan>,
+    thumbnail: bool,
+}
+
+impl PreparedForwardedMedia {
+    pub(crate) async fn run(
+        self,
+        cached_cdn: Option<wechat_protocol::media::CdnConfig>,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<(serde_json::Value, Option<wechat_protocol::media::CdnConfig>), SessionError> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let http = &*self.transport.http;
+        let clock = self.transport.clock.as_ref();
+        let needs_cdn = self
+            .plans
+            .iter()
+            .any(|p| matches!(p, attachments::DownloadPlan::Cdn(_)));
+        let mut fresh_cdn: Option<wechat_protocol::media::CdnConfig> = None;
+        let bound_cdn = if needs_cdn {
+            let config = if let Some(cached) = cached_cdn {
+                Some(cached)
+            } else {
+                let before = current.clone();
+                match self
+                    .client
+                    .cdn_config_guarded(move || {
+                        anyhow::ensure!(before(), "Forwarded media scope ended");
+                        Ok(())
+                    })
+                    .await
+                {
+                    Ok(config) => {
+                        fresh_cdn = Some(config.clone());
+                        Some(config)
+                    }
+                    Err(err) => {
+                        let classified = classify_media_error(err);
+                        if matches!(
+                            classified,
+                            SessionError::Terminal | SessionError::ServiceRequiresApproval
+                        ) {
+                            return Err(classified);
+                        }
+                        None
+                    }
+                }
+            };
+            if let Some(config) = config {
+                if !current() {
+                    return Err(SessionError::Terminal);
+                }
+                let cdn_scope = if let Some(direct_allowed) = self.direct_cdn.clone() {
+                    let lease_cdn = self.client.account_lease().map_err(classify)?;
+                    Some(Arc::new(move || {
+                        lease_cdn.current() && direct_allowed.load(Ordering::Acquire)
+                    }) as CdnFence)
+                } else {
+                    None
+                };
+                Some(
+                    bind_cdn(
+                        config,
+                        std::time::Duration::from_secs(45),
+                        &self.transport,
+                        cdn_scope,
+                    )
+                    .map_err(|_| SessionError::MediaUnavailable)?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut last_reason = "cdn_download_failed";
+        for plan in &self.plans {
+            for attempt in 0..2 {
+                if !current() {
+                    return Err(SessionError::Terminal);
+                }
+                let downloaded = match plan {
+                    attachments::DownloadPlan::Cdn(descriptor) => {
+                        let Some(client) = &bound_cdn else {
+                            last_reason = "cdn_config_unavailable";
+                            break;
+                        };
+                        client
+                            .download_with_progress_async(
+                                descriptor,
+                                client.http.as_ref(),
+                                clock,
+                                |_, _| Ok(()),
+                            )
+                            .await
+                    }
+                    attachments::DownloadPlan::Tp(descriptor) => {
+                        wechat_protocol::media::fetch_tp_media_async(
+                            descriptor,
+                            http,
+                            clock,
+                            |_, _| Ok(()),
+                        )
+                        .await
+                    }
+                };
+                let downloaded = match downloaded {
+                    Ok(media) => media,
+                    Err(err) => {
+                        let classified = classify_media_error(err);
+                        if matches!(
+                            classified,
+                            SessionError::Terminal | SessionError::ServiceRequiresApproval
+                        ) {
+                            return Err(classified);
+                        }
+                        last_reason = "cdn_download_failed";
+                        if attempt == 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            continue;
+                        }
+                        break;
+                    }
+                };
+                if !current() {
+                    return Err(SessionError::Terminal);
+                }
+                if self.data_type == 2 || self.thumbnail {
+                    if let Some(preview_bytes) = pictures::first_preview(&downloaded.bytes) {
+                        return Ok((
+                            serde_json::json!({
+                                "kind": "forwarded_media",
+                                "dataType": self.data_type,
+                                "imagePreview": STANDARD.encode(&preview_bytes),
+                            }),
+                            fresh_cdn,
+                        ));
+                    }
+                    if !downloaded.bytes.starts_with(b"wxgf")
+                        && downloaded.bytes.len() <= 8 * 1024 * 1024
+                        && image::guess_format(&downloaded.bytes).is_ok()
+                    {
+                        return Ok((
+                            serde_json::json!({
+                                "kind": "forwarded_media",
+                                "dataType": self.data_type,
+                                "imagePreview": STANDARD.encode(&downloaded.bytes),
+                            }),
+                            fresh_cdn,
+                        ));
+                    }
+                    last_reason = "image_decode_failed";
+                    break;
+                }
+                if downloaded.bytes.len() > 24 * 1024 * 1024 {
+                    last_reason = "media_too_large";
+                    break;
+                }
+                return Ok((
+                    serde_json::json!({
+                        "kind": "forwarded_media",
+                        "dataType": self.data_type,
+                        "fileExt": self.file_ext,
+                        "title": self.title,
+                        "mediaBytes": STANDARD.encode(&downloaded.bytes),
+                    }),
+                    fresh_cdn,
+                ));
+            }
+        }
+        Ok((
+            serde_json::json!({
+                "kind": "error",
+                "error": last_reason,
+            }),
+            fresh_cdn,
+        ))
+    }
+}
+
+pub(crate) struct PreparedForwardedAvatar {
+    transport: ProtocolTransport,
+    url: String,
+}
+
+impl PreparedForwardedAvatar {
+    pub(crate) async fn run(
+        self,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        for attempt in 0..2 {
+            if !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire) {
+                return Err(SessionError::Terminal);
+            }
+            match wechat_protocol::media::download_advertised_avatar_async(
+                &self.url,
+                self.transport.http.as_ref(),
+            )
+            .await
+            {
+                Ok(bytes) => {
+                    let image = crate::pictures::avatar_thumbnail(&bytes)
+                        .ok_or(SessionError::MediaUnavailable)?;
+                    return Ok(serde_json::json!({
+                        "kind": "forwarded_avatar",
+                        "imagePreview": STANDARD.encode(&image),
+                    }));
+                }
+                Err(_) if attempt == 0 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                }
+                Err(_) => return Err(SessionError::MediaUnavailable),
+            }
+        }
+        Err(SessionError::MediaUnavailable)
+    }
+}

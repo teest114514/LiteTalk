@@ -1253,6 +1253,8 @@ mod push;
 pub use push::AccountPushConnection;
 pub use push::AsyncPushConnection;
 
+#[path = "favorites_account.rs"]
+mod favorites_account;
 #[path = "account_operations.rs"]
 mod operations;
 

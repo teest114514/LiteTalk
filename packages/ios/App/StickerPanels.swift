@@ -152,13 +152,12 @@ struct StickerComposePanel: View {
     var workspace: NativeWorkspace? = nil
     let submit: (OutgoingSticker) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var catalog: [Entry] = []
-    @State private var selected: OutgoingSticker?
-    @State private var showImport = false
-    @State private var showMaker = false
-    @State private var reading = false
-    @State private var message: String?
-    @State private var pending: Task<Void, Never>?
+
+    private enum TrayTab: Hashable {
+        case saved
+        case pack(String)
+        case builtin
+    }
 
     private struct Entry: Identifiable, Sendable {
         let title: String
@@ -166,89 +165,86 @@ struct StickerComposePanel: View {
         var id: String { sticker.id }
     }
 
+    private struct PreviewSelection: Identifiable {
+        let id: String
+        let pack: String?
+    }
+
+    @State private var tab: TrayTab = .builtin
+    @State private var initializedTab = false
+    @State private var catalog: [Entry] = []
+    @State private var savedIDs: [String] = []
+    @State private var savedLoaded = false
+    @State private var savedLimit = 28
+    @State private var addedPacks: [StickerPackRow] = []
+    @State private var packEntries: [String: [StickerPackEntry]] = [:]
+    @State private var cachedBundles: [String: StickerPackBundle] = [:]
+    @State private var loadingTray = false
+    @State private var sendingID: String?
+    @State private var editMode = false
+    @State private var mutating = false
+    @State private var pendingRemoval: String?
+    @State private var previewTarget: PreviewSelection?
+    @State private var showImport = false
+    @State private var showMaker = false
+    @State private var showLibrary = false
+    @State private var reading = false
+    @State private var message: String?
+    @State private var pending: Task<Void, Never>?
+
+    private var isConnected: Bool { workspace?.phase == .connected }
+
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Label(recipient, systemImage: "bubble.left")
-                        .font(.headline)
-                    if let selected {
-                        AnimatedSticker(frames: selected.frames)
-                            .frame(width: 144, height: 144)
-                            .clipShape(RoundedRectangle(cornerRadius: 18))
-                            .frame(maxWidth: .infinity)
-                            .accessibilityLabel("所选表情预览")
-                    }
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 12) {
-                        ForEach(catalog) { entry in
-                            Button {
-                                selected = entry.sticker
-                                message = nil
-                            } label: {
-                                VStack(spacing: 6) {
-                                    AnimatedSticker(frames: entry.sticker.frames, animated: false)
-                                        .frame(height: 64)
-                                        .clipShape(RoundedRectangle(cornerRadius: 9))
-                                    Text(entry.title).font(.caption)
-                                }
-                                .frame(maxWidth: .infinity, minHeight: 88)
-                                .padding(6)
-                                .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
-                                .overlay {
-                                    if selected?.id == entry.id {
-                                        RoundedRectangle(cornerRadius: 12).strokeBorder(.teal, lineWidth: 2)
-                                    }
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(entry.title)
-                            .accessibilityAddTraits(selected?.id == entry.id ? .isSelected : [])
-                        }
-                    }
-                    if let workspace {
-                        NavigationLink {
-                            StickerLibraryPanel(workspace: workspace) { sticker in
-                                selected = sticker
-                                message = nil
-                            }
-                        } label: {
-                            Label("收藏与表情包", systemImage: "heart.square")
-                                .frame(minHeight: 44)
-                        }
-                    }
-                    Button { showMaker = true } label: {
-                        Label("自制表情", systemImage: "sparkles")
-                            .frame(minHeight: 44)
-                    }
-                    .disabled(reading)
-                    Button { showImport = true } label: {
-                        Label(reading ? AppLanguage.text("正在读取…") : AppLanguage.text("从「文件」选取 GIF"), systemImage: "doc.badge.plus")
-                            .frame(minHeight: 44)
-                    }
-                    .disabled(reading)
-                    if simulated {
-                        Text("仅在本机演示，不会上传表情。").font(.footnote).foregroundStyle(.secondary)
-                    }
-                    if let message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+            VStack(spacing: 0) {
+                if isConnected {
+                    collectionTabs
+                    Divider()
                 }
-                .padding(20)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let message {
+                            Text(verbatim: message)
+                                .font(.footnote)
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 14)
+                                .padding(.top, 8)
+                        }
+                        if simulated {
+                            Text("仅在本机演示，不会上传表情。")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 14)
+                        }
+                        trayBody
+                    }
+                    .padding(.vertical, 12)
+                }
+                Divider()
+                bottomBar
             }
-            .navigationTitle("选择表情")
+            .navigationTitle("表情")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
-            .safeAreaInset(edge: .bottom) {
-                Button {
-                    guard let selected, !reading else { return }
-                    self.selected = nil
-                    submit(selected)
-                } label: {
-                    Label(simulated ? AppLanguage.text("本机演示") : AppLanguage.text("发送表情"), systemImage: "arrow.up.circle.fill")
-                        .frame(maxWidth: .infinity, minHeight: 44)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(selected == nil || reading)
-                .padding()
-                .background(.thinMaterial)
+                if tab == .saved, isConnected, !savedIDs.isEmpty {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(editMode ? "完成" : "编辑") {
+                            editMode.toggle()
+                        }
+                        .disabled(mutating || sendingID != nil)
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .onAppear {
+            if !initializedTab {
+                initializedTab = true
+                tab = isConnected ? .saved : .builtin
             }
         }
         .task {
@@ -260,35 +256,493 @@ struct StickerComposePanel: View {
             let entries = await shelf.value
             if !Task.isCancelled { catalog = entries }
         }
-        .sheet(isPresented: $showMaker) {
-            StickerMakerPanel(recipient: recipient, workspace: workspace) { draft in
-                selected = draft
-                message = nil
-                showMaker = false
+        .task(id: isConnected) {
+            if isConnected {
+                await refreshLibrary()
+            } else {
+                savedIDs = []
+                addedPacks = []
+                savedLoaded = false
+                tab = .builtin
             }
         }
-        .fileImporter(isPresented: $showImport, allowedContentTypes: [.gif]) { result in
+        .task(id: tab) {
+            editMode = false
+            if case .pack(let packID) = tab {
+                await loadPackIfNeeded(packID)
+            }
+        }
+        .onChange(of: workspace?.stickerLibraryUpdate) { _, _ in
+            guard isConnected else { return }
+            Task { await refreshLibrary() }
+        }
+        .sheet(isPresented: $showMaker) {
+            StickerMakerPanel(recipient: recipient, workspace: workspace) { draft in
+                showMaker = false
+                submit(draft)
+                dismiss()
+            }
+        }
+        .sheet(isPresented: $showLibrary) {
+            if let workspace {
+                NavigationStack {
+                    StickerLibraryPanel(workspace: workspace, initialTab: .catalog) { draft in
+                        showLibrary = false
+                        submit(draft)
+                        dismiss()
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { showLibrary = false }
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(item: $previewTarget) { target in
+            if let workspace {
+                NavigationStack {
+                    StickerLibraryAssetPanel(
+                        workspace: workspace,
+                        id: target.id,
+                        pack: target.pack,
+                        select: { draft in
+                            previewTarget = nil
+                            submit(draft)
+                            dismiss()
+                        },
+                        canSelect: true,
+                        restoreAdded: target.pack != nil
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { previewTarget = nil }
+                        }
+                    }
+                }
+            }
+        }
+        .alert("从微信收藏中移除此表情？", isPresented: Binding(
+            get: { pendingRemoval != nil },
+            set: { if !$0 { pendingRemoval = nil } }
+        )) {
+            Button("移除", role: .destructive) {
+                if let id = pendingRemoval { mutateSaved(.remove(id)) }
+                pendingRemoval = nil
+            }
+            Button(AppLanguage.text("取消"), role: .cancel) { pendingRemoval = nil }
+        }
+        .fileImporter(isPresented: $showImport, allowedContentTypes: [.gif, .png, .jpeg]) { result in
             switch result {
-            case .success(let url): importGIF(url)
-            case .failure: message = AppLanguage.text("无法读取选中的 GIF。")
+            case .success(let url): importStickerFile(url)
+            case .failure: message = AppLanguage.text("无法读取选中的图片或 GIF。")
             }
         }
         .onDisappear { pending?.cancel() }
     }
 
-    private func importGIF(_ url: URL) {
+    private var collectionTabs: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                tabChip(selected: tab == .saved, title: "收藏", systemImage: "heart.fill", pack: nil) {
+                    tab = .saved
+                }
+                if let workspace {
+                    ForEach(addedPacks) { pack in
+                        tabChip(selected: tab == .pack(pack.id), title: pack.displayTitle, systemImage: nil, pack: (workspace, pack)) {
+                            tab = .pack(pack.id)
+                        }
+                    }
+                }
+                tabChip(selected: tab == .builtin, title: "默认", systemImage: "face.smiling", pack: nil) {
+                    tab = .builtin
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+        }
+    }
+
+    @ViewBuilder
+    private func tabChip(
+        selected: Bool,
+        title: String,
+        systemImage: String?,
+        pack: (NativeWorkspace, StickerPackRow)?,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let (ws, row) = pack {
+                    StickerPackIconView(workspace: ws, packID: row.id, hasIcon: row.hasIcon == true, size: 22)
+                } else if let systemImage {
+                    Image(systemName: systemImage).font(.caption.weight(.semibold))
+                }
+                Text(title).font(.caption.weight(.medium)).lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(selected ? Color.teal.opacity(0.18) : Color.secondary.opacity(0.10), in: Capsule())
+            .foregroundStyle(selected ? Color.teal : Color.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var trayBody: some View {
+        switch tab {
+        case .saved:
+            if let workspace {
+                savedGrid(workspace: workspace)
+            } else {
+                builtinGrid
+            }
+        case .pack(let packID):
+            if let workspace {
+                packGrid(workspace: workspace, packID: packID)
+            } else {
+                builtinGrid
+            }
+        case .builtin:
+            builtinGrid
+        }
+    }
+
+    @ViewBuilder
+    private func savedGrid(workspace: NativeWorkspace) -> some View {
+        if !savedLoaded && loadingTray {
+            ProgressView("正在同步收藏表情…")
+                .frame(maxWidth: .infinity, minHeight: 120)
+        } else if savedIDs.isEmpty {
+            ContentUnavailableView(
+                "还没有收藏表情",
+                systemImage: "heart",
+                description: Text("可以从聊天记录长按/点击表情收藏，或使用下方「自制表情」。")
+            )
+            .frame(maxWidth: .infinity, minHeight: 160)
+        } else {
+            let visible = Array(savedIDs.prefix(savedLimit))
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                ForEach(Array(visible.enumerated()), id: \.element) { index, id in
+                    VStack(spacing: 4) {
+                        ZStack(alignment: .topTrailing) {
+                            Button {
+                                if editMode {
+                                    previewTarget = PreviewSelection(id: id, pack: nil)
+                                } else {
+                                    Task { await sendLibrarySticker(id: id, pack: nil) }
+                                }
+                            } label: {
+                                StickerGridTile(workspace: workspace, id: id, pack: nil, restoreAdded: false)
+                                    .overlay {
+                                        if sendingID == id {
+                                            RoundedRectangle(cornerRadius: 10)
+                                                .fill(.ultraThinMaterial)
+                                            ProgressView()
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(sendingID != nil || mutating)
+                            .contextMenu {
+                                Button {
+                                    previewTarget = PreviewSelection(id: id, pack: nil)
+                                } label: {
+                                    Label("预览大图", systemImage: "magnifyingglass")
+                                }
+                                if index > 0 {
+                                    Button { mutateSaved(.move(id, after: nil)) } label: {
+                                        Label("移至首位", systemImage: "arrow.up.to.line")
+                                    }
+                                }
+                                if index > 1 {
+                                    Button { mutateSaved(.move(id, after: savedIDs[index - 2])) } label: {
+                                        Label("上移一位", systemImage: "arrow.up")
+                                    }
+                                }
+                                if index + 1 < savedIDs.count {
+                                    Button { mutateSaved(.move(id, after: savedIDs[index + 1])) } label: {
+                                        Label("下移一位", systemImage: "arrow.down")
+                                    }
+                                }
+                                Button(role: .destructive) { pendingRemoval = id } label: {
+                                    Label(AppLanguage.text("从收藏移除"), systemImage: "heart.slash")
+                                }
+                            }
+
+                            if editMode {
+                                Button {
+                                    pendingRemoval = id
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(.white, .red)
+                                }
+                                .offset(x: 4, y: -4)
+                                .disabled(mutating)
+                            }
+                        }
+
+                        if editMode {
+                            HStack(spacing: 6) {
+                                Button {
+                                    mutateSaved(.move(id, after: index > 1 ? savedIDs[index - 2] : nil))
+                                } label: {
+                                    Image(systemName: "chevron.left")
+                                        .font(.caption2.weight(.semibold))
+                                        .frame(maxWidth: .infinity, minHeight: 24)
+                                }
+                                .disabled(mutating || index == 0)
+
+                                Button {
+                                    mutateSaved(.move(id, after: savedIDs[index + 1]))
+                                } label: {
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .frame(maxWidth: .infinity, minHeight: 24)
+                                }
+                                .disabled(mutating || index + 1 >= savedIDs.count)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+
+            if savedLimit < savedIDs.count {
+                Button("加载更多（剩余 \(savedIDs.count - savedLimit) 个）") {
+                    savedLimit += 28
+                }
+                .font(.subheadline)
+                .frame(maxWidth: .infinity, minHeight: 40)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func packGrid(workspace: NativeWorkspace, packID: String) -> some View {
+        if let bundle = cachedBundles[packID] {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                ForEach(bundle.entries, id: \.id) { entry in
+                    Button {
+                        Task { await sendCachedBundleEntry(entry, bundle: bundle) }
+                    } label: {
+                        PackArchiveThumbnail(bytes: bundle.thumbnail(entry), edge: 68)
+                            .frame(maxWidth: .infinity)
+                            .aspectRatio(1, contentMode: .fit)
+                            .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay {
+                                if sendingID == entry.id {
+                                    RoundedRectangle(cornerRadius: 10).fill(.ultraThinMaterial)
+                                    ProgressView()
+                                }
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(sendingID != nil)
+                }
+            }
+            .padding(.horizontal, 14)
+        } else if let entries = packEntries[packID] {
+            if entries.isEmpty {
+                ContentUnavailableView("此表情包暂无可用表情", systemImage: "face.smiling")
+                    .frame(maxWidth: .infinity, minHeight: 140)
+            } else {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4), spacing: 10) {
+                    ForEach(entries) { entry in
+                        VStack(spacing: 3) {
+                            Button {
+                                Task { await sendLibrarySticker(id: entry.id, pack: packID) }
+                            } label: {
+                                StickerGridTile(workspace: workspace, id: entry.id, pack: packID, restoreAdded: true)
+                                    .overlay {
+                                        if sendingID == entry.id {
+                                            RoundedRectangle(cornerRadius: 10).fill(.ultraThinMaterial)
+                                            ProgressView()
+                                        }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(sendingID != nil)
+                            .contextMenu {
+                                Button {
+                                    previewTarget = PreviewSelection(id: entry.id, pack: packID)
+                                } label: {
+                                    Label("预览大图", systemImage: "magnifyingglass")
+                                }
+                            }
+                            if let cap = entry.caption, !cap.isEmpty {
+                                Text(cap).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+        } else {
+            ProgressView("正在加载表情包…")
+                .frame(maxWidth: .infinity, minHeight: 120)
+        }
+    }
+
+    private var builtinGrid: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 12) {
+            ForEach(catalog) { entry in
+                Button {
+                    submit(entry.sticker)
+                    dismiss()
+                } label: {
+                    VStack(spacing: 6) {
+                        AnimatedSticker(frames: entry.sticker.frames, animated: false)
+                            .frame(height: 64)
+                            .clipShape(RoundedRectangle(cornerRadius: 9))
+                        Text(entry.title).font(.caption)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 88)
+                    .padding(6)
+                    .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(entry.title)
+            }
+        }
+        .padding(.horizontal, 14)
+    }
+
+    private var bottomBar: some View {
+        HStack(spacing: 12) {
+            Button { showMaker = true } label: {
+                Label("自制表情", systemImage: "sparkles")
+                    .font(.caption.weight(.medium))
+            }
+            .disabled(reading || sendingID != nil)
+
+            Button { showImport = true } label: {
+                Label(reading ? AppLanguage.text("读取中…") : AppLanguage.text("导入图片/GIF"), systemImage: "doc.badge.plus")
+                    .font(.caption.weight(.medium))
+            }
+            .disabled(reading || sendingID != nil)
+
+            Spacer()
+
+            if isConnected {
+                Button { showLibrary = true } label: {
+                    Label("表情商店", systemImage: "bag")
+                        .font(.caption.weight(.medium))
+                }
+                .disabled(reading || sendingID != nil)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.thinMaterial)
+    }
+
+    private func refreshLibrary() async {
+        guard let workspace, isConnected else { return }
+        loadingTray = true
+        defer { loadingTray = false }
+        async let savedTask = try? workspace.stickerLibrary(["command": "saved"])
+        async let packsTask = try? workspace.stickerLibrary(["command": "packs", "added": true])
+        let (savedRes, packsRes) = await (savedTask, packsTask)
+        guard !Task.isCancelled else { return }
+        if let savedRes {
+            savedIDs = savedRes.saved ?? []
+            savedLoaded = true
+        }
+        if let packsRes {
+            addedPacks = packsRes.packs ?? []
+        }
+    }
+
+    private func loadPackIfNeeded(_ packID: String) async {
+        guard let workspace, isConnected else { return }
+        if cachedBundles[packID] != nil || packEntries[packID] != nil { return }
+        if let local = await workspace.cachedStickerPack(packID), !Task.isCancelled {
+            cachedBundles[packID] = local
+            return
+        }
+        if let detail = try? await workspace.stickerLibrary(["command": "detail", "pack": packID]),
+           !Task.isCancelled {
+            packEntries[packID] = (detail.entries ?? []).filter(\.isLoadable)
+        }
+    }
+
+    private func sendLibrarySticker(id: String, pack: String?) async {
+        guard let workspace, sendingID == nil else { return }
+        sendingID = id
+        message = nil
+        defer { sendingID = nil }
+        do {
+            let bytes = try await StickerTileLoader.shared.fetchBytes(
+                workspace: workspace,
+                id: id,
+                pack: pack,
+                restoreAdded: pack != nil
+            )
+            let draft = try await OutgoingSticker.prepare(bytes)
+            guard !Task.isCancelled else { return }
+            submit(draft)
+            dismiss()
+        } catch {
+            if !Task.isCancelled {
+                message = "该表情暂时无法发送，可长按预览或重新下载整包。"
+            }
+        }
+    }
+
+    private func sendCachedBundleEntry(_ entry: StickerPackBundle.Entry, bundle: StickerPackBundle) async {
+        guard sendingID == nil else { return }
+        sendingID = entry.id
+        message = nil
+        defer { sendingID = nil }
+        do {
+            let bytes = bundle.original(entry)
+            let draft = try await OutgoingSticker.prepare(bytes)
+            guard !Task.isCancelled else { return }
+            submit(draft)
+            dismiss()
+        } catch {
+            if !Task.isCancelled {
+                message = "该表情格式暂不支持直接发送。"
+            }
+        }
+    }
+
+    private func mutateSaved(_ edit: StickerLibraryEdit) {
+        guard let workspace, !mutating else { return }
+        mutating = true
+        message = nil
+        Task {
+            let outcome = await workspace.changeStickerLibrary(edit)
+            if outcome != .accepted {
+                message = outcome.title
+            }
+            await refreshLibrary()
+            mutating = false
+        }
+    }
+
+    private func importStickerFile(_ url: URL) {
         guard !reading else { return }
         reading = true
         message = nil
         pending = Task {
-            let worker = Task.detached(priority: .userInitiated) { try OutgoingSticker.read(url) }
+            let worker = Task.detached(priority: .userInitiated) {
+                try OutgoingFile.read(url, limit: OutgoingSticker.maxBytes).bytes
+            }
             defer { reading = false; pending = nil }
             do {
-                let draft = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+                let bytes = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
+                let draft = try await OutgoingSticker.prepare(bytes)
                 guard !Task.isCancelled else { return }
-                selected = draft
+                submit(draft)
+                dismiss()
             } catch {
-                if !Task.isCancelled { message = AppLanguage.text("请选择 512 KiB 以内、每边不超过 512 像素且不超过 60 帧的 GIF。") }
+                if !Task.isCancelled {
+                    message = AppLanguage.text("请选择 1 MiB 以内、每边不超过 512 像素的 GIF、PNG 或 JPEG。")
+                }
             }
         }
     }
@@ -420,7 +874,7 @@ struct StickerPreviewPanel: View {
                     let decoded = try await StickerFrames.presentation(data)
                     guard current() else { return }
                     frames = decoded
-                    showingOriginal = !StickerFrames.isWXGF(data)
+                    showingOriginal = true
                     return
                 } catch {
                     if !current() { return }

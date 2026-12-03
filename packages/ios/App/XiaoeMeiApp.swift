@@ -205,7 +205,7 @@ struct XiaoeMeiApp: App {
 
 @MainActor
 private struct RootView: View {
-    private enum WorkspaceTab: Hashable { case messages, contacts, moments, settings }
+    private enum WorkspaceTab: Hashable { case messages, contacts, moments, favorites, settings }
     @State private var selectedWorkspaceTab: WorkspaceTab = .messages
     let store: DemoStore
     let connection: AccountConnection
@@ -504,7 +504,15 @@ private struct RootView: View {
                 else { ContentUnavailableView("朋友圈需要授权连接", systemImage: "photo.on.rectangle.angled") }
             }
             .tabItem { Label("朋友圈", systemImage: "photo.on.rectangle.angled") }
+            .badge(native?.momentsFeed.interactionsState.unreadIds.count ?? 0)
             .tag(WorkspaceTab.moments)
+
+            accountTab(title: "收藏", symbol: "bookmark", showingMessages: true) { inbox, workspace in
+                if let workspace { CloudFavoritesPanel(workspace: workspace, inbox: inbox) }
+                else { ContentUnavailableView("收藏需要授权账号", systemImage: "bookmark") }
+            }
+            .tabItem { Label("收藏", systemImage: "bookmark") }
+            .tag(WorkspaceTab.favorites)
 
             NavigationStack {
                 Form {

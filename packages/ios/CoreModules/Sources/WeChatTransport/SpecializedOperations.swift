@@ -38,7 +38,7 @@ extension RustSession {
     }
 
     public enum DiskSubmission: Sendable { case file, picture(Data), video(Data, Data) }
-    public enum StreamKind: Sendable { case file, video, originalPicture, channels, moments }
+    public enum StreamKind: Sendable { case file, video, originalPicture, channels, moments, favoriteNoteMedia }
     public enum FetchKind: Sendable { case voice, sticker(traceBytes: Int), librarySticker, packArchive }
     public enum CallPortKind: Sendable { case audio, video, conferenceVideo }
 
@@ -47,6 +47,7 @@ extension RustSession {
         public let messagesPending: Bool
         public let contactsPending: Bool
         public let catchUpPending: Bool
+        public let momentsPending: Bool
     }
 
     private func onSessionQueue<Value>(using selected: DispatchQueue? = nil, _ operation: @escaping @Sendable (OpaquePointer) throws -> Value) async throws -> Value {
@@ -133,7 +134,10 @@ extension RustSession {
                 }
                 return try JSONDecoder().decode(type, from: data)
             }
-            let selected: DispatchQueue? = switch kind { case .moments: momentsQueue; default: nil }
+            let selected: DispatchQueue = switch kind {
+            case .moments: momentsQueue
+            default: mediaQueue
+            }
             return try await onSessionQueue(using: selected) { handle in
                 let reply = withExtendedLifetime(owner) {
                     input.withUnsafeBytes { buffer in
@@ -145,6 +149,8 @@ extension RustSession {
                             return xm_session_fetch_channels_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
                         case .video:
                             return xm_session_fetch_video_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
+                        case .favoriteNoteMedia:
+                            return xm_session_fetch_favorite_note_media_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
                         case .originalPicture:
                             return xm_session_fetch_original_picture_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
                         case .file:
@@ -166,7 +172,7 @@ extension RustSession {
         }
         return try await withTaskCancellationHandler {
             if signal != nil { try Task.checkCancellation() }
-            return try await onSessionQueue { handle in
+            return try await onSessionQueue(using: mediaQueue) { handle in
                 var stickerStatus: UInt8 = 0
                 var trace: [UInt8] = []
                 let reply = input.withUnsafeBytes { buffer in
@@ -204,7 +210,7 @@ extension RustSession {
         let signal = try transfer ?? RustTransferSignal()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await onSessionQueue { handle in
+            return try await onSessionQueue(using: mediaQueue) { handle in
                 let reply = input.withUnsafeBytes {
                     let raw = $0.bindMemory(to: UInt8.self)
                     return xm_session_fetch_picture_preview(handle, raw.baseAddress, raw.count, signal.pointer)
@@ -296,7 +302,8 @@ extension RustSession {
         default: .starting
         }
         return .init(state: state, messagesPending: bits & 0x04 != 0,
-                     contactsPending: bits & 0x08 != 0, catchUpPending: bits & 0x10 != 0)
+                     contactsPending: bits & 0x08 != 0, catchUpPending: bits & 0x10 != 0,
+                     momentsPending: bits & 0x20 != 0)
     }
     public func setSceneParked(_ parked: Bool) -> Bool { xm_session_set_scene_parked(handle, parked ? 1 : 0) == 1 }
     public func waitForSceneQueue() async {
@@ -325,7 +332,7 @@ extension RustSession {
         let signal = try signal ?? RustTransferSignal()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await onSessionQueue { handle in
+            return try await onSessionQueue(using: mediaQueue) { handle in
                 let reply = Self.withPinnedMedia(media, index: 0, ptrs: [], lens: []) { ptrs, lens in
                     control.withUnsafeBytes { controlBuf in
                         let rawControl = controlBuf.bindMemory(to: UInt8.self)
@@ -356,6 +363,32 @@ extension RustSession {
                     }
                 }
                 return try Self.decode(reply, maximum: 2 * 1024 * 1024, as: type)
+            }
+        } onCancel: { signal.cancel() }
+    }
+
+    public func sendFavoriteMixedNote<Response: Decodable>(
+        _ control: Data, media: [Data], as type: Response.Type, signal: RustTransferSignal
+    ) async throws -> Response {
+        guard media.count <= 32 else {
+            throw OperationError.unavailable
+        }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await onSessionQueue(using: mediaQueue) { handle in
+                let reply = Self.withPinnedMedia(media, index: 0, ptrs: [], lens: []) { ptrs, lens in
+                    control.withUnsafeBytes { buf in
+                        let raw = buf.bindMemory(to: UInt8.self)
+                        return ptrs.withUnsafeBufferPointer { ptrBuf in
+                            lens.withUnsafeBufferPointer { lenBuf in
+                                xm_session_send_favorite_mixed_note(handle, raw.baseAddress, raw.count,
+                                                                    ptrBuf.baseAddress, lenBuf.baseAddress,
+                                                                    ptrs.count, signal.pointer)
+                            }
+                        }
+                    }
+                }
+                return try Self.decode(reply, maximum: 4096, as: type)
             }
         } onCancel: { signal.cancel() }
     }

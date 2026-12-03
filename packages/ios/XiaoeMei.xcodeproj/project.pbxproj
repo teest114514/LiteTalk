@@ -29,6 +29,10 @@
 		A10000000000000000000014 /* LinkPanels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001D /* LinkPanels.swift */; };
 		A10000000000000000000015 /* ForwardedModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001E /* ForwardedModel.swift */; };
 		A10000000000000000000016 /* ForwardedPanels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2000000000000000000001F /* ForwardedPanels.swift */; };
+		A100000000000000000000FA /* ContactCardPickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000000FA /* ContactCardPickerSheet.swift */; };
+		A100000000000000000000FB /* PaymentPanels.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000000FB /* PaymentPanels.swift */; };
+		A100000000000000000000FC /* MathFormulaView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000000FC /* MathFormulaView.swift */; };
+		A100000000000000000000FD /* RichMessageContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A200000000000000000000FD /* RichMessageContentView.swift */; };
 		A10000000000000000000017 /* FriendRequests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000020 /* FriendRequests.swift */; };
 		A10000000000000000000018 /* FriendRequestPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000021 /* FriendRequestPanel.swift */; };
 		A10000000000000000000019 /* IncomingFriendsPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000022 /* IncomingFriendsPanel.swift */; };
@@ -88,6 +92,11 @@
 		F29100000000000000000004 /* MomentsPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F29100000000000000000003 /* MomentsPanel.swift */; };
 		F29100000000000000000006 /* MomentsMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = F29100000000000000000005 /* MomentsMedia.swift */; };
 		F29100000000000000000008 /* MomentsComposer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F29100000000000000000007 /* MomentsComposer.swift */; };
+		F2FB00000000000000000001 /* FavoritesModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000001 /* FavoritesModel.swift */; };
+		F2FB00000000000000000002 /* FavoritesPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000002 /* FavoritesPanel.swift */; };
+		F2FB00000000000000000003 /* CloudFavoritesPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000003 /* CloudFavoritesPanel.swift */; };
+		F2FB00000000000000000004 /* NoteDraftStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000004 /* NoteDraftStore.swift */; };
+		F2FB00000000000000000005 /* FavoriteNoteDrafts.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000005 /* FavoriteNoteDrafts.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -126,6 +135,10 @@
 		A2000000000000000000001D /* LinkPanels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LinkPanels.swift; sourceTree = "<group>"; };
 		A2000000000000000000001E /* ForwardedModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForwardedModel.swift; sourceTree = "<group>"; };
 		A2000000000000000000001F /* ForwardedPanels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ForwardedPanels.swift; sourceTree = "<group>"; };
+		A200000000000000000000FA /* ContactCardPickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContactCardPickerSheet.swift; sourceTree = "<group>"; };
+		A200000000000000000000FB /* PaymentPanels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaymentPanels.swift; sourceTree = "<group>"; };
+		A200000000000000000000FC /* MathFormulaView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MathFormulaView.swift; sourceTree = "<group>"; };
+		A200000000000000000000FD /* RichMessageContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RichMessageContentView.swift; sourceTree = "<group>"; };
 		A20000000000000000000020 /* FriendRequests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FriendRequests.swift; sourceTree = "<group>"; };
 		A20000000000000000000021 /* FriendRequestPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FriendRequestPanel.swift; sourceTree = "<group>"; };
 		A20000000000000000000022 /* IncomingFriendsPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IncomingFriendsPanel.swift; sourceTree = "<group>"; };
@@ -184,6 +197,11 @@
 		F29100000000000000000003 /* MomentsPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MomentsPanel.swift; sourceTree = "<group>"; };
 		F29100000000000000000005 /* MomentsMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MomentsMedia.swift; sourceTree = "<group>"; };
 		F29100000000000000000007 /* MomentsComposer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MomentsComposer.swift; sourceTree = "<group>"; };
+		F2FA00000000000000000001 /* FavoritesModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesModel.swift; sourceTree = "<group>"; };
+		F2FA00000000000000000002 /* FavoritesPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesPanel.swift; sourceTree = "<group>"; };
+		F2FA00000000000000000003 /* CloudFavoritesPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudFavoritesPanel.swift; sourceTree = "<group>"; };
+		F2FA00000000000000000004 /* NoteDraftStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteDraftStore.swift; sourceTree = "<group>"; };
+		F2FA00000000000000000005 /* FavoriteNoteDrafts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoriteNoteDrafts.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -253,6 +271,11 @@
 				F29100000000000000000001 /* MomentsModel.swift */,
 				F29100000000000000000003 /* MomentsPanel.swift */,
 				F29100000000000000000005 /* MomentsMedia.swift */,
+				F2FA00000000000000000001 /* FavoritesModel.swift */,
+				F2FA00000000000000000003 /* CloudFavoritesPanel.swift */,
+				F2FA00000000000000000004 /* NoteDraftStore.swift */,
+				F2FA00000000000000000005 /* FavoriteNoteDrafts.swift */,
+				F2FA00000000000000000002 /* FavoritesPanel.swift */,
 				F29100000000000000000007 /* MomentsComposer.swift */,
 				A20000000000000000000010 /* DirectoryModel.swift */,
 				A20000000000000000000011 /* PictureModel.swift */,
@@ -270,6 +293,10 @@
 				A2000000000000000000001D /* LinkPanels.swift */,
 				A2000000000000000000001E /* ForwardedModel.swift */,
 				A2000000000000000000001F /* ForwardedPanels.swift */,
+				A200000000000000000000FA /* ContactCardPickerSheet.swift */,
+				A200000000000000000000FB /* PaymentPanels.swift */,
+				A200000000000000000000FC /* MathFormulaView.swift */,
+				A200000000000000000000FD /* RichMessageContentView.swift */,
 				A20000000000000000000020 /* FriendRequests.swift */,
 				A20000000000000000000021 /* FriendRequestPanel.swift */,
 				A20000000000000000000022 /* IncomingFriendsPanel.swift */,
@@ -493,6 +520,11 @@
 				F29100000000000000000002 /* MomentsModel.swift in Sources */,
 				F29100000000000000000004 /* MomentsPanel.swift in Sources */,
 				F29100000000000000000006 /* MomentsMedia.swift in Sources */,
+				F2FB00000000000000000001 /* FavoritesModel.swift in Sources */,
+				F2FB00000000000000000003 /* CloudFavoritesPanel.swift in Sources */,
+				F2FB00000000000000000004 /* NoteDraftStore.swift in Sources */,
+				F2FB00000000000000000005 /* FavoriteNoteDrafts.swift in Sources */,
+				F2FB00000000000000000002 /* FavoritesPanel.swift in Sources */,
 				F29100000000000000000008 /* MomentsComposer.swift in Sources */,
 				A10000000000000000000007 /* DirectoryModel.swift in Sources */,
 				A10000000000000000000008 /* PictureModel.swift in Sources */,
@@ -510,6 +542,10 @@
 				A10000000000000000000014 /* LinkPanels.swift in Sources */,
 				A10000000000000000000015 /* ForwardedModel.swift in Sources */,
 				A10000000000000000000016 /* ForwardedPanels.swift in Sources */,
+				A100000000000000000000FA /* ContactCardPickerSheet.swift in Sources */,
+				A100000000000000000000FB /* PaymentPanels.swift in Sources */,
+				A100000000000000000000FC /* MathFormulaView.swift in Sources */,
+				A100000000000000000000FD /* RichMessageContentView.swift in Sources */,
 				A10000000000000000000017 /* FriendRequests.swift in Sources */,
 				A10000000000000000000018 /* FriendRequestPanel.swift in Sources */,
 				A10000000000000000000019 /* IncomingFriendsPanel.swift in Sources */,
