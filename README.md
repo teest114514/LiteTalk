@@ -6,11 +6,37 @@ English | [简体中文](README.zh-CN.md)
 
 | iOS build | Changes | What it means for you |
 | --- | --- | --- |
+| **2026-12-03** | Major feature update: **Favorites & Notes** (cloud sync/search/originals/note editing + local favorites/drafts), **Moments** (timeline, archive, media, interactions, publishing), **Chat & Payments** (Markdown/LaTeX rendering, Red Packets & Transfers, Pat, Contact Card picker, Forwarded media loading, 250 ms visible-read tracking), **Stickers & Contacts** (grid sticker library, opaque cursor fix, Contact Labels), and **Calls/Background/Alpha sync**. | See the full breakdown below. Most new cloud write flows (Favorites, Moments, Payments, Pat) and Silent Mode sounds still require on-device verification against a live WeChat account. |
 | **111** | New icon, English and Simplified Chinese language options, and system-controlled message and incoming-call sounds. | Choose a language in **Settings → Language**. The Home Screen name follows the language assigned by iOS. Silent Mode controls sound, not banners or badges. |
 | **110** | Restored the server-scheduled heartbeat on an existing connection while iOS still allows background execution. | The connection can keep receiving message hints without short-link polling. The app does not reconnect in the background, and delivery is not guaranteed after iOS suspends it. |
 | **109** | Added a chat settings shortcut for switching modes and Face ID–authorized removal of local private chat data. | Removal deletes this device's private chat data and pairing credentials, then returns the chat to Standard mode. It does not remove the other person's copy. |
 
-**Build 111 verification:** The signed app and bilingual resources were checked. Some error prompts still appear in Chinese; Silent Mode behavior for incoming messages and calls is still pending an on-device check.
+### 2026-12-03 Detailed Changelog
+
+- **Favorites & Notes (Cloud & Local):**
+  - Full account-scoped WeChat cloud Favorites sync (stop/resume cursor, loop guard), filtering by type/date/tags, classic note summary search, opt-in note body search (up to 12 synced notes per tap without persisting bodies), and batch metadata backfill.
+  - On-demand verified original downloads for standalone images, videos, short videos, files, and SILK voice notes; ordered read-only viewing and direct-entry original downloads for cloud Favorite chat records.
+  - Guarded cloud writes with readback/sync-proof verification and no-retry protection: create text/webpage favorites, save chat text/links/1-to-1 media originals to cloud Favorites, single and batch (2–10) deletion and tag appending, plus structured cloud note editing (paragraphs, inline links, checklists/dividers, PDFs, saved locations, and HEIC/MOV-to-JPEG/MP4 compatible media).
+  - Independent device-only **Local Favorites** and **Local Note Drafts** (text, links, media, PDFs, checklists, dividers, saved locations) with upload-profile check and reviewed cloud note publishing.
+- **Moments:**
+  - New **Moments** tab with timeline browsing, pull-to-refresh, pagination, and Keychain-sealed SQLite retained history archive (500-post active window).
+  - 9-grid and expandable media viewer with full-size image/MP4 playback, Save to Photos, WXGF/GIF/WebP rendering, ISAAC64 decoding, shared article confirmation, and Channels single-video resolution.
+  - Like/unlike, ordinary comments, delete-own-comment, delete-own-post (retaining local copy with label), and session-only composer supporting plain text, 1–9 photos, or single video with visibility selection (**Private** / **Friends**) and no-retry submission locks.
+- **Chat, Rich Content, Payments & Pat:**
+  - Added Markdown (headings, lists, code blocks, tables, blockquotes) and LaTeX math formula rendering (`RichMessageContentView` / `MathFormulaView`).
+  - Added Red Packet (receive/open/detail) and Transfer (query/accept/refund) protocol and UI panels with event-driven read-only payment status and signing key settings.
+  - Added **Pat** (拍一拍) sending, parsing, and wiggle animation, plus a **Contact Card Picker** for sending friend contact cards.
+  - Upgraded **Forwarded Chat Records** with inline avatars, thumbnails, full-image previews, and on-demand video/file original downloads.
+  - Refined read-state tracking (messages mark locally read only after 250 ms onscreen visibility, with offscreen unread counts on the jump-to-latest button), added chat preview JPEG saving and system paste for media attachments.
+- **Stickers & Contacts:**
+  - Rebuilt the composer sticker picker into a tabbed grid asset panel for Saved stickers and added packs, with coalesced pack caching, local sticker file import, and Saved sticker reordering/removal/diagnostics.
+  - Fixed Saved sticker pagination to accept opaque-only cursors.
+  - Added a **Contact Labels** panel in Contacts.
+- **Calls, Background & Upstream Alpha Sync:**
+  - Synced upstream `agent-wechat-alpha` protocol and call/video updates (`vcodec1` CABAC, video QoS/packetization, conference P2S, native call/video controls), large CDN configuration, MMTLS transport, and WXGF decoding improvements.
+  - Added `processing` and `fetch` background modes with locked-screen background hint notices and low-power-aware keepalive handling.
+
+**Latest verification:** Rust protocol/bridge tests and local Swift host checks cover Favorites, Moments, Saved stickers, and inbox projection; live WeChat account writes (cloud Favorites, Moments publishing/deletions, Payments, Pat) and Silent Mode sound behavior still require on-device verification.
 
 <img src="packages/ios/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png" width="112" alt="LiteTalk icon: an L in two overlapping chat bubbles">
 
