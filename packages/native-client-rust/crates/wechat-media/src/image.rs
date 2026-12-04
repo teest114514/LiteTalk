@@ -121,27 +121,37 @@ fn gif_has_trailer(bytes: &[u8]) -> bool {
     false
 }
 
-fn png_has_end_chunk(bytes: &[u8]) -> bool {
+enum PngKind {
+    Still,
+    Animated,
+}
+
+// Classify by chunk type (not payload or trailing bytes) before setting decoder limits.
+fn png_kind(bytes: &[u8]) -> Option<PngKind> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return false;
+        return None;
     }
     let mut position: usize = 8;
+    let mut kind = PngKind::Still;
     while let Some(header) = bytes.get(position..position + 8) {
         let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
-        let Some(end) = position.checked_add(12).and_then(|n| n.checked_add(length)) else {
-            return false;
-        };
+        let end = position.checked_add(12)?.checked_add(length)?;
         if end > bytes.len() {
-            return false;
+            return None;
         }
-        if &header[4..8] == b"IEND" {
+        match &header[4..8] {
+            b"acTL" => kind = PngKind::Animated,
             // The decoder can finish the pixels before consuming IEND. Require
             // its zero-length chunk and fixed CRC without trimming the source.
-            return length == 0 && bytes[end - 4..end] == [0xae, 0x42, 0x60, 0x82];
+            b"IEND" => {
+                return (length == 0 && bytes[end - 4..end] == [0xae, 0x42, 0x60, 0x82])
+                    .then_some(kind)
+            }
+            _ => {}
         }
         position = end;
     }
-    false
+    None
 }
 
 /// Largest JPEG accepted for inspection: one ordinary image transfer.
@@ -309,9 +319,14 @@ pub(crate) fn inspect_standard_image(bytes: &[u8]) -> Result<ImageInspection> {
             "image/webp"
         }
         image::ImageFormat::Png => {
-            ensure!(png_has_end_chunk(bytes), "png_trailer_missing");
+            let kind = png_kind(bytes).ok_or_else(|| anyhow::anyhow!("png_trailer_missing"))?;
+            // Keep the upstream PNG/default-image inspection semantics for APNG.
+            let (limits, edge, pixels) = match kind {
+                PngKind::Still => (still_limits(), STILL_EDGE, PNG_PIXELS),
+                PngKind::Animated => (anim_limits(), 4096, 16_777_216),
+            };
             let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-            reader.limits(still_limits());
+            reader.limits(limits);
             let decoded = reader
                 .decode()
                 .map_err(|_| anyhow::anyhow!("image_decode_failed"))?;
@@ -320,9 +335,9 @@ pub(crate) fn inspect_standard_image(bytes: &[u8]) -> Result<ImageInspection> {
             ensure!(
                 width > 0
                     && height > 0
-                    && width <= STILL_EDGE
-                    && height <= STILL_EDGE
-                    && width as u64 * height as u64 <= PNG_PIXELS,
+                    && width <= edge
+                    && height <= edge
+                    && width as u64 * height as u64 <= pixels,
                 "image_decode_limit"
             );
             frames = 1;
@@ -367,6 +382,39 @@ mod tests {
             inspect_image(&missing_end).unwrap_err().to_string(),
             "png_trailer_missing"
         );
+    }
+
+    #[test]
+    fn apng_keeps_the_standard_png_edge_under_both_policies() {
+        // Both fixtures are two single-row grayscale frames, black then white.
+        let narrow = include_bytes!("../tests/fixtures/two-frame-4096.png");
+        let wide = include_bytes!("../tests/fixtures/two-frame-4097.png");
+        let frames = image::codecs::png::PngDecoder::new(Cursor::new(wide))
+            .unwrap()
+            .apng()
+            .unwrap()
+            .into_frames()
+            .collect_frames()
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].buffer().dimensions(), (4097, 1));
+        assert_ne!(
+            frames[0].buffer().get_pixel(0, 0),
+            frames[1].buffer().get_pixel(0, 0)
+        );
+
+        let within_limit = inspect_image(narrow).unwrap();
+        assert_eq!((within_limit.width, within_limit.height), (4096, 1));
+        let mut still = Cursor::new(Vec::new());
+        image::DynamicImage::new_luma8(4097, 1)
+            .write_to(&mut still, image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(
+            inspect_image(still.get_ref()).is_ok(),
+            cfg!(feature = "ios-still-image-limits")
+        );
+        let result = inspect_image(wide);
+        assert!(result.is_err(), "4097-wide APNG accepted: {result:?}");
     }
 
     fn still_image(format: image::ImageFormat) -> Vec<u8> {
@@ -484,8 +532,17 @@ mod tests {
             assert_eq!((inspection.width, inspection.height), (width, height));
             assert_eq!(inspection.content_type, "image/jpeg");
         }
-        let too_wide = encode(32769, 16, image::ImageFormat::Jpeg);
-        assert!(inspect_image(&too_wide).is_err());
+        let too_wide = if cfg!(feature = "ios-still-image-limits") {
+            32769
+        } else {
+            8193
+        };
+        assert_eq!(
+            inspect_image(&encode(too_wide, 16, image::ImageFormat::Jpeg))
+                .unwrap_err()
+                .to_string(),
+            "image_decode_limit"
+        );
         let mut truncated = encode(8192, 2064, image::ImageFormat::Jpeg);
         truncated.truncate(truncated.len() / 2);
         assert!(inspect_image(&truncated).is_err());
