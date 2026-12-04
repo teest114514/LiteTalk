@@ -1201,12 +1201,15 @@ private extension SQLiteConnection {
             return .init(snapshot: snapshot, generation: generation)
         }
         let rows = try prepare("SELECT thread, message, position, value FROM messages ORDER BY position")
+        // Scoped deletion leaves holes. Positions define order, not a row count.
+        var lastPosition: Int64 = -1
         while try rows.step() {
             try Task.checkCancellation()
             let row = try JSONDecoder().decode(ChatMessage.self, from: rows.blob(3))
             guard try row.threadID == rows.text(0), try row.id == rows.text(1),
-                  rows.int(2) == Int64(snapshot.messages.count)
+                  rows.int(2) > lastPosition
             else { throw InboxError.invalidSnapshot }
+            lastPosition = rows.int(2)
             snapshot.messages.append(row)
         }
         try snapshot.validate(for: account, sqlite: true)
@@ -1452,6 +1455,25 @@ private extension SQLiteConnection {
         let quote = quotes ? try quoteInsert() : nil
         let erase = quotes ? try prepare("DELETE FROM message_quotes WHERE thread=? AND message=?") : nil
         let writer = search ? try MessageSearchWriter(db: self) : nil
+        // Keep existing position slots when updating/reordering a sparse history.
+        // Appends must sort after the last physical slot, not after the row count.
+        let maximum = try prepare("SELECT COALESCE(MAX(position),-1) FROM messages")
+        guard try maximum.step() else { throw InboxError.invalidSnapshot }
+        let last = maximum.int(0)
+        try maximum.reset()
+        var slots: [Int64] = []
+        if last != Int64(previous.count) - 1 {
+            let existing = try prepare("SELECT position FROM messages ORDER BY position")
+            while try existing.step() { slots.append(existing.int(0)) }
+            guard slots.count == previous.count else { throw InboxError.conflictingReplay }
+        }
+        func slot(_ offset: Int) throws -> Int64 {
+            if slots.isEmpty { return Int64(offset) }
+            if offset < slots.count { return slots[offset] }
+            let (value, overflow) = last.addingReportingOverflow(Int64(offset - slots.count) + 1)
+            guard !overflow else { throw InboxError.overLimit }
+            return value
+        }
         var old = [MessageKey: Int](minimumCapacity: previous.count)
         for (offset, row) in previous.enumerated() {
             old[row.key] = offset
@@ -1465,14 +1487,14 @@ private extension SQLiteConnection {
             let prior = old.removeValue(forKey: row.key)
             if let before = prior, previous[before] == row {
                 if before == offset { continue }
-                try position.bind(Int64(offset), 1)
+                try position.bind(slot(offset), 1)
                 try position.bind(row.threadID, 2)
                 try position.bind(row.id, 3)
                 try position.finish()
             } else {
                 try content.bind(row.threadID, 1)
                 try content.bind(row.id, 2)
-                try content.bind(Int64(offset), 3)
+                try content.bind(slot(offset), 3)
                 try content.bind(encoder.encode(row), 4)
                 try content.finish()
                 if let quote { try putQuote(row, into: quote, erase: erase) }

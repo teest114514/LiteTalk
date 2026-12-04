@@ -1716,64 +1716,6 @@ impl NativeClient {
         self.send_pat_guarded_impl(input, before_submit).await
     }
 
-    /// Compatibility spelling for callers of the iOS port.
-    pub async fn send_typed_contact_card(
-        &self,
-        destination: &str,
-        content: &str,
-        msg_type: u32,
-        created_at: u32,
-        client_message_id: u32,
-    ) -> Result<crate::TextSendResult> {
-        self.send_contact_card(
-            destination,
-            content,
-            msg_type,
-            created_at,
-            client_message_id,
-        )
-        .await
-    }
-
-    /// Compatibility spelling; preserves the final submission guard.
-    pub async fn send_typed_contact_card_guarded<F>(
-        &self,
-        destination: &str,
-        content: &str,
-        msg_type: u32,
-        created_at: u32,
-        client_message_id: u32,
-        before_submit: F,
-    ) -> Result<crate::TextSendResult>
-    where
-        F: FnOnce() -> Result<()> + MaybeSend + 'static,
-    {
-        self.send_contact_card_guarded(
-            destination,
-            content,
-            msg_type,
-            created_at,
-            client_message_id,
-            before_submit,
-        )
-        .await
-    }
-
-    /// Submit one type-42 contact card message (`/cgi-bin/micromsg-bin/newsendmsg`, CGI 522).
-    pub async fn send_contact_card_type42_guarded<F>(
-        &self,
-        destination: &str,
-        card_xml: &str,
-        options: TextSendOptions,
-        before_submit: F,
-    ) -> Result<crate::TextSendResult>
-    where
-        F: FnOnce() -> Result<()> + MaybeSend + 'static,
-    {
-        self.send_contact_card_type42_guarded_impl(destination, card_xml, options, before_submit)
-            .await
-    }
-
     /// Execute one Red Packet (`receivewxhb`/`openwxhb`/`qrydetailwxhb`) or Transfer (`tenpay`) RPC.
     pub async fn payment_rpc_guarded<F>(
         &self,
@@ -1806,27 +1748,6 @@ impl NativeClient {
                 ))
             },
             move |_, reply| crate::pat::decode_send_pat_response(&reply),
-            before_submit,
-        )
-        .await
-    }
-
-    pub(super) async fn send_contact_card_type42_guarded_impl<F>(
-        &self,
-        destination: &str,
-        card_xml: &str,
-        options: TextSendOptions,
-        before_submit: F,
-    ) -> Result<crate::TextSendResult>
-    where
-        F: FnOnce() -> Result<()> + MaybeSend + 'static,
-    {
-        self.send_contact_card_guarded_impl(
-            destination,
-            card_xml,
-            42,
-            options.created_at,
-            options.client_message_id,
             before_submit,
         )
         .await
@@ -1949,7 +1870,7 @@ impl NativeClient {
                 Ok((
                     522,
                     Cow::Borrowed("/cgi-bin/micromsg-bin/newsendmsg"),
-                    crate::wire::typed_contact_card_send_request(
+                    crate::wire::contact_card_send_request(
                         &destination_req,
                         &content,
                         msg_type,

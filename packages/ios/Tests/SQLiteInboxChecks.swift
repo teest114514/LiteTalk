@@ -5,6 +5,10 @@ import SQLite3
 private enum SQLiteInboxChecks {
     @MainActor
     static func main() async throws {
+        if CommandLine.arguments.dropFirst().first == "--send-after-deletion" {
+            try await sendAfterDeletion()
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--payment-status" {
             try await paymentStatus()
             return
@@ -146,12 +150,49 @@ private enum SQLiteInboxChecks {
         precondition(!FileManager.default.fileExists(atPath: db.directory.path))
         let preservedSource = try Data(contentsOf: legacy.url)
         precondition(preservedSource == originalFile)
+        try await sendAfterDeletion()
         try await echoDedupe(at: root)
         try await scrollReads(at: root)
         try await firstReadDuringSync(at: root)
         try await scopedSyncAndSearch(at: root)
         try await fullTextSearch(at: root)
         print("SQLite inbox: indexed paging and echo dedupe, migration, per-row writes, >24,000 rows, transaction rollback, SQLITE_FULL, retry, missing database and account/generation isolation passed.")
+    }
+
+    @MainActor
+    private static func sendAfterDeletion() async throws {
+        let account = "send_fixture", peer = "fixture_peer", removed = "removed_peer"
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let legacy = DiskInbox(url: root.appendingPathComponent("inbox.json"), liveCheckpoint: true)
+        let db = SQLiteInbox(legacy: legacy)
+        let first = row(1), last = row(3)
+        let other = ChatMessage(id: "4", threadID: "other_peer", body: "fixture", outgoing: false, timestamp: 4)
+        let middle = ChatMessage(id: "2", threadID: removed, body: "fixture", outgoing: false, timestamp: 2)
+        var seed = InboxSnapshot(account: account)
+        seed.messages = [first, middle, last, other]
+        try legacy.save(JSONEncoder().encode(seed))
+        let store = await DemoStore.openLiveInbox(account: account, disk: legacy, sqlite: db) { true }!
+        try store.commitConversationDeletion(thread: removed, removedKeys: [middle.key])
+        let input = ConversationComposerDraft(text: "你好", quote: nil, mentions: [], mentionEveryone: false)
+        guard case .saved(let draft?) = store.writeComposerDraft(input, in: peer, expectedRevision: nil),
+              let queued = store.enqueueText(input.text, to: peer, consuming: .editor(expectedRevision: draft.revision))
+        else { preconditionFailure("a valid draft must queue after a scoped deletion") }
+        precondition(store.enqueueText(input.text, to: peer, consuming: .editor(expectedRevision: draft.revision)) == nil)
+        guard let otherQueued = store.enqueueText("你好", to: other.threadID) else {
+            preconditionFailure("deletion in another thread must not block sending")
+        }
+        let saved = try db.load(account: account).snapshot!
+        precondition(saved.messages.map(\.key) == [first.key, last.key, other.key, queued, otherQueued] &&
+                     saved.messages.suffix(2).allSatisfy { $0.delivery?.phase == .queued } &&
+                     saved.composerDrafts?[peer] == nil)
+        // Reject ambiguous ordering even though legitimate gaps are accepted.
+        try sql(db.url, "UPDATE messages SET position=0 WHERE message='3'")
+        do {
+            _ = try db.load(account: account)
+            preconditionFailure("duplicate position accepted")
+        } catch InboxError.invalidSnapshot {}
+        print("SQLite send after deletion: two threads queued once each, draft consumed, survivors ordered, duplicate positions rejected.")
     }
 
     @MainActor

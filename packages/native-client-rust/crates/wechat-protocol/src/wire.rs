@@ -581,17 +581,6 @@ pub fn text_send_request_with_source(
     typed_send_request_with_source(destination, content, 1, created_at, client_id, source)
 }
 
-/// Compatibility entry points for callers using the iOS type-42 API.
-pub fn contact_card_type42_send_request(
-    destination: &str,
-    content: &str,
-    created_at: u32,
-    client_id: u32,
-) -> Result<Vec<u8>> {
-    contact_card_send_request(destination, content, 42, created_at, client_id)
-}
-
-pub use contact_card_send_request as typed_contact_card_send_request;
 pub use typed_send_request_with_source as message_send_request_with_type;
 
 /// Encode a CGI `522` (`newsendmsg`) request for a contact-card message (`Type` 42, 66, or 67).
