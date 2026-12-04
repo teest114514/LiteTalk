@@ -99,10 +99,12 @@ mod lan_login;
 pub use lan_login::login_lan_error_reason;
 #[cfg(not(target_arch = "wasm32"))]
 pub use lan_login::LanLoginPeer;
+pub mod contact_card;
 pub mod contact_sync;
 pub mod crypto;
 pub mod favorites;
 pub mod file_upload;
+pub mod forward;
 pub mod media;
 pub mod media_send;
 pub mod mmtls;
@@ -120,6 +122,7 @@ pub mod quote_send;
 pub mod silk;
 pub mod transport;
 pub mod wire;
+pub(crate) mod xml;
 pub use client::*;
 
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;

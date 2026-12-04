@@ -1309,6 +1309,7 @@ async fn async_room_departure_uses_ordered_quit_and_never_advances_after_uncerta
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines)]
 async fn async_transport_reuses_short_ticket_persists_cookie_and_enforces_fences() {
     use crate::protobuf as p;
 

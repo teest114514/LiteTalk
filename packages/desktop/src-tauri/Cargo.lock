@@ -6158,11 +6158,11 @@ dependencies = [
 
 [[package]]
 name = "wechat-calls"
-version = "3.8.0"
+version = "3.10.0"
 
 [[package]]
 name = "wechat-platform"
-version = "3.8.0"
+version = "3.10.0"
 dependencies = [
  "libc",
  "tempfile",
