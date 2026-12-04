@@ -1060,6 +1060,29 @@ pub struct NativeSession {
     direct_cdn: Option<Arc<AtomicBool>>,
 }
 
+fn resolved_contact_card_xml(
+    lookup: wire::ContactLookup,
+    contact_username: &str,
+) -> Result<String, SessionError> {
+    if lookup.results.iter().any(|code| *code != 0) {
+        return Err(SessionError::InvalidPage);
+    }
+    let Some(record) = lookup
+        .contacts
+        .into_iter()
+        .find(|c| c.username == contact_username)
+    else {
+        return Err(SessionError::InvalidPage);
+    };
+    let profile = wechat_protocol::contact_card::decode_contact_card_profile(&record.raw)
+        .map_err(|_| SessionError::InvalidPage)?;
+    if profile.username != contact_username {
+        return Err(SessionError::InvalidPage);
+    }
+    wechat_protocol::contact_card::contact_card_xml(&profile)
+        .map_err(|_| SessionError::InvalidConfiguration)
+}
+
 impl NativeSession {
     #[cfg(test)]
     pub(crate) fn bind(
@@ -6050,6 +6073,9 @@ impl NativeSession {
         if !valid_account(&recipient)
             || recipient.chars().any(char::is_whitespace)
             || wechat_protocol::ordinary_identity(&contact_username).is_err()
+            || contact_username.ends_with("@openim")
+            || contact_username.ends_with("@kefu.openim")
+            || contact_username.ends_with("@stranger")
             || client_id == 0
             || created_at == 0
         {
@@ -6061,44 +6087,31 @@ impl NativeSession {
             .await
             .map_err(classify)?;
         self.ensure_identity()?;
-        let Some(record) = lookup
-            .contacts
-            .into_iter()
-            .find(|c| c.username == contact_username)
-        else {
-            return Err(SessionError::InvalidPage);
-        };
-        let card_xml = wechat_media::message_cards::build_shared_contact_xml(
-            &record.username,
-            record.nickname.as_deref().unwrap_or(&record.username),
-            record.alias.as_deref().unwrap_or(""),
-            record.large_avatar_url.as_deref().unwrap_or(""),
-            record.small_avatar_url.as_deref().unwrap_or(""),
-            "",
-        )
-        .ok_or(SessionError::InvalidConfiguration)?;
+        let card_xml = resolved_contact_card_xml(lookup, &contact_username)?;
         let lease = self.client.account_lease().map_err(classify)?;
         if !lease.current() || !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire) {
             return Err(SessionError::Terminal);
         }
-        let options = wechat_protocol::TextSendOptions {
-            client_message_id: client_id,
-            created_at,
-            source: None,
-        };
         let reply = self
             .client
-            .send_contact_card_guarded(&recipient, &card_xml, options, move || {
-                if lease.current()
-                    && allowed.load(Ordering::Acquire)
-                    && scope.load(Ordering::Acquire)
-                {
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!("Contact card authorization has ended")
-                        .context(NativeRequestNotSubmitted))
-                }
-            })
+            .send_typed_contact_card_guarded(
+                &recipient,
+                &card_xml,
+                42,
+                created_at,
+                client_id,
+                move || {
+                    if lease.current()
+                        && allowed.load(Ordering::Acquire)
+                        && scope.load(Ordering::Acquire)
+                    {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("Contact card authorization has ended")
+                            .context(NativeRequestNotSubmitted))
+                    }
+                },
+            )
             .await
             .map_err(classify)?;
         self.ensure_identity()?;
@@ -6841,6 +6854,34 @@ fn everyone_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_card_send_uses_upstream_fields_only_for_the_requested_identity() {
+        use wechat_protocol::protobuf as p;
+        let raw = p::message(&[
+            p::bytes(1, &p::bytes(1, b"wxid_sample")),
+            p::bytes(2, &p::bytes(1, b"A & B")),
+            p::bytes(21, b"example signature"),
+        ])
+        .unwrap();
+        let lookup = |code| wire::ContactLookup {
+            contacts: vec![wire::decode_contact_record(&raw).unwrap()],
+            results: vec![code],
+        };
+        let xml = resolved_contact_card_xml(lookup(0), "wxid_sample").unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let card = doc.root_element();
+        assert_eq!(card.attribute("nickname"), Some("A & B"));
+        assert_eq!(card.attribute("sign"), Some("example signature"));
+        assert_eq!(
+            resolved_contact_card_xml(lookup(1), "wxid_sample"),
+            Err(SessionError::InvalidPage)
+        );
+        assert_eq!(
+            resolved_contact_card_xml(lookup(0), "wxid_other"),
+            Err(SessionError::InvalidPage)
+        );
+    }
 
     #[test]
     fn sticker_library_diagnostic_is_scoped_to_saved_service() {

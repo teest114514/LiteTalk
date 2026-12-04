@@ -1106,15 +1106,6 @@ async fn post_cdn_once(
                     error,
                     prefer_failover: true,
                 },
-                // An interrupted POST may already have been accepted; replay only a known read.
-                Some(TransportError::Interrupted)
-                    if !matches!(
-                        path.as_str(),
-                        "/download" | "/downloadbig" | "/downloadstorage"
-                    ) =>
-                {
-                    PostAttemptError::Fatal(error)
-                }
                 Some(TransportError::Timeout | TransportError::Interrupted) => {
                     PostAttemptError::Retryable {
                         error,
@@ -1353,17 +1344,18 @@ impl<'a> AsyncCdnSession<'a> {
                     let Some(&delay) = self.policy.backoffs.get(attempt) else {
                         return Err(CdnPostFailure::attempt(error, attempts));
                     };
-                    let interrupted =
-                        find_transport_error(&error) == Some(TransportError::Interrupted);
-                    if interrupted && retried_interruption {
-                        return Err(CdnPostFailure::attempt(error, attempts));
-                    }
-                    retried_interruption |= interrupted;
-                    if !interrupted {
+                    let interrupted_read =
+                        matches!(path, "/download" | "/downloadbig" | "/downloadstorage")
+                            && find_transport_error(&error) == Some(TransportError::Interrupted);
+                    if interrupted_read {
+                        if retried_interruption {
+                            return Err(CdnPostFailure::attempt(error, attempts));
+                        }
+                        retried_interruption = true;
+                        retried_same_ip = true;
+                    } else {
                         ip_index =
                             self.choose_retry_ip(ip_index, prefer_failover, &mut retried_same_ip);
-                    } else {
-                        retried_same_ip = true;
                     }
                     close_connection = true;
                     sleep_with_fence_async(
@@ -6624,7 +6616,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn async_cdn_bounds_interruption_retry_and_never_replays_an_upload() {
+    async fn async_cdn_bounds_interrupted_reads_and_stops_cancelled_uploads() {
         let mut config = client().config;
         config.server_ips.push(Ipv4Addr::new(8, 8, 8, 8));
         let cdn = CdnClient::new(config, Duration::from_secs(25)).unwrap();
@@ -6633,8 +6625,8 @@ mod tests {
             ("/downloadbig", false, &["1.1.1.1", "1.1.1.1"][..]),
             ("/downloadstorage", false, &["1.1.1.1", "1.1.1.1"][..]),
             ("/download", true, &["1.1.1.1"][..]),
-            ("/uploadv3", false, &["1.1.1.1"][..]),
-            ("/cdn/12345/1/5/complete", false, &["1.1.1.1"][..]),
+            ("/uploadv3", true, &["1.1.1.1"][..]),
+            ("/cdn/12345/1/5/complete", true, &["1.1.1.1"][..]),
         ] {
             let clock = RecordingClock::new(1_700_000_000);
             let hosts = std::sync::Mutex::new(Vec::new());
@@ -6664,6 +6656,63 @@ mod tests {
                 );
             }
             assert_eq!(hosts.into_inner().unwrap(), expected_hosts, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_upload_retries_only_the_current_request_within_budget() {
+        for path in [
+            "/uploadv3",
+            "/cdn/12345/7/5/uploadblock",
+            "/cdn/12345/7/5/complete",
+        ] {
+            for recover in [false, true] {
+                let mut config = client().config;
+                config.server_ips.push(Ipv4Addr::new(8, 8, 8, 8));
+                let cdn = CdnClient::new(config, Duration::from_secs(25)).unwrap();
+                let clock = RecordingClock::new(1_700_000_000);
+                let mut fields = CdnFields::new();
+                put(&mut fields, "seq", 7);
+                let expected = pack_cdn(&fields).unwrap();
+                let attempts = std::sync::atomic::AtomicUsize::new(0);
+                let http = FnHttp(|req: HttpRequest| {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(req.url.path(), path);
+                    assert_eq!(req.body, expected);
+                    assert!(req.headers.contains(&("C-Seq".into(), "7".into())));
+                    if n == 1 {
+                        assert_eq!(req.url.host_str(), Some("8.8.8.8"));
+                    }
+                    if n > 0 {
+                        assert!(req.headers.contains(&("Connection".into(), "close".into())));
+                    }
+                    if !recover || n < 2 {
+                        return Err(TransportError::Interrupted.into());
+                    }
+                    Ok(crate::transport::HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: expected.clone(),
+                    })
+                });
+                let result = cdn
+                    .async_session(&http, &clock)
+                    .post(path, &fields, || Ok(()))
+                    .await;
+                if recover {
+                    assert_eq!(result.unwrap(), fields);
+                    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+                } else {
+                    assert_eq!(
+                        find_transport_error(&result.unwrap_err()),
+                        Some(TransportError::Interrupted)
+                    );
+                    assert_eq!(
+                        attempts.load(Ordering::SeqCst),
+                        CDN_RETRY_BACKOFFS.len() + 1
+                    );
+                }
+            }
         }
     }
 
