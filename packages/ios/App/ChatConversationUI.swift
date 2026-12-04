@@ -235,6 +235,7 @@ private struct ConversationScreen: View {
     @State private var shareLink = false
     @State private var linkToOpen: ChatWebLink?
     @State private var forwardedSelection: ForwardedSelection?
+    @State private var avatarProfile: Chat?
     @State private var linkNotice: String?
     @State private var stickerPreview: StickerSelection?
     @State private var quoteMediaPreview: QuotedMediaSelection?
@@ -264,6 +265,7 @@ private struct ConversationScreen: View {
     @State private var imageGroupSaveNotice: String?
     @State private var patWiggleKey: MessageKey?
     @State private var lastPatAtByTarget: [String: Date] = [:]
+    @State private var sendingContactCard = false
     @State private var chooseContactCard = false
     @State private var pendingContactCardTarget: Chat?
     @State private var confirmSendContactCard = false
@@ -1020,6 +1022,7 @@ private struct ConversationScreen: View {
                             composerFocused = false
                             chooseContactCard = true
                         } label: { Label("发送名片", systemImage: "person.crop.rectangle") }
+                        .disabled(sendingContactCard || !canSend)
                     }
                     Button {
                         composerFocused = false
@@ -1288,6 +1291,10 @@ private struct ConversationScreen: View {
                 shareLink = false
                 linkToOpen = nil
                 forwardedSelection = nil
+                avatarProfile = nil
+                chooseContactCard = false
+                confirmSendContactCard = false
+                pendingContactCardTarget = nil
                 stickerPreview = nil
                 recordingVoice = false
                 voiceSendTask?.cancel()
@@ -1323,6 +1330,11 @@ private struct ConversationScreen: View {
             .padding(24)
             .presentationDetents([.medium])
         }
+        .sheet(item: $avatarProfile) { peer in
+            if canView {
+                NavigationStack { DirectoryDetail(chat: peer, store: store, workspace: native) }
+            }
+        }
         .sheet(item: $forwardedSelection) { entry in
             ForwardedPanel(key: entry.id, store: store, workspace: native)
         }
@@ -1331,7 +1343,7 @@ private struct ConversationScreen: View {
         }
         .sheet(isPresented: $chooseContactCard) {
             if let native {
-                ContactCardPickerSheet(store: store, workspace: native, currentThreadID: chat.id) { selected in
+                ContactCardPickerSheet(store: store, workspace: native) { selected in
                     pendingContactCardTarget = selected
                     confirmSendContactCard = true
                 }
@@ -1352,12 +1364,19 @@ private struct ConversationScreen: View {
         .alert("发送联系人名片？", isPresented: $confirmSendContactCard, presenting: pendingContactCardTarget) { target in
             Button("发送") {
                 pendingContactCardTarget = nil
-                guard let native, canSend, scenePhase == .active else { return }
+                guard !sendingContactCard, let native, canSend, scenePhase == .active,
+                      let lease = native.connectedInboxLease(store: store) else { return }
+                sendingContactCard = true
                 Task { @MainActor in
+                    defer { sendingContactCard = false }
                     do {
-                        _ = try await native.sendContactCard(to: chat.id, contactUsername: target.id)
+                        _ = try await native.sendContactCard(to: chat.id, contactUsername: target.id, store: store, lease: lease)
+                        // Read the account-bound timeline; a receipt is not a saved message.
+                        if scenePhase == .active, canView, store.usesIndexedHistory { updateHistory() }
+                    } catch ContactCardSendIssue.rejected {
+                        linkNotice = "服务端未接受这张名片。"
                     } catch {
-                        linkNotice = "发送名片失败，请稍后重试。"
+                        linkNotice = "名片发送未确认，请先查看聊天记录，不要重复发送。"
                     }
                 }
             }
@@ -1890,10 +1909,20 @@ private struct ConversationScreen: View {
                     room: chat.group ? chat.id : nil
                 )
                 .offset(x: patWiggleKey == message.key ? 5 : 0)
-                .onTapGesture(count: 2) {
-                    if let patTarget {
-                        triggerPat(targetUserID: patTarget, animateKey: message.key)
+                .contentShape(Rectangle())
+                .gesture(TapGesture(count: 2).exclusively(before: TapGesture()).onEnded { value in
+                    guard canView, scenePhase == .active else { return }
+                    switch value {
+                    case .first:
+                        if let patTarget { triggerPat(targetUserID: patTarget, animateKey: message.key) }
+                    case .second:
+                        avatarProfile = store.profileForIncomingAvatar(message, in: chat)
                     }
+                })
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(verbatim: avatarChat.title))
+                .accessibilityAction(named: Text("查看联系人资料")) {
+                    if canView, scenePhase == .active { avatarProfile = store.profileForIncomingAvatar(message, in: chat) }
                 }
             }
             VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 4) {

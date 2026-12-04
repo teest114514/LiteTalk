@@ -11,6 +11,8 @@ import UIKit
 import UserNotifications
 #endif
 
+enum ContactCardSendIssue: Error { case rejected, unconfirmed }
+
 extension NativeWorkspace {
     #if os(iOS)
     func avatarRequest(peer: String, room: String?, store: DemoStore) -> ContactAvatarRequest? {
@@ -239,20 +241,21 @@ extension NativeWorkspace {
         return result
     }
 
-    func sendContactCard(to recipient: String, contactUsername: String) async throws -> String? {
+    func sendContactCard(to recipient: String, contactUsername: String, store: DemoStore, lease request: UUID) async throws -> String {
         guard !Task.isCancelled, phase == .connected, appInForeground, canAccessPairingData,
-              let owner = link, receptionGeneration != 0 else {
+              connectedInboxLease(store: store) == request, store.canMessageIdentity(recipient),
+              store.permitsContactCard(contactUsername), let owner = link, receptionGeneration != 0 else {
             throw NativeIssue.unavailable
         }
-        let request = lease
+        let generation = receptionGeneration
         let operation = UUID().uuidString.lowercased()
         let clientID = TextDelivery.protocolID(for: operation)
         let createdAt = UInt32(max(1, Int(Date().timeIntervalSince1970)))
         var payload: [String: Any] = [
             "action": "send_contact_card",
-            "generation": receptionGeneration,
+            "generation": generation,
             "recipient": recipient,
-            "contact_username": contactUsername,
+            "contact_username": contactUsername == account ? "self" : contactUsername,
             "client_id": clientID,
             "created_at": createdAt,
         ]
@@ -267,14 +270,20 @@ extension NativeWorkspace {
             }
         }
         let reply = try await owner.call(payload)
-        guard acceptsRead(reply, owner: owner, request: request), !Task.isCancelled else {
+        guard acceptsRead(reply, owner: owner, request: request), receiving(owner, request, generation),
+              connectedInboxLease(store: store) == request else {
             throw NativeIssue.unavailable
         }
-        guard reply.kind == "contact_card_sent" else {
-            throw NativeIssue.invalidReply
-        }
+        if reply.kind == "contact_card_rejected" { throw ContactCardSendIssue.rejected }
+        guard reply.kind == "contact_card_sent", reply.accepted == true,
+              let id = reply.serverID, let value = UInt64(id), value > 0, String(value) == id
+        else { throw ContactCardSendIssue.unconfirmed }
         await refresh()
-        return reply.serverID
+        guard acceptsRead(reply, owner: owner, request: request), receiving(owner, request, generation),
+              connectedInboxLease(store: store) == request else {
+            throw ContactCardSendIssue.unconfirmed
+        }
+        return id
     }
 
     func submitFriend(_ selected: FriendDiscovery, greeting: String, privacy: FriendPrivacy) async -> FriendRequestOutcome {
@@ -638,7 +647,8 @@ extension NativeWorkspace {
     private func submitGroupCreation(_ attempt: GroupCreationAttempt, permitted: () -> Bool) async -> GroupCreationResult {
         guard !Task.isCancelled, phase == .connected, let owner = link,
               !workingContactEdit, !syncing, !submittingFriend,
-              inbox?.ownsPendingGroupCreation(attempt) == true, permitted()
+              let inbox, inbox.ownsPendingGroupCreation(attempt),
+              attempt.draft.members.allSatisfy(inbox.isSavedGroupCandidate), permitted()
         else { return .init(.notSubmitted, operation: attempt.operation) }
         let request = lease
         workingContactEdit = true
@@ -702,7 +712,8 @@ extension NativeWorkspace {
               groupManagementSnapshot?.version == attempt.expectedVersion,
               groupManagementSnapshot?.room == attempt.change.room,
               groupManagementSnapshot?.permits(attempt.change, own: account) == true,
-              inbox?.ownsPendingGroupEdit(attempt) == true, permitted()
+              let inbox, inbox.ownsPendingGroupEdit(attempt),
+              (attempt.change.kind != .add || attempt.change.members.allSatisfy(inbox.isSavedGroupCandidate)), permitted()
         else { return .init(.notSubmitted, operation: attempt.operation) }
         let generation = groupManagementEpoch
         let request = lease

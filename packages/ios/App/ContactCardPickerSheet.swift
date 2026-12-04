@@ -4,21 +4,14 @@ import SwiftUI
 struct ContactCardPickerSheet: View {
     let store: DemoStore
     let workspace: NativeWorkspace
-    let currentThreadID: String
     let onSelect: (Chat) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
 
     private var candidates: [Chat] {
-        let own = store.snapshot.account
-        let all = store.chats.filter { chat in
-            !chat.group && !chat.isFileTransfer && chat.id != own &&
-                ConversationCategory.peerFamily(chat.id) == 4
-        }
-        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return all }
-        return all.filter { $0.title.localizedStandardContains(q) || $0.id.localizedStandardContains(q) }
+        guard workspace.connectedInboxLease(store: store) != nil else { return [] }
+        return store.contactCardCandidates(search)
     }
 
     var body: some View {

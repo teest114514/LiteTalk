@@ -271,7 +271,7 @@ struct DirectoryDetail: View {
                                     .accessibilityLabel(AppLanguage.text("搜索群成员"))
                                 if rows.isEmpty { Text(AppLanguage.text("未找到成员")).foregroundStyle(.secondary) }
                                 ForEach(rows) { member in
-                                    HStack {
+                                    let memberRow = HStack {
                                         Avatar(chat: .init(id: member.id, title: member.displayName,
                                                            symbol: "person.fill", tint: 0, group: false),
                                                size: 28, store: store, workspace: workspace, room: chat.id)
@@ -291,6 +291,10 @@ struct DirectoryDetail: View {
                                         }
                                     }
                                     .accessibilityElement(children: .combine)
+                                    if let peer = store.profileForMember(member.id, in: chat.id) {
+                                        NavigationLink { DirectoryDetail(chat: peer, store: store, workspace: workspace) }
+                                            label: { memberRow }
+                                    } else { memberRow }
                                 }
                             }
                         } else {

@@ -164,6 +164,7 @@ struct NativeReply: Decodable {
     let lanState: String?
     let page: SyncPage?
     let serverID: String?
+    let accepted: Bool?
     let directory: DirectoryPage?
     let directoryNames: [ContactProfile]?
     let labels: [ContactLabel]?
@@ -210,7 +211,7 @@ struct NativeReply: Decodable {
 
     private enum CodingKeys: String, CodingKey {
         case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteDetail, cloudFavoriteWrite
-        case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, directory, directoryNames, labels, contact, roster, avatar, channelsCover, conversationContacts,
+        case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, accepted, directory, directoryNames, labels, contact, roster, avatar, channelsCover, conversationContacts,
              imagePreview, previewLimited, pictureMotion, library, stickerServiceCode, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
              qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, pairingSeconds, lanState,
              privacyOutcome, contactRemoval, removalOutcome, groupCreation, groupManagement, groupAnnouncement,

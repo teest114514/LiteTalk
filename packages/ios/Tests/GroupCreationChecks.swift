@@ -44,6 +44,26 @@ private final class GroupDisk: InboxPersistence {
         let design = GroupCreationDraft(members: ["bob", "alice"], name: "  读书群  ")
         precondition(design.members == ["alice", "bob"] && design.name == "读书群")
         precondition(Set(store.groupCreationCandidates().map(\.id)) == ["alice", "bob", "charlie", "doris"])
+        // This contact is known only through chat history. Neither UI nor a direct
+        // submission may use that history as address-book membership.
+        let historyDisk = GroupDisk()
+        var historySnapshot = try! JSONDecoder().decode(InboxSnapshot.self, from: disk.bytes!)
+        historySnapshot.messages.append(.init(id: "42", threadID: "history_only", body: "hello",
+                                             outgoing: false, timestamp: 100))
+        historyDisk.bytes = try! JSONEncoder().encode(historySnapshot)
+        let historyStore = DemoStore(liveAccount: driver.account, disk: historyDisk)
+        let historyDriver = GroupDriver(store: historyStore, disk: historyDisk)
+        precondition(historyStore.isKnownIdentity("history_only"))
+        precondition(historyStore.contactCardCandidates("").first?.id == driver.account)
+        precondition(historyStore.contactCardCandidates("alice").map(\.id) == ["alice"])
+        precondition(historyStore.contactCardCandidates("我的名片").map(\.id) == [driver.account])
+        for denied in ["self", "filehelper", "history_only", "prior@chatroom", "visitor@stranger"] {
+            precondition(!historyStore.permitsContactCard(denied))
+        }
+        precondition(!historyStore.groupCreationCandidates().contains { $0.id == "history_only" })
+        let denied = await historyStore.createGroup(.init(members: ["alice", "history_only"], name: ""),
+                                                   using: historyDriver)
+        precondition(denied.status == .notSubmitted && historyDriver.calls == 0)
         for invalid in [
             GroupCreationDraft(members: ["alice", "ALICE"], name: ""),
             .init(members: ["alice", "missing"], name: ""),

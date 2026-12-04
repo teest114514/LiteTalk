@@ -6152,12 +6152,16 @@ impl NativeSession {
             .await
             .map_err(classify)?;
         self.ensure_identity()?;
-        Ok(serde_json::json!({
-            "kind": "contact_card_sent",
-            "serverID": reply.server_message_id,
-            "accepted": reply.accepted,
-            "serviceCode": reply.item_code,
-        }))
+        use crate::text_send::{classify_send, TextOutcome};
+        Ok(match classify_send(Ok(reply)) {
+            TextOutcome::Accepted { server_id } => serde_json::json!({
+                "kind": "contact_card_sent",
+                "serverID": server_id,
+                "accepted": true,
+            }),
+            TextOutcome::Rejected => serde_json::json!({"kind": "contact_card_rejected"}),
+            _ => serde_json::json!({"kind": "contact_card_needs_review"}),
+        })
     }
 
     pub(crate) async fn prepare_card_friend(

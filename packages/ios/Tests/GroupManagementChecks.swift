@@ -57,7 +57,21 @@ private enum GroupManagementChecks {
         let remove = GroupChange(.remove, room: room, members: [extra.id, peer.id])
         precondition(rename.wire["groupId"] as? String == room && rename.wire["name"] as? String == "新群名称")
         precondition(remove.wire["action"] as? String == "remove_members" && remove.members == [extra.id, peer.id])
+        let groupChat = Chat(id: room, title: "群", symbol: "", tint: 0, group: true)
+        let directChat = Chat(id: peer.id, title: "朋友", symbol: "", tint: 0, group: false)
+        let groupMessage = ChatMessage(id: "51", threadID: room, body: "消息", outgoing: false, timestamp: 1, groupSenderID: peer.id)
+        precondition(store.profileForIncomingAvatar(groupMessage, in: groupChat) == nil)
         precondition(store.rememberGroupManagement(base, requested: room))
+        precondition(store.profileForIncomingAvatar(groupMessage, in: groupChat)?.title == peer.displayName)
+        precondition(store.profileForIncomingAvatar(groupMessage, in: directChat) == nil)
+        precondition(store.profileForMember(owner.id, in: room) == nil && store.profileForMember("unlisted", in: room) == nil)
+        let direct = ChatMessage(id: "52", threadID: peer.id, body: "消息", outgoing: false, timestamp: 1)
+        precondition(store.profileForIncomingAvatar(direct, in: directChat)?.id == peer.id)
+        var notice = direct
+        notice.systemNoticeType = 10000
+        precondition(store.profileForIncomingAvatar(notice, in: directChat) == nil)
+        let outgoing = ChatMessage(id: "53", threadID: peer.id, body: "消息", outgoing: true, timestamp: 1)
+        precondition(store.profileForIncomingAvatar(outgoing, in: directChat) == nil)
         precondition(!store.rememberGroupManagement(view("伪造", [owner], complete: false), requested: room))
         precondition(!store.rememberGroupManagement(view("回旧版", [owner]), requested: room))
         for request in [GroupChange(.remove, room: room, members: [owner.id]),

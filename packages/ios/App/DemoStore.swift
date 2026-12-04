@@ -2457,6 +2457,28 @@ final class DemoStore {
         return ConversationCategory.classify(peer, business: directory.contacts[peer]?.businessKind) == .direct
     }
 
+    /// Share only the authenticated account itself or a currently saved, shareable contact.
+    func permitsContactCard(_ peer: String) -> Bool {
+        guard hasOpenLiveInbox, DirectoryCache.validID(peer), !peer.contains("@"),
+              !peer.contains(where: { $0.isWhitespace }), peer != Chat.fileTransferID else { return false }
+        if peer == boundAccount { return true }
+        guard peer != "self", snapshot.directory?.identities.contains(peer) == true,
+              !isContactRemoved(peer), contactRemovalAttempt(for: peer) == nil else { return false }
+        switch ConversationCategory.peerFamily(peer) {
+        case 3, 4: return snapshot.directory?.contacts[peer]?.businessKind != .other
+        default: return false
+        }
+    }
+
+    func contactCardCandidates(_ query: String) -> [Chat] {
+        guard hasOpenLiveInbox else { return [] }
+        let own = Chat(id: boundAccount, title: "我的名片", symbol: "person.crop.rectangle", tint: 0, group: false)
+        let terms = PeerSearchQuery(query)
+        let ownNames = [own.title, own.id] + (snapshot.directory?.contacts[own.id]?.names ?? [])
+        let includeOwn = permitsContactCard(own.id) && (terms.isEmpty || terms.matches(ownNames))
+        return (includeOwn ? [own] : []) + directoryMatches(query).filter { $0.id != own.id && permitsContactCard($0.id) }
+    }
+
     func isGroupDeparted(_ id: String) -> Bool { snapshot.directory?.departedRooms?.contains(id) == true }
 
     func isGroupDeparturePending(_ id: String) -> Bool { pendingGroupEdit(id)?.change.kind == .leave }
@@ -3049,11 +3071,13 @@ final class DemoStore {
         return written ? result : .init(.needsReview)
     }
 
+    /// A chat or an observed room member is not proof of a saved direct contact.
+    func isSavedGroupCandidate(_ peer: String) -> Bool {
+        !peer.contains("@") && isCachedOrdinaryContact(peer) && contactRemovalAttempt(for: peer) == nil
+    }
+
     func groupCreationCandidates(_ query: String = "") -> [Chat] {
-        let blocked = Set((snapshot.contactRemovalAttempts ?? []).map(\.peer))
-        return directoryMatches(query).filter {
-            !$0.group && GroupCreationDraft.validMember($0.id, own: boundAccount) && !blocked.contains($0.id)
-        }
+        directoryMatches(query).filter { isSavedGroupCandidate($0.id) }
     }
 
     func isGroupCreationHeld(_ draft: GroupCreationDraft) -> Bool {
@@ -3082,7 +3106,7 @@ final class DemoStore {
                      reviewedOperation: String? = nil, permitted: () -> Bool = { true },
                      using driver: any GroupCreationDriver) async -> GroupCreationResult {
         guard !Task.isCancelled, permitted(), source == nil, driver.account == boundAccount, !creatingGroup,
-              draft.isValid(own: boundAccount), draft.members.allSatisfy(canMessageIdentity),
+              draft.isValid(own: boundAccount), draft.members.allSatisfy(isSavedGroupCandidate),
               (snapshot.pendingGroupCreations?.count ?? 0) < 128,
               (snapshot.directory?.createdRooms?.count ?? 0) < 10_000,
               activeContactRemovals.isEmpty, !isGroupCreationHeld(draft)
@@ -3310,7 +3334,7 @@ final class DemoStore {
               snapshot.directory?.rosterRefreshVersions?[change.room] == nil,
               change.kind != .clearAnnouncement || canClearGroupAnnouncement(from: baseline),
               pendingGroupEdit(change.room) == nil, (snapshot.groupEditAttempts?.count ?? 0) < 128,
-              change.kind != .add || change.members.allSatisfy(canMessageIdentity)
+              change.kind != .add || change.members.allSatisfy(isSavedGroupCandidate)
         else { return .init(.notSubmitted) }
         let attempt = GroupEditAttempt(operation: UUID().uuidString.lowercased(),
                                        expectedVersion: baseline.version, change: change)
@@ -4216,6 +4240,28 @@ final class DemoStore {
             guard let original = context.original else { return .missing }
             return .available(original.id, displayBody(original))
         }
+    }
+
+    /// Display only: opening a profile never creates a contact or admits a message.
+    func profileForMember(_ id: String, in room: String) -> Chat? {
+        guard !isGroupDeparted(room), !isGroupDeparturePending(room), let roster = roster(for: room), roster.complete,
+              roster.members.contains(where: { $0.id == boundAccount }),
+              id != boundAccount, !isContactRemoved(id), contactRemovalAttempt(for: id) == nil,
+              ConversationCategory.classify(id, business: snapshot.directory?.contacts[id]?.businessKind) == .direct,
+              let member = roster.members.first(where: { $0.id == id }) else { return nil }
+        return Chat(id: id, title: member.displayName, symbol: "person.fill", tint: 0, group: false)
+    }
+
+    func profileForIncomingAvatar(_ message: ChatMessage, in chat: Chat) -> Chat? {
+        guard message.threadID == chat.id, !message.outgoing, !message.isSystemNotice else { return nil }
+        if chat.group {
+            guard let sender = message.groupSenderID else { return nil }
+            return profileForMember(sender, in: chat.id)
+        }
+        guard chat.id != boundAccount, !chat.isFileTransfer, !isContactRemoved(chat.id),
+              contactRemovalAttempt(for: chat.id) == nil,
+              ConversationCategory.classify(chat.id, business: snapshot.directory?.contacts[chat.id]?.businessKind) == .direct else { return nil }
+        return chat
     }
 
     func verifiedSender(_ message: ChatMessage) -> GroupMember? {
