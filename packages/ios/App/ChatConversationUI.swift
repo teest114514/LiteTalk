@@ -235,6 +235,7 @@ private struct ConversationScreen: View {
     @State private var shareLink = false
     @State private var linkToOpen: ChatWebLink?
     @State private var forwardedSelection: ForwardedSelection?
+    @State private var plainForwardSelection: PlainForwardSelection?
     @State private var avatarProfile: Chat?
     @State private var linkNotice: String?
     @State private var stickerPreview: StickerSelection?
@@ -1291,6 +1292,7 @@ private struct ConversationScreen: View {
                 shareLink = false
                 linkToOpen = nil
                 forwardedSelection = nil
+                plainForwardSelection = nil
                 avatarProfile = nil
                 chooseContactCard = false
                 confirmSendContactCard = false
@@ -1334,6 +1336,9 @@ private struct ConversationScreen: View {
             if canView {
                 NavigationStack { DirectoryDetail(chat: peer, store: store, workspace: native) }
             }
+        }
+        .sheet(item: $plainForwardSelection) { selected in
+            if let native, canView { PlainForwardPanel(selection: selected, store: store, workspace: native) }
         }
         .sheet(item: $forwardedSelection) { entry in
             ForwardedPanel(key: entry.id, store: store, workspace: native)
@@ -1760,6 +1765,14 @@ private struct ConversationScreen: View {
                 Label("另存到微信云端收藏", systemImage: "bookmark.circle")
             }
             .disabled(native.cloudFavoritesWriting)
+        }
+        if let native, canView, store.forwardablePlainText(message) != nil {
+            Button {
+                guard scenePhase == .active, canView, let scope = native.interactiveSendScope(store: store),
+                      message.threadID == chat.id else { return }
+                plainForwardSelection = .init(id: message.key, scope: scope)
+            } label: { Label("转发文字", systemImage: "arrowshape.turn.up.right") }
+            .disabled(native.interactiveSendScope(store: store) == nil)
         }
         if store.copyableChatText(message) != nil {
             Button {

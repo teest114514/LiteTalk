@@ -5,6 +5,97 @@ struct ForwardedSelection: Identifiable {
     let id: MessageKey
 }
 
+struct PlainForwardSelection: Identifiable {
+    let id: MessageKey
+    let scope: UUID
+}
+
+@MainActor
+struct PlainForwardPanel: View {
+    let selection: PlainForwardSelection
+    let store: DemoStore
+    let workspace: NativeWorkspace
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+    @State private var review: PlainForwardReview?
+    @State private var busy = false
+    @State private var notice: String?
+    @State private var ended = false
+
+    private var visible: Bool {
+        scenePhase == .active && UIApplication.shared.isProtectedDataAvailable &&
+            workspace.foregroundInboxScope(store: store) == selection.scope
+    }
+    private var permitted: Bool { visible && workspace.interactiveSendScope(store: store) == selection.scope }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if !visible {
+                    ContentUnavailableView("转发已关闭", systemImage: "lock")
+                } else if let notice {
+                    ContentUnavailableView(notice, systemImage: "arrowshape.turn.up.right")
+                } else if let review {
+                    Form {
+                        Section("收件人") {
+                            Text(verbatim: review.recipientTitle)
+                            Text(verbatim: review.recipient).font(.caption)
+                        }
+                        Section("转发原文") { Text(verbatim: review.text) }
+                        Button("确认转发") { submit(review) }.disabled(busy || ended || !permitted)
+                        Button("重新选择") { self.review = nil }.disabled(busy || ended)
+                    }
+                } else {
+                    List(store.directoryMatches(search, includeFileTransfer: true).filter {
+                        $0.id != selection.id.threadID && store.canReadLocalThread($0.id) &&
+                            !PrivateThread(account: workspace.account, peer: $0.id).enabled
+                    }) { chat in
+                        Button {
+                            guard permitted else { return }
+                            review = store.reviewPlainForward(selection.id, to: chat.id)
+                            if review == nil { notice = "原消息或收件人已不可用。" }
+                        } label: {
+                            VStack(alignment: .leading) {
+                                Text(verbatim: store.currentTitle(chat))
+                                Text(verbatim: chat.id).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .searchable(text: $search, prompt: "搜索收件人")
+                }
+            }
+            .navigationTitle("转发文字")
+            .toolbar { ToolbarItem(placement: .cancellationAction) {
+                Button("关闭") { ended = true; dismiss() }
+            } }
+            .interactiveDismissDisabled(busy)
+        }
+        .onDisappear { ended = true }
+    }
+
+    private func submit(_ review: PlainForwardReview) {
+        guard permitted, !ended, !busy else { return }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            let admitted = { !ended && permitted && store.permitsPlainForward(review) }
+            let driver = ForegroundReplyDriver(account: workspace.account) { intent in
+                await workspace.submitInteractiveTaskText(intent, scope: selection.scope, store: store, permitted: admitted)
+            }
+            let result = await store.submitPlainForward(review, using: driver, permitted: admitted)
+            guard visible, !ended else { return }
+            switch result {
+            case .accepted: notice = "服务端已接受转发。"
+            case .rejected: notice = "服务端拒绝了这次转发。"
+            case .notSubmitted: notice = "此次转发未提交。"
+            case nil: notice = "无法提交转发，请核对原消息、收件人和该会话的发送记录。"
+            default: notice = "结果待确认，请检查收件会话，不要重复发送。"
+            }
+        }
+    }
+}
+
 struct ForwardedCardView: View {
     let record: ForwardedRecord
     @Environment(\.colorScheme) private var colorScheme

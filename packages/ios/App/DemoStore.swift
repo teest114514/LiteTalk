@@ -4412,6 +4412,63 @@ final class DemoStore {
         return row.body
     }
 
+    func forwardablePlainText(_ row: ChatMessage) -> String? {
+        guard hasOpenLiveInbox, isLocalReadRecord(row), TextDelivery.validServerID(row.id),
+              row.delivery == nil, row.quoteServerID == nil, row.embeddedQuote == nil,
+              row.applicationMessage == nil, canReadLocalThread(row.threadID),
+              !PrivateThread(account: boundAccount, peer: row.threadID).enabled,
+              let text = copyableChatText(row), (1...4096).contains(text.utf8.count),
+              !text.utf8.contains(0), !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("XME1:") else { return nil }
+        if ConversationCategory.peerFamily(row.threadID) == 2, !row.outgoing, verifiedSender(row) == nil { return nil }
+        return text
+    }
+
+    private func plainForwardContent(_ key: MessageKey, to recipient: String) -> (title: String, text: String)? {
+        guard recipient != key.threadID, canReadLocalThread(recipient),
+              !PrivateThread(account: boundAccount, peer: recipient).enabled,
+              let row = localReadMessage(key, thread: key.threadID), let text = forwardablePlainText(row) else { return nil }
+        return (currentTitle(describe(recipient)), text)
+    }
+
+    func reviewPlainForward(_ key: MessageKey, to recipient: String) -> PlainForwardReview? {
+        guard let content = plainForwardContent(key, to: recipient) else { return nil }
+        return .init(account: boundAccount, source: key, recipient: recipient, recipientTitle: content.title, text: content.text)
+    }
+
+    func permitsPlainForward(_ review: PlainForwardReview) -> Bool {
+        guard review.account == boundAccount, ContinuousClock.now < review.deadline,
+              let live = plainForwardContent(review.source, to: review.recipient) else { return false }
+        return live.text.utf8.elementsEqual(review.text.utf8) && live.title == review.recipientTitle
+    }
+
+    /// Persist the non-replayable handoff before calling the driver. Do not create
+    /// a queued draft that an unrelated retry action could submit after a recall.
+    @MainActor
+    func submitPlainForward(_ review: PlainForwardReview, using driver: any TextSubmissionDriver,
+                            permitted: () -> Bool, now: Date = .now) async -> DeliveryPhase? {
+        let id = TextDelivery.protocolID(for: review.operation)
+        let time = now.timeIntervalSince1970.rounded(.down)
+        guard !Task.isCancelled, permitted(), driver.account == boundAccount, permitsPlainForward(review),
+              id != 0, (1...Double(UInt32.max)).contains(time), canReserveSendSlots() else { return nil }
+        let fingerprint = review.fingerprint
+        guard !snapshot.messages.contains(where: { row in
+            guard let delivery = row.delivery else { return false }
+            return delivery.clientID == id || (delivery.manualForwardFingerprint == fingerprint &&
+                [.submitting, .needsReview].contains(delivery.phase))
+        }) else { return nil }
+        let delivery = TextDelivery(operation: review.operation, clientID: id, createdAt: UInt32(time), account: boundAccount,
+                                    recipient: review.recipient, phase: .submitting, manualForwardFingerprint: fingerprint)
+        let row = ChatMessage(id: "local-" + review.operation, threadID: review.recipient, body: review.text,
+                              outgoing: true, timestamp: time, delivery: delivery)
+        guard delivery.validates(message: row, in: boundAccount), edit({ state in
+            state.messages.append(row)
+            state.deletedConversations?.remove(review.recipient)
+        }) else { return nil }
+        let intent = TextSubmission(delivery: delivery, body: review.text, confirmedRecipient: review.recipient)
+        guard await deliverPreparedText(row.key, intent: intent, using: driver) else { return .needsReview }
+        return storedRow(row.key)?.delivery?.phase ?? .needsReview
+    }
+
     func currentCopyableChatText(for key: MessageKey) -> String? {
         guard let row = storedRow(key) else { return nil }
         return copyableChatText(row)

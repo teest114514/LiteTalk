@@ -1,6 +1,24 @@
 import CryptoKit
 import Foundation
 
+/// An ephemeral, explicit confirmation. Only a one-way fingerprint is retained
+/// in the outbox so an ambiguous result cannot replay across sheet opens.
+struct PlainForwardReview: Identifiable, Equatable {
+    let id = UUID()
+    let account: String
+    let source: MessageKey
+    let recipient: String
+    let recipientTitle: String
+    let text: String
+    let deadline = ContinuousClock.now + .seconds(120)
+    var operation: String { id.uuidString.lowercased() }
+    var fingerprint: String {
+        let fields = ["separate-text-v1", account, source.threadID, source.serverOrLocalID, recipient]
+        let framed = fields.map { "\($0.utf8.count):\($0)" }.joined()
+        return SHA256.hash(data: Data(framed.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 struct ForwardedItem: Codable, Identifiable, Equatable, Sendable {
     var id: String { path }
     let path: String

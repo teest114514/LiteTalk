@@ -48,6 +48,7 @@ struct TextDelivery: Codable, Equatable {
     var mcpVideoFingerprint: String?
     var mcpVoicePart: MCPVoicePart?
     var manualVoicePart: ManualVoicePart?
+    var manualForwardFingerprint: String?
     var manualFileSHA256: String?
     var manualPictureFingerprint: String?
     var manualVideoFingerprint: String?
@@ -71,6 +72,14 @@ struct TextDelivery: Codable, Equatable {
             createdAt > 0 && message.timestamp == Double(createdAt) &&
             (phase == .accepted ? Self.validServerID(serverID) : serverID == nil) &&
             (phase != .cancelled || Self.canBeQueued(message)) &&
+            (manualForwardFingerprint.map { digest in
+                AttachedFile.validDigest(digest) && Self.canBeQueued(message) && !message.isSystemNotice &&
+                    message.callHistory == nil && message.applicationMessage == nil && message.quoteKey == nil &&
+                    message.mentionIDs == nil && message.localMentionEveryone == nil && retryOperation == nil &&
+                    [.submitting, .accepted, .notSubmitted, .rejected, .needsReview].contains(phase) &&
+                    hasPlainTextOrigin && keywordTestRevision == nil && manualFileSHA256 == nil &&
+                    manualPictureFingerprint == nil && manualVideoFingerprint == nil && manualVoicePart == nil
+            } ?? true) &&
             (retryOperation.map { next in
                 (isDefinitivelyFailedUserText(message) || failedManualFileDigest(message) != nil ||
                     failedManualVoicePart(message) != nil || failedManualPictureFingerprint(message) != nil ||
@@ -198,7 +207,7 @@ struct TextDelivery: Codable, Equatable {
             manualPictureFingerprint == nil && manualVideoFingerprint == nil && isManualSend
     }
 
-    private var isManualSend: Bool { keywordTestRevision == nil && hasPlainTextOrigin }
+    private var isManualSend: Bool { manualForwardFingerprint == nil && keywordTestRevision == nil && hasPlainTextOrigin }
 
     private var hasPlainTextOrigin: Bool {
         keywordForward == nil && scheduledSummary == nil && mcpApproved == nil && mcpShareFingerprint == nil &&
