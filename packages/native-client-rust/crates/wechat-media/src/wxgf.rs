@@ -11,7 +11,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use crate::{image::inspect_standard_image, DecodedImage};
 use crate::{ImageInspection, MAX_IMAGE_BYTES};
-use anyhow::{bail, ensure, Result};
+use anyhow::{ensure, Result};
 use std::ops::Range;
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
@@ -140,7 +140,8 @@ fn nal_type(bytes: &[u8]) -> Option<u8> {
     if first & 0x80 != 0 || second & 7 == 0 {
         return None;
     }
-    Some((first >> 1) & 0x3f)
+    let kind = (first >> 1) & 0x3f;
+    (kind <= 40).then_some(kind)
 }
 
 fn hevc_units<'a>(
@@ -175,8 +176,7 @@ fn validate_hevc(bytes: &[u8]) -> Result<()> {
             32 => vps = true,
             33 => sps = true,
             34 => pps = true,
-            35..=40 => {}
-            _ => bail!("wxgf_invalid"),
+            _ => {} // Supported non-picture units; nal_type rejects unsupported kinds.
         }
         Ok(())
     })?;
@@ -391,7 +391,7 @@ fn wait_for_preview(child: &mut Child, output: &Path, timeout: Duration) -> Resu
     let deadline = Instant::now() + timeout;
     let result = (|| loop {
         if std::fs::metadata(output).is_ok_and(|meta| meta.len() > MAX_IMAGE_BYTES as u64) {
-            bail!("wxgf_preview_limit");
+            anyhow::bail!("wxgf_preview_limit");
         }
         if let Some(status) = child.try_wait()? {
             ensure!(status.success(), "wxgf_decode_failed");
@@ -627,6 +627,13 @@ mod tests {
         assert_eq!(
             validate_hevc(&stream).unwrap_err().to_string(),
             "wxgf_partition_limit"
+        );
+        // The first excess unit is also an unsupported type: malformed header wins.
+        let last_header = stream.len() - 3;
+        stream[last_header] = 41 << 1;
+        assert_eq!(
+            validate_hevc(&stream).unwrap_err().to_string(),
+            "wxgf_invalid"
         );
     }
 

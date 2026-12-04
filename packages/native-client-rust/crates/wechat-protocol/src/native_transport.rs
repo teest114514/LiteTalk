@@ -1075,5 +1075,15 @@ mod tests {
             native.with_lan_login().lan_login(),
             !cfg!(target_os = "ios")
         );
+        let custom = ProtocolTransport::new(
+            Arc::new(TokioStreamTransport::new()),
+            Arc::new(NativeHttpTransport::new(DestinationPolicy::System).unwrap()),
+            Arc::new(SystemClock::new()),
+        );
+        assert!(!custom.lan_login());
+        assert_eq!(
+            custom.with_lan_login().lan_login(),
+            !cfg!(target_os = "ios")
+        );
     }
 }

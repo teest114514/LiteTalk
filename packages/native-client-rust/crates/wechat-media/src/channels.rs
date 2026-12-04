@@ -86,19 +86,6 @@ pub fn sns_xor(bytes: &mut [u8], seed: u64) {
     if bytes.is_empty() {
         return;
     }
-    let mut chunks = bytes.chunks_mut(8);
-    isaac64_words(seed, |word| {
-        let Some(chunk) = chunks.next() else {
-            return false;
-        };
-        for (byte, key) in chunk.iter_mut().zip(word.to_be_bytes()) {
-            *byte ^= key;
-        }
-        true
-    });
-}
-
-fn isaac64_words(seed: u64, mut consume: impl FnMut(u64) -> bool) {
     let mut result = [0u64; WORDS];
     result[0] = seed;
     let mut memory = [0u64; WORDS];
@@ -121,7 +108,7 @@ fn isaac64_words(seed: u64, mut consume: impl FnMut(u64) -> bool) {
         }
     }
     let (mut aa, mut bb, mut cc) = (0u64, 0u64, 0u64);
-    loop {
+    for block in bytes.chunks_mut(WORDS * 8) {
         cc = cc.wrapping_add(1);
         bb = bb.wrapping_add(cc);
         for i in 0..WORDS {
@@ -140,14 +127,14 @@ fn isaac64_words(seed: u64, mut consume: impl FnMut(u64) -> bool) {
             bb = memory[((y >> 11) & 255) as usize].wrapping_add(x);
             result[i] = bb;
         }
-        for word in result.iter().rev() {
-            if !consume(*word) {
-                result.fill(0);
-                memory.fill(0);
-                return;
+        for (chunk, word) in block.chunks_mut(8).zip(result.iter().rev()) {
+            for (byte, key) in chunk.iter_mut().zip(word.to_be_bytes()) {
+                *byte ^= key;
             }
         }
     }
+    result.fill(0);
+    memory.fill(0);
 }
 
 /// XOR the part of `data` that overlaps the encrypted prefix.

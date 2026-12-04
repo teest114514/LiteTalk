@@ -1006,11 +1006,11 @@ impl NativeClient {
             deadline.min(std::time::Instant::now() + Duration::from_secs(u64::from(remaining))),
             move || stop_listener(),
         );
-        let challenge = std::sync::Arc::new(match peer {
+        let challenge = PendingLanChallenge(Some(match peer {
             Some(peer) => lan::Challenge::bind_peer(peer, scope)?,
             None => lan::Challenge::bind(scope)?,
-        });
-        let request = lan_upload_request(&challenge, attempt)?;
+        }));
+        let request = lan_upload_request(challenge.get(), attempt)?;
         let (reply, cookie, _) = self
             .prelogin_rpc_async_with_guard(
                 self.require_transport()?,
@@ -1024,7 +1024,7 @@ impl NativeClient {
                 Some(attempt.key_version),
                 || {
                     guard()?;
-                    if !challenge.active() {
+                    if !challenge.get().active() {
                         return Err(lan::failure("cancelled_or_expired"));
                     }
                     Ok(())
@@ -1032,8 +1032,8 @@ impl NativeClient {
             )
             .await
             .map_err(|_| lan::failure("upload_failed"))?;
-        accept_lan_upload(&challenge, attempt, reply, cookie)?;
-        attempt.lan_challenge = Some(challenge);
+        accept_lan_upload(challenge.get(), attempt, reply, cookie)?;
+        attempt.lan_challenge = Some(challenge.accept());
         Ok(LoginStatus::Scanned)
     }
 
@@ -2279,6 +2279,35 @@ fn refuse_lan_challenge(attempt: &mut LoginAttempt) {
     attempt.status = LoginStatus::Scanned;
 }
 
+// Only an authenticated upload hands the worker to the login attempt. A failed
+// or cancelled future revokes the listener before scheduling its blocking join.
+#[cfg(not(target_arch = "wasm32"))]
+struct PendingLanChallenge(Option<crate::lan_login::Challenge>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PendingLanChallenge {
+    fn get(&self) -> &crate::lan_login::Challenge {
+        self.0.as_ref().expect("pending LAN challenge")
+    }
+
+    fn accept(mut self) -> std::sync::Arc<crate::lan_login::Challenge> {
+        std::sync::Arc::new(self.0.take().expect("pending LAN challenge"))
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PendingLanChallenge {
+    fn drop(&mut self) {
+        if let Some(challenge) = self.0.take() {
+            challenge.stop();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn_blocking(move || drop(challenge));
+            }
+            // Outside Tokio the stopped worker is joined here.
+        }
+    }
+}
+
 /// The LAN upload request advertising `challenge`'s addresses for `attempt`.
 #[cfg(not(target_arch = "wasm32"))]
 fn lan_upload_request(
@@ -2458,8 +2487,9 @@ mod tests {
             ),
         )
         .unwrap();
-        challenge.arm(b"synthetic temporary token").unwrap();
-        std::sync::Arc::new(challenge)
+        let pending = PendingLanChallenge(Some(challenge));
+        pending.get().arm(b"synthetic temporary token").unwrap();
+        pending.accept()
     }
     #[test]
     fn repeated_risk_notifications_upload_once_and_never_install_approval() {
@@ -2507,6 +2537,31 @@ mod tests {
         assert!(!challenge.active());
         assert!(attempt.credential3.is_some() && attempt.credential4.is_some());
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn pending_lan_cleanup_does_not_join_on_the_async_executor() {
+        use std::sync::{mpsc, Mutex};
+        let wait = Duration::from_secs(5);
+        let (entered, ready) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let challenge = crate::lan_login::Challenge::from_listener(
+            std::net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            vec![std::net::Ipv4Addr::LOCALHOST],
+            crate::lan_login::Scope::new(std::time::Instant::now() + wait, move || {
+                entered.send(()).unwrap();
+                let _ = gate.lock().unwrap().recv_timeout(wait);
+                true
+            }),
+        )
+        .unwrap();
+        ready.recv_timeout(wait).unwrap();
+        // Simulate an upload that exits early. If Drop joins this worker inline,
+        // its gate times out and its receiver is gone before the executor resumes.
+        drop(PendingLanChallenge(Some(challenge)));
+        release.send(()).unwrap();
+    }
+
     #[test]
     fn failed_upload_is_not_retried_by_the_repeatable_poll_path() {
         let mut attempt = attempt(LoginStatus::Pending, true);

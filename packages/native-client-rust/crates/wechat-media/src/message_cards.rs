@@ -148,6 +148,7 @@ fn escape_xml_attr(value: &str) -> String {
 }
 
 /// Build an official type-42 contact-card `<msg .../>` XML payload.
+#[deprecated(note = "use wechat_protocol::contact_card::contact_card_xml for sending")]
 pub fn build_shared_contact_xml(
     username: &str,
     nickname: &str,
