@@ -374,6 +374,15 @@ struct ChatMessage: Codable, Identifiable, Equatable {
         }
     }
 
+    var isLocalForwardPreview: Bool {
+        guard isLocal, outgoing, body == "合并转发", let record = attachedForward,
+              let title = record.title, !title.isEmpty else { return false }
+        // The local receipt is a title only, never an authenticated incoming record.
+        return record == ForwardedRecord(title: title, summary: nil, truncated: false, locatorHash: nil) &&
+            attachedImage == nil && attachedFile == nil && attachedVoice == nil && attachedVideo == nil &&
+            attachedSticker == nil && attachedLink == nil && !hasStaticCard && localPicture == nil && originalPhotoSource == nil
+    }
+
     var hasStaticCard: Bool { attachedContact != nil || attachedLocation != nil }
     var validStaticCard: Bool {
         guard hasStaticCard else { return true }
@@ -1853,7 +1862,7 @@ struct InboxSnapshot: Codable, Equatable {
                                   : $0.thumbnailURL == nil)
                       } ?? true) &&
                       (message.attachedForward.map {
-                          $0.isValid && !message.isLocal && message.body == "合并转发" &&
+                          $0.isValid && (!message.isLocal || (message.delivery?.forwardBatch?.combinedCard == true && message.isLocalForwardPreview)) && message.body == "合并转发" &&
                               message.attachedImage == nil && message.attachedFile == nil &&
                               message.attachedVideo == nil && message.attachedVoice == nil &&
                               message.attachedSticker == nil && message.attachedLink == nil &&
@@ -3672,6 +3681,7 @@ final class DemoStore {
         guard message.isLocal, message.outgoing, message.delivery?.phase == .accepted,
               !canonical.isLocal, canonical.outgoing, canonical.key == message.serviceKey,
               canonical.callHistory == nil, !canonical.isSystemNotice else { return false }
+        if message.delivery?.forwardBatch?.combinedCard == true { return canonical.attachedForward != nil }
         if message.localPicture == true { return canonical.attachedImage != nil }
         if let file = message.attachedFile {
             return canonical.attachedFile?.name == file.name && canonical.attachedFile?.byteCount == file.byteCount
@@ -4423,50 +4433,121 @@ final class DemoStore {
         return text
     }
 
-    private func plainForwardContent(_ key: MessageKey, to recipient: String) -> (title: String, text: String)? {
-        guard recipient != key.threadID, canReadLocalThread(recipient),
-              !PrivateThread(account: boundAccount, peer: recipient).enabled,
-              let row = localReadMessage(key, thread: key.threadID), let text = forwardablePlainText(row) else { return nil }
-        return (currentTitle(describe(recipient)), text)
+    private func reviewedForwardItem(_ key: MessageKey) -> ReviewedForwardItem? {
+        guard let row = localReadMessage(key, thread: key.threadID), let body = forwardablePlainText(row),
+              let time = UInt32(exactly: row.timestamp), time > 0 else { return nil }
+        let sender: String
+        if row.outgoing { sender = boundAccount }
+        else if ConversationCategory.peerFamily(key.threadID) == 2 {
+            guard let verified = verifiedSender(row) else { return nil }
+            sender = verified.id
+        } else { sender = key.threadID }
+        // Do not transmit this user's private remark or room alias.
+        let nickname = isContactRemoved(sender) ? nil : snapshot.directory?.contacts[sender]?.nickname
+        return .init(key: key, time: time, sender: sender, name: nickname ?? sender, text: body)
     }
 
-    func reviewPlainForward(_ key: MessageKey, to recipient: String) -> PlainForwardReview? {
-        guard let content = plainForwardContent(key, to: recipient) else { return nil }
-        return .init(account: boundAccount, source: key, recipient: recipient, recipientTitle: content.title, text: content.text)
+    func reviewMessageForward(keys: [MessageKey], to recipient: String, mode: ManualForwardMode,
+                              title: String, note: String) -> MessageForwardReview? {
+        guard let first = keys.first, (1...100).contains(keys.count), Set(keys).count == keys.count,
+              keys.allSatisfy({ $0.threadID == first.threadID }), recipient != first.threadID,
+              canReadLocalThread(recipient), !PrivateThread(account: boundAccount, peer: recipient).enabled,
+              note.utf8.count <= 4096, !note.utf8.contains(0),
+              note.isEmpty || !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              mode != .combine || (DirectoryCache.validLabel(title) && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        else { return nil }
+        let items = keys.compactMap(reviewedForwardItem)
+        guard items.count == keys.count else { return nil }
+        return .init(account: boundAccount, source: first.threadID, recipient: recipient,
+                     recipientTitle: currentTitle(describe(recipient)), mode: mode, items: items, title: title, note: note)
     }
 
-    func permitsPlainForward(_ review: PlainForwardReview) -> Bool {
-        guard review.account == boundAccount, ContinuousClock.now < review.deadline,
-              let live = plainForwardContent(review.source, to: review.recipient) else { return false }
-        return live.text.utf8.elementsEqual(review.text.utf8) && live.title == review.recipientTitle
+    private func stillMatches(_ item: ReviewedForwardItem) -> Bool {
+        guard let current = reviewedForwardItem(item.key) else { return false }
+        return current == item && current.text.utf8.elementsEqual(item.text.utf8) && current.name.utf8.elementsEqual(item.name.utf8)
     }
 
-    /// Persist the non-replayable handoff before calling the driver. Do not create
-    /// a queued draft that an unrelated retry action could submit after a recall.
+    func permitsMessageForward(_ r: MessageForwardReview, part: Int? = nil) -> Bool {
+        guard r.validShape, hasOpenLiveInbox, boundAccount == r.account, ContinuousClock.now < r.deadline,
+              canReadLocalThread(r.recipient), !PrivateThread(account: boundAccount, peer: r.recipient).enabled,
+              currentTitle(describe(r.recipient)) == r.recipientTitle else { return false }
+        if let part, r.mode == .separate, r.items.indices.contains(part) { return stillMatches(r.items[part]) }
+        // At confirmation, before a combined card or its trailing note, verify
+        // the entire reviewed selection. Separate steps only consume one source.
+        return r.items.allSatisfy(stillMatches)
+    }
+
+    func ownsForwardHandoff(_ intent: TextSubmission, review: MessageForwardReview) -> Bool {
+        let d = intent.delivery
+        guard let stamp = d.forwardBatch, stamp.valid, stamp.attempt == review.id, stamp.digest == review.digest,
+              stamp.mode == review.mode, stamp.count == review.count, let expectedBody = review.body(at: stamp.part),
+              intent.body.utf8.elementsEqual(expectedBody.utf8),
+              d.phase == .submitting, d.recipient == review.recipient, intent.confirmedRecipient == d.recipient,
+              d.account == review.account, d.account == boundAccount, intent.mentions.isEmpty,
+              !intent.mentionEveryone, intent.quote == nil,
+              let row = storedRow(.init(threadID: d.recipient, serverOrLocalID: "local-" + d.operation))
+        else { return false }
+        return row.body.utf8.elementsEqual(intent.body.utf8) && row.delivery == d &&
+            (!stamp.combinedCard || row.attachedForward?.title == review.title) && permitsMessageForward(review, part: stamp.part)
+    }
+
+    /// Every transport handoff has its own durable row. On any ambiguous or partial
+    /// outcome stop, including after restarting the app; never enqueue the rest.
     @MainActor
-    func submitPlainForward(_ review: PlainForwardReview, using driver: any TextSubmissionDriver,
-                            permitted: () -> Bool, now: Date = .now) async -> DeliveryPhase? {
-        let id = TextDelivery.protocolID(for: review.operation)
-        let time = now.timeIntervalSince1970.rounded(.down)
-        guard !Task.isCancelled, permitted(), driver.account == boundAccount, permitsPlainForward(review),
-              id != 0, (1...Double(UInt32.max)).contains(time), canReserveSendSlots() else { return nil }
-        let fingerprint = review.fingerprint
-        guard !snapshot.messages.contains(where: { row in
-            guard let delivery = row.delivery else { return false }
-            return delivery.clientID == id || (delivery.manualForwardFingerprint == fingerprint &&
-                [.submitting, .needsReview].contains(delivery.phase))
-        }) else { return nil }
-        let delivery = TextDelivery(operation: review.operation, clientID: id, createdAt: UInt32(time), account: boundAccount,
-                                    recipient: review.recipient, phase: .submitting, manualForwardFingerprint: fingerprint)
-        let row = ChatMessage(id: "local-" + review.operation, threadID: review.recipient, body: review.text,
-                              outgoing: true, timestamp: time, delivery: delivery)
-        guard delivery.validates(message: row, in: boundAccount), edit({ state in
-            state.messages.append(row)
-            state.deletedConversations?.remove(review.recipient)
-        }) else { return nil }
-        let intent = TextSubmission(delivery: delivery, body: review.text, confirmedRecipient: review.recipient)
-        guard await deliverPreparedText(row.key, intent: intent, using: driver) else { return .needsReview }
-        return storedRow(row.key)?.delivery?.phase ?? .needsReview
+    func submitMessageForward(_ r: MessageForwardReview, permitted: () -> Bool,
+                              submit: (TextSubmission, Bool) async -> TextSubmissionOutcome) async -> ForwardProgress {
+        var result = ForwardProgress()
+        guard permitted(), permitsMessageForward(r), canReserveSendSlots(r.count) else { return result }
+        let digest = r.digest
+        let prior = snapshot.messages.compactMap(\.delivery).filter { $0.forwardBatch?.digest == digest }
+        let groups = Dictionary(grouping: prior) { $0.forwardBatch!.attempt }
+        guard groups[r.id] == nil, !groups.values.contains(where: { deliveries in
+            let accepted = deliveries.filter { $0.phase == .accepted }.count
+            return deliveries.contains { [.submitting, .needsReview].contains($0.phase) } ||
+                (accepted > 0 && accepted != deliveries.first?.forwardBatch?.count)
+        }) else { result.outcome = .needsReview; return result }
+        let fingerprints = r.items.map { item in
+            MessageForwardReview.hash(["separate-text-v1", r.account, r.source, item.key.serverOrLocalID, r.recipient])
+        }
+        let unresolved = Set(snapshot.messages.compactMap { row -> String? in
+            guard let delivery = row.delivery, [.submitting, .needsReview].contains(delivery.phase) else { return nil }
+            return delivery.manualForwardFingerprint
+        })
+        guard r.mode == .combine || unresolved.isDisjoint(with: fingerprints) else { result.outcome = .needsReview; return result }
+        for index in 0..<r.count {
+            guard !Task.isCancelled, permitted(), permitsMessageForward(r, part: index), canReserveSendSlots() else { return result }
+            let combined = r.mode == .combine && index == 0
+            let isNote = !r.note.isEmpty && index == r.count - 1
+            guard let body = r.body(at: index) else { return result }
+            let operation = UUID().uuidString.lowercased(), time = Date.now.timeIntervalSince1970.rounded(.down)
+            let client = TextDelivery.protocolID(for: operation)
+            guard let stamp = UInt32(exactly: time), client != 0,
+                  !snapshot.messages.contains(where: { $0.delivery?.clientID == client }) else { return result }
+            let marker = ForwardBatchStamp(digest: digest, attempt: r.id, part: index, count: r.count, mode: r.mode)
+            let fingerprint = combined || isNote ? MessageForwardReview.hash([digest, String(index)]) : fingerprints[index]
+            guard !snapshot.messages.contains(where: { row in
+                guard let d = row.delivery else { return false }
+                return d.manualForwardFingerprint == fingerprint && [.submitting, .needsReview].contains(d.phase)
+            }) else { result.outcome = .needsReview; return result }
+            let delivery = TextDelivery(operation: operation, clientID: client, createdAt: stamp, account: boundAccount,
+                                        recipient: r.recipient, phase: .submitting, forwardBatch: marker, manualForwardFingerprint: fingerprint)
+            let record: ForwardedRecord? = combined ? .init(title: r.title, summary: nil, truncated: false, locatorHash: nil) : nil
+            let row = ChatMessage(id: "local-" + operation, threadID: r.recipient, body: body, outgoing: true,
+                                  timestamp: time, delivery: delivery, attachedForward: record)
+            guard delivery.validates(message: row, in: boundAccount), edit({ state in
+                state.messages.append(row); state.deletedConversations?.remove(r.recipient)
+            }) else { return result }
+            let response = await submit(.init(delivery: delivery, body: body, confirmedRecipient: r.recipient), combined)
+            guard edit({ state in
+                if let i = state.messages.firstIndex(where: { $0.key == row.key && $0.delivery == delivery }) {
+                    state.messages[i].delivery?.finish(response)
+                }
+            }), let phase = storedRow(row.key)?.delivery?.phase else { result.outcome = .needsReview; return result }
+            result.outcome = phase
+            guard phase == .accepted else { return result }
+            result.accepted += 1
+        }
+        return result
     }
 
     func currentCopyableChatText(for key: MessageKey) -> String? {

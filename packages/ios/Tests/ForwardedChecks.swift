@@ -60,58 +60,71 @@ private enum ForwardedChecks {
         await reopened.refreshLive(authorized: { true }) { _ in
             .init(cursor: [4], hasMore: false, messages: [text], deferred: [])
         }
-        precondition(reopened.reviewPlainForward(remote.key, to: "two") == nil)
-        precondition(reopened.reviewPlainForward(only.key, to: "one") == nil)
-        precondition(reopened.reviewPlainForward(text.key, to: "one") == nil)
-        precondition(reopened.reviewPlainForward(text.key, to: "unknown") == nil)
+        func review(_ store: DemoStore, _ keys: [MessageKey], _ to: String = "two",
+                    _ mode: ManualForwardMode = .separate, _ note: String = "") -> MessageForwardReview? {
+            store.reviewMessageForward(keys: keys, to: to, mode: mode, title: "聊天记录", note: note)
+        }
+        precondition(review(reopened, [remote.key]) == nil && review(reopened, [only.key], "one") == nil)
+        precondition(review(reopened, [text.key], "one") == nil && review(reopened, [text.key], "unknown") == nil)
+        precondition(review(reopened, [text.key, text.key]) == nil)
         var secret = text
         secret.systemNoticeType = 10000
         precondition(reopened.forwardablePlainText(secret) == nil)
-        let unverifiedGroup = ChatMessage(id: "112", threadID: "fixture@im.chatroom", body: "sender:\ntext", outgoing: false, timestamp: 3)
-        precondition(reopened.forwardablePlainText(unverifiedGroup) == nil)
         let privateRecipient = PrivateThread(account: "fixture_self", peer: "two")
         let previousMode = privateRecipient.enabled
         privateRecipient.setEnabled(true)
-        let privateReview = reopened.reviewPlainForward(text.key, to: "two")
+        let privateReview = review(reopened, [text.key])
         privateRecipient.setEnabled(previousMode)
         precondition(privateReview == nil)
         let pairing = ChatMessage(id: "113", threadID: "one", body: "XME1:fixture", outgoing: false, timestamp: 3)
         precondition(reopened.forwardablePlainText(pairing) == nil)
-        let review = reopened.reviewPlainForward(text.key, to: "two")!
-        precondition(review.text == text.body && reopened.permitsPlainForward(review))
-        var calls = 0
-        let driver = ForegroundReplyDriver(account: review.account) { intent in
-            calls += 1
-            precondition(intent.body == text.body && intent.confirmedRecipient == "two" && intent.mentions.isEmpty)
+        let another = ChatMessage(id: "111", threadID: "one", body: "next", outgoing: true, timestamp: 4)
+        await reopened.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [5], hasMore: false, messages: [another], deferred: [])
+        }
+        let batch = review(reopened, [text.key, another.key], "two", .separate, "note")!
+        precondition(batch.items.map(\.text) == [text.body, another.body] && batch.count == 3)
+        var seen: [String] = []
+        let driver: (TextSubmission, Bool) async -> TextSubmissionOutcome = { intent, combined in
+            precondition(!combined && intent.confirmedRecipient == "two" && intent.mentions.isEmpty)
+            precondition(reopened.ownsForwardHandoff(intent, review: batch))
             let onDisk = try! JSONDecoder().decode(InboxSnapshot.self, from: disk.bytes!)
             precondition(onDisk.messages.last?.delivery?.phase == .submitting)
-            precondition(onDisk.messages.last?.delivery?.manualForwardFingerprint == review.fingerprint)
-            return .needsReview
+            seen.append(intent.body)
+            return seen.count == 1 ? .accepted("221") : .needsReview
         }
-        let notAllowed = await reopened.submitPlainForward(review, using: driver, permitted: { false })
+        let notAllowed = await reopened.submitMessageForward(batch, permitted: { false }, submit: driver)
         disk.readOnly = true
-        let notDurable = await reopened.submitPlainForward(review, using: driver, permitted: { true })
+        let notDurable = await reopened.submitMessageForward(batch, permitted: { true }, submit: driver)
         disk.readOnly = false
-        precondition(notAllowed == nil && notDurable == nil && calls == 0)
-        let pending = await reopened.submitPlainForward(review, using: driver, permitted: { true })
-        precondition(pending == .needsReview && calls == 1)
-        let restart = DemoStore(liveAccount: review.account, disk: disk)
-        let second = restart.reviewPlainForward(text.key, to: "two")!
-        let replay = await restart.submitPlainForward(second, using: driver, permitted: { true })
-        precondition(replay == nil && calls == 1)
-        await restart.refreshLive(authorized: { true }) { _ in
-            .init(cursor: [5], hasMore: false, messages: [], deferred: [], recalls: [text.key])
+        precondition(notAllowed == .init() && notDurable == .init() && seen.isEmpty)
+        let partial = await reopened.submitMessageForward(batch, permitted: { true }, submit: driver)
+        precondition(partial == .init(accepted: 1, outcome: .needsReview) && seen == [text.body,another.body])
+        let restart = DemoStore(liveAccount: "fixture_self", disk: disk)
+        let reordered = review(restart, [another.key,text.key])!
+        let replay = await restart.submitMessageForward(reordered, permitted: { true }, submit: driver)
+        precondition(replay.outcome == .needsReview && seen.count == 2)
+        let uncertainItem = review(restart, [another.key])!
+        let one = await restart.submitMessageForward(uncertainItem, permitted: { true }, submit: driver)
+        precondition(one.outcome == .needsReview && seen.count == 2)
+        let card = review(restart, [text.key, another.key], "two", .combine, "trailing")!
+        precondition(card.items.map(\.sender) == ["one","fixture_self"] && card.count == 2)
+        precondition(card.items.first?.wire["time_label"] as? String == "1970-01-01 00:00:03")
+        var combinedHandoffs: [Bool] = []
+        let accepted = await restart.submitMessageForward(card, permitted: { true }) { intent, combined in
+            precondition(restart.ownsForwardHandoff(intent, review: card))
+            combinedHandoffs.append(combined)
+            return .accepted(combined ? "222" : "223")
         }
-        precondition(!restart.permitsPlainForward(review))
-        let another = ChatMessage(id: "111", threadID: "one", body: "public", outgoing: false, timestamp: 4)
+        precondition(accepted == .init(accepted: 2, outcome: .accepted) && combinedHandoffs == [true,false])
+        let receipt = restart.snapshot.messages.first { $0.delivery?.serverID == "222" }!
+        precondition(receipt.isLocalForwardPreview && receipt.delivery?.forwardBatch?.combinedCard == true)
+        let repeated = await restart.submitMessageForward(card, permitted: { true }) { _,_ in preconditionFailure("duplicate send") }
+        precondition(repeated.accepted == 0)
         await restart.refreshLive(authorized: { true }) { _ in
-            .init(cursor: [6], hasMore: false, messages: [another], deferred: [])
+            .init(cursor: [6], hasMore: false, messages: [], deferred: [], recalls: [text.key])
         }
-        let fresh = restart.reviewPlainForward(another.key, to: "two")!
-        let accepting = ForegroundReplyDriver(account: review.account) { _ in calls += 1; return .accepted("200") }
-        let confirmed = await restart.submitPlainForward(fresh, using: accepting, permitted: { true })
-        let repeated = await restart.submitPlainForward(fresh, using: accepting, permitted: { true })
-        precondition(confirmed == .accepted && repeated == nil && calls == 2)
+        precondition(!restart.permitsMessageForward(card) && review(restart,[text.key]) == nil)
         print("Forwarded checks passed: scoped retrieval, durable expansion, confirmed text forwarding, no ambiguous replay and recall.")
     }
 }

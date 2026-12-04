@@ -32,6 +32,27 @@ use wechat_protocol::{AccountState, DeviceProfile, LoginStatus, NativeOptions};
 
 const MAX_PROFILE: usize = 16 * 1024;
 const MAX_REQUEST: usize = 64 * 1024;
+// Larger input is permitted only for the typed forward command. Inspect the tag
+// before allocating per-action fields. Existing actions retain their original caps.
+const MAX_FORWARD_REQUEST: usize = 3 * 1024 * 1024;
+fn decode_control(bytes: &[u8]) -> Option<Request> {
+    if bytes.len() > MAX_FORWARD_REQUEST {
+        return None;
+    }
+    if bytes.len() > MAX_REQUEST {
+        #[derive(serde::Deserialize)]
+        struct Tag<'a> {
+            action: &'a str,
+        }
+        match serde_json::from_slice::<Tag>(bytes).ok()?.action {
+            "send_combined_forward" => (),
+            "contact_changes" if bytes.len() <= MAX_CONTACT_REQUEST => (),
+            _ => return None,
+        }
+    }
+    serde_json::from_slice(bytes).ok()
+}
+
 const MAX_CONTACT_REQUEST: usize = 112 * 1024;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
 
@@ -659,6 +680,10 @@ enum Request {
         generation: u64,
         chat_username: String,
         patted_username: String,
+    },
+    SendCombinedForward {
+        generation: u64,
+        draft: crate::combine_send::Draft,
     },
     SendContactCard {
         generation: u64,
@@ -3487,6 +3512,22 @@ impl XMNativeSession {
                     Err(error) => session_problem(error),
                 }
             }
+            Request::SendCombinedForward { generation, draft } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                match self.runtime.block_on(session.send_combined_forward(
+                    draft,
+                    self.allowed.clone(),
+                    scope,
+                )) {
+                    Ok(v) => v,
+                    Err(error) => session_problem(error),
+                }
+            }
             Request::SendContactCard {
                 generation,
                 recipient,
@@ -4725,9 +4766,8 @@ pub unsafe extern "C" fn xm_session_call(
     let Some(handle) = (unsafe { handle.as_ref() }) else {
         return envelope(problem("invalid_handle"));
     };
-    let Some(request) = (unsafe { checked_bytes(input, len, MAX_CONTACT_REQUEST) })
-        .and_then(|bytes| serde_json::from_slice::<Request>(bytes).ok())
-        .filter(|request| len <= MAX_REQUEST || matches!(request, Request::ContactChanges { .. }))
+    let Some(request) =
+        (unsafe { checked_bytes(input, len, MAX_FORWARD_REQUEST) }).and_then(decode_control)
     else {
         return envelope(problem("invalid_request"));
     };
@@ -6004,6 +6044,25 @@ pub unsafe extern "C" fn xm_session_free(handle: *mut XMNativeSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_control_limits_are_specific_to_the_forward_action() {
+        let draft = serde_json::json!({
+            "account":"a","source":"s","recipient":"r","title":"title","operation":"id","created_at":1,"items":[]
+        });
+        fn padded(v: serde_json::Value, n: usize) -> Vec<u8> {
+            let mut out = serde_json::to_vec(&v).unwrap();
+            out.resize(n, b' ');
+            out
+        }
+        let forward = serde_json::json!({"action":"send_combined_forward","generation":1,"draft":draft});
+        assert!(matches!(decode_control(&padded(forward.clone(), MAX_CONTACT_REQUEST+1)), Some(Request::SendCombinedForward { .. })));
+        assert!(decode_control(&padded(forward, MAX_FORWARD_REQUEST+1)).is_none());
+        let contacts = serde_json::json!({"action":"contact_changes","generation":1,"contact_cursor":"","message_cursor":[],"continuation":false});
+        assert!(matches!(decode_control(&padded(contacts.clone(), MAX_CONTACT_REQUEST)),Some(Request::ContactChanges { .. })));
+        assert!(decode_control(&padded(contacts, MAX_CONTACT_REQUEST+1)).is_none());
+        assert!(decode_control(&padded(serde_json::json!({"action":"send_pat","generation":1,"chat_username":"s","patted_username":"p"}), MAX_REQUEST+1)).is_none());
+    }
 
     #[test]
     fn favorites_rejects_retired_routes_and_write_fields() {

@@ -1595,6 +1595,30 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         await submitText(intent, authorized: { self.foregroundInboxScope(store: store) == scope && permitted() })
     }
 
+    func submitForward(_ intent: TextSubmission, combined: Bool, review: MessageForwardReview,
+                       scope: UUID, store: DemoStore, permitted: () -> Bool) async -> TextSubmissionOutcome {
+        let authorized = { self.foregroundInboxScope(store: store) == scope && store.ownsForwardHandoff(intent, review: review) }
+        guard authorized(), permitted(), intent.delivery.forwardBatch?.combinedCard == combined else { return .notSubmitted }
+        if !combined { return await submitText(intent, authorized: { authorized() && permitted() }) }
+        guard let owner = link, canAccessPairingData, receptionGeneration != 0, !Task.isCancelled else { return .notSubmitted }
+        let generation = receptionGeneration
+        let draft: [String: Any] = ["account": account, "source": review.source, "recipient": review.recipient,
+            "operation": intent.delivery.operation, "created_at": intent.delivery.createdAt,
+            "title": review.title, "items": review.items.map(\.wire)]
+        do {
+            let reply = try await owner.call(["action":"send_combined_forward","generation":generation,"draft":draft])
+            guard acceptsRead(reply, owner: owner, request: scope), receiving(owner, scope, generation) else { return .needsReview }
+            switch reply.kind {
+            case "combined_forward_accepted":
+                guard let id = reply.serverID, TextDelivery.validServerID(id) else { return .needsReview }
+                return .accepted(id)
+            case "combined_forward_rejected": return .rejected
+            case "combined_forward_not_submitted": return .notSubmitted
+            default: return .needsReview
+            }
+        } catch { return .needsReview }
+    }
+
     func interactiveSendScope(store: DemoStore) -> UUID? {
         guard !syncing, activeScopedSends == 0, !workingContactEdit,
               voiceDisplay == nil, incomingCallNotice == nil, incomingConference == nil else { return nil }

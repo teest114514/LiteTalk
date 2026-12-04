@@ -48,6 +48,7 @@ struct TextDelivery: Codable, Equatable {
     var mcpVideoFingerprint: String?
     var mcpVoicePart: MCPVoicePart?
     var manualVoicePart: ManualVoicePart?
+    var forwardBatch: ForwardBatchStamp?
     var manualForwardFingerprint: String?
     var manualFileSHA256: String?
     var manualPictureFingerprint: String?
@@ -72,8 +73,9 @@ struct TextDelivery: Codable, Equatable {
             createdAt > 0 && message.timestamp == Double(createdAt) &&
             (phase == .accepted ? Self.validServerID(serverID) : serverID == nil) &&
             (phase != .cancelled || Self.canBeQueued(message)) &&
+            (forwardBatch.map { $0.valid && manualForwardFingerprint != nil } ?? true) &&
             (manualForwardFingerprint.map { digest in
-                AttachedFile.validDigest(digest) && Self.canBeQueued(message) && !message.isSystemNotice &&
+                AttachedFile.validDigest(digest) && (forwardBatch?.combinedCard == true ? message.isLocalForwardPreview : Self.canBeQueued(message)) && !message.isSystemNotice &&
                     message.callHistory == nil && message.applicationMessage == nil && message.quoteKey == nil &&
                     message.mentionIDs == nil && message.localMentionEveryone == nil && retryOperation == nil &&
                     [.submitting, .accepted, .notSubmitted, .rejected, .needsReview].contains(phase) &&

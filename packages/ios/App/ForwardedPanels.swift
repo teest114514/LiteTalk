@@ -8,6 +8,7 @@ struct ForwardedSelection: Identifiable {
 struct PlainForwardSelection: Identifiable {
     let id: MessageKey
     let scope: UUID
+    let candidates: [MessageKey]
 }
 
 @MainActor
@@ -17,80 +18,122 @@ struct PlainForwardPanel: View {
     let workspace: NativeWorkspace
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
+    @State private var selected: Set<MessageKey>
+    @State private var choosingRecipient = false
     @State private var search = ""
-    @State private var review: PlainForwardReview?
+    @State private var mode: ManualForwardMode = .separate
+    @State private var title = "聊天记录"
+    @State private var note = ""
+    @State private var review: MessageForwardReview?
     @State private var busy = false
-    @State private var notice: String?
     @State private var ended = false
+    @State private var notice: String?
 
+    init(selection: PlainForwardSelection, store: DemoStore, workspace: NativeWorkspace) {
+        self.selection = selection; self.store = store; self.workspace = workspace
+        _selected = State(initialValue: [selection.id])
+    }
     private var visible: Bool {
         scenePhase == .active && UIApplication.shared.isProtectedDataAvailable &&
             workspace.foregroundInboxScope(store: store) == selection.scope
     }
-    private var permitted: Bool { visible && workspace.interactiveSendScope(store: store) == selection.scope }
+    private var permitted: Bool { visible && !ended && workspace.interactiveSendScope(store: store) == selection.scope }
 
     var body: some View {
         NavigationStack {
             Group {
-                if !visible {
-                    ContentUnavailableView("转发已关闭", systemImage: "lock")
-                } else if let notice {
-                    ContentUnavailableView(notice, systemImage: "arrowshape.turn.up.right")
-                } else if let review {
-                    Form {
-                        Section("收件人") {
-                            Text(verbatim: review.recipientTitle)
-                            Text(verbatim: review.recipient).font(.caption)
-                        }
-                        Section("转发原文") { Text(verbatim: review.text) }
-                        Button("确认转发") { submit(review) }.disabled(busy || ended || !permitted)
-                        Button("重新选择") { self.review = nil }.disabled(busy || ended)
-                    }
-                } else {
-                    List(store.directoryMatches(search, includeFileTransfer: true).filter {
-                        $0.id != selection.id.threadID && store.canReadLocalThread($0.id) &&
-                            !PrivateThread(account: workspace.account, peer: $0.id).enabled
-                    }) { chat in
-                        Button {
-                            guard permitted else { return }
-                            review = store.reviewPlainForward(selection.id, to: chat.id)
-                            if review == nil { notice = "原消息或收件人已不可用。" }
-                        } label: {
-                            VStack(alignment: .leading) {
-                                Text(verbatim: store.currentTitle(chat))
-                                Text(verbatim: chat.id).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    .searchable(text: $search, prompt: "搜索收件人")
+                if !visible { ContentUnavailableView("转发已关闭", systemImage: "lock") }
+                else if let notice { ContentUnavailableView(notice, systemImage: "arrowshape.turn.up.right") }
+                else if busy { ProgressView("正在转发…") }
+                else if let review {
+                    if store.permitsMessageForward(review) { confirmation(review) }
+                    else { ContentUnavailableView("原消息或收件人已变更，请重新选择。", systemImage: "lock") }
                 }
+                else if choosingRecipient { recipients }
+                else { selectionForm }
             }
             .navigationTitle("转发文字")
-            .toolbar { ToolbarItem(placement: .cancellationAction) {
-                Button("关闭") { ended = true; dismiss() }
-            } }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { ended = true; dismiss() } } }
             .interactiveDismissDisabled(busy)
         }
         .onDisappear { ended = true }
     }
 
-    private func submit(_ review: PlainForwardReview) {
-        guard permitted, !ended, !busy else { return }
+    private var selectionForm: some View {
+        Form {
+            Section("选择当前窗口中的消息（最多 100 条）") {
+                ForEach(selection.candidates, id: \.self) { key in
+                    if let row = store.localReadMessage(key, thread: selection.id.threadID), let body = store.forwardablePlainText(row) {
+                        Button {
+                            if selected.contains(key) { selected.remove(key) } else if selected.count < 100 { selected.insert(key) }
+                        } label: {
+                            HStack { Image(systemName: selected.contains(key) ? "checkmark.circle.fill" : "circle"); Text(verbatim: body).lineLimit(3) }
+                        }
+                    }
+                }
+            }
+            Picker("转发方式", selection: $mode) {
+                Text("逐条转发").tag(ManualForwardMode.separate)
+                Text("合并转发").tag(ManualForwardMode.combine)
+            }.pickerStyle(.segmented)
+            if mode == .combine { TextField("聊天记录标题", text: $title) }
+            TextField("附言（选填，最后单独发送）", text: $note, axis: .vertical)
+            Button("选择收件人") { choosingRecipient = true }
+                .disabled(selected.isEmpty || !permitted || note.utf8.count > 4096 || (mode == .combine && !DirectoryCache.validLabel(title)))
+        }
+    }
+
+    private var recipients: some View {
+        List {
+            Button("返回选择消息") { choosingRecipient = false }
+            ForEach(store.directoryMatches(search, includeFileTransfer: true).filter {
+                $0.id != selection.id.threadID && store.canReadLocalThread($0.id) && !PrivateThread(account: workspace.account, peer: $0.id).enabled
+            }) { chat in
+                Button {
+                    guard permitted else { return }
+                    let keys = selection.candidates.filter { selected.contains($0) }
+                    guard keys.count == selected.count else { notice = "部分消息已不在当前选择中。"; return }
+                    review = store.reviewMessageForward(keys: keys, to: chat.id, mode: mode, title: title, note: note)
+                    if review == nil { notice = "消息、收件人或输入已不可用。" }
+                } label: {
+                    VStack(alignment: .leading) { Text(verbatim: store.currentTitle(chat)); Text(verbatim: chat.id).font(.caption) }
+                }
+            }
+        }.searchable(text: $search, prompt: "搜索收件人")
+    }
+
+    private func confirmation(_ r: MessageForwardReview) -> some View {
+        Form {
+            Section("收件人") { Text(verbatim: r.recipientTitle); Text(verbatim: r.recipient).font(.caption) }
+            if r.mode == .combine {
+                Section("聊天记录标题") { Text(verbatim: r.title); Text("合并卡片包含下列发送者标识、发送时间和消息编号。").font(.caption)
+                    if ConversationCategory.peerFamily(r.source) == 2 { Text(verbatim: "来源群：" + r.source).font(.caption) } }
+            }
+            Section(r.mode == .combine ? "合并转发" : "逐条转发") {
+                ForEach(r.items, id: \.key) { item in
+                    if r.mode == .combine { Text(verbatim: "\(item.name) · \(item.sender) · #\(item.key.serverOrLocalID)").font(.caption)
+                        Text(Date(timeIntervalSince1970: Double(item.time)), format: .dateTime.year().month().day().hour().minute().second()).font(.caption) }
+                    Text(verbatim: item.text)
+                }
+            }
+            if !r.note.isEmpty { Section("附言") { Text(verbatim: r.note) } }
+            Button("确认转发") { submit(r) }.disabled(busy || !permitted)
+            Button("返回") { review = nil }.disabled(busy)
+        }
+    }
+    private func submit(_ r: MessageForwardReview) {
+        guard permitted, !busy else { return }
         busy = true
         Task { @MainActor in
             defer { busy = false }
-            let admitted = { !ended && permitted && store.permitsPlainForward(review) }
-            let driver = ForegroundReplyDriver(account: workspace.account) { intent in
-                await workspace.submitInteractiveTaskText(intent, scope: selection.scope, store: store, permitted: admitted)
+            let result = await store.submitMessageForward(r, permitted: { permitted }) { intent, combined in
+                await workspace.submitForward(intent, combined: combined, review: r, scope: selection.scope, store: store, permitted: { permitted })
             }
-            let result = await store.submitPlainForward(review, using: driver, permitted: admitted)
             guard visible, !ended else { return }
-            switch result {
-            case .accepted: notice = "服务端已接受转发。"
-            case .rejected: notice = "服务端拒绝了这次转发。"
-            case .notSubmitted: notice = "此次转发未提交。"
-            case nil: notice = "无法提交转发，请核对原消息、收件人和该会话的发送记录。"
-            default: notice = "结果待确认，请检查收件会话，不要重复发送。"
+            if result.accepted == r.count { notice = "服务端已接受全部 \(r.count) 项。" }
+            else {
+                let reason = result.outcome == .rejected ? "服务端拒绝" : result.outcome == .needsReview ? "结果待核对，请勿重复发送" : "后续未提交"
+                notice = "本次已确认 \(result.accepted)/\(r.count) 项；\(reason)。"
             }
         }
     }

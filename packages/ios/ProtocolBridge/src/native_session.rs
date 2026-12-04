@@ -6090,6 +6090,40 @@ impl NativeSession {
         }))
     }
 
+    pub(crate) async fn send_combined_forward(
+        &mut self,
+        draft: crate::combine_send::Draft,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        use crate::text_send::{classify_quote, TextOutcome};
+        self.ensure_identity()?;
+        let Ok(params) = draft.build(&self.expected_account) else {
+            return Ok(serde_json::json!({"kind":"combined_forward_not_submitted"}));
+        };
+        let lease = self.client.account_lease().map_err(classify)?;
+        let handoff = move || {
+            if lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("Forward authorization ended")
+                    .context(NativeRequestNotSubmitted))
+            }
+        };
+        let outcome = classify_quote(self.client.send_app_msg_guarded(&params, handoff).await);
+        self.ensure_identity()?;
+        Ok(match outcome {
+            TextOutcome::Accepted { server_id } => {
+                serde_json::json!({"kind":"combined_forward_accepted","serverID":server_id})
+            }
+            TextOutcome::Rejected => serde_json::json!({"kind":"combined_forward_rejected"}),
+            TextOutcome::NotSubmitted => {
+                serde_json::json!({"kind":"combined_forward_not_submitted"})
+            }
+            TextOutcome::NeedsReview => serde_json::json!({"kind":"combined_forward_unconfirmed"}),
+        })
+    }
+
     pub(crate) async fn send_contact_card(
         &mut self,
         recipient: String,

@@ -1,24 +1,6 @@
 import CryptoKit
 import Foundation
 
-/// An ephemeral, explicit confirmation. Only a one-way fingerprint is retained
-/// in the outbox so an ambiguous result cannot replay across sheet opens.
-struct PlainForwardReview: Identifiable, Equatable {
-    let id = UUID()
-    let account: String
-    let source: MessageKey
-    let recipient: String
-    let recipientTitle: String
-    let text: String
-    let deadline = ContinuousClock.now + .seconds(120)
-    var operation: String { id.uuidString.lowercased() }
-    var fingerprint: String {
-        let fields = ["separate-text-v1", account, source.threadID, source.serverOrLocalID, recipient]
-        let framed = fields.map { "\($0.utf8.count):\($0)" }.joined()
-        return SHA256.hash(data: Data(framed.utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-}
-
 struct ForwardedItem: Codable, Identifiable, Equatable, Sendable {
     var id: String { path }
     let path: String
@@ -135,4 +117,71 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
                 (0x202a...0x202e).contains(scalar.value) || (0x2066...0x2069).contains(scalar.value)
         }
     }
+}
+
+enum ManualForwardMode: String, Codable { case separate, combine }
+
+/// Only operational identifiers, never source text or private contact metadata.
+struct ForwardBatchStamp: Codable, Equatable {
+    let digest: String
+    let attempt: UUID
+    let part: Int
+    let count: Int
+    let mode: ManualForwardMode
+    var valid: Bool { AttachedFile.validDigest(digest) && (1...101).contains(count) && (0..<count).contains(part) }
+    var combinedCard: Bool { mode == .combine && part == 0 }
+}
+
+struct ReviewedForwardItem: Equatable {
+    let key: MessageKey
+    let time: UInt32
+    let sender: String
+    let name: String
+    let text: String
+    var wire: [String: Any] {
+        let format = Date.VerbatimFormatStyle(format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+            locale: Locale(identifier: "en_US_POSIX"), timeZone: TimeZone(secondsFromGMT: 0)!, calendar: Calendar(identifier: .gregorian))
+        return ["id":key.serverOrLocalID, "sender":sender, "name":name, "text":text, "time":time,
+                "time_label":Date(timeIntervalSince1970: Double(time)).formatted(format)]
+    }
+}
+
+struct MessageForwardReview: Identifiable {
+    let id = UUID()
+    let account: String
+    let source: String
+    let recipient: String
+    let recipientTitle: String
+    let mode: ManualForwardMode
+    let items: [ReviewedForwardItem]
+    let title: String
+    let note: String
+    let deadline = ContinuousClock.now + .seconds(120)
+    var count: Int { (mode == .combine ? 1 : items.count) + (note.isEmpty ? 0 : 1) }
+    var validShape: Bool {
+        (1...100).contains(items.count) && source != recipient && source != account && recipient != account &&
+            Set(items.map(\.key)).count == items.count && items.allSatisfy { $0.key.threadID == source } &&
+            (mode != .combine || ForwardedRecord.safe(title, max: 512)) &&
+            (note.isEmpty || (!note.utf8.contains(0) && note.utf8.count <= 4096 &&
+                !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+    }
+    func body(at part: Int) -> String? {
+        guard (0..<count).contains(part) else { return nil }
+        if !note.isEmpty, part == count - 1 { return note }
+        return mode == .combine ? "合并转发" : items[part].text
+    }
+    var digest: String {
+        // A different order must not replay a partially submitted selection.
+        let fields = ["forward-v1", account, source, recipient, mode.rawValue] + items.map(\.key.serverOrLocalID).sorted()
+        return Self.hash(fields)
+    }
+    static func hash(_ fields: [String]) -> String {
+        let framed = fields.map { "\($0.utf8.count):\($0)" }.joined()
+        return SHA256.hash(data: Data(framed.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+struct ForwardProgress: Equatable {
+    var accepted = 0
+    var outcome: DeliveryPhase?
 }

@@ -1770,7 +1770,8 @@ private struct ConversationScreen: View {
             Button {
                 guard scenePhase == .active, canView, let scope = native.interactiveSendScope(store: store),
                       message.threadID == chat.id else { return }
-                plainForwardSelection = .init(id: message.key, scope: scope)
+                let window = messages.filter { $0.threadID == chat.id && store.forwardablePlainText($0) != nil }
+                plainForwardSelection = .init(id: message.key, scope: scope, candidates: window.map(\.key))
             } label: { Label("转发文字", systemImage: "arrowshape.turn.up.right") }
             .disabled(native.interactiveSendScope(store: store) == nil)
         }
