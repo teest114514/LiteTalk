@@ -549,7 +549,7 @@ mod tests {
             assert!(partition(&bytes).is_err());
         }
         let mut dimensions = FIXTURE.to_vec();
-        dimensions[7..9].copy_from_slice(&16385u16.to_be_bytes());
+        dimensions[7..9].copy_from_slice(&4097u16.to_be_bytes());
         assert_eq!(
             partition(&dimensions).err().unwrap().to_string(),
             "image_decode_limit"
@@ -563,6 +563,12 @@ mod tests {
         assert!(validate_wxgf_container(&bytes).is_ok());
         assert_eq!(
             inspect_wxgf(&bytes).unwrap_err().to_string(),
+            "image_decode_limit"
+        );
+
+        bytes[7..9].copy_from_slice(&16385u16.to_be_bytes());
+        assert_eq!(
+            validate_wxgf_container(&bytes).unwrap_err().to_string(),
             "image_decode_limit"
         );
 

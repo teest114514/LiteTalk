@@ -46,14 +46,7 @@ pub const STICKER_HOSTS: &[&str] = &[
 /// Tencent CDN domain suffixes accepted for sticker downloads. Each entry
 /// requires at least one non-empty subdomain label before the suffix so bare
 /// apex domains and lookalike suffixes are refused.
-const STICKER_HOST_SUFFIXES: &[&str] = &[
-    ".qpic.cn",
-    ".tc.qq.com",
-    ".tc.qq.com.cn",
-    ".wechat.com",
-    ".weixin.qq.com",
-    ".qlogo.cn",
-];
+const STICKER_HOST_SUFFIXES: &[&str] = &[".qpic.cn", ".tc.qq.com", ".tc.qq.com.cn", ".wechat.com"];
 
 fn matches_host_suffix(host: &str, suffix: &str) -> bool {
     let Some(prefix) = host.strip_suffix(suffix) else {
@@ -67,7 +60,7 @@ fn matches_host_suffix(host: &str, suffix: &str) -> bool {
 
 /// Accepts hosts in [`STICKER_HOSTS`] or valid subdomains matching
 /// `STICKER_HOST_SUFFIXES`, excluding MMTLS short-link/long-link RPC routes.
-fn allowed_sticker_source(url: &url::Url) -> bool {
+fn allowed_sticker_source(url: &url::Url, extra_suffixes: &[&str]) -> bool {
     let Some(url::Host::Domain(host)) = url.host() else {
         return false;
     };
@@ -85,6 +78,7 @@ fn allowed_sticker_source(url: &url::Url) -> bool {
     STICKER_HOSTS.contains(&host)
         || STICKER_HOST_SUFFIXES
             .iter()
+            .chain(extra_suffixes)
             .any(|suffix| matches_host_suffix(host, suffix))
 }
 
@@ -93,6 +87,16 @@ fn allowed_sticker_source(url: &url::Url) -> bool {
 /// `.tc.qq.com.cn` or `.wechat.com`; default port only, with no credentials or
 /// fragment.
 pub fn validate_sticker_url(value: &str) -> Result<url::Url> {
+    validate_sticker_source(value, &[])
+}
+
+/// Validate an iOS sticker resource, including its additional emoji and avatar CDN hosts.
+/// The same port, credential, fragment and RPC restrictions apply.
+pub fn validate_ios_sticker_url(value: &str) -> Result<url::Url> {
+    validate_sticker_source(value, &[".weixin.qq.com", ".qlogo.cn"])
+}
+
+fn validate_sticker_source(value: &str, extra_suffixes: &[&str]) -> Result<url::Url> {
     ensure!(
         value.len() <= 8192 && !value.chars().any(|c| c.is_control()),
         "sticker_source_not_allowed"
@@ -100,7 +104,7 @@ pub fn validate_sticker_url(value: &str) -> Result<url::Url> {
     let url = url::Url::parse(value).map_err(|_| anyhow::anyhow!("sticker_source_not_allowed"))?;
     ensure!(
         ["http", "https"].contains(&url.scheme())
-            && allowed_sticker_source(&url)
+            && allowed_sticker_source(&url, extra_suffixes)
             && url.username().is_empty()
             && url.password().is_none()
             && url.fragment().is_none()
@@ -174,7 +178,7 @@ pub async fn fetch_sticker_async(
         ensure!(expiry > u64::from(clock.unix_time_secs()?), "media_expired");
     }
     fetch_sticker_source_async(
-        &descriptor.url,
+        validate_sticker_url(&descriptor.url)?,
         &descriptor.expected_md5,
         Some(descriptor.expected_bytes),
         http,
@@ -196,17 +200,41 @@ pub async fn fetch_sticker_original_async(
     http: &dyn HttpTransport,
     progress: impl FnMut(u64, Option<u64>) -> Result<()>,
 ) -> Result<(Vec<u8>, ImageInspection)> {
-    fetch_sticker_source_async(url, expected_md5, None, http, progress).await
+    fetch_sticker_source_async(
+        validate_sticker_url(url)?,
+        expected_md5,
+        None,
+        http,
+        progress,
+    )
+    .await
+}
+
+/// Fetch an iOS sticker original using the mobile host policy and the same integrity checks.
+/// The transport must refuse redirects and enforce public destinations.
+pub async fn fetch_ios_sticker_original_async(
+    url: &str,
+    expected_md5: &str,
+    http: &dyn HttpTransport,
+    progress: impl FnMut(u64, Option<u64>) -> Result<()>,
+) -> Result<(Vec<u8>, ImageInspection)> {
+    fetch_sticker_source_async(
+        validate_ios_sticker_url(url)?,
+        expected_md5,
+        None,
+        http,
+        progress,
+    )
+    .await
 }
 
 async fn fetch_sticker_source_async(
-    url: &str,
+    url: url::Url,
     expected_md5: &str,
     expected_bytes: Option<u64>,
     http: &dyn HttpTransport,
     mut progress: impl FnMut(u64, Option<u64>) -> Result<()>,
 ) -> Result<(Vec<u8>, ImageInspection)> {
-    let url = validate_sticker_url(url)?;
     ensure!(
         expected_md5.len() == 32 && expected_md5.bytes().all(|b| b.is_ascii_hexdigit()),
         "sticker_metadata_invalid"
@@ -495,6 +523,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(orig, png);
+        let mobile_only = "https://emoji.weixin.qq.com/stodownload";
+        assert!(
+            fetch_sticker_original_async(mobile_only, &md5_hex, &ok_http, |_, _| Ok(()))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fetch_ios_sticker_original_async(mobile_only, &md5_hex, &ok_http, |_, _| Ok(()))
+                .await
+                .unwrap()
+                .0,
+            png
+        );
 
         assert_eq!(
             fetch_sticker_async(&desc, &ok_http, &FixedClock(2_000_000_000), |_, _| Ok(()))
@@ -548,8 +589,14 @@ mod tests {
             "http://long.weixin.qq.com/mmtls/01020304",
         ] {
             assert!(validate_sticker_url(blocked).is_err(), "{blocked}");
+            assert!(validate_ios_sticker_url(blocked).is_err(), "{blocked}");
         }
-        assert!(validate_sticker_url("https://emoji.weixin.qq.com/stodownload").is_ok());
-        assert!(validate_sticker_url("https://wx.qlogo.cn/mmhead/abc").is_ok());
+        for mobile_only in [
+            "https://emoji.weixin.qq.com/stodownload",
+            "https://wx.qlogo.cn/mmhead/abc",
+        ] {
+            assert!(validate_sticker_url(mobile_only).is_err());
+            assert!(validate_ios_sticker_url(mobile_only).is_ok());
+        }
     }
 }

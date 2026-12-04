@@ -24,16 +24,16 @@ pub struct CustomStickerMetadata {
     /// Thumbnail source URL, if supplied.
     pub thumbnail_url: Option<String>,
     /// Encrypted CDN URL (`EncryptUrl`), if supplied.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_url: Option<String>,
     /// 32-hex AES key (`AesKey`), if supplied.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aes_key: Option<String>,
     /// External/WXGF URL (`ExternUrl`), if supplied.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extern_url: Option<String>,
     /// External/WXGF MD5 (`ExternMd5`), if supplied.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extern_md5: Option<String>,
     /// Full original record, retaining unassigned transport and extension fields.
     pub raw: Vec<u8>,
@@ -56,6 +56,22 @@ pub struct CustomStickerPage {
     /// Original response, including fields unknown to this decoder.
     pub raw: Vec<u8>,
 }
+
+impl CustomStickerPage {
+    /// Decode encrypted and WXGF source fields retained verbatim by the standard decoder.
+    /// iOS callers opt in before using any metadata from the page.
+    pub fn with_ios_sources(mut self) -> Result<Self> {
+        for row in &mut self.metadata {
+            let item = p::decode(&row.raw)?;
+            row.encrypted_url = string(&item, 5)?;
+            row.aes_key = string(&item, 6)?;
+            row.extern_url = string(&item, 8)?;
+            row.extern_md5 = string(&item, 9)?;
+        }
+        Ok(self)
+    }
+}
+
 /// Encode a custom-list page. Initial cursor is index zero with empty data.
 pub fn custom_sticker_list_request(index: u32, data: &[u8]) -> Result<Vec<u8>> {
     ensure!(data.len() <= 65536, "sticker_cursor_limit");
@@ -114,10 +130,10 @@ pub fn decode_custom_stickers(raw: &[u8]) -> Result<CustomStickerPage> {
                 id,
                 original_url: string(&item, 2)?,
                 thumbnail_url: string(&item, 3)?,
-                encrypted_url: string(&item, 5)?,
-                aes_key: string(&item, 6)?,
-                extern_url: string(&item, 8)?,
-                extern_md5: string(&item, 9)?,
+                encrypted_url: None,
+                aes_key: None,
+                extern_url: None,
+                extern_md5: None,
                 raw: bytes.clone(),
             });
         }
@@ -223,6 +239,42 @@ mod tests {
         let malformed = decode_custom_stickers(&[255]).err().unwrap();
         assert!(ServiceRejected::find(&malformed).is_none());
     }
+    #[test]
+    fn ios_source_fields_are_opaque_until_requested() {
+        let id = b"00000000000000000000000000000000";
+        let decode = |fields: &[Vec<u8>]| {
+            let item = p::message(fields).unwrap();
+            let raw = p::message(&[p::bytes(1, &p::uint(1, 0)), p::bytes(5, &item)]).unwrap();
+            let page = decode_custom_stickers(&raw).unwrap();
+            assert_eq!(page.metadata[0].raw, item);
+            page
+        };
+        for number in [5, 6, 8, 9] {
+            assert!(decode(&[p::bytes(1, id), p::bytes(number, &[0xff])])
+                .with_ios_sources()
+                .is_err());
+        }
+        let page = decode(&[
+            p::bytes(1, id),
+            p::bytes(5, b"enc"),
+            p::bytes(6, b"key"),
+            p::bytes(8, b"ext"),
+            p::bytes(9, b"digest"),
+        ]);
+        assert!(page.metadata[0].extern_url.is_none());
+        let mobile = page.with_ios_sources().unwrap();
+        let row = &mobile.metadata[0];
+        assert_eq!(
+            [
+                row.encrypted_url.as_deref(),
+                row.aes_key.as_deref(),
+                row.extern_url.as_deref(),
+                row.extern_md5.as_deref()
+            ],
+            [Some("enc"), Some("key"), Some("ext"), Some("digest")]
+        );
+    }
+
     #[test]
     fn initial_list_and_metadata_use_distinct_presence() {
         assert_eq!(

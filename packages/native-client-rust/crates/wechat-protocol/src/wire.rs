@@ -581,7 +581,25 @@ pub fn text_send_request_with_source(
     typed_send_request_with_source(destination, content, 1, created_at, client_id, source)
 }
 
-pub use typed_send_request_with_source as message_send_request_with_type;
+/// Compatibility name for [`typed_send_request_with_source`].
+#[deprecated(note = "use typed_send_request_with_source")]
+pub fn message_send_request_with_type(
+    destination: &str,
+    content: &str,
+    msg_type: u32,
+    created_at: u32,
+    client_id: u32,
+    source: Option<&str>,
+) -> Result<Vec<u8>> {
+    typed_send_request_with_source(
+        destination,
+        content,
+        msg_type,
+        created_at,
+        client_id,
+        source,
+    )
+}
 
 /// Encode a CGI `522` (`newsendmsg`) request for a contact-card message (`Type` 42, 66, or 67).
 pub fn contact_card_send_request(

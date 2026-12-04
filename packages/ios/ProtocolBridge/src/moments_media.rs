@@ -269,7 +269,7 @@ async fn fetch_comment_emoji(
     }
     let mut last_error = Failure::new("media_no_source", "url");
     for (raw_url, aes_hex) in candidates {
-        let parsed = wechat_protocol::media::validate_sticker_url(raw_url)
+        let parsed = wechat_protocol::media::validate_ios_sticker_url(raw_url)
             .or_else(|_| wechat_protocol::moments::media_url(raw_url));
         let Ok(url) = parsed else {
             continue;

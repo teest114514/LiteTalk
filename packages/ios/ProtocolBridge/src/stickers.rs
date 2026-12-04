@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::{sync::OnceLock, time::Duration};
 use wechat_protocol::{
     media::{
-        self, validate_sticker_url, MediaDescriptor, MediaQuality, StickerDescriptor,
+        self, validate_ios_sticker_url, MediaDescriptor, MediaQuality, StickerDescriptor,
         TpMediaDescriptor,
     },
     protobuf,
@@ -568,7 +568,7 @@ async fn fetch_http(
     if !current() {
         return Err(ReadError::Cancelled);
     }
-    let url = validate_sticker_url(url).map_err(|_| ReadError::AddressNotApproved)?;
+    let url = validate_ios_sticker_url(url).map_err(|_| ReadError::AddressNotApproved)?;
     let response = HTTP_CHECKS_IDENTITY
         .scope(checks_identity, async {
             http.send(HttpRequest {
@@ -1109,11 +1109,11 @@ fn shared_thumbnail(attach: roxmltree::Node<'_, '_>) -> Option<MediaDescriptor> 
 /// URL thumbnails do not carry the original's MD5. Keep them display-only
 /// and require the existing pinned TLS route, never plaintext HTTP.
 fn safe_thumbnail_url(value: &str) -> Option<String> {
-    let mut url = validate_sticker_url(value).ok()?;
+    let mut url = validate_ios_sticker_url(value).ok()?;
     if url.scheme() == "http" {
         url.set_scheme("https").ok()?;
     }
-    validate_sticker_url(url.as_str())
+    validate_ios_sticker_url(url.as_str())
         .ok()
         .map(|url| url.to_string())
 }
@@ -1180,7 +1180,7 @@ fn shared_offer(input: &str) -> Option<Offer> {
             return None;
         }
         let url = std::str::from_utf8(protobuf::data(&fields, 2).ok()?).ok()?;
-        if validate_sticker_url(url).is_err() {
+        if validate_ios_sticker_url(url).is_err() {
             rejected_address = true;
             return None;
         }
@@ -1204,7 +1204,7 @@ fn shared_offer(input: &str) -> Option<Offer> {
                 key: None,
                 encrypted: false,
             });
-        } else if let Ok(url) = validate_sticker_url(&url) {
+        } else if let Ok(url) = validate_ios_sticker_url(&url) {
             offer.thumbnail_http.push(PreviewHttp::BoundedStill {
                 url: url.into(),
                 digest: digest.clone(),
@@ -1338,7 +1338,7 @@ fn shared_offer(input: &str) -> Option<Offer> {
     // only supplies an original if the message's exact size and MD5 match.
     // Keep its separate display-only path for ordinary thumbnails.
     if let (Some(url), Some(digest), Some(Some(length))) = (
-        text(app, "thumburl").and_then(|url| validate_sticker_url(url).ok()),
+        text(app, "thumburl").and_then(|url| validate_ios_sticker_url(url).ok()),
         digest,
         length,
     ) {
@@ -1434,7 +1434,7 @@ fn emoji_offer(
         let Some(url) = n.attribute(field).filter(|url| !url.is_empty()) else {
             continue;
         };
-        let Ok(approved) = validate_sticker_url(url) else {
+        let Ok(approved) = validate_ios_sticker_url(url) else {
             offer.rejected_address = true;
             continue;
         };
@@ -1492,7 +1492,7 @@ fn emoji_offer(
     if let (Some(length), Some(url)) = (
         length,
         n.attribute("thumburl")
-            .and_then(|url| validate_sticker_url(url).ok()),
+            .and_then(|url| validate_ios_sticker_url(url).ok()),
     ) {
         offer.original.add_original_candidate(
             url.as_str(),

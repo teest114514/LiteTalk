@@ -286,7 +286,7 @@ fn pb_opt_u32(fields: &[crate::protobuf::Field], number: u32) -> Option<u32> {
 
 fn admitted_emoji_url(raw: Option<String>) -> Option<zeroize::Zeroizing<String>> {
     let raw = raw?;
-    if crate::media::validate_sticker_url(&raw).is_ok() || media_url(&raw).is_ok() {
+    if crate::media::validate_ios_sticker_url(&raw).is_ok() || media_url(&raw).is_ok() {
         Some(zeroize::Zeroizing::new(raw))
     } else {
         None

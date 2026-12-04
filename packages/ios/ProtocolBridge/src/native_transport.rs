@@ -975,7 +975,7 @@ impl MediaHttp {
     }
 
     fn approved_sticker_host(request: &HttpRequest) -> anyhow::Result<&str> {
-        wechat_protocol::media::validate_sticker_url(request.url.as_str())?;
+        wechat_protocol::media::validate_ios_sticker_url(request.url.as_str())?;
         let host = request.url.host_str().ok_or(EndpointError::NotApproved)?;
         // Upstream accepts more sticker CDNs, but the iOS bridge only uses this
         // particular host for its numeric sticker download route.

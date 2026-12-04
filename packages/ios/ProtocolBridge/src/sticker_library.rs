@@ -15,7 +15,7 @@ use std::{
 };
 use wechat_protocol::{
     custom_stickers::{CustomStickerMutation, CustomStickerPage},
-    media::{fetch_sticker_original_async, validate_sticker_url},
+    media::{fetch_ios_sticker_original_async, validate_ios_sticker_url},
     protobuf,
     sticker_packs::{
         decode_sticker_pack_acquisition, StickerPackDetail, StickerPackFeed, StickerPackPage,
@@ -246,7 +246,7 @@ impl SavedStickerSource {
         let valid_url = |u: &Option<String>| {
             u.as_ref()
                 .map(|s| s.trim().to_owned())
-                .filter(|s| validate_sticker_url(s).is_ok())
+                .filter(|s| validate_ios_sticker_url(s).is_ok())
         };
         let source = Self {
             original_url: valid_url(&row.original_url),
@@ -348,7 +348,7 @@ impl Packs {
             );
             let icon = [item.icon_url.as_str(), item.cover_url.as_str()]
                 .into_iter()
-                .find(|u| !u.is_empty() && validate_sticker_url(u).is_ok())
+                .find(|u| !u.is_empty() && validate_ios_sticker_url(u).is_ok())
                 .map(str::to_owned);
             if let Some(url) = icon {
                 if self.icons.len() < ITEM_LIMIT {
@@ -465,12 +465,12 @@ fn detail(
 ) -> Value {
     let has_icon = [&value.summary.icon_url, &value.summary.cover_url]
         .into_iter()
-        .any(|u| !u.is_empty() && validate_sticker_url(u).is_ok());
+        .any(|u| !u.is_empty() && validate_ios_sticker_url(u).is_ok());
     json!({"detail":summary(&value.summary,now,has_icon),"isAdded":added,
         "entries":value.items.iter().filter(|item| valid_digest(&item.id)).map(|item| {
             json!({
                 "id": item.id,
-                "isLoadable": validate_sticker_url(&item.original_url).is_ok(),
+                "isLoadable": validate_ios_sticker_url(&item.original_url).is_ok(),
                 "caption": captions.get(&item.id)
             })
         }).collect::<Vec<_>>()})
@@ -529,7 +529,7 @@ async fn restore_pack_items(
             valid_digest(&item.id) && seen.insert(item.id.as_str()),
             "Invalid pack item identity"
         );
-        validate_sticker_url(&item.original_url)?;
+        validate_ios_sticker_url(&item.original_url)?;
     }
     let mut remaining = pack_archive::MAX_PAYLOAD;
     let mut items = Vec::with_capacity(detail.items.len());
@@ -540,8 +540,10 @@ async fn restore_pack_items(
             exact_length: remaining.min(stickers::MAX_DOWNLOAD),
         };
         let (original, _) =
-            fetch_sticker_original_async(&item.original_url, &item.id, &http, |_, _| fresh(permit))
-                .await?;
+            fetch_ios_sticker_original_async(&item.original_url, &item.id, &http, |_, _| {
+                fresh(permit)
+            })
+            .await?;
         fresh(permit)?;
         let thumbnail =
             stickers::still_preview(&original).map_err(|_| anyhow!("Cannot preview pack item"))?;
@@ -581,7 +583,8 @@ where
         let fence = permit.clone();
         let page = client
             .custom_sticker_page_guarded(cursor.0, &cursor.1, move || guarded(fence))
-            .await?;
+            .await?
+            .with_ios_sources()?;
         fresh(permit)?;
         let Some(next) = saved.take(page)? else {
             return Ok(saved);
@@ -720,7 +723,7 @@ impl Library {
                     card.summary.cover_url.as_str(),
                 ]
                 .into_iter()
-                .find(|u| !u.is_empty() && validate_sticker_url(u).is_ok())
+                .find(|u| !u.is_empty() && validate_ios_sticker_url(u).is_ok())
                 {
                     if self.pack_icons.len() >= ITEM_LIMIT {
                         self.pack_icons.clear();
@@ -743,7 +746,8 @@ impl Library {
                     .items
                     .into_iter()
                     .filter(|item| {
-                        valid_digest(&item.id) && validate_sticker_url(&item.original_url).is_ok()
+                        valid_digest(&item.id)
+                            && validate_ios_sticker_url(&item.original_url).is_ok()
                     })
                     .map(|item| (item.id, item.original_url))
                     .collect();
@@ -1260,7 +1264,7 @@ impl Library {
                 .or_else(|| self.catalog.packs.icons.get(pack))
                 .cloned()
                 .ok_or_else(|| anyhow!("Pack icon unavailable"))?;
-            validate_sticker_url(&url)?;
+            validate_ios_sticker_url(&url)?;
             return Ok(PreparedLibraryAsset {
                 client: client.clone(),
                 transport: transport.clone(),
@@ -1275,7 +1279,7 @@ impl Library {
                 .and_then(|entries| entries.get(&asset.id))
                 .cloned()
                 .ok_or_else(|| anyhow!("Unknown pack item"))?;
-            validate_sticker_url(&url)?;
+            validate_ios_sticker_url(&url)?;
             return Ok(PreparedLibraryAsset {
                 client: client.clone(),
                 transport: transport.clone(),
@@ -1322,7 +1326,7 @@ impl Library {
                 .or_else(|| self.catalog.packs.icons.get(pack))
                 .cloned()
                 .ok_or_else(|| anyhow!("Pack icon unavailable"))?;
-            validate_sticker_url(&url)?;
+            validate_ios_sticker_url(&url)?;
             let media = download_plain_sticker_bytes(&url, &http, &permit).await?;
             fresh(&permit)?;
             ensure!(
@@ -1339,10 +1343,10 @@ impl Library {
                 .and_then(|entries| entries.get(&item.id))
                 .cloned()
                 .ok_or_else(|| anyhow!("Unknown pack item"))?;
-            validate_sticker_url(&url)?;
+            validate_ios_sticker_url(&url)?;
             let (media, _) = tokio::time::timeout(
                 Duration::from_secs(23),
-                fetch_sticker_original_async(&url, &item.id, &http, |_, _| fresh(&permit)),
+                fetch_ios_sticker_original_async(&url, &item.id, &http, |_, _| fresh(&permit)),
             )
             .await??;
             fresh(&permit)?;
@@ -1367,7 +1371,8 @@ impl Library {
         }
         let page = client
             .custom_sticker_metadata(std::slice::from_ref(&item.id))
-            .await?;
+            .await?
+            .with_ios_sources()?;
         fresh(&permit)?;
         let fresh_source = page
             .metadata
@@ -1423,7 +1428,7 @@ impl PreparedLibraryAsset {
             PreparedLibraryAssetKind::PackItem { id, url } => {
                 let (media, _) = tokio::time::timeout(
                     Duration::from_secs(23),
-                    fetch_sticker_original_async(&url, &id, &http, |_, _| fresh(&current)),
+                    fetch_ios_sticker_original_async(&url, &id, &http, |_, _| fresh(&current)),
                 )
                 .await??;
                 fresh(&current)?;
@@ -1444,7 +1449,8 @@ impl PreparedLibraryAsset {
                 let page = self
                     .client
                     .custom_sticker_metadata(std::slice::from_ref(&id))
-                    .await?;
+                    .await?
+                    .with_ios_sources()?;
                 fresh(&current)?;
                 let fresh_source = page
                     .metadata
@@ -1472,13 +1478,13 @@ async fn try_download_saved_source(
         (source.extern_url.as_deref(), source.extern_md5.as_deref()),
     ] {
         let Some(url) = maybe_url else { continue };
-        if validate_sticker_url(url).is_err() {
+        if validate_ios_sticker_url(url).is_err() {
             continue;
         }
         let verified = if let Some(md5) = expected_md5 {
             tokio::time::timeout(
                 Duration::from_secs(23),
-                fetch_sticker_original_async(url, md5, http, |_, _| fresh(permit)),
+                fetch_ios_sticker_original_async(url, md5, http, |_, _| fresh(permit)),
             )
             .await
             .ok()
@@ -1505,7 +1511,7 @@ async fn try_download_saved_source(
     if let (Some(enc_url), Some(aes_hex)) =
         (source.encrypted_url.as_deref(), source.aes_key.as_deref())
     {
-        if validate_sticker_url(enc_url).is_ok() {
+        if validate_ios_sticker_url(enc_url).is_ok() {
             if let Ok(ciphertext) = download_plain_sticker_bytes(enc_url, http, permit).await {
                 fresh(permit)?;
                 if let Some(media) = decrypt_aes_sticker_candidates(&ciphertext, aes_hex) {
@@ -1517,7 +1523,7 @@ async fn try_download_saved_source(
 
     // 3. Thumbnail URL fallback.
     if let Some(thumb_url) = source.thumbnail_url.as_deref() {
-        if validate_sticker_url(thumb_url).is_ok() {
+        if validate_ios_sticker_url(thumb_url).is_ok() {
             if let Ok(media) = download_plain_sticker_bytes(thumb_url, http, permit).await {
                 fresh(permit)?;
                 if stickers::valid_image(&media, false) {
@@ -1545,7 +1551,7 @@ async fn download_plain_sticker_bytes(
     let mut last_err = anyhow::anyhow!("sticker_fetch_failed");
     for candidate in candidates {
         fresh(permit)?;
-        let Ok(parsed) = validate_sticker_url(&candidate) else {
+        let Ok(parsed) = validate_ios_sticker_url(&candidate) else {
             continue;
         };
         match tokio::time::timeout(
