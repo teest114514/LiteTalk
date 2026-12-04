@@ -1243,12 +1243,19 @@ impl std::fmt::Display for UnsupportedNativeRoute {
 }
 impl std::error::Error for UnsupportedNativeRoute {}
 pub(crate) fn validate_short_route(path: &str) -> Result<()> {
-    let ordinary = (path.starts_with("/cgi-bin/micromsg-bin/")
-        || path.starts_with("/cgi-bin/mmpay-bin/"))
+    let ordinary = path.starts_with("/cgi-bin/micromsg-bin/")
         && path
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'-');
-    if ordinary || path == "/cgi-bin/micromsg-bin/mm_ilink_cloud_app_auth" {
+    if ordinary
+        || matches!(
+            path,
+            "/cgi-bin/micromsg-bin/mm_ilink_cloud_app_auth"
+                | "/cgi-bin/mmpay-bin/receivewxhb"
+                | "/cgi-bin/mmpay-bin/openwxhb"
+                | "/cgi-bin/mmpay-bin/qrydetailwxhb"
+        )
+    {
         Ok(())
     } else {
         Err(UnsupportedNativeRoute.into())
@@ -1778,12 +1785,8 @@ pub(crate) mod tests {
         assert!(validate_short_route("/cgi-bin/micromsg-bin/mm_ilink_cloud_app_auth").is_ok());
         assert!(validate_short_route("/cgi-bin/micromsg-bin/heartbeat").is_ok());
         assert!(validate_short_route("/cgi-bin/micromsg-bin/voipilinkack").is_ok());
-        assert!(validate_short_route("/cgi-bin/mmpay-bin/receivewxhb").is_ok());
-        assert!(validate_short_route("/cgi-bin/mmpay-bin/openwxhb").is_ok());
-        assert!(validate_short_route("/cgi-bin/mmpay-bin/qrydetailwxhb").is_ok());
+        assert!(validate_short_route("/cgi-bin/micromsg-bin/tenpay").is_ok());
         for bad in [
-            "/cgi-bin/mmpay-bin/receivewxhb?x=1",
-            "/cgi-bin/mmpay-bin/../x",
             "/cgi-bin/micromsg-bin/another_route",
             "/cgi-bin/micromsg-bin/mm_ilink_cloud_app_auth/extra",
             "/cgi-bin/micromsg-bin/mm_ilink_cloud_app_auth?x=1",
@@ -1797,6 +1800,32 @@ pub(crate) mod tests {
             "http://example.test/cgi-bin/micromsg-bin/heartbeat",
         ] {
             assert!(validate_short_route(bad)
+                .unwrap_err()
+                .is::<UnsupportedNativeRoute>());
+        }
+    }
+    #[test]
+    fn red_packet_short_routes_require_an_exact_match() {
+        for path in [
+            "/cgi-bin/mmpay-bin/receivewxhb",
+            "/cgi-bin/mmpay-bin/openwxhb",
+            "/cgi-bin/mmpay-bin/qrydetailwxhb",
+        ] {
+            assert!(validate_short_route(path).is_ok());
+            for suffix in ["2", "/", "/extra", "?x=1", "#x"] {
+                assert!(validate_short_route(&format!("{path}{suffix}"))
+                    .unwrap_err()
+                    .is::<UnsupportedNativeRoute>());
+            }
+        }
+        for path in [
+            "/cgi-bin/mmpay-bin/",
+            "/cgi-bin/mmpay-bin/other",
+            "/cgi-bin/mmpay-bin/Openwxhb",
+            "/cgi-bin/mmpay-bin//openwxhb",
+            "/cgi-bin/mmpay-bin/../x",
+        ] {
+            assert!(validate_short_route(path)
                 .unwrap_err()
                 .is::<UnsupportedNativeRoute>());
         }
