@@ -16,6 +16,7 @@ image = { version = "0.25", default-features = false, features = ["gif", "jpeg",
 wechat-calls = { path = "../../native-client-rust/crates/wechat-calls" }
 wechat-media = { path = "../../native-client-rust/crates/wechat-media", features = ["ios-still-image-limits"] }
 serde = { version = "1", features = ["derive"] }
+pinyin = "0.11"
 roxmltree = "0.21"
 md-5 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }

@@ -18,6 +18,7 @@ mod contact_changes;
 mod contact_guard;
 mod contact_privacy;
 mod contact_remark;
+mod contact_sort;
 mod contact_removal;
 mod directory;
 mod file_send;

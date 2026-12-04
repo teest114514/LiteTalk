@@ -999,10 +999,7 @@ struct GroupVoicePicker: View {
 
     private var members: [GroupMember] {
         guard refreshed else { return [] }
-        return store.matchingGroupMembers(workspace.groupVoiceCandidates(for: chat, in: store, callID: callID), query: query).sorted {
-            let order = $0.displayName.localizedStandardCompare($1.displayName)
-            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
-        }
+        return store.matchingGroupMembers(workspace.groupVoiceCandidates(for: chat, in: store, callID: callID), query: query)
     }
 
     var body: some View {

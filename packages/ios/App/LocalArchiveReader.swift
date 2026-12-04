@@ -257,10 +257,7 @@ final class LocalArchiveReader {
         let chats = currentThreads()
         return try page(.threads(term), limit: limit, cursor: cursor) {
             let peerQuery = PeerSearchQuery(term)
-            return chats.values.filter { store.matchesArchiveThread($0, query: peerQuery) }.sorted {
-                let order = store.currentTitle($0).localizedStandardCompare(store.currentTitle($1))
-                return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
-            }.map { .thread($0.id) }
+            return chats.values.filter { store.matchesArchiveThread($0, query: peerQuery) }.sortedByDirectoryKey(store.directorySortKey).map { .thread($0.id) }
         } project: { key in
             guard case .thread(let id) = key, let chat = chats[id] else { return nil }
             return self.threadView(chat)
@@ -354,11 +351,9 @@ final class LocalArchiveReader {
             return store.isCachedOrdinaryContact(peer) && search.matches([peer, row?.nickname, row?.alias].compactMap { $0 })
         }
         return try page(.contacts(term), limit: limit, cursor: cursor) {
-            (directory?.identities ?? []).filter(matches).sorted {
-                let first = directory?.contacts[$0]?.nickname ?? $0
-                let second = directory?.contacts[$1]?.nickname ?? $1
-                let order = first.localizedStandardCompare(second)
-                return order == .orderedSame ? $0 < $1 : order == .orderedAscending
+            (directory?.identities ?? []).filter(matches).sortedByDirectoryKey { peer in
+                let row = directory?.contacts[peer]
+                return .init(label: row?.nickname ?? peer, id: peer, pronunciation: row?.nicknamePinyin)
             }.map { .contact($0) }
         } project: { key in
             guard case .contact(let peer) = key, matches(peer) else { return nil }
@@ -482,10 +477,7 @@ final class LocalArchiveReader {
                 query.matches([name(row.displayName, for: row), name(row.nickname, for: row)].compactMap { $0 })
             }
             members = try page(.groupRoster(thread: room, search: term), limit: limit, cursor: cursor) {
-                roster.members.filter(matches).sorted {
-                    let order = $0.displayName.localizedStandardCompare($1.displayName)
-                    return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
-                }.map { .member($0.id) }
+                roster.members.filter(matches).sortedByDirectoryKey { store.memberSortKey($0, includePrivate: false) }.map { .member($0.id) }
             } project: { key in
                 guard case .member(let id) = key, let row = cached[id], matches(row) else { return nil }
                 return project(row)

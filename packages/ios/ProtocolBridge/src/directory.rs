@@ -50,6 +50,30 @@ pub(crate) fn contact_view(entry: &ContactRecord) -> Value {
         entry.nickname.as_deref(),
         entry.alias.as_deref(),
     );
+    // ModContact full pronunciations, not initials. Malformed or missing
+    // optional fields must not discard an otherwise usable authenticated contact.
+    use wechat_protocol::protobuf as p;
+    if let Ok(fields) = p::decode(&entry.raw) {
+        for (number, key, source) in [
+            (4, "nicknamePinyin", "nickname"),
+            (12, "remarkPinyin", "remark"),
+        ] {
+            if view.get(source).is_none() {
+                continue;
+            }
+            let nested = p::optional_data(&fields, number)
+                .ok()
+                .flatten()
+                .and_then(|raw| p::decode(raw).ok());
+            let text = nested
+                .as_deref()
+                .and_then(|f| p::optional_data(f, 1).ok().flatten())
+                .and_then(|raw| std::str::from_utf8(raw).ok());
+            if let Some(value) = label(text) {
+                view[key] = json!(value);
+            }
+        }
+    }
     if !peer_identity::is_builtin_peer(requested)
         && (!requested.contains('@') || requested.ends_with("@chatroom"))
     {
@@ -278,6 +302,9 @@ pub(crate) fn roster(result: RoomRoster, requested: &str) -> Option<Value> {
             let (room_name, nickname) = reported.unwrap_or_default();
             let display = room_name.or(nickname).unwrap_or(id);
             let mut view = json!({"id":id, "displayName":display, "role":role});
+            if room_name.is_none() && nickname.is_some() {
+                view["displaysNickname"] = json!(true);
+            }
             // The verified ID list can contain members absent from the detail
             // rows. That absence is not a cleared group display name.
             if reported.is_none() {
@@ -355,6 +382,33 @@ mod tests {
         let mut oversized = expected;
         oversized.push("gh_third".to_owned());
         assert!(!valid_conversation_peers(&oversized, "owner"));
+    }
+
+    #[test]
+    fn directory_pinyin_uses_full_fields_only_for_present_names() {
+        use wechat_protocol::protobuf as p;
+        let wrap = |field, text: &[u8]| p::bytes(field, &p::bytes(1, text));
+        let mut row = ContactRecord {
+            username: "peer".into(),
+            nickname: Some("重庆".into()),
+            remark: Some("区".into()),
+            alias: None,
+            small_avatar_url: None,
+            large_avatar_url: None,
+            raw: p::message(&[
+                wrap(3, b"cq"),
+                wrap(4, b"chongqing"),
+                wrap(11, b"o"),
+                wrap(12, b"ou"),
+            ])
+            .unwrap(),
+        };
+        assert_eq!(contact_view(&row)["nicknamePinyin"], "chongqing");
+        assert_eq!(contact_view(&row)["remarkPinyin"], "ou");
+        row.remark = None;
+        assert!(contact_view(&row).get("remarkPinyin").is_none());
+        row.raw = p::message(&[wrap(3, b"cq"), wrap(4, b"bad\x00")]).unwrap();
+        assert!(contact_view(&row).get("nicknamePinyin").is_none());
     }
 
     #[test]

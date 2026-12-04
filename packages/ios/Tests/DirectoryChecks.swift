@@ -10,6 +10,11 @@ private final class DirectoryDisk: InboxPersistence {
 @main
 private enum DirectoryChecks {
     static func main() async throws {
+        let samples = ["#群", "张三", "Élodie", "Alice", "2名", "李四", "かな", "🥝"]
+        let ordered = samples.sortedByDirectoryKey { .init(label: $0, id: $0) }
+        precondition(Array(ordered.prefix(4)) == ["Alice", "Élodie", "李四", "张三"])
+        precondition(DirectorySortKey(label: "重", id: "z", pronunciation: "chong") < DirectorySortKey(label: "D", id: "d"))
+        precondition(DirectorySortKey(label: "Li", id: "a") < DirectorySortKey(label: "li", id: "b"))
         if CommandLine.arguments.contains("--categories-only") {
             await checkDirectoryCategories()
             return
@@ -44,6 +49,16 @@ private enum DirectoryChecks {
         precondition(reopened.chats.isEmpty, "directory-only data should not populate inbox")
         precondition(reopened.rememberContact(.init(id: "alice", displayName: "Alice 👩‍💻"), requested: "alice"))
         precondition(reopened.directoryMatches("Alice").map(\.id) == ["alice"])
+        let profile = ContactProfile(id: "id-0", displayName: "区", nickname: "重", remark: "区", nicknamePinyin: "chong", remarkPinyin: "ou")
+        precondition(reopened.rememberContact(profile, requested: profile.id))
+        let nickname = GroupMember(id: profile.id, displayName: "重", displaysNickname: true)
+        let roomName = GroupMember(id: profile.id, displayName: "重")
+        precondition(reopened.memberSortKey(nickname) == DirectorySortKey(label: "区", id: profile.id, pronunciation: "ou"))
+        precondition(reopened.memberSortKey(nickname, includePrivate: false) == DirectorySortKey(label: "重", id: profile.id, pronunciation: "chong"))
+        precondition(reopened.memberSortKey(roomName, includePrivate: false) == DirectorySortKey(label: "重", id: profile.id))
+        let savedContact = reopened.directoryMatches("区").first { $0.id == profile.id }!
+        precondition(reopened.directorySortKey(savedContact) == DirectorySortKey(label: "区", id: profile.id, pronunciation: "ou"))
+
         precondition(!reopened.rememberContact(.init(id: "id-0", displayName: "Foreign"), requested: "alice"))
         precondition(reopened.enqueueText("hi", to: "alice") != nil)
         precondition(reopened.enqueueText("hi", to: "unknown") == nil)

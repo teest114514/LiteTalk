@@ -2381,16 +2381,32 @@ final class DemoStore {
         return .fileTransfer
     }
 
+    func directorySortKey(_ chat: Chat) -> DirectorySortKey {
+        let profile = snapshot.directory?.contacts[chat.id]
+        let label = currentTitle(chat)
+        let hint = profile.flatMap { row in
+            row.remark == label ? row.remarkPinyin : row.nickname == label ? row.nicknamePinyin : nil
+        }
+        return .init(label: label, id: chat.id, pronunciation: hint)
+    }
+
+    func memberSortKey(_ row: GroupMember, includePrivate: Bool = true) -> DirectorySortKey {
+        let profile = isContactRemoved(row.id) ? nil : snapshot.directory?.contacts[row.id]
+        if includePrivate, let profile, let remark = profile.remark {
+            return .init(label: remark, id: row.id, pronunciation: profile.remarkPinyin)
+        }
+        // A room-local name has no stored contact pronunciation.
+        let hint = profile.flatMap { row.displaysNickname == true && $0.nickname == row.displayName ? $0.nicknamePinyin : nil }
+        return .init(label: row.displayName, id: row.id, pronunciation: hint)
+    }
+
     func directoryMatches(_ query: String = "", includeFileTransfer: Bool = false) -> [Chat] {
         let peerQuery = PeerSearchQuery(query)
         let rows = directoryRows(adding: chats, includeFileTransfer: includeFileTransfer)
         return rows.filter {
             !isContactRemoved($0.id) && !isGroupDeparted($0.id) &&
                 (peerQuery.isEmpty || matchesIdentity($0, query: peerQuery))
-        }.sorted {
-            let comparison = $0.title.localizedStandardCompare($1.title)
-            return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
-        }
+        }.sortedByDirectoryKey(directorySortKey)
     }
 
     /// Address-book presentation only. A category never grants membership
@@ -2688,6 +2704,8 @@ final class DemoStore {
                previous.displayName != previous.alias || previous.remark != nil {
                 // A classification-only lookup must not replace a saved name
                 // with a sparse business record.
+                if previous.remark == row.remark, let value = row.remarkPinyin { previous.remarkPinyin = value }
+                if previous.nickname == row.nickname, let value = row.nicknamePinyin { previous.nicknamePinyin = value }
                 previous.businessKind = row.businessKind ?? previous.businessKind
                 previous.labelIds = row.labelIds ?? previous.labelIds
                 previous.pinned = row.pinned ?? previous.pinned
@@ -2718,7 +2736,7 @@ final class DemoStore {
     func roster(for room: String) -> GroupRoster? {
         if let roster = snapshot.directory?.rosters[room] {
             if snapshot.directory?.rosterRefreshVersions?[room] != nil {
-                let names = roster.members.map { GroupMember(id: $0.id, displayName: $0.displayName, nickname: $0.nickname) }
+                let names = roster.members.map { GroupMember(id: $0.id, displayName: $0.displayName, nickname: $0.nickname, displaysNickname: $0.displaysNickname) }
                 return .init(room: room, version: roster.version, complete: false, members: names)
             }
             return roster
@@ -4409,10 +4427,7 @@ final class DemoStore {
         guard room.hasSuffix("@chatroom"), let roster = roster(for: room), roster.complete,
               roster.members.contains(where: { $0.id == boundAccount }) else { return [] }
         return roster.members.filter { $0.id != boundAccount && MentionScope.validID($0.id) }
-            .sorted {
-                let order = $0.displayName.localizedStandardCompare($1.displayName)
-                return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
-            }
+            .sortedByDirectoryKey { memberSortKey($0) }
     }
 
     /// Search labels are presentation only: never substitute them for the
@@ -4432,7 +4447,7 @@ final class DemoStore {
 
     func matchingGroupMembers(_ members: [GroupMember], query: String) -> [GroupMember] {
         let search = PeerSearchQuery(query)
-        return search.isEmpty ? members : members.filter { memberMatches($0, query: search) }
+        return members.filter { search.isEmpty || memberMatches($0, query: search) }.sortedByDirectoryKey { memberSortKey($0) }
     }
 
     /// A complete roster with a privileged role is a UI hint. The Rust
@@ -4833,10 +4848,7 @@ final class DemoStore {
                 !isGroupDeparted($0.id) && !isContactRemoved($0.id) &&
                 !leaving.contains($0.id) && !pendingContactRemoval.contains($0.id) &&
                 self.matchesIdentity($0, query: peerQuery)
-        }.sorted {
-            let order = $0.title.localizedStandardCompare($1.title)
-            return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
-        }
+        }.sortedByDirectoryKey(directorySortKey)
         for row in matching {
             let family = ConversationCategory.peerFamily(row.id)
             if row.group || family == 2 {

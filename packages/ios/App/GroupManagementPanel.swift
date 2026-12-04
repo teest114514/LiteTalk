@@ -370,14 +370,9 @@ private struct GroupEditSheet: View {
         return snapshot.roster.members.filter {
             snapshot.canRemove && (owner || $0.role == nil) &&
                 GroupChange(.remove, room: snapshot.room, members: [$0.id]).isValid(own: own)
-        }.map { observed in
-            let display = labels[observed.id] ?? observed
-            return Choice(id: observed.id, name: display.displayName, details: store.memberSearchDetails(display))
+        }.map { labels[$0.id] ?? $0 }.sortedByDirectoryKey { store.memberSortKey($0) }.map { display in
+            return Choice(id: display.id, name: display.displayName, details: store.memberSearchDetails(display))
         }
-            .sorted {
-                let comparison = $0.name.localizedStandardCompare($1.name)
-                return comparison == .orderedSame ? $0.id < $1.id : comparison == .orderedAscending
-            }
     }
 
     private var reviewRows: [Choice] {

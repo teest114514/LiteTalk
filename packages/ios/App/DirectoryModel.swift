@@ -317,6 +317,44 @@ struct ContactLabel: Codable, Equatable, Identifiable, Hashable {
     var isValid: Bool { id != 0 && DirectoryCache.validLabel(name) }
 }
 
+/// Sort only presentation rows, never the canonical roster or wire recipients.
+struct DirectorySortKey: Comparable {
+    private let primary: [UInt8]
+    private let label: String
+    private let id: String
+
+    init(label: String, id: String, pronunciation: String? = nil) {
+        let source = pronunciation ?? label
+        let bytes = Array(source.utf8)
+        primary = bytes.withUnsafeBufferPointer { input in
+            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 2048) { output in
+                let count = xm_contact_sort_primary(input.baseAddress, input.count, output.baseAddress, output.count)
+                guard count > 0, count <= output.count else { return [1] + bytes }
+                return Array(output.prefix(count))
+            }
+        }
+        self.label = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.id = id
+    }
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        if lhs.primary != rhs.primary { return lhs.primary.lexicographicallyPrecedes(rhs.primary) }
+        if !lhs.label.utf8.elementsEqual(rhs.label.utf8) { return lhs.label.utf8.lexicographicallyPrecedes(rhs.label.utf8) }
+        return lhs.id.utf8.lexicographicallyPrecedes(rhs.id.utf8)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.primary == rhs.primary && lhs.label.utf8.elementsEqual(rhs.label.utf8) && lhs.id.utf8.elementsEqual(rhs.id.utf8)
+    }
+}
+
+extension Sequence {
+    /// Transliterate each label once, not for every pair compared.
+    func sortedByDirectoryKey(_ key: (Element) -> DirectorySortKey) -> [Element] {
+        map { (key($0), $0) }.sorted { $0.0 < $1.0 }.map { $0.1 }
+    }
+}
+
 struct ContactProfile: Codable, Equatable, Identifiable {
     enum BusinessKind: String, Codable { case official, service, other }
     let id: String
@@ -328,10 +366,13 @@ struct ContactProfile: Codable, Equatable, Identifiable {
     var labelIds: [UInt32]? = nil
     var pinned: Bool? = nil
     var muted: Bool? = nil
+    var nicknamePinyin: String? = nil
+    var remarkPinyin: String? = nil
 
     var hasValidNames: Bool {
         DirectoryCache.validLabel(displayName) && (nickname.map(DirectoryCache.validLabel) ?? true) &&
             (alias.map(DirectoryCache.validLabel) ?? true) && (remark.map(DirectoryCache.validLabel) ?? true) &&
+            (nicknamePinyin.map(DirectoryCache.validLabel) ?? true) && (remarkPinyin.map(DirectoryCache.validLabel) ?? true) &&
             (labelIds?.count ?? 0) <= 256
     }
 
@@ -432,10 +473,11 @@ struct GroupMember: Codable, Equatable, Identifiable {
     var nickname: String? = nil
     // Bridge-only: the roster verifies membership but contains no detail row.
     var nameNotReported: Bool? = nil
+    var displaysNickname: Bool? = nil
 
     var hasValidNames: Bool {
         DirectoryCache.validLabel(displayName) && (nickname.map(DirectoryCache.validLabel) ?? true) &&
-            (nameNotReported == nil || (nameNotReported == true && displayName == id && nickname == nil))
+            (nameNotReported == nil || (nameNotReported == true && displayName == id && nickname == nil && displaysNickname != true))
     }
 }
 
@@ -454,7 +496,7 @@ struct GroupRoster: Codable, Equatable {
         let old = Dictionary(retained.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var fresh: [GroupMember] = members.map { member in
             if member.nameNotReported == true, let cached = old[member.id] {
-                return .init(id: member.id, displayName: cached.displayName, role: member.role, nickname: cached.nickname)
+                return .init(id: member.id, displayName: cached.displayName, role: member.role, nickname: cached.nickname, displaysNickname: cached.displaysNickname)
             }
             var row = member
             row.nameNotReported = nil
@@ -465,7 +507,7 @@ struct GroupRoster: Codable, Equatable {
             // Old names stay useful for search, but partial data cannot
             // prove current membership or carry over elevated roles.
             fresh += retained.filter { !observed.contains($0.id) }.map {
-                .init(id: $0.id, displayName: $0.displayName, nickname: $0.nickname)
+                .init(id: $0.id, displayName: $0.displayName, nickname: $0.nickname, displaysNickname: $0.displaysNickname)
             }
         }
         guard fresh.count <= 10_000 else { return nil }

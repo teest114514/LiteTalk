@@ -5,6 +5,9 @@
 /// 0 invalid, 1 built-in, 2 group, 3 business lookup candidate, 4 ordinary, 5 unclassified.
 uint8_t xm_conversation_peer_family(const uint8_t *id, size_t len);
 
+/// Alphabetic bucket and normalized UTF-8 primary sort key. No account or network access.
+size_t xm_contact_sort_primary(const uint8_t *input, size_t len, uint8_t *output, size_t capacity);
+
 /// Both functions return a required length, or zero on failure. Null or
 /// undersized output buffers do not get written.
 size_t xm_fixture_sync_packet(const uint8_t *prior, size_t prior_len,
