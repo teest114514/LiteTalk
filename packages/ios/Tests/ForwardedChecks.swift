@@ -287,6 +287,18 @@ private enum ForwardedChecks {
             issued += 1; return .accepted(String(270 + issued))
         }
         precondition(completed.accepted == 2)
+        let sentContact = restarted.snapshot.messages.first { $0.delivery?.serverID == "271" }!
+        func cardEcho(_ peer: String, _ outgoing: Bool, _ card: SharedContactCard?) -> ChatMessage {
+            ChatMessage(id: "271", threadID: peer, body: "联系人名片", outgoing: outgoing, timestamp: 42, attachedContact: card)
+        }
+        let syncedCard = cardEcho("two", true, contact.attachedContact)
+        let anotherContact = try projected(42, "<msg username='wxid_else' nickname='F &amp; S'/>", 145, 25)
+        precondition(DemoStore.projectVisible([sentContact, syncedCard], recalled: []).map(\.key) == [syncedCard.key])
+        for wrong in [cardEcho("one", true, contact.attachedContact), cardEcho("two", false, contact.attachedContact),
+                      cardEcho("two", true, anotherContact.attachedContact), cardEcho("two", true, nil)] {
+            precondition(DemoStore.projectVisible([sentContact, wrong], recalled: []).contains { $0.key == sentContact.key })
+        }
+
         await restarted.refreshLive(authorized:{true}) { _ in .init(cursor:[13],hasMore:false,messages:[],deferred:[],recalls:[another.key]) }
         precondition(!restarted.permitsMessageForward(combined))
         print("Forwarded checks passed: scoped retrieval, checked text/cards/media, original-file staging, typed outbox, recall and no ambiguous replay.")

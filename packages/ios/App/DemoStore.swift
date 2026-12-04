@@ -3690,6 +3690,13 @@ final class DemoStore {
         guard message.isLocal, message.outgoing, message.delivery?.phase == .accepted,
               !canonical.isLocal, canonical.outgoing, canonical.key == message.serviceKey,
               canonical.callHistory == nil, !canonical.isSystemNotice else { return false }
+        if message.delivery?.forwardBatch?.card == .contact {
+            // The synced card may gain a packet or a friend-request ticket. Neither
+            // belongs to the public fields that were reviewed for this send.
+            guard let sent = message.attachedContact?.forwardInfo,
+                  let card = canonical.attachedContact, let received = card.forwardInfo else { return false }
+            return received == sent && received.matches(card)
+        }
         if message.delivery?.forwardBatch?.card == .location, let pin = message.attachedLocation {
             return canonical.attachedLocation == pin
         }
