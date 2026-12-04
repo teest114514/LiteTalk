@@ -68,7 +68,7 @@ struct TextDelivery: Codable, Equatable {
             recipient.trimmingCharacters(in: .whitespacesAndNewlines) == recipient &&
             recipient.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) } &&
             !message.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            !message.body.utf8.contains(0) && message.body.utf8.count <= 4096 &&
+            !message.body.utf8.contains(0) && message.body.utf8.count <= ((forwardBatch != nil && forwardBatch?.card == nil && forwardBatch?.media == nil && forwardBatch?.combinedCard == false) ? MessageForwardReview.textLimit : 4096) &&
             clientID != 0 && Self.protocolID(for: operation) == clientID &&
             createdAt > 0 && message.timestamp == Double(createdAt) &&
             (phase == .accepted ? Self.validServerID(serverID) : serverID == nil) &&
@@ -210,6 +210,7 @@ struct TextDelivery: Codable, Equatable {
             }
         }
         switch forwardBatch?.card {
+        case .rich: return row.forwardRich != nil && row.validRichCard
         case .record: return row.isLocalForwardPreview
         case .contact: return row.attachedContact?.forwardInfo != nil && row.validStaticCard && row.originalPhotoSource == nil
         case .location: return row.attachedLocation != nil && row.validStaticCard && row.originalPhotoSource == nil
@@ -221,7 +222,7 @@ struct TextDelivery: Codable, Equatable {
     }
 
     static func canBeQueued(_ row: ChatMessage) -> Bool {
-        row.localPicture == nil && row.originalPhotoSource == nil &&
+        row.forwardRich == nil && row.localPicture == nil && row.originalPhotoSource == nil &&
             row.attachedImage == nil && row.attachedFile == nil && row.attachedVideo == nil &&
             row.attachedVoice == nil && row.attachedSticker == nil && row.attachedLink == nil &&
             row.attachedForward == nil && !row.hasStaticCard

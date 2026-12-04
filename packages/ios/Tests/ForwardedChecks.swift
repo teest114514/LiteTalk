@@ -323,6 +323,58 @@ private enum ForwardedChecks {
         await historyStore.refreshLive(authorized:{true}) { _ in .init(cursor:[15],hasMore:false,messages:[],deferred:[],recalls:[originalHistory.key]) }
         let refused = await historyStore.submitMessageForward(nested,permitted:{true}) { _,_ in preconditionFailure("recalled record sent") }
         precondition(refused.accepted == 0)
+        let fullText = String(repeating:"界",count:21_845) + "a"
+        precondition(fullText.utf8.count == 65_536)
+        let long = ChatMessage(id:"160",threadID:"one",body:fullText,outgoing:false,timestamp:40)
+        let overflow = ChatMessage(id:"161",threadID:"one",body:fullText+"b",outgoing:false,timestamp:41)
+        await historyStore.refreshLive(authorized:{true}) { _ in .init(cursor:[16],hasMore:false,messages:[long,overflow],deferred:[]) }
+        let title = String(repeating:"T",count:1024)
+        let bundle = historyStore.reviewMessageForward(keys:[long.key],to:"two",mode:.combine,title:title,note:fullText)!
+        precondition(bundle.validShape && bundle.items[0].text.utf8.elementsEqual(fullText.utf8))
+        precondition(historyStore.reviewMessageForward(keys:[long.key],to:"two",mode:.combine,title:title+"T",note:"") == nil)
+        precondition(review(historyStore,[overflow.key]) == nil && review(historyStore,[long.key],"two",.separate,fullText+"b") == nil)
+        let textBatch=review(historyStore,[long.key],"two",.separate,fullText)!
+        let delivered=await historyStore.submitMessageForward(textBatch,permitted:{true}) { intent,combined in
+            precondition(!combined && historyStore.ownsForwardHandoff(intent,review:textBatch) && intent.body.utf8.elementsEqual(fullText.utf8))
+            let row=try! JSONDecoder().decode(InboxSnapshot.self,from:disk.bytes!).messages.last!
+            precondition(row.body.utf8.elementsEqual(fullText.utf8))
+            var ordinary=intent.delivery;ordinary.forwardBatch=nil;ordinary.manualForwardFingerprint=nil
+            precondition(!ordinary.validates(message:row,in:"fixture_self"))
+            return .accepted(String(300+intent.delivery.forwardBatch!.part))
+        }
+        precondition(delivered.accepted==2)
+        func shared(_ type:Int,_ content:String,_ id:Int)throws->ChatMessage{
+            try projected(49,"<msg><appmsg><type>\(type)</type>\(content)</appmsg></msg>",id,50)
+        }
+        let music=try shared(3,"<title>Track</title><url>https://example.com/song</url>",170)
+        let app=try shared(33,"<title>Menu</title><weappinfo><appid>wx1234567890abcdef</appid><username>gh_fixture@app</username><pagepath>pages/menu/home</pagepath></weappinfo>",171)
+        let noteRow=try shared(24,"<title>Note</title><des>Excerpt</des><url>https://private.invalid/body</url>",172)
+        let privateApp=try shared(33,"<title>Menu</title><weappinfo><appid>wx1234567890abcdef</appid><username>gh_fixture@app</username><pagepath>pages/menu?q=private</pagepath></weappinfo>",173)
+        let bannedMusic=try shared(3,"<title>Track</title><url>https://example.com/song</url><disableforward>1</disableforward>",174)
+        let restrictedMedia=try shared(4,"<title>Clip</title><url>https://example.com/view</url><dataurl>https://private.invalid/stream?token=x</dataurl>",175)
+        await historyStore.refreshLive(authorized:{true}) { _ in .init(cursor:[17],hasMore:false,messages:[music,app,noteRow,privateApp,bannedMusic,restrictedMedia],deferred:[]) }
+        let appStore=DemoStore(liveAccount:"fixture_self",disk:disk)
+        let cards=review(appStore,[music.key,app.key])!, mixedApps=review(appStore,[app.key,noteRow.key,restrictedMedia.key],"two",.combine)!
+        precondition(cards.items.map { $0.card?.rich?.kind } == [3,33])
+        precondition(mixedApps.items.count==3 && !(mixedApps.items[1].card?.detail.contains("private") ?? true))
+        precondition(review(appStore,[privateApp.key],"two",.combine)==nil && review(appStore,[bannedMusic.key])==nil)
+        precondition(review(appStore,[restrictedMedia.key])==nil && review(appStore,[noteRow.key])==nil)
+        let appDone=await appStore.submitMessageForward(cards,permitted:{true}){intent,combined in
+            precondition(!combined && appStore.ownsForwardHandoff(intent,review:cards))
+            let row=try! JSONDecoder().decode(InboxSnapshot.self,from:disk.bytes!).messages.last!
+            precondition(row.validRichCard && row.forwardRich == cards.items[intent.delivery.forwardBatch!.part].card?.rich)
+            return .accepted(String(310+intent.delivery.forwardBatch!.part))
+        }
+        precondition(appDone.accepted==2)
+        let appAfter=DemoStore(liveAccount:"fixture_self",disk:disk)
+        let local=appAfter.snapshot.messages.first{$0.delivery?.serverID=="311"}!
+        var echo=ChatMessage(id:"311", threadID:"two", body:app.body, outgoing:true,timestamp:70,
+            applicationMessage:app.applicationMessage,forwardAppType:33,forwardRich:app.forwardRich)
+        precondition(DemoStore.projectVisible([local,echo],recalled:[]).map(\.key)==[echo.key])
+        echo.forwardRich=music.forwardRich
+        precondition(DemoStore.projectVisible([local,echo],recalled:[]).contains{$0.key==local.key})
+        await appAfter.refreshLive(authorized:{true}) { _ in .init(cursor:[18],hasMore:false,messages:[],deferred:[],recalls:[app.key]) }
+        precondition(!appAfter.permitsMessageForward(mixedApps))
         print("Forwarded checks passed: scoped retrieval, checked text/cards/media, original-file staging, typed outbox, recall and no ambiguous replay.")
     }
 }

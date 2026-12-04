@@ -79,7 +79,7 @@ fn bounded_xml(text: &str) -> Option<Document<'_>> {
         .then_some(document)
 }
 
-fn message_xml<'a>(message: &'a AddMessage, account: &str) -> Option<Document<'a>> {
+pub(super) fn message_xml<'a>(message: &'a AddMessage, account: &str) -> Option<Document<'a>> {
     let text = message.content_text.as_deref()?;
     if let Some(doc) = bounded_xml(text) {
         return Some(doc);
@@ -549,7 +549,7 @@ pub(crate) fn channels_cover_sources(message: &AddMessage, account: &str) -> Opt
     Some(cover_sources(child(app, "finderFeed")?))
 }
 
-fn link_app<'a, 'b>(root: roxmltree::Node<'a, 'b>) -> Option<roxmltree::Node<'a, 'b>> {
+pub(super) fn link_app<'a, 'b>(root: roxmltree::Node<'a, 'b>) -> Option<roxmltree::Node<'a, 'b>> {
     if root.tag_name().namespace().is_some() {
         return None;
     }

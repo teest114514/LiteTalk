@@ -89,7 +89,7 @@ struct PlainForwardPanel: View {
             if mode == .combine { TextField("聊天记录标题", text: $title) }
             TextField("附言（选填，最后单独发送）", text: $note, axis: .vertical)
             Button("选择收件人") { choosingRecipient = true }
-                .disabled(selected.isEmpty || !permitted || note.utf8.count > 4096 || (mode == .combine && !DirectoryCache.validLabel(title)))
+                .disabled(selected.isEmpty || !permitted || note.utf8.count > MessageForwardReview.textLimit || (mode == .combine && !MessageForwardReview.validTitle(title)))
         }
     }
 
@@ -104,7 +104,7 @@ struct PlainForwardPanel: View {
                     let keys = selection.candidates.filter { selected.contains($0) }
                     guard keys.count == selected.count else { notice = "部分消息已不在当前选择中。"; return }
                     review = store.reviewMessageForward(keys: keys, to: chat.id, mode: mode, title: title, note: note)
-                    if review == nil { notice = "未发送。所选消息或收件人已不可用，或其中有媒体不支持此转发方式。" }
+                    if review == nil { notice = "未发送。所选消息或收件人已不可用，或其中有内容不支持此转发方式。" }
                 } label: {
                     VStack(alignment: .leading) { Text(verbatim: store.currentTitle(chat)); Text(verbatim: chat.id).font(.caption) }
                 }
@@ -124,6 +124,7 @@ struct PlainForwardPanel: View {
                     if r.mode == .combine { Text(verbatim: "\(item.name) · \(item.sender) · #\(item.key.serverOrLocalID)").font(.caption)
                         Text(Date(timeIntervalSince1970: Double(item.time)), format: .dateTime.year().month().day().hour().minute().second()).font(.caption) }
                     Text(verbatim: item.card?.detail ?? item.text)
+                    if item.card?.rich?.kind == 24 { Text("合并转发笔记仅包含标题与说明，不附带原笔记。").font(.caption) }
                     if let record = item.card?.record {
                         DisclosureGroup("查看记录中的内容与来源信息") { Text(verbatim:record.reviewedFields).font(.caption) }
                     }

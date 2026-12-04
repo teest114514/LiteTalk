@@ -1601,7 +1601,21 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         let authorized = { self.foregroundInboxScope(store: store) == scope && store.ownsForwardHandoff(intent, review: review) }
         guard authorized(), permitted(), intent.delivery.forwardBatch?.combinedCard == combined else { return .notSubmitted }
         let card = intent.delivery.forwardBatch?.card
-        if !combined && card == nil { return await submitText(intent, authorized: { authorized() && permitted() }) }
+        if !combined && card == nil {
+            await yieldAutomaticMedia()
+            guard permitsOrdinaryMessage(to:intent.confirmedRecipient), store.canMessageIdentity(intent.confirmedRecipient),
+                  let stamp=intent.delivery.forwardBatch, authorized(), permitted(), !Task.isCancelled,
+                  let owner=link, canAccessPairingData, receptionGeneration != 0 else { return .notSubmitted }
+            var draft:[String:Any]=["account":account,"source":review.source,"recipient":intent.delivery.recipient,
+                "confirmed_recipient":intent.confirmedRecipient,"client_id":intent.delivery.clientID,"created_at":intent.delivery.createdAt,
+                "operation":intent.delivery.operation,"body":intent.body,"part":stamp.part,"count":stamp.count]
+            if review.note.isEmpty || stamp.part != review.count-1 {
+                guard review.mode == .separate, review.items.indices.contains(stamp.part) else {return .notSubmitted}
+                draft["source_id"] = review.items[stamp.part].key.serverOrLocalID
+            }
+            return await submitForwardControl(action:"send_forward_text",draft:draft,limit:400*1024,
+                generation:receptionGeneration,owner:owner,scope:scope,authorized:{authorized() && permitted()})
+        }
         guard let part = intent.delivery.forwardBatch?.part, combined || review.items.indices.contains(part) else { return .notSubmitted }
         let items = combined ? review.items : [review.items[part]]
         guard let owner = link, canAccessPairingData, receptionGeneration != 0, !Task.isCancelled else { return .notSubmitted }
@@ -1609,11 +1623,15 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         let draft: [String: Any] = ["account": account, "source": review.source, "recipient": review.recipient,
             "operation": intent.delivery.operation, "created_at": intent.delivery.createdAt,
             "title": combined ? review.title : "转发", "items": items.map(\.wire)]
+        return await submitForwardControl(action:combined ? "send_combined_forward" : (card == .record ? "send_saved_record_forward" : (card == .rich ? "send_saved_rich_forward" : "send_saved_card_forward")),
+            draft:draft,limit:combined ? 3*1024*1024 : (card == .record ? 1024*1024 : (card == .rich ? 768*1024 : 64*1024)),generation:generation,owner:owner,scope:scope,authorized:{authorized() && permitted()})
+    }
+    private func submitForwardControl(action:String,draft:[String:Any],limit:Int,generation:UInt64,owner:NativeLink,
+                                      scope:UUID,authorized:()->Bool) async -> TextSubmissionOutcome {
         do {
-            let request: [String:Any] = ["action":combined ? "send_combined_forward" : (card == .record ? "send_saved_record_forward" : "send_saved_card_forward"),"generation":generation,"draft":draft]
-            guard let bytes = try? JSONSerialization.data(withJSONObject: request),
-                  bytes.count <= (combined ? 3 * 1024 * 1024 : (card == .record ? 1024 * 1024 : 64 * 1024)),
-                  authorized(), permitted(), !Task.isCancelled else { return .notSubmitted }
+            let request:[String:Any] = ["action":action,"generation":generation,"draft":draft]
+            guard let bytes = try? JSONSerialization.data(withJSONObject:request), bytes.count <= limit,
+                  authorized(), !Task.isCancelled else {return .notSubmitted}
             let reply = try await owner.callSerializedControl(bytes)
             guard acceptsRead(reply, owner: owner, request: scope), receiving(owner, scope, generation) else { return .needsReview }
             switch reply.kind {

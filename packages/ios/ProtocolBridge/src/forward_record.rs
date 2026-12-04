@@ -79,6 +79,9 @@ fn allowed(parent: &str, tag: &str) -> bool {
                 | "locitem"
                 | "recordxml"
                 | "refermsgitem"
+                | "weappinfo"
+                | "finderFeed"
+                | "finderLive"
         ),
         "dataitemsource" => matches!(
             tag,
@@ -136,6 +139,9 @@ fn check_item(n: Node<'_, '_>) -> bool {
     if n.children()
         .filter(|c| c.is_element())
         .any(|c| !match c.tag_name().name() {
+            "weappinfo" => ty == "19",
+            "finderFeed" => ty == "22",
+            "finderLive" => ty == "23",
             "recordxml" => ty == "17",
             "refermsgitem" => ty == "1",
             "weburlitem" | "link" => matches!(ty, "5" | "7"),
@@ -167,6 +173,9 @@ fn check_item(n: Node<'_, '_>) -> bool {
         }
         Some("6") => single(n, "locitem").is_some_and(|v| required(v, "lat") && required(v, "lng")),
         Some("17") => has("recordxml"),
+        Some("19") => has("weappinfo"),
+        Some("22") => has("finderFeed"),
+        Some("23") => has("finderLive"),
         Some("21") => required(n, "datatitle") || required(n, "datadesc"),
         _ => false,
     }
@@ -197,6 +206,16 @@ fn write(n: Node<'_, '_>, w: &mut Xml, items: &mut usize, depth: usize) -> Optio
     let tag = n.tag_name().name();
     if n.tag_name().namespace().is_some() || w.get_ref().len() > MAX {
         return None;
+    }
+    if let Some(kind) = match tag {
+        "weappinfo" => Some(33),
+        "finderFeed" => Some(51),
+        "finderLive" => Some(63),
+        _ => None,
+    } {
+        let xml = crate::forward_app::checked_record_child(n, kind)?;
+        w.get_mut().extend_from_slice(xml.as_bytes());
+        return (w.get_ref().len() <= MAX).then_some(());
     }
     let mut start = BytesStart::new(tag);
     for a in n.attributes() {

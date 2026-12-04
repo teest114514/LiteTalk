@@ -1087,6 +1087,20 @@ quoted attachment's private download details. App messages marked not to be
 forwarded remain readable but cannot be forwarded. Older links and quotes
 without saved permission evidence are not offered for forwarding.
 
+The forwarding review accepts up to 64 KiB of UTF-8 per text item or trailing
+note, and up to 1,024 bytes for the combined title. This does not raise the
+ordinary composer limit. Over-limit text is rejected rather than shortened.
+
+The review can also show app text, music and video links, Mini Programs,
+Channels posts and live cards, notes and group announcements. For an individual
+send, iOS must have a complete representation of the public card it is about to
+send. For example, a public Mini Program page can be shared, but a page with
+private query parameters or a share ticket is not copied. Combining a note
+includes its title and description, not the contents of the original note.
+A music or video link with a private playback field can contribute its public
+link to a combined record; it is not sent separately as if it were the original.
+Forwarding does not download thumbnails or launch the app or link.
+
 A fully loaded chat history can itself be forwarded. Choose **逐条转发** to send
 the history as a card, or **合并转发** to nest it within another history.
 At confirmation, expand the record details to check links, locations, text

@@ -126,7 +126,7 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
 
 enum ManualForwardMode: String, Codable { case separate, combine }
 
-enum ForwardCardKind: String, Codable { case location, web, contact, record }
+enum ForwardCardKind: String, Codable { case location, web, contact, record, rich }
 
 /// These are the public fields from the selected card, not this account's address-book entry.
 struct ForwardContactInfo: Codable, Equatable {
@@ -169,12 +169,13 @@ private final class RecordReviewFields: NSObject, XMLParserDelegate {
                   "link":"链接", "clean_url":"链接地址", "pagetitle":"网页标题", "pagedesc":"网页说明",
                   "pagethumb_url":"网页缩略图", "lat":"纬度", "lng":"经度", "label":"地址", "poiname":"位置",
                   "content":"引用内容", "svrid":"引用编号", "title":"标题", "desc":"说明",
+                  "appid":"应用 ID","username":"公开账号","pagepath":"页面","objectId":"作品 ID","feedId":"内容 ID","liveId":"直播 ID","nickname":"发布者",
                   "datafmt":"格式", "datasize":"字节数", "srcMsgCreateTime":"来源时间"]
     func parser(_ parser: XMLParser, didStartElement element: String, namespaceURI: String?, qualifiedName: String?,
                 attributes: [String:String] = [:]) {
         leaf = ""
         if element == "dataitem" { lines.append("— " + (["1":"文本","2":"图片","4":"视频","5":"链接","6":"位置","7":"音乐",
-            "8":"文件","17":"嵌套聊天记录","21":"笔记","37":"表情"][attributes["datatype"] ?? ""] ?? "记录项")) }
+            "8":"文件","17":"嵌套聊天记录","19":"小程序","21":"笔记","22":"视频号","23":"视频号直播","37":"表情"][attributes["datatype"] ?? ""] ?? "记录项")) }
     }
     func parser(_ parser: XMLParser, foundCharacters string: String) { leaf += string }
     func parser(_ parser: XMLParser, didEndElement element: String, namespaceURI: String?, qualifiedName: String?) {
@@ -189,13 +190,41 @@ extension ForwardRecordInfo {
         return parser.parse() ? delegate.lines.joined(separator:"\n") : transcript
     }
 }
+/// Only bounded, typed share fields from the selected server message. No raw
+/// packet, playback ticket, private path parameters or account credential.
+struct ForwardRichInfo: Codable, Equatable {
+    let kind: UInt32
+    let fields: [String:String]
+    let identity: [String:String]
+    let separate: Bool
+    var title: String { fields["title"] ?? fields["des"] ?? fields["textannouncement"] ?? identity["desc"] ?? label }
+    var label: String { [1:"应用文本",3:"音乐分享",4:"视频链接",24:"笔记",33:"小程序",36:"小程序",51:"视频号",63:"视频号直播",87:"群公告"][kind] ?? "应用卡片" }
+    var evidenceBytes: Int { [fields,identity].reduce(0) { total, map in total + map.reduce(0){ $0 + $1.key.utf8.count + $1.value.utf8.count } } }
+    var receipt: String { label + " · " + String(title.prefix(120)) }
+    var combined: Bool { kind != 87 || fields["title"] != nil || fields["des"] != nil }
+    var valid: Bool { [1,3,4,24,33,36,51,63,87].contains(kind) && !(fields.isEmpty && identity.isEmpty) &&
+        (kind != 24 || !separate) && evidenceBytes <= 128*1024 && fields.count <= 10 && identity.count <= 12 &&
+        fields.keys.allSatisfy { ["title","des","url","sourcedisplayname","textannouncement","appid","sdkver","showtype","action"].contains($0) } &&
+        identity.keys.allSatisfy { ["appid","username","pagepath","sourcedisplayname","nickname","bizNickname","desc","type","version","objectId","feedId","liveId"].contains($0) } &&
+        (Array(fields.values)+Array(identity.values)).allSatisfy { !$0.isEmpty && $0.utf8.count <= 64*1024 && !$0.utf8.contains(0) && !$0.contains("XME1:") && !$0.lowercased().contains(".xmepriv") } }
+    var detail: String {
+        let labels = ["title":"标题","des":"说明","url":"链接","sourcedisplayname":"来源","textannouncement":"公告",
+            "appid":"应用 ID","username":"公开账号","pagepath":"页面","desc":"内容","objectId":"作品 ID","feedId":"内容 ID",
+            "liveId":"直播 ID","nickname":"发布者","bizNickname":"账号名","sdkver":"SDK 版本","version":"版本","type":"类型","showtype":"显示类型","action":"操作"]
+        func lines(_ values:[String:String])->[String]{values.keys.sorted().map { (labels[$0] ?? $0)+"："+values[$0]! }}
+        return ([label] + lines(fields) + lines(identity)).joined(separator:"\n")
+    }
+    var wire:[String:Any]{["kind":kind,"fields":fields,"identity":identity,"separate":separate]}
+    func sameContent(_ other:Self)->Bool {kind==other.kind && fields==other.fields && identity==other.identity}
+}
 enum ReviewedForwardCard: Equatable {
-    case location(StaticLocationCard), web(LinkCard), contact(ForwardContactInfo), record(ForwardRecordInfo)
+    case location(StaticLocationCard), web(LinkCard), contact(ForwardContactInfo), record(ForwardRecordInfo), rich(ForwardRichInfo)
 
-    var kind: ForwardCardKind { switch self { case .location: .location; case .web: .web; case .contact: .contact; case .record: .record } }
-    var body: String { switch self { case .location: "位置"; case .web: "链接卡片"; case .contact: "联系人名片"; case .record: "合并转发" } }
+    var kind: ForwardCardKind { switch self { case .location: .location; case .web: .web; case .contact: .contact; case .record: .record; case .rich: .rich } }
+    var body: String { switch self { case .location: "位置"; case .web: "链接卡片"; case .contact: "联系人名片"; case .record: "合并转发"; case .rich(let info): info.receipt } }
     var detail: String {
         switch self {
+        case .rich(let info): return info.detail
         case .record(let r): return [r.title, r.summary, r.transcript].compactMap { $0 }.joined(separator: "\n")
         case .contact(let info):
             return [info.nickname, info.username, info.alias, info.organization, info.certInfo,
@@ -209,6 +238,7 @@ enum ReviewedForwardCard: Equatable {
     }
     var wire: [String: Any] {
         switch self {
+        case .rich(let info): return ["rich":info.wire]
         case .record(let r): return ["record":r.wire]
         case .contact(let info): return ["contact":info.wire]
         case .location(let pin):
@@ -223,6 +253,7 @@ enum ReviewedForwardCard: Equatable {
             return ["web": value]
         }
     }
+    var rich: ForwardRichInfo? { if case .rich(let info) = self { return info }; return nil }
     var record: ForwardRecordInfo? { if case .record(let r) = self { return r }; return nil }
     var contactSummary: SharedContactCard? { if case .contact(let info) = self { return info.summary }; return nil }
     var location: StaticLocationCard? { if case .location(let pin) = self { return pin }; return nil }
@@ -312,7 +343,7 @@ struct ReviewedForwardItem: Equatable {
     var media: ReviewedForwardMedia? = nil
     var quoteID: String? = nil
     var quote: ForwardQuoteInfo? = nil
-    var allowsCombine: Bool { card?.kind != .contact && (quoteID == nil || (quote?.id == quoteID && quote?.valid == true)) }
+    var allowsCombine: Bool { card?.rich?.combined != false && card?.kind != .contact && (quoteID == nil || (quote?.id == quoteID && quote?.valid == true)) }
     func mediaAvailable(account: String, mode: ManualForwardMode) -> Bool {
         guard let media else { return true }
         let lookup: [String:Any] = ["source":key.threadID, "account":account, "id":key.serverOrLocalID,
@@ -333,6 +364,10 @@ struct ReviewedForwardItem: Equatable {
 }
 
 struct MessageForwardReview: Identifiable {
+    static let textLimit = 64 * 1024
+    static func validTitle(_ title: String) -> Bool {
+        ForwardedRecord.safe(title, max:1024) && !title.unicodeScalars.contains { $0.properties.generalCategory == .control }
+    }
     let id = UUID()
     let account: String
     let source: String
@@ -346,10 +381,10 @@ struct MessageForwardReview: Identifiable {
     var count: Int { (mode == .combine ? 1 : items.count) + (note.isEmpty ? 0 : 1) }
     var validShape: Bool {
         (1...100).contains(items.count) && source != recipient && source != account && recipient != account &&
-            Set(items.map(\.key)).count == items.count && items.allSatisfy { $0.key.threadID == source } &&
+            Set(items.map(\.key)).count == items.count && items.allSatisfy { $0.key.threadID == source && (mode != .separate || $0.card?.rich?.separate != false) } &&
             items.allSatisfy { $0.media == nil || ($0.card == nil && (mode == .separate || $0.media?.combineEligible == true)) } &&
-            (mode != .combine || (ForwardedRecord.safe(title, max: 512) && items.allSatisfy { $0.allowsCombine })) &&
-            (note.isEmpty || (!note.utf8.contains(0) && note.utf8.count <= 4096 &&
+            (mode != .combine || (Self.validTitle(title) && items.allSatisfy { $0.allowsCombine })) &&
+            (note.isEmpty || (!note.utf8.contains(0) && !note.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("XME1:") && note.utf8.count <= Self.textLimit &&
                 !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
     }
     func body(at part: Int) -> String? {

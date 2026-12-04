@@ -331,6 +331,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var applicationMessage: ApplicationMessageProjection? = nil
     var expandedFromBigXML: Bool? = nil
     var forwardAppType: UInt32? = nil
+    var forwardRich: ForwardRichInfo? = nil
     var forwardQuote: ForwardQuoteOrigin? = nil
 
     var pendingCardPacket: Data? {
@@ -339,6 +340,18 @@ struct ChatMessage: Codable, Identifiable, Equatable {
 
     var isUnsupportedApplicationMessage: Bool { applicationMessage?.placeholder == true }
 
+    var validRichCard: Bool {
+        guard let info = forwardRich else { return true }
+        guard info.valid, !isSystemNotice, callHistory == nil, embeddedQuote == nil, quoteServerID == nil, !hasStaticCard,
+              localPicture == nil, originalPhotoSource == nil, attachedImage == nil, attachedFile == nil, attachedVideo == nil,
+              attachedVoice == nil, attachedSticker == nil, attachedForward == nil else { return false }
+        if isLocal { return outgoing && delivery?.forwardBatch?.card == .rich && info.separate && attachedLink == nil &&
+            applicationMessage == nil && (body == info.receipt || (delivery?.phase == .accepted && body == "消息已撤回")) }
+        guard forwardAppType == info.kind, delivery == nil else { return false }
+        if let link=attachedLink {return applicationMessage == nil && ((link.kind == .music && info.kind == 3) ||
+            (link.kind == .video && info.kind == 4) || (link.kind == .channels && info.kind == 51)) }
+        return applicationMessage?.subtype == info.kind && applicationMessage?.placeholder == false
+    }
     var validApplicationMessage: Bool {
         guard let applicationMessage else { return true }
         return applicationMessage.validates(body: body) && !isLocal && TextDelivery.validServerID(id) &&
@@ -415,7 +428,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var nonQuoteAttachmentBytes: Int {
         [attachedImage?.protectedPacket, attachedFile?.protectedPacket, attachedVideo?.protectedPacket,
          attachedVoice?.protectedPacket, attachedForward?.protectedPacket,
-         attachedLink?.channelsPacket, applicationMessage?.expansionPacket].compactMap { $0?.count }.reduce(0, +) + (attachedSticker?.packetBytes ?? 0) + (attachedForward?.shareRecord?.utf8.count ?? 0)
+         attachedLink?.channelsPacket, applicationMessage?.expansionPacket].compactMap { $0?.count }.reduce(0, +) + (attachedSticker?.packetBytes ?? 0) + (attachedForward?.shareRecord?.utf8.count ?? 0) + (forwardRich?.evidenceBytes ?? 0)
     }
 
     var date: Date { Date(timeIntervalSince1970: timestamp) }
@@ -1877,7 +1890,7 @@ struct InboxSnapshot: Codable, Equatable {
                               message.localPicture == nil && message.quoteServerID == nil
                       } ?? true) &&
                       message.validStaticCard && message.validSystemNotice && message.validCallHistory &&
-                      message.validApplicationMessage
+                      message.validApplicationMessage && message.validRichCard
               }) else { throw InboxError.invalidSnapshot }
         try directory?.validate()
     }
@@ -3690,6 +3703,9 @@ final class DemoStore {
         guard message.isLocal, message.outgoing, message.delivery?.phase == .accepted,
               !canonical.isLocal, canonical.outgoing, canonical.key == message.serviceKey,
               canonical.callHistory == nil, !canonical.isSystemNotice else { return false }
+        if message.delivery?.forwardBatch?.card == .rich, let sent=message.forwardRich {
+            return canonical.forwardRich.map {sent.sameContent($0)} == true
+        }
         if message.delivery?.forwardBatch?.card == .contact {
             // The synced card may gain a packet or a friend-request ticket. Neither
             // belongs to the public fields that were reviewed for this send.
@@ -4449,7 +4465,7 @@ final class DemoStore {
               row.delivery == nil, row.quoteServerID == nil, row.embeddedQuote == nil,
               row.applicationMessage == nil, canReadLocalThread(row.threadID),
               !PrivateThread(account: boundAccount, peer: row.threadID).enabled,
-              let text = copyableChatText(row), (1...4096).contains(text.utf8.count),
+              let text = copyableChatText(row), (1...MessageForwardReview.textLimit).contains(text.utf8.count),
               !text.utf8.contains(0), !text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("XME1:") else { return nil }
         if ConversationCategory.peerFamily(row.threadID) == 2, !row.outgoing, verifiedSender(row) == nil { return nil }
         return text
@@ -4460,7 +4476,7 @@ final class DemoStore {
               permitsSavedForward(row, reply: true), !row.hasStaticCard, row.attachedLink == nil, row.attachedForward == nil,
               row.attachedImage == nil, row.attachedFile == nil, row.attachedSticker == nil, row.attachedVoice == nil, row.attachedVideo == nil,
               !isRecalled(target), snapshot.quoteBlockedThreads?.contains(target.threadID) != true,
-              !row.body.contains("XME1:"), !row.body.contains(".xmepriv"), ForwardedRecord.safe(row.body,max:4096) else { return nil }
+              !row.body.contains("XME1:"), !row.body.contains(".xmepriv"), ForwardedRecord.safe(row.body,max:MessageForwardReview.textLimit) else { return nil }
         return row.body
     }
 
@@ -4471,9 +4487,9 @@ final class DemoStore {
         return forwardablePlainText(row)
     }
 
-    private func permitsSavedForward(_ row: ChatMessage, reply: Bool = false) -> Bool {
+    private func permitsSavedForward(_ row: ChatMessage, reply: Bool = false, rich:Bool = false) -> Bool {
         guard hasOpenLiveInbox, isLocalReadRecord(row), TextDelivery.validServerID(row.id),
-              row.delivery == nil, (reply || (row.quoteServerID == nil && row.embeddedQuote == nil)), row.applicationMessage == nil,
+              row.delivery == nil, (reply || (row.quoteServerID == nil && row.embeddedQuote == nil)), row.applicationMessage == nil || (rich && row.forwardRich != nil && row.validRichCard),
               !row.isSystemNotice, row.callHistory == nil, canReadLocalThread(row.threadID),
               !PrivateThread(account: boundAccount, peer: row.threadID).enabled,
               !isRecalled(row.key), !isRecalled(row.serviceKey),
@@ -4503,7 +4519,16 @@ final class DemoStore {
     }
 
     private func reviewedCard(_ row: ChatMessage) -> ReviewedForwardCard? {
-        guard permitsSavedForward(row) else { return nil }
+        guard permitsSavedForward(row,rich:true) else { return nil }
+        if let info=row.forwardRich, row.validRichCard {return .rich(info)}
+        // Older music/video rows can prove the upstream combined link fields,
+        // but not the absence of extra playback data needed for a separate card.
+        if let ty=row.forwardAppType, [3,4].contains(ty), let link=row.attachedLink, link.isValid,
+           (ty==3 && link.kind == .music || ty==4 && link.kind == .video), let url=link.url, link.destination != nil {
+            var fields=["url":url];fields["title"]=link.title;fields["des"]=link.summary;fields["sourcedisplayname"]=link.source
+            let publicLink=ForwardRichInfo(kind:ty,fields:fields,identity:[:],separate:false)
+            if publicLink.valid {return .rich(publicLink)}
+        }
         if let saved = row.attachedForward, row.body == "合并转发", saved.isValid,
            let title = saved.title, ForwardedRecord.safe(title, max:1024), let transcript = saved.transcript, !saved.truncated {
             var content = saved.shareRecord
@@ -4564,12 +4589,12 @@ final class DemoStore {
         guard let first = keys.first, (1...100).contains(keys.count), Set(keys).count == keys.count,
               keys.allSatisfy({ $0.threadID == first.threadID }), recipient != first.threadID,
               canReadLocalThread(recipient), !PrivateThread(account: boundAccount, peer: recipient).enabled,
-              note.utf8.count <= 4096, !note.utf8.contains(0),
+              note.utf8.count <= MessageForwardReview.textLimit, !note.utf8.contains(0), !note.trimmingCharacters(in:.whitespacesAndNewlines).hasPrefix("XME1:"),
               note.isEmpty || !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              mode != .combine || (DirectoryCache.validLabel(title) && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+              mode != .combine || MessageForwardReview.validTitle(title)
         else { return nil }
         let items = keys.compactMap(reviewedForwardItem)
-        guard items.count == keys.count, items.allSatisfy({ (mode != .combine || $0.allowsCombine) && $0.mediaAvailable(account: boundAccount, mode: mode) }) else { return nil }
+        guard items.count == keys.count, items.allSatisfy({ (mode == .combine ? $0.allowsCombine : $0.card?.rich?.separate != false) && $0.mediaAvailable(account: boundAccount, mode: mode) }) else { return nil }
         return .init(account: boundAccount, source: first.threadID, recipient: recipient,
                      recipientTitle: currentTitle(describe(recipient)), mode: mode, items: items, title: title, note: note)
     }
@@ -4622,7 +4647,7 @@ final class DemoStore {
               let row = storedRow(.init(threadID: d.recipient, serverOrLocalID: "local-" + d.operation))
         else { return false }
         if stamp.card != nil {
-            guard let card = review.items[stamp.part].card, row.attachedLocation == card.location, row.attachedLink == card.web, row.attachedContact == card.contactSummary, row.attachedForward == card.record?.receipt else { return false }
+            guard let card = review.items[stamp.part].card, row.attachedLocation == card.location, row.attachedLink == card.web, row.attachedContact == card.contactSummary, row.attachedForward == card.record?.receipt, row.forwardRich == card.rich else { return false }
         }
         return row.body.utf8.elementsEqual(intent.body.utf8) && row.delivery == d &&
             (!stamp.combinedCard || row.attachedForward?.title == review.title) && permitsMessageForward(review, part: stamp.part)
@@ -4700,7 +4725,7 @@ final class DemoStore {
                                         recipient: r.recipient, phase: .submitting, forwardBatch: marker, manualForwardFingerprint: fingerprint)
             let record: ForwardedRecord? = combined ? .init(title: r.title, summary: nil, truncated: false, locatorHash: nil) : card?.record?.receipt
             let row = ChatMessage(id: "local-" + operation, threadID: r.recipient, body: body, outgoing: true,
-                                  timestamp: time, delivery: delivery, attachedLink: card?.web, attachedForward: record, attachedContact: card?.contactSummary, attachedLocation: card?.location)
+                                  timestamp: time, delivery: delivery, attachedLink: card?.web, attachedForward: record, attachedContact: card?.contactSummary, attachedLocation: card?.location, forwardRich:card?.rich)
             guard delivery.validates(message: row, in: boundAccount), edit({ state in
                 state.messages.append(row); state.deletedConversations?.remove(r.recipient)
             }) else { return result }
@@ -5722,6 +5747,7 @@ final class DemoStore {
             // budget is not a remote message update.
             if row.attachedLink?.channelsCoverPacket == nil { old.attachedLink?.channelsCoverPacket = nil }
             if row.attachedForward?.shareRecord == nil { old.attachedForward?.shareRecord = nil }
+            if !row.isLocal && row.forwardRich == nil {old.forwardRich=nil}
             if old != row { changes.append(.init(kind: .messageUpdated, message: row.key)) }
         }
         let newlyRecalled = recalled.subtracting(baseline.recalled ?? [])
@@ -6026,6 +6052,9 @@ final class DemoStore {
                 } else if merged.attachedForward?.shareRecord == nil {
                     merged.attachedForward?.shareRecord = confirmed.attachedForward?.shareRecord
                 }
+                if merged.forwardAppType == 0 || confirmed.forwardAppType == 0 { merged.forwardRich=nil; confirmed.forwardRich=nil }
+                else if confirmed.forwardRich == nil && confirmed.forwardAppType != nil { merged.forwardRich = nil }
+                else if merged.forwardRich == nil { merged.forwardRich = confirmed.forwardRich }
                 if merged.attachedContact?.forwardInfo == nil { merged.attachedContact?.forwardInfo = confirmed.attachedContact?.forwardInfo }
                 if confirmed.attachedContact?.forwardInfo == nil { confirmed.attachedContact?.forwardInfo = merged.attachedContact?.forwardInfo }
                 if confirmed.groupSenderID == nil { confirmed.groupSenderID = previous.groupSenderID }
@@ -6144,9 +6173,13 @@ final class DemoStore {
                     known[staged.messages[index].key] = staged.messages[index]
                 }
             }
-            let fixedEvidence = staged.messages.reduce(0) { $0 + $1.nonQuoteAttachmentBytes - ($1.attachedForward?.shareRecord?.utf8.count ?? 0) }
+            let fixedEvidence = staged.messages.reduce(0) { $0 + $1.nonQuoteAttachmentBytes - ($1.attachedForward?.shareRecord?.utf8.count ?? 0) - ($1.isLocal ? 0 : ($1.forwardRich?.evidenceBytes ?? 0)) }
             var recordBudget = max(0, InboxSnapshot.maxAttachmentEvidenceBytes - fixedEvidence)
             for i in staged.messages.indices.reversed() {
+                if !staged.messages[i].isLocal, let richSize=staged.messages[i].forwardRich?.evidenceBytes {
+                    if richSize<=recordBudget {recordBudget-=richSize}
+                    else {staged.messages[i].forwardRich=nil;known[staged.messages[i].key]=staged.messages[i]}
+                }
                 guard let size = staged.messages[i].attachedForward?.shareRecord?.utf8.count else { continue }
                 if size <= recordBudget { recordBudget -= size }
                 else { staged.messages[i].attachedForward?.shareRecord = nil; known[staged.messages[i].key] = staged.messages[i] }

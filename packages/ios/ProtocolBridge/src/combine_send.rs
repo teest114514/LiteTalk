@@ -72,7 +72,29 @@ pub(crate) struct Draft {
 fn identity(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
+/// A text item or trailing note after a foreground forward review. Ordinary
+/// text, quotes and mentions have their own smaller control contract.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ForwardText {
+    account:String, source:String, recipient:String, confirmed_recipient:String,
+    operation:String, created_at:u32, client_id:u32, body:String,
+    part:usize, count:usize, source_id:Option<String>,
+}
+impl ForwardText {
+    pub(crate) fn prepare(self, own:&str)->Result<Prepared>{
+        ensure!(self.account==own && identity(own) && identity(&self.source) && identity(&self.recipient)
+            && self.source!=own && self.recipient!=own && self.source!=self.recipient && self.confirmed_recipient==self.recipient,"invalid forward scope");
+        ensure!((1..=101).contains(&self.count) && self.part<self.count &&
+            self.source_id.as_deref().map_or(self.part>0 && self.part+1==self.count,|s|s.parse::<u64>().is_ok_and(|id|id>0 && id.to_string()==s)),"invalid forward part");
+        ensure!(self.created_at>0 && self.client_id>0 && crate::text_send::client_id(self.operation.as_bytes())==self.client_id &&
+            self.operation!="00000000-0000-0000-0000-000000000000" && !self.body.trim().is_empty() && self.body.len()<=64*1024 &&
+            !self.body.contains('\0') && !self.body.trim_start().starts_with("XME1:"),"invalid forwarded text");
+        Ok(Prepared::Text{recipient:self.recipient, operation:self.operation, created_at:self.created_at,body:self.body})
+    }
+}
 pub(crate) enum Prepared {
+    Text{recipient:String,operation:String,created_at:u32,body:String},
     App(AppMsgSendParams),
     Contact {
         recipient: String,
@@ -92,11 +114,14 @@ impl Prepared {
     pub(crate) fn operation(&self) -> &str {
         match self {
             Self::App(params) => &params.client_id,
-            Self::Location { operation, .. } | Self::Contact { operation, .. } => operation,
+            Self::Text { operation, .. } | Self::Location { operation, .. } | Self::Contact { operation, .. } => operation,
         }
     }
 }
 impl Draft {
+    pub(super) fn single_rich(&self)->bool {
+        matches!(self.items.as_slice(), [Item {card:Some(crate::forward_card::Card::Rich(_)),media:None,quote:None,..}])
+    }
     pub(super) fn single_record(&self)->bool {
         matches!(self.items.as_slice(), [Item {card:Some(crate::forward_card::Card::Record(_)), media:None, quote:None,..}])
     }
@@ -165,7 +190,7 @@ impl Draft {
                     && row.name.len() <= 512
                     && !row.name.chars().any(char::is_control)
                     && !row.text.trim().is_empty()
-                    && row.text.len() <= 4096
+                    && row.text.len() <= if row.card.is_none() && row.media.is_none() { 64 * 1024 } else { 4096 }
                     && !row.text.contains('\0'),
                 "invalid content"
             );
@@ -221,7 +246,7 @@ impl Draft {
                     separate || !matches!(&card, crate::forward_card::Card::Contact(_)),
                     "contact cards are separate only"
                 );
-                let ready = card.project(own, &mut item)?;
+                let ready = card.project(own, &mut item,separate)?;
                 if separate {
                     return Ok(match ready {
                         crate::forward_card::Single::Contact(kind, xml) => Prepared::Contact {
@@ -287,6 +312,33 @@ mod tests {
             "operation":"55555555-5555-4555-8555-555555555555","items":[
                 {"id":"42","sender":"source","name":"Nick","time":1,"time_label":"1970-01-01 00:00:01","text":"line\n]]><tag> &"},
                 {"id":"43","sender":"owner","name":"Owner","time":2,"time_label":"1970-01-01 00:00:02","text":"next"}]})
+    }
+
+    #[test]
+    fn forwarded_text_boundaries_are_utf8_bytes_and_scoped_to_reviewed_text() {
+        let full=format!("{}a","界".repeat(21845));
+        assert_eq!(full.len(),65536);
+        let mut v=fixture();v["items"][0]["text"]=json!(full);v["title"]=json!("t".repeat(1024));
+        let prepared=serde_json::from_value::<Draft>(v.clone()).unwrap().build("owner").unwrap();
+        let source=format!("<msg>{}</msg>",prepared.content_xml);
+        let doc=roxmltree::Document::parse(&source).unwrap();
+        let inner=doc.descendants().find(|n|n.has_tag_name("recorditem")).unwrap().text().unwrap();
+        assert_eq!(roxmltree::Document::parse(inner).unwrap().descendants().find(|n|n.has_tag_name("datadesc")).unwrap().text(),Some(full.as_str()));
+        v["items"][0]["text"]=json!(format!("{full}a"));assert!(serde_json::from_value::<Draft>(v).unwrap().build("owner").is_err());
+        let op="55555555-5555-4555-8555-555555555555";
+        let d=json!({"account":"owner","source":"source","recipient":"target","confirmed_recipient":"target","created_at":1,
+            "operation":op,"client_id":crate::text_send::client_id(op.as_bytes()),"body":full,"part":0,"count":2,"source_id":"45"});
+        let prepare=|v:Value,own:&str|serde_json::from_value::<ForwardText>(v).unwrap().prepare(own);
+        let Prepared::Text{recipient,body,..}=prepare(d.clone(),"owner").unwrap() else {panic!()};
+        assert_eq!(recipient,"target");assert_eq!(body,full);
+        assert!(wechat_protocol::wire::text_send_request_with_source("target",&body,1,1,None).is_ok());
+        let mut note=d.clone();note["source_id"]=Value::Null;assert!(prepare(note.clone(),"owner").is_err());note["part"]=json!(1);
+        assert!(prepare(note,"owner").is_ok());
+        for (key,bad) in [("body",json!(format!("{full}a"))),("confirmed_recipient",json!("other")),("source",json!("target")),
+            ("part",json!(2)),("client_id",json!(0)),("source_id",json!("0")),("body",json!("XME1:secret"))]{
+            let mut clone=d.clone();clone[key]=bad;assert!(prepare(clone,"owner").is_err());
+        }
+        assert!(prepare(d,"wrong").is_err());
     }
 
     #[test]
@@ -376,7 +428,7 @@ mod tests {
             let mut one = v.clone();
             one["items"] = json!([v["items"][index]]);
             match d(one).prepare("owner", true).unwrap() {
-                Prepared::Contact { .. } => panic!("unexpected contact"),
+                Prepared::Contact { .. } | Prepared::Text { .. } => panic!("expected a location or web card"),
                 Prepared::Location { xml, .. } => {
                     let parsed = roxmltree::Document::parse(&xml).unwrap();
                     let pin = parsed

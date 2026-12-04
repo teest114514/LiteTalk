@@ -20,6 +20,7 @@ mod contact_privacy;
 mod contact_remark;
 mod contact_sort;
 mod combine_send;
+mod forward_app;
 mod forward_card;
 mod forward_contact;
 mod forward_record;
@@ -479,6 +480,14 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 }
                 if let Some(ids) = &mentions {
                     row["mentionIDs"] = json!(ids);
+                }
+                if msg.message_type==49 && (row.get("attachedLink").is_some() || row.get("applicationMessage").is_some_and(|v|v["placeholder"]==false)){
+                    if row["applicationMessage"]["subtype"].as_u64().is_some_and(|k|matches!(k,1|24|33|36|63|87)){
+                        row["forwardAppType"]=json!(message_projection::permitted_app_type(&msg,account).unwrap_or(0));
+                    }
+                    if let Some(card)=forward_app::project_message(&msg,account){
+                        row["forwardAppType"]=json!(card.kind);row["forwardRich"]=json!(card);
+                    }
                 }
                 messages.push(row);
             };
@@ -1279,7 +1288,9 @@ mod tests {
         }
         assert_eq!(
             rows[5]["attachedContact"],
-            json!({"username":"support@kefu.openim","nickname":"Sample desk"})
+            json!({"username":"support@kefu.openim","nickname":"Sample desk","forwardInfo":{"messageType":67,
+                "username":"support@kefu.openim","nickname":"Sample desk","alias":null,"avatarUrl":null,
+                "certFlag":null,"certInfo":null,"organization":null,"openImAppId":null}})
         );
         assert!(rows[6]["callHistory"].is_object() && rows[6]["callHistory"]["detail"].is_null());
         assert_eq!(page["deferred"].as_array().unwrap().len(), 2);

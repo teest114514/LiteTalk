@@ -6110,11 +6110,21 @@ impl NativeSession {
         allowed: Arc<AtomicBool>,
         scope: Arc<AtomicBool>,
     ) -> Result<serde_json::Value, SessionError> {
-        use crate::text_send::{classify_quote, TextOutcome};
         self.ensure_identity()?;
         let Ok(params) = draft.prepare(&self.expected_account, separate) else {
             return Ok(serde_json::json!({"kind":"combined_forward_not_submitted"}));
         };
+        self.submit_prepared_forward(params,allowed,scope).await
+    }
+
+    pub(crate) async fn send_forward_text(&mut self, draft:crate::combine_send::ForwardText, allowed:Arc<AtomicBool>,
+                                         scope:Arc<AtomicBool>) -> Result<serde_json::Value,SessionError> {
+        self.ensure_identity()?;
+        let Ok(params)=draft.prepare(&self.expected_account) else {return Ok(serde_json::json!({"kind":"combined_forward_not_submitted"}));};
+        self.submit_prepared_forward(params,allowed,scope).await
+    }
+    async fn submit_prepared_forward(&mut self,params:crate::combine_send::Prepared,allowed:Arc<AtomicBool>,scope:Arc<AtomicBool>) -> Result<serde_json::Value,SessionError>{
+        use crate::text_send::{classify_quote,TextOutcome};
         let lease = self.client.account_lease().map_err(classify)?;
         let id = crate::text_send::client_id(params.operation().as_bytes());
         if self.attempted_send.contains(&id) {
@@ -6135,6 +6145,8 @@ impl NativeSession {
             }
         };
         let outcome = match params {
+            crate::combine_send::Prepared::Text{recipient,created_at,body,..}=>crate::text_send::classify_send(self.client.send_text_guarded(
+                &recipient,&body,wechat_protocol::TextSendOptions{created_at,client_message_id:id,source:None},handoff).await),
             crate::combine_send::Prepared::Contact {recipient, created_at, kind, xml, ..} => {
                 crate::text_send::classify_send(self.client.send_contact_card_guarded(&recipient,&xml,kind,created_at,id,handoff).await)
             }
@@ -8692,6 +8704,22 @@ mod tests {
         }
         assert_eq!(counter.0.load(Ordering::Relaxed),1);
         rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn forwarded_text_requires_live_scope_and_never_replays_an_uncertain_send(){
+        let counter=Arc::new(ClosedTransport::default());
+        let mut session=NativeSession::bind(fixture_state(),NativeOptions::default(),transport(counter.clone()),"fixture_account").unwrap();
+        let rt=runtime();let allowed=Arc::new(AtomicBool::new(true));let scope=Arc::new(AtomicBool::new(false));
+        let op="55555555-5555-4555-8555-555555555555";let draft=||serde_json::from_value(serde_json::json!({
+            "account":"fixture_account","source":"one","recipient":"two","confirmed_recipient":"two","operation":op,
+            "client_id":crate::text_send::client_id(op.as_bytes()),"created_at":1,"body":"t".repeat(65536),"part":0,"count":1,"source_id":"42"
+        })).unwrap();
+        let run=|session:&mut NativeSession|rt.block_on(session.send_forward_text(draft(),allowed.clone(),scope.clone())).unwrap()["kind"].clone();
+        assert_eq!(run(&mut session),"combined_forward_not_submitted");assert_eq!(counter.0.load(Ordering::Relaxed),0);
+        scope.store(true,Ordering::Release);
+        for _ in 0..2{assert_eq!(run(&mut session),"combined_forward_unconfirmed");}
+        assert_eq!(counter.0.load(Ordering::Relaxed),1);rt.block_on(session.shutdown()).unwrap();
     }
 
     #[test]

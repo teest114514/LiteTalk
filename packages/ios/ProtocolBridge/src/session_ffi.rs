@@ -46,12 +46,15 @@ fn decode_control(bytes: &[u8]) -> Option<Request> {
         }
         match serde_json::from_slice::<Tag>(bytes).ok()?.action {
             "send_combined_forward" => (),
+            "send_saved_rich_forward" if bytes.len() <= 768 * 1024 => (),
+            "send_forward_text" if bytes.len() <= 400 * 1024 => (),
             "send_saved_record_forward" if bytes.len() <= 1024 * 1024 => (),
             "contact_changes" if bytes.len() <= MAX_CONTACT_REQUEST => (),
             _ => return None,
         }
     }
     let request=serde_json::from_slice(bytes).ok()?;
+    if let Request::SendSavedRichForward{draft,..}=&request {if !draft.single_rich(){return None}}
     if let Request::SendSavedRecordForward { draft,.. } = &request {
         if !draft.single_record() {return None}
     }
@@ -688,6 +691,8 @@ enum Request {
         chat_username: String,
         patted_username: String,
     },
+    SendSavedRichForward {generation:u64,draft:crate::combine_send::Draft},
+    SendForwardText {generation:u64,draft:crate::combine_send::ForwardText},
     SendSavedRecordForward { generation:u64, draft:crate::combine_send::Draft },
     SendSavedCardForward { generation: u64, draft: crate::combine_send::Draft },
     SendCombinedForward {
@@ -3527,7 +3532,14 @@ impl XMNativeSession {
                     Err(error) => session_problem(error),
                 }
             }
-            Request::SendSavedRecordForward {generation,draft} | Request::SendSavedCardForward { generation, draft } => {
+            Request::SendForwardText { generation,draft } => {
+                let Some(scope)=self.foreground.permit(generation) else {return problem("cancelled");};
+                let SessionState::Active(session)=&mut *state else {return problem("invalid_state");};
+                match self.runtime.block_on(session.send_forward_text(draft,self.allowed.clone(),scope)){
+                    Ok(v)=>v,Err(e)=>session_problem(e),
+                }
+            }
+            Request::SendSavedRichForward{generation,draft} | Request::SendSavedRecordForward {generation,draft} | Request::SendSavedCardForward { generation, draft } => {
                 let Some(scope) = self.foreground.permit(generation) else {
                     return problem("cancelled");
                 };
@@ -6107,7 +6119,17 @@ mod tests {
         one["draft"]["items"][0]["card"]=serde_json::json!({"web":{"url":"https://example.com","title":"web"}});
         assert!(decode_control(&padded(one.clone(),MAX_REQUEST+1)).is_none());
         one["action"]=serde_json::json!("send_saved_card_forward");
-        assert!(decode_control(&padded(one,MAX_REQUEST+1)).is_none());
+        assert!(decode_control(&padded(one.clone(),MAX_REQUEST+1)).is_none());
+        one["action"]=serde_json::json!("send_saved_rich_forward");
+        assert!(decode_control(&padded(one.clone(),MAX_REQUEST+1)).is_none());
+        one["draft"]["items"][0]["card"]=serde_json::json!({"rich":{"kind":3,"fields":{"url":"https://example.com"},"identity":{},"separate":true}});
+        assert!(matches!(decode_control(&padded(one.clone(),MAX_REQUEST+1)),Some(Request::SendSavedRichForward{..})));
+        assert!(decode_control(&padded(one,768*1024+1)).is_none());
+        let text = serde_json::json!({"action":"send_forward_text","generation":1,"draft":{"account":"self","source":"a","recipient":"b","confirmed_recipient":"b","client_id":47,"created_at":1,"operation":"op","body":"hi","part":0,"count":1,"source_id":"44"}});
+        assert!(matches!(decode_control(&padded(text.clone(),MAX_REQUEST+1)),Some(Request::SendForwardText{..})));
+        assert!(decode_control(&padded(text,400*1024+1)).is_none());
+        let ordinary = serde_json::json!({"action":"send_text","account":"self","recipient":"b","confirmed_recipient":"b","client_id":47,"created_at":1,"operation":"op","body":"hi","mentions":[]});
+        assert!(decode_control(&padded(ordinary,MAX_REQUEST+1)).is_none());
         let contacts = serde_json::json!({"action":"contact_changes","generation":1,"contact_cursor":"","message_cursor":[],"continuation":false});
         assert!(matches!(decode_control(&padded(contacts.clone(), MAX_CONTACT_REQUEST)),Some(Request::ContactChanges { .. })));
         assert!(decode_control(&padded(contacts, MAX_CONTACT_REQUEST+1)).is_none());

@@ -1542,7 +1542,7 @@ extension NativeWorkspace {
         } catch { return .needsReview }
     }
 
-    private func permitsOrdinaryMessage(to peer: String) -> Bool {
+    func permitsOrdinaryMessage(to peer: String) -> Bool {
         !PrivateThread(account: account, peer: peer).enabled
     }
 

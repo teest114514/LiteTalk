@@ -35,6 +35,7 @@ pub(super) enum Card {
     Contact(crate::forward_contact::Contact),
     Location(Pin),
     Web(Web),
+    Rich(crate::forward_app::Share),
     Record(crate::forward_record::Record),
 }
 pub(super) enum Single {
@@ -49,10 +50,11 @@ impl Card {
             Self::Contact(c) => c.nickname.as_deref().unwrap_or(&c.username),
             Self::Location(pin) => pin.name.as_deref().unwrap_or("位置"),
             Self::Web(card) => &card.title,
+            Self::Rich(card)=>card.preview(),
             Self::Record(card) => &card.title,
         }
     }
-    pub(super) fn project(self, own: &str, item: &mut RecordDataItem) -> Result<Single> {
+    pub(super) fn project(self, own: &str, item: &mut RecordDataItem,separate:bool) -> Result<Single> {
         match self {
             Self::Contact(c) => Ok(Single::Contact(c.message_type,c.xml()?)),
             Self::Location(pin) => {
@@ -102,6 +104,7 @@ impl Card {
                 Ok(Single::Location(xml))
             }
             Self::Record(r) => Ok(Single::App(19,r.project(own,item)?)),
+            Self::Rich(card)=>Ok(Single::App(card.kind,card.project(own,item,separate)?)),
             Self::Web(web) => {
                 let fields = crate::text_send::ShareFields {
                     title: web.title,
