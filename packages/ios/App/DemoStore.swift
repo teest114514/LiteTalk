@@ -4677,11 +4677,22 @@ final class DemoStore {
                 state.messages.append(row); state.deletedConversations?.remove(r.recipient)
             }) else { return result }
             let response = await submit(.init(delivery: delivery, body: body, confirmedRecipient: r.recipient), combined)
-            guard edit({ state in
-                if let i = state.messages.firstIndex(where: { $0.key == row.key && $0.delivery == delivery }) {
-                    state.messages[i].delivery?.finish(response)
-                }
-            }), let phase = storedRow(row.key)?.delivery?.phase else { result.outcome = .needsReview; return result }
+            guard let i = snapshot.messages.firstIndex(where: { $0.key == row.key && $0.delivery == delivery }) else {
+                result.outcome = .needsReview; return result
+            }
+            var settled = delivery
+            switch response {
+            case .simulated, .completedFileUpload:
+                // Neither result acknowledges a live text or card handoff.
+                settled.finish(.needsReview)
+            case .accepted(let id) where snapshot.messages.contains(where: {
+                $0.key != row.key && $0.threadID == r.recipient && $0.delivery?.serverID == id
+            }):
+                settled.finish(.needsReview)
+            default: settled.finish(response)
+            }
+            guard edit({ $0.messages[i].delivery = settled }) else { result.outcome = .needsReview; return result }
+            let phase = settled.phase
             result.outcome = phase
             guard phase == .accepted else { return result }
             result.accepted += 1

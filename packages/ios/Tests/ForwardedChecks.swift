@@ -147,6 +147,24 @@ private enum ForwardedChecks {
             return .accepted(sent.count == 1 ? "230" : "231")
         }
         precondition(done.accepted == 2 && sent == [.location,.web])
+        // A receipt owned by the earlier pin (or a non-message success) must not
+        // authorize the next send. The ambiguous row must survive reopening.
+        for unexpected: TextSubmissionOutcome in [.accepted("230"), .simulated, .completedFileUpload] {
+            let copy = ForwardDisk(); copy.bytes = disk.bytes
+            let first = DemoStore(liveAccount: "fixture_self", disk: copy)
+            let request = review(first, [webRow.key, pinRow.key], "two", .separate, "stop here")!
+            var calls = 0
+            let stopped = await first.submitMessageForward(request, permitted: { true }) { _, _ in
+                calls += 1; return unexpected
+            }
+            precondition(calls == 1 && stopped == .init(accepted: 0, outcome: .needsReview))
+            let next = DemoStore(liveAccount: "fixture_self", disk: copy)
+            let last = next.snapshot.messages.last!.delivery!
+            precondition(last.phase == .needsReview && last.serverID == nil && last.completedUploadPending != true)
+            let retry = review(next, [webRow.key])!
+            let held = await next.submitMessageForward(retry, permitted: { true }) { _, _ in preconditionFailure("ambiguous receipt replay") }
+            precondition(held == .init(accepted: 0, outcome: .needsReview))
+        }
         let restored = DemoStore(liveAccount: "fixture_self", disk: disk)
         let mixed = review(restored, [pinRow.key,webRow.key,another.key], "two", .combine)!
         precondition(mixed.items.count == 3 && mixed.body(at: 0) == "合并转发")
