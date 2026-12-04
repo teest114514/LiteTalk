@@ -1031,6 +1031,7 @@ impl RecallOutcome {
 /// most once, even if a submitted operation has an ambiguous result.
 pub struct NativeSession {
     favorites_writes: HashSet<String>,
+    favorite_save_readback: std::sync::Mutex<Option<native_session_favorites::PendingFavoriteReadback>>,
     client: NativeClient,
     transport: ProtocolTransport,
     expected_account: String,
@@ -1100,6 +1101,7 @@ impl NativeSession {
             expected_account: expected.into(),
             sticker_library: crate::sticker_library::Library::default(),
             favorites_writes: HashSet::new(),
+            favorite_save_readback: std::sync::Mutex::new(None),
             moments: crate::moments::State::default(),
             moments_http_profile,
             attempted_send: HashSet::new(),
@@ -1136,6 +1138,7 @@ impl NativeSession {
             moments_http_profile: self.moments_http_profile.clone(),
             sticker_library: crate::sticker_library::Library::default(),
             favorites_writes: HashSet::new(),
+            favorite_save_readback: std::sync::Mutex::new(None),
             moments: crate::moments::State::default(),
             attempted_send: HashSet::new(),
             completed_files: crate::file_send_reuse::CompletedFiles::default(),
@@ -9936,8 +9939,7 @@ mod tests {
 #[path = "native_session_favorites.rs"]
 mod native_session_favorites;
 pub(crate) use native_session_favorites::{
-    CloudFavoriteBinaryWrite, CloudFavoriteTagIndexTarget, CloudFavoriteWrite,
-    FAVORITE_MIXED_MAX_INPUT, FAVORITE_VIDEO_CAP,
+    CloudFavoriteTagIndexTarget, CloudFavoriteWrite,
 };
 
 #[path = "native_session_moments.rs"]

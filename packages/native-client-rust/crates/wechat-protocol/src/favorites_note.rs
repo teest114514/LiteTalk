@@ -1110,7 +1110,9 @@ impl UploadedFavoriteChatMedia {
         ])
     }
 
-    pub(crate) fn matches_readback(&self, detail: &Detail, id: u32, own: &str) -> bool {
+    /// Compare the exact acknowledged direct-chat original and thumbnail
+    /// with a fresh detail from the same account. No transfer occurs.
+    pub fn matches_readback(&self, detail: &Detail, id: u32, own: &str) -> bool {
         id > 0
             && detail.id == id
             && !detail.deleted

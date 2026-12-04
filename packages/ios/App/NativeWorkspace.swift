@@ -127,17 +127,6 @@ struct PaymentServiceReply: Decodable {
     }
 }
 
-struct CloudFavoriteUploadProfile: Decodable {
-    let normalCandidate: Bool
-    let safeCandidate: Bool
-    let additionalConfiguration: Bool
-    let textNoteUploadReady: Bool?
-    let mixedNoteUploadReady: Bool?
-    let mixedNoteVideoUploadReady: Bool?
-
-    var hasCandidate: Bool { normalCandidate || safeCandidate }
-}
-
 struct NativeReply: Decodable {
     let verifiedFile: AttachmentReceipt?
     let verifiedVideo: VideoFileReceipt?
@@ -147,11 +136,7 @@ struct NativeReply: Decodable {
     let cloudFavoritesPage: CloudFavoritesPage?
     let cloudFavoriteTagIndex: CloudFavoriteTagIndex?
     let cloudFavoriteDetail: CloudFavoriteRecord?
-    let cloudFavoriteChatRecord: CloudFavoriteChatRecord?
-    let cloudFavoriteNoteBody: CloudFavoriteNoteBody?
-    let cloudFavoriteNoteMedia: CloudFavoriteNoteMedia?
     let cloudFavoriteWrite: CloudFavoriteReceipt?
-    let cloudFavoriteUploadProfile: CloudFavoriteUploadProfile?
     let momentsRecord: String?
     let moments: MomentsSnapshot?
     let momentsUserPage: MomentsUserPageReply?
@@ -224,7 +209,7 @@ struct NativeReply: Decodable {
     let voiceCall: VoiceCallReceipt?
 
     private enum CodingKeys: String, CodingKey {
-        case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteDetail, cloudFavoriteChatRecord, cloudFavoriteNoteBody, cloudFavoriteNoteMedia, cloudFavoriteWrite, cloudFavoriteUploadProfile
+        case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteDetail, cloudFavoriteWrite
         case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, directory, directoryNames, labels, contact, roster, avatar, channelsCover, conversationContacts,
              imagePreview, previewLimited, pictureMotion, library, stickerServiceCode, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
              qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, pairingSeconds, lanState,

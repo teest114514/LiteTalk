@@ -4,150 +4,18 @@ A SwiftUI chat app for iPhone with a direct WeChat connection. It does not need 
 
 ## Favorites
 
-Open **收藏** and tap **同步微信收藏** while connected. One manual sync goes
-through the account's cloud pages until WeChat reports the end. **停止同步**
-keeps completed pages; **继续同步** picks up at the saved cursor after a stop or
-failure. The app also stops instead of returning to an earlier page in a loop.
-By default, search covers synced titles, summaries, types and known tags.
-For classic notes it also matches supported text summaries in the signed
-Favorite detail, without fetching the note body. Missing or bounded summaries
-are reported when they could affect the results.
-With a keyword entered, **搜索微信笔记正文** can additionally check the text
-of matching-scope, already synced notes at their exact versions, up to twelve
-per tap. **继续搜索笔记正文** checks the next set. The app compares the keyword
-on the phone without persisting the note text or fetching attachments. It
-reports unread notes separately; it does not search unsynced items, attachment
-text, or image text. **筛选收藏** combines selected types and
-an optional inclusive date range with keywords and tags. The date uses the
-Favorite's creation time first, and a verified update time when creation time
-was not supplied. Items with unknown dates are identified separately.
-**补全标签、收藏日期和笔记摘要** checks missing metadata in all already synced
-items in batches. **停止补全** keeps the results already saved. Continue with
-the remaining versions without re-reading entries already filled. Records that
-could not be verified still show incomplete search coverage.
-Open an item to read its current details and tags; web links show their actual
-address before opening.
-Location, Channels, and structured note or chat record metadata appear when
-included in the cloud item.
+The iPhone Favorites screen supports **text and webpages only**. Open **收藏**
+while connected to sync. Use **＋ → 文字** or **＋ → 网页** to save an item.
+Open an item to view it, edit supported self-created text or links, manage
+tags, or confirm deletion. Search, date filters, tag actions and bulk selection
+work on the two supported types. Acknowledgements are checked by readback or
+sync; uncertain writes are not resent automatically.
 
-Supported standalone image and video favorites offer **查看微信收藏图片原件** or
-**查看微信收藏视频原件**. This downloads the selected, verified original only after
-you tap; a thumbnail is never substituted. You can explicitly use **存到文件**
-from the local preview. **查看微信收藏短视频原件** uses a separate native download
-profile and stops if WeChat does not provide a matching authenticated route.
-**读取微信收藏文件原件** prepares verified original bytes
-for explicit export without opening the file. **读取微信收藏语音** prepares a
-supported SILK recording; tap **播放** to listen. Unsupported records still
-show their details.
-
-Use **+** to save a new text or webpage favorite to the current WeChat account.
-In a chat, long-press a supported text message or ordinary webpage card and
-choose **另存到微信云端收藏**. Review the copy before saving. It creates a new
-text or webpage favorite without the original sender, conversation reference,
-or attachments. The app confirms a new text or webpage favorite only after
-reading back the acknowledged item and matching the reviewed content.
-The save screen distinguishes an explicit WeChat refusal from a submission
-whose result could not be verified. When the app can securely retain a number
-returned by WeChat, it shows that number for read-only lookup in Favorites.
-An unconfirmed result never triggers another save request.
-For a supported picture or ordinary MP4 in a one-to-one chat, download and
-verify the original, then choose **另存原件到微信云端收藏** and review it before
-saving. This creates a separate image or video Favorite, not a note or a
-message to the conversation. The app does not substitute a preview when the
-original or its message metadata cannot be verified.
-From an item's details you can edit its tags, edit supported self-created plain
-text and simple webpage items, or confirm deletion of that one cloud item.
-For a single text, webpage or tag edit, a write acknowledgement is not enough:
-the app reads the same Favorite again and checks the exact change on a newer
-version before showing success. An unconfirmed edit is never resent automatically.
-For a single deletion, a positive reply keeps the request pending and starts a
-read-only sync. The app confirms deletion from an explicit newer deletion
-entry for the same ID in Favorites sync, not from a missing detail or an empty
-page. **同步核对删除** resumes that verification without sending another delete.
-Use **批量删除微信收藏** to review and delete two to ten selected, synced items
-in one request. Every item version is checked before sending. An explicit
-per-item refusal is separate from an accepted request; accepted items are
-confirmed only when their newer deletion entries arrive in normal sync, even
-across multiple pages. Continuing verification never sends another delete.
-Use **批量添加微信收藏标签** to append reviewed tags to two to ten selected
-items without replacing their existing tags. Changes are submitted separately
-per item and verified by reading back the updated tags. An uncertain result
-stops subsequent submissions and is not retried automatically.
-Before an edit or deletion, the app rereads the selected item and refuses to
-write if its revision changed. If a result is uncertain, verify it in official
-WeChat before unlocking further changes. Unlocking does not resend anything.
-When a pending save has a returned number, **按微信返回的编号查询** reads just that
-item. Seeing the item does not verify the original content or unlock writes.
-Open a cloud note and tap **读取笔记正文** to view supported content in its
-original order. A verified note can offer image and video previews, attachment
-reads, location cards, and inline web links. Supported SILK recordings and
-embedded chat voice can be read and played manually. In an eligible owned
-note with an existing SILK recording, **编辑微信笔记文字** can replace nonblank
-plain paragraphs without moving, replacing, or uploading the recording.
-The app checks the saved text and retained resources in the same cloud item.
-The audio itself remains read-only.
-The app does not fetch link previews
-or open a site until you review and confirm its actual address. Edit controls
-only appear for supported versions:
-**编辑微信笔记文字**, **编辑微信笔记网页链接**, **编辑微信笔记附件和位置**,
-or **修改微信笔记待办状态**. **编辑微信笔记待办** can also replace verified
-single-line checklist text while keeping an item's position and checked state,
-unless you explicitly change the state in the same review. When a note with checklists or dividers has a
-verifiable summary, the text editor can replace eligible plain paragraphs in
-place. It keeps the other blocks, checked states and attachments as they were.
-In this editor, a replacement paragraph cannot be blank. In the same supported
-note profile, existing links can be edited in place without changing the other
-blocks. The editor reviews the old and new label and address without opening
-either destination. **添加或移除微信笔记链接** appends links to supported notes
-or removes selected links, with the option to retain their text. Supported
-notes with checklists or dividers keep those blocks and their attachments;
-link changes must leave nonblank text in those notes. **添加或删除微信笔记段落** inserts plain text at a reviewed position
-or removes selected eligible paragraphs without rebuilding the note or changing
-its title or attachments. **编辑微信笔记正文结构** adds or removes supported plain
-paragraphs, to-do items, or dividers in mixed notes without affecting other
-blocks or resources. These editors cannot remove the last content. The attachment
-editor can add a supported HEIC/HEIF photo or MOV/M4V video to an existing note.
-Review the resulting JPEG or MP4 copy before saving; the selected original is
-not modified. The attachment editor also works on supported notes containing
-checklists and dividers. It keeps those blocks, their checked states and their
-relative order with the original text while only changing the attachments or
-locations. Some layouts without a text summary must retain an attachment or
-location. Existing note contents remain in the same cloud item. Eligible location cards
-can be moved or removed;
-new ones are copied from the current account's saved locations, not from the
-phone's location. Notes with unsupported attachments may remain read-only.
-
-**查看微信收藏聊天记录** reads a supported cloud chat record again at its reviewed
-version. It shows direct entries in the saved order with the recorded display
-name and time, when provided. Web addresses require separate confirmation.
-Select a supported direct entry to read its JPEG/PNG image, ordinary MP4 video,
-short video, SILK voice clip, or file original at that reviewed record version.
-Play voice clips or export files manually; no attachments download automatically. Nested
-records and unsupported attachments remain placeholders.
-
-Open **笔记草稿（仅本机）** to arrange text, web links, images, videos, PDFs,
-checklists, dividers, and saved locations. Drafts stay on this iPhone, separated
-by account.
-While connected, **检查微信上传配置** checks routing without reading or uploading
-the draft. If the draft is eligible, use **预览并上传笔记** (or
-**预览并上传纯文字笔记**) and explicitly confirm to create a cloud note. If the
-draft contains a supported HEIC/HEIF photo or MOV/M4V video, the review shows
-the JPEG or MP4 copy that will be sent; the draft retains the original. Video
-copies are limited to clips of up to two minutes. Save results distinguish
-transfer failures, a confirmed registration rejection, and a returned item
-number whose contents could not yet be verified. After a positive server
-acknowledgement the app may read the same item once more on a transient
-failure; it never re-uploads or resubmits the save.
-
-Open **本机收藏** in the same tab for the independent device-only list. Touch
-and hold an ordinary chat message and choose **添加到本机收藏**. The local list supports search, type and tag filters, local pinning, batch tagging
-and deletion, and manually created text, links and text notes. Open a saved
-link to review the address before the app opens it. Media, locations, Channels
-and forwarded records are links to the original message, not independent
-attachments. They may no longer open if the original is unavailable.
-
-Favorites are stored on this iPhone, separately for each account. This library
-does not import, upload, or modify entries in the WeChat cloud.
+Long-press an eligible chat text or webpage to save a reviewed copy. **本机收藏**
+is separate from the cloud list. Existing notes, drafts, media and other
+unsupported favorites are not displayed, converted or deleted by this change.
+The iOS bridge no longer offers note, transcript or media retrieval and upload
+operations for Favorites. Older pending writes can be reviewed but not replayed.
 
 ## Moments device testing
 

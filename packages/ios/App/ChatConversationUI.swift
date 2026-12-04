@@ -3442,14 +3442,6 @@ private struct VideoPlaybackPanel: View {
                             if copy.kind == .original, let workspace {
                                 KeepLocalOriginalButton(staging: verified.staging, url: verified.url, key: key,
                                                         kind: .originalVideo, store: store, workspace: workspace)
-                                if verified.url.pathExtension == "mp4" {
-                                    ChatCloudFavoriteVisualAction(workspace: workspace, inbox: store, key: key,
-                                        staging: verified.staging, url: verified.url, format: .mp4) {
-                                        scene == .active && available == video && self.verified === verified &&
-                                            exportSelection == nil
-                                    }
-                                    .id(verified.id)
-                                }
                             }
                             if playback != nil, let source = PhotosMediaSource(video: verified) {
                                 PhotosMediaSaveButton(source: source) {
@@ -4429,14 +4421,6 @@ private struct PicturePreviewPanel: View {
                 if let workspace {
                     KeepLocalOriginalButton(staging: original.staging, url: original.url, key: key,
                                             kind: .originalImage, quoted: quoted, store: store, workspace: workspace)
-                    if !quoted, let format = CloudFavoriteMixedNote.Format(extension: original.format.rawValue, kind: .image) {
-                        ChatCloudFavoriteVisualAction(workspace: workspace, inbox: store, key: key,
-                            staging: original.staging, url: original.url, format: format) {
-                            scene == .active && permits() && checkedOriginal?.id == original.id && original.ready &&
-                                workspace.originalPictureOffer(key) == originalOffer && exportingOriginal == nil
-                        }
-                        .id(original.id)
-                    }
                 }
                 if let source = PhotosMediaSource(picture: original), let currentOffer = offer {
                     PhotosMediaSaveButton(source: source) {

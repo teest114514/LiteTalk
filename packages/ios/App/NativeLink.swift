@@ -67,12 +67,6 @@ final class NativeLink: @unchecked Sendable {
         catch RustSession.OperationError.unavailable { throw NativeIssue.unavailable }
     }
 
-    func sendFavoriteMixedNote(control: [String: Any], media: [Data], signal: FileTransferSignal) async throws -> NativeReply {
-        let request = try JSONSerialization.data(withJSONObject: control)
-        do { return try await session.sendFavoriteMixedNote(request, media: media, as: NativeReply.self, signal: signal) }
-        catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
-        catch RustSession.OperationError.unavailable { throw NativeIssue.unavailable }
-    }
 
     func receive(_ command: ReceiveCommand) async throws -> NativeReply {
         do { return try await session.call(JSONEncoder().encode(command), as: NativeReply.self) }

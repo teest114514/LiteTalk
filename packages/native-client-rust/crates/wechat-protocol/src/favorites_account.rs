@@ -145,8 +145,8 @@ impl NativeClient {
     }
 
     /// Fetch authenticated safe TLS storage routes for legacy Favorite media.
-    /// Video additionally requires an explicit video selector, never fallback
-    /// to a wildcard-only video route or an ordinary/CDN chat route.
+    /// Select video independently using its actual storage file type. An
+    /// authenticated rule may cover all file types; no chat route is used.
     pub async fn favorite_safe_media_route_guarded<F>(
         &self,
         video: bool,
@@ -555,7 +555,7 @@ impl NativeClient {
     /// positive ID is reported separately so callers can keep a durable fence.
     pub async fn favorite_register_inline_guarded<F, C>(
         &self,
-        operation: fav::Write,
+        operation: impl Into<std::sync::Arc<fav::Write>>,
         before_submit: F,
         current: C,
     ) -> Result<fav::NoteRegistration>
@@ -563,12 +563,12 @@ impl NativeClient {
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
         C: Fn() -> Result<()> + Clone + MaybeSend + 'static,
     {
+        let operation = operation.into();
         anyhow::ensure!(
             operation.is_inline_save(),
             "Expected an inline favorite registration"
         );
         let lease = self.account_lease()?;
-        let operation = std::sync::Arc::new(operation);
         let encoding = operation.clone();
         let decoding = operation.clone();
         let (cgi, path) = operation.route();
@@ -608,7 +608,7 @@ impl NativeClient {
     /// ID on the same lease. Do not repeat an unconfirmed registration.
     pub async fn favorite_register_uploaded_chat_media_guarded<F, C>(
         &self,
-        asset: fav::UploadedFavoriteChatMedia,
+        asset: impl Into<std::sync::Arc<fav::UploadedFavoriteChatMedia>>,
         before_submit: F,
         current: C,
     ) -> Result<fav::NoteRegistration>
@@ -622,7 +622,7 @@ impl NativeClient {
             current()
         };
         check()?;
-        let asset = std::sync::Arc::new(asset);
+        let asset = asset.into();
         let encoding = asset.clone();
         let before = check.clone();
         let (id, owner) = self
@@ -655,14 +655,14 @@ impl NativeClient {
     /// and must not retry automatically if the write outcome is unknown.
     pub async fn favorite_register_uploaded_text_note_guarded<F>(
         &self,
-        note: fav::UploadedTextNote,
+        note: impl Into<std::sync::Arc<fav::UploadedTextNote>>,
         current: F,
     ) -> Result<fav::NoteRegistration>
     where
         F: Fn() -> Result<()> + Clone + MaybeSend + 'static,
     {
         let lease = self.account_lease()?;
-        let note = std::sync::Arc::new(note);
+        let note = note.into();
         let operation = std::sync::Arc::new(fav::Write::SaveNote(note.clone()));
         let encoding = operation.clone();
         let (cgi, path) = operation.route();
@@ -700,16 +700,18 @@ impl NativeClient {
     /// The caller must have persisted consent and independently acknowledged
     /// the body, originals and thumbnails. No mixed content is sent here
     /// unless that complete receipt-bound declaration exists.
+    /// A caller may share the declaration in memory to verify a later
+    /// read-only lookup after an acknowledged save.
     pub async fn favorite_register_uploaded_mixed_note_guarded<F>(
         &self,
-        note: fav::UploadedMixedNote,
+        note: impl Into<std::sync::Arc<fav::UploadedMixedNote>>,
         current: F,
     ) -> Result<fav::NoteRegistration>
     where
         F: Fn() -> Result<()> + Clone + MaybeSend + 'static,
     {
         let lease = self.account_lease()?;
-        let note = std::sync::Arc::new(note);
+        let note = note.into();
         let encoding = note.clone();
         let guard = {
             let lease = lease.clone();

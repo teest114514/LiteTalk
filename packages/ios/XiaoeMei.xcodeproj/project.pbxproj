@@ -95,8 +95,6 @@
 		F2FB00000000000000000001 /* FavoritesModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000001 /* FavoritesModel.swift */; };
 		F2FB00000000000000000002 /* FavoritesPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000002 /* FavoritesPanel.swift */; };
 		F2FB00000000000000000003 /* CloudFavoritesPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000003 /* CloudFavoritesPanel.swift */; };
-		F2FB00000000000000000004 /* NoteDraftStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000004 /* NoteDraftStore.swift */; };
-		F2FB00000000000000000005 /* FavoriteNoteDrafts.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2FA00000000000000000005 /* FavoriteNoteDrafts.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -200,8 +198,6 @@
 		F2FA00000000000000000001 /* FavoritesModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesModel.swift; sourceTree = "<group>"; };
 		F2FA00000000000000000002 /* FavoritesPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesPanel.swift; sourceTree = "<group>"; };
 		F2FA00000000000000000003 /* CloudFavoritesPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudFavoritesPanel.swift; sourceTree = "<group>"; };
-		F2FA00000000000000000004 /* NoteDraftStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteDraftStore.swift; sourceTree = "<group>"; };
-		F2FA00000000000000000005 /* FavoriteNoteDrafts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoriteNoteDrafts.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -273,8 +269,6 @@
 				F29100000000000000000005 /* MomentsMedia.swift */,
 				F2FA00000000000000000001 /* FavoritesModel.swift */,
 				F2FA00000000000000000003 /* CloudFavoritesPanel.swift */,
-				F2FA00000000000000000004 /* NoteDraftStore.swift */,
-				F2FA00000000000000000005 /* FavoriteNoteDrafts.swift */,
 				F2FA00000000000000000002 /* FavoritesPanel.swift */,
 				F29100000000000000000007 /* MomentsComposer.swift */,
 				A20000000000000000000010 /* DirectoryModel.swift */,
@@ -522,8 +516,6 @@
 				F29100000000000000000006 /* MomentsMedia.swift in Sources */,
 				F2FB00000000000000000001 /* FavoritesModel.swift in Sources */,
 				F2FB00000000000000000003 /* CloudFavoritesPanel.swift in Sources */,
-				F2FB00000000000000000004 /* NoteDraftStore.swift in Sources */,
-				F2FB00000000000000000005 /* FavoriteNoteDrafts.swift in Sources */,
 				F2FB00000000000000000002 /* FavoritesPanel.swift in Sources */,
 				F29100000000000000000008 /* MomentsComposer.swift in Sources */,
 				A10000000000000000000007 /* DirectoryModel.swift in Sources */,

@@ -48,7 +48,7 @@ pub use storage_packet::{
 
 #[path = "favorite_safe_route.rs"]
 pub(crate) mod safe_route;
-pub use safe_route::{FavoriteReadRoute, FavoriteSafeRoute};
+pub use safe_route::{FavoriteHtmlRouteCheck, FavoriteReadRoute, FavoriteSafeRoute};
 
 #[path = "favorite_stream_integrity.rs"]
 mod stream_integrity;

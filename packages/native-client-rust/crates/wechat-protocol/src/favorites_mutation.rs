@@ -87,7 +87,7 @@ impl Write {
 
     /// Confirm just the new item acknowledged for this intent. An ID alone
     /// does not prove the service retained the reviewed content and owner.
-    pub(crate) fn matches_inline_readback(&self, detail: &Detail, id: u32, owner: &str) -> bool {
+    pub fn matches_inline_readback(&self, detail: &Detail, id: u32, owner: &str) -> bool {
         self.inline_readback(detail, id, owner).is_some()
     }
 

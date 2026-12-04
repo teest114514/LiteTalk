@@ -591,98 +591,18 @@ struct LanPairingInput {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FavoriteNoteMediaLookup {
-    account: String,
-    generation: u64,
-    id: u32,
-    sequence: u32,
-    position: Option<u8>,
-    attachment_block: Option<u8>,
-    resource_revision: Option<String>,
-    standalone_revision: Option<String>,
-    chat_record_entry: Option<u8>,
-    chat_record_revision: Option<String>,
-}
-
-enum FavoriteNoteReadTarget<'a> {
-    PictureOrVideo(u8),
-    Attachment(u8, &'a str),
-    StandaloneOriginal(&'a str),
-    ChatRecordEntryOriginal(u8, &'a str),
-}
-
-impl FavoriteNoteMediaLookup {
-    fn target(&self) -> Option<FavoriteNoteReadTarget<'_>> {
-        if self.id == 0 || self.sequence == 0 || self.generation == 0 {
-            return None;
-        }
-        let valid_revision = |revision: &str| {
-            revision.len() == 64
-                && revision
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-        };
-        match (
-            self.position,
-            self.attachment_block,
-            self.resource_revision.as_deref(),
-            self.standalone_revision.as_deref(),
-            self.chat_record_entry,
-            self.chat_record_revision.as_deref(),
-        ) {
-            (Some(pos @ 1..=64), None, None, None, None, None) => {
-                Some(FavoriteNoteReadTarget::PictureOrVideo(pos))
-            }
-            (None, Some(block @ 0..=63), Some(revision), None, None, None)
-                if valid_revision(revision) =>
-            {
-                Some(FavoriteNoteReadTarget::Attachment(block, revision))
-            }
-            (None, None, None, Some(revision), None, None) if valid_revision(revision) => {
-                Some(FavoriteNoteReadTarget::StandaloneOriginal(revision))
-            }
-            (None, None, None, None, Some(entry @ 0..=127), Some(revision))
-                if valid_revision(revision) =>
-            {
-                Some(FavoriteNoteReadTarget::ChatRecordEntryOriginal(
-                    entry, revision,
-                ))
-            }
-            _ => None,
-        }
-    }
-}
-
-#[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     CloudFavoriteDetail {
         generation: u64,
         account: String,
         id: u32,
+        verify_favorite_save: Option<String>,
     },
     CloudFavoriteTagIndex {
         generation: u64,
         account: String,
         targets: Vec<crate::native_session::CloudFavoriteTagIndexTarget>,
-    },
-    CloudFavoriteNoteBody {
-        generation: u64,
-        account: String,
-        id: u32,
-        sequence: std::num::NonZeroU32,
-    },
-    CloudFavoriteChatRecord {
-        generation: u64,
-        account: String,
-        id: u32,
-        sequence: u32,
-        chat_record_revision: String,
-    },
-    CloudFavoriteUploadProfile {
-        generation: u64,
-        account: String,
     },
     CloudFavoriteWrite {
         generation: u64,
@@ -2231,145 +2151,6 @@ impl XMNativeSession {
         )
     }
 
-    fn fetch_favorite_note_media_into(
-        &self,
-        input: FavoriteNoteMediaLookup,
-        file: std::fs::File,
-        transfer: &XMFileTransfer,
-    ) -> Value {
-        let Some(target) = input.target() else {
-            return problem("invalid_request");
-        };
-        if tokio::runtime::Handle::try_current().is_ok()
-            || !self.is_allowed()
-            || !transfer.0.load(Ordering::Acquire)
-        {
-            return problem("cancelled");
-        }
-        let Some(foreground) = self.foreground.permit(input.generation) else {
-            return problem("cancelled");
-        };
-        let Ok(mut scene) = self.scene.lock() else {
-            return problem("cancelled");
-        };
-        if scene.paused || self.foreground.call_only() || self.foreground.is_passive() {
-            return problem("cancelled");
-        }
-        let Ok(state) = self.state.try_lock() else {
-            return problem("busy");
-        };
-        let SessionState::Active(session) = &*state else {
-            return problem("invalid_state");
-        };
-        let permit = Arc::new(AtomicBool::new(true));
-        scene.read = Some(permit.clone());
-        let _scene_read = SceneRead(&self.scene, permit.clone());
-        drop(scene);
-        match self.runtime.block_on(async {
-            match target {
-                FavoriteNoteReadTarget::PictureOrVideo(position) => {
-                    session
-                        .cloud_favorite_note_media(
-                            &input.account,
-                            (input.id, input.sequence, position),
-                            file,
-                            self.allowed.clone(),
-                            foreground,
-                            permit,
-                            transfer.0.clone(),
-                        )
-                        .await
-                }
-                FavoriteNoteReadTarget::Attachment(block, revision) => {
-                    session
-                        .cloud_favorite_note_attachment(
-                            &input.account,
-                            (input.id, input.sequence, block, revision),
-                            file,
-                            self.allowed.clone(),
-                            foreground,
-                            permit,
-                            transfer.0.clone(),
-                        )
-                        .await
-                }
-                FavoriteNoteReadTarget::StandaloneOriginal(revision) => {
-                    session
-                        .cloud_favorite_standalone_original(
-                            &input.account,
-                            (input.id, input.sequence, revision),
-                            file,
-                            self.allowed.clone(),
-                            foreground,
-                            permit,
-                            transfer.0.clone(),
-                        )
-                        .await
-                }
-                FavoriteNoteReadTarget::ChatRecordEntryOriginal(entry, revision) => {
-                    session
-                        .cloud_favorite_chat_record_original(
-                            &input.account,
-                            (input.id, input.sequence, entry, revision),
-                            file,
-                            self.allowed.clone(),
-                            foreground,
-                            permit,
-                            transfer.0.clone(),
-                        )
-                        .await
-                }
-            }
-        }) {
-            Ok(reply) => reply,
-            Err(error) => session_problem(error),
-        }
-    }
-
-    fn submit_favorite_mixed_note(
-        &self,
-        input: crate::native_session::CloudFavoriteBinaryWrite,
-        blobs: &[&[u8]],
-        transfer: &XMFileTransfer,
-    ) -> Value {
-        if tokio::runtime::Handle::try_current().is_ok()
-            || !self.is_allowed()
-            || !transfer.0.load(Ordering::Acquire)
-        {
-            return problem("cancelled");
-        }
-        let Some(foreground) = self.foreground.permit(input.generation()) else {
-            return problem("cancelled");
-        };
-        let Ok(mut scene) = self.scene.lock() else {
-            return problem("cancelled");
-        };
-        if scene.paused || self.foreground.call_only() || self.foreground.is_passive() {
-            return problem("cancelled");
-        }
-        let Ok(mut state) = self.state.try_lock() else {
-            return problem("busy");
-        };
-        let SessionState::Active(session) = &mut *state else {
-            return problem("invalid_state");
-        };
-        let permit = Arc::new(AtomicBool::new(true));
-        scene.read = Some(permit.clone());
-        let _scene_read = SceneRead(&self.scene, permit.clone());
-        drop(scene);
-        match self.runtime.block_on(session.cloud_favorite_binary_write(
-            input,
-            blobs,
-            self.allowed.clone(),
-            foreground,
-            permit,
-            transfer.0.clone(),
-        )) {
-            Ok(reply) => reply,
-            Err(error) => session_problem(error),
-        }
-    }
-
     fn fetch_video(&self, input: VideoLookupInput) -> Option<Vec<u8>> {
         if tokio::runtime::Handle::try_current().is_ok()
             || !self.is_allowed()
@@ -2529,9 +2310,6 @@ impl XMNativeSession {
                     | Request::CloudFavoritesPage { .. }
                     | Request::CloudFavoriteDetail { .. }
                     | Request::CloudFavoriteTagIndex { .. }
-                    | Request::CloudFavoriteNoteBody { .. }
-                    | Request::CloudFavoriteChatRecord { .. }
-                    | Request::CloudFavoriteUploadProfile { .. }
                     | Request::CloudFavoriteWrite { .. }
                     | Request::MomentsFeed { .. }
                     | Request::MomentsUserPage { .. }
@@ -3509,7 +3287,14 @@ impl XMNativeSession {
                 generation,
                 account,
                 id,
+                verify_favorite_save,
             } => {
+                if verify_favorite_save.as_ref().is_some_and(|token| {
+                    token.len() != 32
+                        || !token.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                }) {
+                    return problem("invalid_request");
+                }
                 let Some(scope) = self.foreground.permit(generation) else {
                     return problem("cancelled");
                 };
@@ -3523,6 +3308,7 @@ impl XMNativeSession {
                 match self.runtime.block_on(session.cloud_favorite_detail(
                     &account,
                     id,
+                    verify_favorite_save.as_deref(),
                     self.allowed.clone(),
                     scope,
                     scene_scope,
@@ -3549,86 +3335,6 @@ impl XMNativeSession {
                 match self.runtime.block_on(session.cloud_favorite_tag_index(
                     &account,
                     targets,
-                    self.allowed.clone(),
-                    scope,
-                    scene_scope,
-                )) {
-                    Ok(v) => v,
-                    Err(error) => session_problem(error),
-                }
-            }
-            Request::CloudFavoriteNoteBody {
-                generation,
-                account,
-                id,
-                sequence,
-            } => {
-                let Some(scope) = self.foreground.permit(generation) else {
-                    return problem("cancelled");
-                };
-                let SessionState::Active(session) = &*state else {
-                    return problem("invalid_state");
-                };
-                let scene_scope = scene_read
-                    .as_ref()
-                    .map(|r| r.1.clone())
-                    .unwrap_or_else(|| scope.clone());
-                match self.runtime.block_on(session.cloud_favorite_note_body(
-                    &account,
-                    id,
-                    sequence,
-                    self.allowed.clone(),
-                    scope,
-                    scene_scope,
-                )) {
-                    Ok(v) => v,
-                    Err(error) => session_problem(error),
-                }
-            }
-            Request::CloudFavoriteChatRecord {
-                generation,
-                account,
-                id,
-                sequence,
-                chat_record_revision,
-            } => {
-                let Some(scope) = self.foreground.permit(generation) else {
-                    return problem("cancelled");
-                };
-                let SessionState::Active(session) = &*state else {
-                    return problem("invalid_state");
-                };
-                let scene_scope = scene_read
-                    .as_ref()
-                    .map(|r| r.1.clone())
-                    .unwrap_or_else(|| scope.clone());
-                match self.runtime.block_on(session.cloud_favorite_chat_record(
-                    &account,
-                    (id, sequence, &chat_record_revision),
-                    self.allowed.clone(),
-                    scope,
-                    scene_scope,
-                )) {
-                    Ok(v) => v,
-                    Err(error) => session_problem(error),
-                }
-            }
-            Request::CloudFavoriteUploadProfile {
-                generation,
-                account,
-            } => {
-                let Some(scope) = self.foreground.permit(generation) else {
-                    return problem("cancelled");
-                };
-                let SessionState::Active(session) = &*state else {
-                    return problem("invalid_state");
-                };
-                let scene_scope = scene_read
-                    .as_ref()
-                    .map(|r| r.1.clone())
-                    .unwrap_or_else(|| scope.clone());
-                match self.runtime.block_on(session.cloud_favorite_upload_profile(
-                    &account,
                     self.allowed.clone(),
                     scope,
                     scene_scope,
@@ -5546,102 +5252,6 @@ pub unsafe extern "C" fn xm_session_fetch_video_into(
     ))
 }
 
-/// Stream one same-account note original into an empty protected file.
-/// # Safety
-/// All pointers and the held output descriptor must stay live until return.
-/// No other code may access the file until the verified receipt is decoded.
-#[no_mangle]
-pub unsafe extern "C" fn xm_session_fetch_favorite_note_media_into(
-    handle: *const XMNativeSession,
-    control: *const u8,
-    len: usize,
-    fd: i32,
-    transfer: *const XMFileTransfer,
-) -> XMNativeReply {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return envelope(problem("invalid_handle"));
-    };
-    let Some(transfer) = (unsafe { transfer.as_ref() }) else {
-        return envelope(problem("invalid_request"));
-    };
-    let Some(request) = (unsafe { checked_bytes(control, len, 4096) })
-        .and_then(|bytes| serde_json::from_slice::<FavoriteNoteMediaLookup>(bytes).ok())
-    else {
-        return envelope(problem("invalid_request"));
-    };
-    if fd < 0 || !transfer.0.load(Ordering::Acquire) {
-        return envelope(problem("cancelled"));
-    }
-    let Ok(owned) = (unsafe { BorrowedFd::borrow_raw(fd) }).try_clone_to_owned() else {
-        return envelope(problem("invalid_request"));
-    };
-    envelope(handle.fetch_favorite_note_media_into(request, owned.into(), transfer))
-}
-
-/// Submit a reviewed mixed/structured note, or one standalone visual
-/// Favorite from a bound direct chat message, with ordered media buffers.
-/// Images/videos use separate original and thumbnail buffers. A PDF uses
-/// one original; approved note locations come from the same cloud account.
-/// # Safety
-/// Every pointer and media buffer must remain readable for the duration of the
-/// synchronous call. Release the owned reply exactly once.
-#[no_mangle]
-pub unsafe extern "C" fn xm_session_send_favorite_mixed_note(
-    handle: *const XMNativeSession,
-    control: *const u8,
-    len: usize,
-    media_ptrs: *const *const u8,
-    media_lens: *const usize,
-    count: usize,
-    transfer: *const XMFileTransfer,
-) -> XMNativeReply {
-    let Some(handle) = (unsafe { handle.as_ref() }) else {
-        return envelope(problem("invalid_handle"));
-    };
-    let Some(transfer) = (unsafe { transfer.as_ref() }) else {
-        return envelope(problem("invalid_request"));
-    };
-    if count > 32 || (count != 0 && (media_ptrs.is_null() || media_lens.is_null())) {
-        return envelope(problem("invalid_request"));
-    }
-    let Some(input) = (unsafe { checked_bytes(control, len, 64 * 1024) }).and_then(|bytes| {
-        serde_json::from_slice::<crate::native_session::CloudFavoriteBinaryWrite>(bytes).ok()
-    }) else {
-        return envelope(problem("invalid_request"));
-    };
-    if !input.admits_blob_count(count) {
-        return envelope(problem("invalid_request"));
-    }
-    let pointers = if count == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(media_ptrs, count) }
-    };
-    let lengths = if count == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(media_lens, count) }
-    };
-    let mut blobs = Vec::with_capacity(count);
-    let mut total = 0usize;
-    for (&ptr, &length) in pointers.iter().zip(lengths) {
-        let Some(bytes) =
-            (unsafe { checked_bytes(ptr, length, crate::native_session::FAVORITE_VIDEO_CAP) })
-        else {
-            return envelope(problem("invalid_request"));
-        };
-        let Some(next) = total
-            .checked_add(length)
-            .filter(|&v| v <= crate::native_session::FAVORITE_MIXED_MAX_INPUT)
-        else {
-            return envelope(problem("invalid_request"));
-        };
-        total = next;
-        blobs.push(bytes);
-    }
-    envelope(handle.submit_favorite_mixed_note(input, &blobs, transfer))
-}
-
 fn picture_packet(input: &FileLookupInput) -> Option<Vec<u8>> {
     if input.packet.is_empty() || input.packet.len() > crate::pictures::MAX_PACKET.div_ceil(3) * 4 {
         return None;
@@ -6393,169 +6003,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn favorites_note_body_exact_request_requires_a_positive_sequence() {
-        let baseline = json!({"action":"cloud_favorite_note_body", "account":"fixture",
-            "generation":1, "id":41, "sequence":9});
-        let read = |input| serde_json::from_value::<Request>(input);
-        assert!(
-            matches!(read(baseline.clone()).unwrap(), Request::CloudFavoriteNoteBody {
-            id: 41, sequence, generation: 1, ..
-        } if sequence.get() == 9)
-        );
-        let mut missing = baseline.clone();
-        missing.as_object_mut().unwrap().remove("sequence");
-        assert!(read(missing).is_err());
-        for invalid in [
-            json!(0),
-            json!(-1),
-            json!(9.0),
-            json!("9"),
-            json!(null),
-            json!(4_294_967_296u64),
-        ] {
-            let mut input = baseline.clone();
-            input["sequence"] = invalid;
-            assert!(read(input).is_err());
+    fn favorites_rejects_retired_routes_and_write_fields() {
+        for action in ["cloud_favorite_note_body", "cloud_favorite_chat_record", "cloud_favorite_upload_profile"] {
+            assert!(serde_json::from_value::<Request>(serde_json::json!({"action":action,"account":"fixture","generation":1})).is_err());
         }
-        for field in ["locator", "raw_xml", "allow_newer"] {
-            let mut input = baseline.clone();
-            input[field] = json!(true);
-            assert!(read(input).is_err(), "{field}");
-        }
-    }
-
-    #[test]
-    fn favorites_note_ffi_attachment_requires_one_unambiguous_revision_bound_target() {
-        let mut target = FavoriteNoteMediaLookup {
-            account: "wxid_fixture".into(),
-            generation: 1,
-            id: 2,
-            sequence: 3,
-            position: Some(1),
-            attachment_block: None,
-            resource_revision: None,
-            standalone_revision: None,
-            chat_record_entry: None,
-            chat_record_revision: None,
-        };
-        assert!(matches!(
-            target.target(),
-            Some(FavoriteNoteReadTarget::PictureOrVideo(1))
-        ));
-        target.attachment_block = Some(0);
-        target.resource_revision = Some("a".repeat(64));
-        assert!(target.target().is_none());
-        target.position = None;
-        assert!(matches!(
-            target.target(),
-            Some(FavoriteNoteReadTarget::Attachment(0, _))
-        ));
-        target.resource_revision = Some("A".repeat(64));
-        assert!(target.target().is_none());
-        target.resource_revision = Some("a".repeat(64));
-        target.attachment_block = Some(64);
-        assert!(target.target().is_none());
-        target.attachment_block = Some(0);
-        target.generation = 0;
-        assert!(target.target().is_none());
-    }
-
-    #[test]
-    fn favorites_ffi_standalone_original_is_exclusive_and_does_not_accept_a_locator() {
-        let base = json!({"account":"account-fixture","generation":1,"id":2,"sequence":3,
-            "standalone_revision":"a".repeat(64)});
-        let parse = |raw| serde_json::from_value::<FavoriteNoteMediaLookup>(raw);
-        let accepted = parse(base.clone()).unwrap();
-        assert!(
-            matches!(accepted.target(), Some(FavoriteNoteReadTarget::StandaloneOriginal(value)) if value == "a".repeat(64))
-        );
-        for (field, value) in [
-            ("position", json!(1)),
-            ("attachment_block", json!(0)),
-            ("resource_revision", json!("a".repeat(64))),
-            ("id", json!(0)),
-            ("generation", json!(0)),
-            ("sequence", json!(0)),
-            ("standalone_revision", json!("F".repeat(64))),
-            ("standalone_revision", json!("short")),
-        ] {
-            let mut invalid = base.clone();
-            invalid[field] = value;
-            assert!(parse(invalid).unwrap().target().is_none(), "{field}");
-        }
-        let mut locator = base;
-        locator["locator"] = json!("fixture.portable");
-        assert!(parse(locator).is_err());
-    }
-
-    #[test]
-    fn favorites_chat_record_action_requires_explicit_scoped_revision_and_no_backing_data() {
-        let baseline = json!({"action":"cloud_favorite_chat_record","account":"fixture","generation":1,
-            "id":41,"sequence":9,"chat_record_revision":"a".repeat(64)});
-        let read = |input| serde_json::from_value::<Request>(input);
-        assert!(matches!(
-            read(baseline.clone()).unwrap(),
-            Request::CloudFavoriteChatRecord {
-                id: 41,
-                sequence: 9,
-                generation: 1,
-                ..
-            }
-        ));
-        for field in [
-            "account",
-            "generation",
-            "id",
-            "sequence",
-            "chat_record_revision",
-        ] {
-            let mut invalid = baseline.clone();
-            invalid.as_object_mut().unwrap().remove(field);
-            assert!(read(invalid).is_err(), "{field}");
-        }
-        for field in [
-            "raw_xml",
-            "cdn_locator",
-            "sender_id",
-            "open_attachment",
-            "write",
-        ] {
-            let mut invalid = baseline.clone();
-            invalid[field] = json!("raw");
-            assert!(read(invalid).is_err(), "{field}");
-        }
-    }
-
-    #[test]
-    fn favorites_chat_record_original_control_is_exclusive_and_bound_to_one_entry() {
-        let baseline = json!({"account":"fixture","generation":1,"id":41,"sequence":9,
-            "chat_record_entry":0,"chat_record_revision":"a".repeat(64)});
-        let parse = |input| serde_json::from_value::<FavoriteNoteMediaLookup>(input);
-        let valid = parse(baseline.clone()).unwrap();
-        assert!(matches!(
-            valid.target(),
-            Some(FavoriteNoteReadTarget::ChatRecordEntryOriginal(0, _))
-        ));
-        for (name, value) in [
-            ("position", json!(1)),
-            ("attachment_block", json!(0)),
-            ("resource_revision", json!("a".repeat(64))),
-            ("standalone_revision", json!("a".repeat(64))),
-            ("chat_record_entry", json!(128)),
-            ("chat_record_entry", json!(null)),
-            ("chat_record_revision", json!(null)),
-            ("chat_record_revision", json!("A".repeat(64))),
-            ("generation", json!(0)),
-            ("id", json!(0)),
-            ("sequence", json!(0)),
-        ] {
-            let mut changed = baseline.clone();
-            changed[name] = value;
-            assert!(parse(changed).unwrap().target().is_none(), "{name}");
-        }
-        let mut injected = baseline;
-        injected["fileid"] = json!("untrusted");
-        assert!(parse(injected).is_err());
+        let legacy = serde_json::json!({"action":"cloud_favorite_write","account":"fixture","generation":1,
+            "command":{"kind":"save_note","operation":"0123456789abcdef0123456789abcdef","paragraphs":["text"]}});
+        assert!(serde_json::from_value::<Request>(legacy).is_err());
     }
 
     #[test]

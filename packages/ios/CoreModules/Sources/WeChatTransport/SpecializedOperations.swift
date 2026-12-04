@@ -38,7 +38,7 @@ extension RustSession {
     }
 
     public enum DiskSubmission: Sendable { case file, picture(Data), video(Data, Data) }
-    public enum StreamKind: Sendable { case file, video, originalPicture, channels, moments, favoriteNoteMedia }
+    public enum StreamKind: Sendable { case file, video, originalPicture, channels, moments }
     public enum FetchKind: Sendable { case voice, sticker(traceBytes: Int), librarySticker, packArchive }
     public enum CallPortKind: Sendable { case audio, video, conferenceVideo }
 
@@ -149,8 +149,6 @@ extension RustSession {
                             return xm_session_fetch_channels_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
                         case .video:
                             return xm_session_fetch_video_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
-                        case .favoriteNoteMedia:
-                            return xm_session_fetch_favorite_note_media_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
                         case .originalPicture:
                             return xm_session_fetch_original_picture_into(handle, raw.baseAddress, raw.count, descriptor, signal.pointer)
                         case .file:
@@ -363,32 +361,6 @@ extension RustSession {
                     }
                 }
                 return try Self.decode(reply, maximum: 2 * 1024 * 1024, as: type)
-            }
-        } onCancel: { signal.cancel() }
-    }
-
-    public func sendFavoriteMixedNote<Response: Decodable>(
-        _ control: Data, media: [Data], as type: Response.Type, signal: RustTransferSignal
-    ) async throws -> Response {
-        guard media.count <= 32 else {
-            throw OperationError.unavailable
-        }
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await onSessionQueue(using: mediaQueue) { handle in
-                let reply = Self.withPinnedMedia(media, index: 0, ptrs: [], lens: []) { ptrs, lens in
-                    control.withUnsafeBytes { buf in
-                        let raw = buf.bindMemory(to: UInt8.self)
-                        return ptrs.withUnsafeBufferPointer { ptrBuf in
-                            lens.withUnsafeBufferPointer { lenBuf in
-                                xm_session_send_favorite_mixed_note(handle, raw.baseAddress, raw.count,
-                                                                    ptrBuf.baseAddress, lenBuf.baseAddress,
-                                                                    ptrs.count, signal.pointer)
-                            }
-                        }
-                    }
-                }
-                return try Self.decode(reply, maximum: 4096, as: type)
             }
         } onCancel: { signal.cancel() }
     }

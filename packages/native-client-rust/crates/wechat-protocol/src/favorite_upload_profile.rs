@@ -1,5 +1,6 @@
 //! Read-only view of authenticated CDN routing candidates for favorite notes.
 //! No returned field contains an endpoint, address, credential or account ID.
+use super::FavoriteHtmlRouteCheck;
 use crate::{protobuf as p, AccountState, Service, ServiceRejected};
 use anyhow::{ensure, Result};
 
@@ -27,9 +28,13 @@ pub struct FavoriteUploadProfile {
     /// The basic IPv4 safe route passed structural, identity and TLS-mode
     /// admission. This does not establish a network connection.
     pub safe_html_route_admitted: bool,
-    /// The explicit legacy Favorite video selector passed safe IPv4/TLS
+    /// Stage of the basic HTML route admission check, without route details.
+    pub html_route_check: Option<FavoriteHtmlRouteCheck>,
+    /// The requested Favorite video file type passed safe IPv4/TLS
     /// route admission; this is not a successful upload.
     pub safe_video_route_admitted: bool,
+    /// Failure stage for the video route, with no account data or addresses.
+    pub video_route_check: Option<FavoriteHtmlRouteCheck>,
 }
 
 pub(crate) fn decode(raw: &[u8], account: &AccountState) -> Result<FavoriteUploadProfile> {
@@ -51,12 +56,19 @@ pub(crate) fn decode(raw: &[u8], account: &AccountState) -> Result<FavoriteUploa
     let mut additional = p::optional_data(&response, 7)?.is_some_and(|value| !value.is_empty());
     let normal_candidate = table(&response, 5, version, Some(uin), &mut additional)?;
     let safe_candidate = table(&response, 6, version, None, &mut additional)?;
+    let mut html_route_check = super::safe_route::inspect_upload(raw, account, false);
+    if html_route_check == FavoriteHtmlRouteCheck::Admitted && !safe_candidate {
+        html_route_check = FavoriteHtmlRouteCheck::RuleSelection;
+    }
+    let video_route_check = super::safe_route::inspect_upload(raw, account, true);
     Ok(FavoriteUploadProfile {
         normal_candidate,
         safe_candidate,
         additional_configuration: additional,
-        safe_html_route_admitted: safe_candidate && super::safe_route::decode(raw, account).is_ok(),
-        safe_video_route_admitted: super::safe_route::decode_upload(raw, account, true).is_ok(),
+        safe_html_route_admitted: html_route_check == FavoriteHtmlRouteCheck::Admitted,
+        html_route_check: Some(html_route_check),
+        safe_video_route_admitted: video_route_check == FavoriteHtmlRouteCheck::Admitted,
+        video_route_check: Some(video_route_check),
     })
 }
 

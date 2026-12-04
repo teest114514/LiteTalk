@@ -10,13 +10,14 @@ private enum FavoritesChecks {
         let second = FavoritesLibrary(account: "fixture-two", directory: folder)
         try check(first.items().isEmpty)
         let source = FavoriteSource(thread: "fixture-room@chatroom", message: "42")
-        let screenshot = FavoriteContent(kind: .image, title: "", text: "", source: source)
-        let note = FavoriteContent(kind: .note, title: "Travel", text: "A train ticket 🚆", source: nil)
+        let message = FavoriteContent(kind: .text, title: "", text: "chat", source: source)
+        let text = FavoriteContent(kind: .text, title: "Travel", text: "A train ticket 🚆", source: nil)
         let link = FavoriteContent(kind: .link, title: "", text: "https://example.invalid/a?b=c", source: nil)
-        try check(first.add(note))
-        try check(first.add(screenshot))
+        try check(first.add(text))
+        try check(first.add(message))
+        do { _ = try first.add(.init(kind: .note, title: "", text: "legacy", source: nil)); preconditionFailure("Retired note creation") } catch FavoritesLibrary.Issue.invalid {}
         let revision = first.revision
-        try check(!first.add(.init(kind: .file, title: "different display", text: "", source: source)))
+        try check(!first.add(.init(kind: .text, title: "different display", text: "duplicate", source: source)))
         try check(first.revision == revision)
         try check(first.add(link))
         try check(second.items().isEmpty)
@@ -25,8 +26,8 @@ private enum FavoritesChecks {
         try check(second.items().count == 1)
 
         let rows = try first.items()
-        let n = try require(rows.first { $0.content.kind == .note })
-        let s = try require(rows.first { $0.content.kind == .image })
+        let n = try require(rows.first { $0.content == text })
+        let s = try require(rows.first { $0.content == message })
         try first.setTags([.init(n), .init(s)], tags: [" Weekend ", "Weekend", "出行"])
         let updated = try first.items()
         let updatedNote = try require(updated.first { $0.id == n.id })
@@ -39,14 +40,12 @@ private enum FavoritesChecks {
         try check(first.items() == updated)
         try first.renameTag("Weekend", to: "长周末", targets: [.init(updatedNote), .init(updatedImage)])
         let renamed = try first.items()
-        let item = try require(FavoritesLibrary.filtered(renamed, kind: .note, tag: "长周末", query: "TRAIN").first)
-        try first.editNote(.init(item), title: "Plan", text: "Book seats")
-        let revisedNote = try require(first.items().first { $0.id == n.id })
-        try first.togglePinned(.init(revisedNote))
+        let item = try require(FavoritesLibrary.filtered(renamed, kind: .text, tag: "长周末", query: "TRAIN").first)
+        try first.togglePinned(.init(item))
         let restored = FavoritesLibrary(account: "fixture-one", directory: folder)
         let afterPin = try restored.items()
         try check(FavoritesLibrary.filtered(afterPin, kind: nil, tag: nil, query: "").first?.id == n.id)
-        try check(afterPin.first { $0.id == n.id }?.content.text == "Book seats")
+        try check(afterPin.first { $0.id == n.id }?.content.text == text.text)
         let imageTarget = try require(afterPin.first { $0.id == s.id })
         try restored.remove([.init(imageTarget)])
         try check(restored.items().count == 2)
@@ -62,6 +61,19 @@ private enum FavoritesChecks {
             (try? String(contentsOf: url, encoding: .utf8).contains("fixture-two")) == true
         })
         let firstFile = try require(FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil).first { $0 != secondFile })
+        // An upgrade may encounter a valid old note. Keep it byte-for-value
+        // across an unrelated write, without allowing it to be edited or removed.
+        var snapshot = try require(JSONSerialization.jsonObject(with: Data(contentsOf: firstFile)) as? [String: Any])
+        var entries = try require(snapshot["items"] as? [[String: Any]])
+        let old = FavoriteItem(id: UUID(), created: .now, revision: UUID(),
+                               content: .init(kind: .note, title: "Legacy", text: "old body", source: nil), tags: [], pinned: false)
+        entries.append(try require(JSONSerialization.jsonObject(with: JSONEncoder().encode(old)) as? [String: Any]))
+        snapshot["items"] = entries
+        try JSONSerialization.data(withJSONObject: snapshot).write(to: firstFile)
+        try check(!FavoritesLibrary.filtered(first.items(), kind: nil, tag: nil, query: "").contains { $0.id == old.id })
+        do { try first.remove([.init(old)]); preconditionFailure("Hidden row removal") } catch FavoritesLibrary.Issue.stale {}
+        try check(first.add(.init(kind: .text, title: "", text: "supported", source: nil)))
+        try check(first.items().contains(old))
         let otherBytes = try Data(contentsOf: secondFile)
         try otherBytes.write(to: firstFile, options: .atomic)
         do {
