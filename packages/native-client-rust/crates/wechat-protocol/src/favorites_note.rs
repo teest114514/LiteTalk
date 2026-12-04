@@ -818,7 +818,10 @@ impl MixedNoteMediaFormat {
                     return false;
                 }
                 let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
-                if !(16..=4096).contains(&length) || length > bytes.len() || length % 4 != 0 {
+                if !(16..=4096).contains(&length)
+                    || length > bytes.len()
+                    || !length.is_multiple_of(4)
+                {
                     return false;
                 }
                 let major = &bytes[8..12];
@@ -1525,6 +1528,21 @@ fn note_location_data_id(source_id: &str, html_id: &str) -> String {
     hex::encode(&crate::crypto::sha256_array(scope.as_bytes())[..16])
 }
 
+/// Identifiers and creation time for one mixed-note registration. Binding the
+/// completed uploads validates these together against the note's content.
+pub struct MixedNoteIdentity {
+    /// Decimal id of the add-item request.
+    pub client_id: String,
+    /// Identity of the favorite source.
+    pub source_id: String,
+    /// Identity of the uploaded HTML body.
+    pub body_id: String,
+    /// Identity of the summary, or empty when the document has none.
+    pub summary_id: String,
+    /// Creation timestamp for the source.
+    pub created: u32,
+}
+
 impl UploadedMixedNote {
     /// Validate the uploaded body and the complete, ordered reference list.
     /// Only a typed structured note can omit attachment receipts entirely.
@@ -1534,12 +1552,15 @@ impl UploadedMixedNote {
         document: &MixedNoteDocument,
         uploaded: NoteDocumentUpload,
         attachments: Vec<UploadedMixedNoteAttachment>,
-        client_id: String,
-        source_id: String,
-        body_id: String,
-        summary_id: String,
-        created: u32,
+        identity: MixedNoteIdentity,
     ) -> Result<Self> {
+        let MixedNoteIdentity {
+            client_id,
+            source_id,
+            body_id,
+            summary_id,
+            created,
+        } = identity;
         let reserved_summary_id =
             (document.summary.is_some() || !summary_id.is_empty()).then_some(summary_id.as_str());
         validate_note_identity(
@@ -2043,11 +2064,13 @@ mod tests {
             doc,
             body_upload(doc),
             attachments,
-            "41700000000".into(),
-            SOURCE.into(),
-            BODY.into(),
-            SUMMARY.into(),
-            1_700_000_000,
+            MixedNoteIdentity {
+                client_id: "41700000000".into(),
+                source_id: SOURCE.into(),
+                body_id: BODY.into(),
+                summary_id: SUMMARY.into(),
+                created: 1_700_000_000,
+            },
         )
     }
 
@@ -2075,11 +2098,13 @@ mod tests {
             &document,
             body_upload(&different),
             Vec::new(),
-            "41700000000".into(),
-            SOURCE.into(),
-            BODY.into(),
-            SUMMARY.into(),
-            1_700_000_000,
+            MixedNoteIdentity {
+                client_id: "41700000000".into(),
+                source_id: SOURCE.into(),
+                body_id: BODY.into(),
+                summary_id: SUMMARY.into(),
+                created: 1_700_000_000,
+            },
         )
         .is_err());
         let note = bind_mixed(&document, Vec::new()).unwrap();
@@ -2297,11 +2322,13 @@ mod tests {
             &doc,
             body_upload(&doc),
             Vec::new(),
-            "41700000000".into(),
-            SOURCE.into(),
-            BODY.into(),
-            String::new(),
-            1_700_000_000,
+            MixedNoteIdentity {
+                client_id: "41700000000".into(),
+                source_id: SOURCE.into(),
+                body_id: BODY.into(),
+                summary_id: String::new(),
+                created: 1_700_000_000,
+            },
         )
         .unwrap();
         let wire = p::decode(
@@ -2407,11 +2434,13 @@ mod tests {
             &doc,
             body_upload(&doc),
             mixed_attachments(&doc),
-            "41700000000".into(),
-            SOURCE.into(),
-            FIRST_LOCATION_ID.into(),
-            SUMMARY.into(),
-            1_700_000_000,
+            MixedNoteIdentity {
+                client_id: "41700000000".into(),
+                source_id: SOURCE.into(),
+                body_id: FIRST_LOCATION_ID.into(),
+                summary_id: SUMMARY.into(),
+                created: 1_700_000_000,
+            },
         )
         .is_err());
         let mut blocks = (0..15)
@@ -2437,11 +2466,13 @@ mod tests {
             &doc,
             body_upload(&doc),
             Vec::new(),
-            "41700000000".into(),
-            SOURCE.into(),
-            BODY.into(),
-            String::new(),
-            1_700_000_000,
+            MixedNoteIdentity {
+                client_id: "41700000000".into(),
+                source_id: SOURCE.into(),
+                body_id: BODY.into(),
+                summary_id: String::new(),
+                created: 1_700_000_000,
+            },
         )
         .unwrap();
         let wire = p::decode(
@@ -2516,11 +2547,13 @@ mod tests {
             &checked,
             body_upload(&unchecked),
             Vec::new(),
-            "41700000000".into(),
-            SOURCE.into(),
-            BODY.into(),
-            SUMMARY.into(),
-            1_700_000_000,
+            MixedNoteIdentity {
+                client_id: "41700000000".into(),
+                source_id: SOURCE.into(),
+                body_id: BODY.into(),
+                summary_id: SUMMARY.into(),
+                created: 1_700_000_000,
+            },
         )
         .is_err());
         let note = bind_mixed(&checked, Vec::new()).unwrap();
@@ -2945,11 +2978,13 @@ mod tests {
             &doc,
             bad_body,
             mixed_attachments(&doc),
-            "41700000000".into(),
-            SOURCE.into(),
-            BODY.into(),
-            SUMMARY.into(),
-            1_700_000_000,
+            MixedNoteIdentity {
+                client_id: "41700000000".into(),
+                source_id: SOURCE.into(),
+                body_id: BODY.into(),
+                summary_id: SUMMARY.into(),
+                created: 1_700_000_000,
+            },
         )
         .is_err());
         assert!(UploadedMixedNoteAttachment::bind(
@@ -2985,11 +3020,13 @@ mod tests {
                 &source,
                 body_upload(&source),
                 receipts,
-                "41700000000".into(),
-                SOURCE.into(),
-                BODY.into(),
-                summary_id.into(),
-                1_700_000_000,
+                MixedNoteIdentity {
+                    client_id: "41700000000".into(),
+                    source_id: SOURCE.into(),
+                    body_id: BODY.into(),
+                    summary_id: summary_id.into(),
+                    created: 1_700_000_000,
+                },
             )
         };
         let mut incomplete = mixed_attachments(&source);

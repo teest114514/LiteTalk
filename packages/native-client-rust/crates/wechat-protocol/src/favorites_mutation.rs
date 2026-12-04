@@ -227,10 +227,12 @@ impl Write {
                     client_id,
                     own,
                     *created,
-                    1,
-                    &format!("<desc>{}</desc>", escape(text)),
-                    "",
-                    "",
+                    FavoriteXmlParts {
+                        kind: 1,
+                        header: &format!("<desc>{}</desc>", escape(text)),
+                        source_content: "",
+                        footer: "",
+                    },
                 )
             }
             Self::SaveLink {
@@ -251,10 +253,12 @@ impl Write {
                     client_id,
                     own,
                     *created,
-                    5,
-                    &format!("<title>{title}</title>"),
-                    &format!("<link>{address}</link>"),
-                    &format!("<weburlitem><pagetitle>{title}</pagetitle><clean_url>{address}</clean_url></weburlitem>"),
+                    FavoriteXmlParts {
+                        kind: 5,
+                        header: &format!("<title>{title}</title>"),
+                        source_content: &format!("<link>{address}</link>"),
+                        footer: &format!("<weburlitem><pagetitle>{title}</pagetitle><clean_url>{address}</clean_url></weburlitem>"),
+                    },
                 )
             }
         }
@@ -525,16 +529,26 @@ pub(super) fn add_note_request(
     ])
 }
 
+struct FavoriteXmlParts<'a> {
+    kind: u64,
+    header: &'a str,
+    source_content: &'a str,
+    footer: &'a str,
+}
+
 fn save_request(
     base: Vec<u8>,
     client_id: &str,
     own: &str,
     created: u32,
-    kind: u64,
-    header: &str,
-    source_content: &str,
-    footer: &str,
+    parts: FavoriteXmlParts<'_>,
 ) -> Result<Vec<u8>> {
+    let FavoriteXmlParts {
+        kind,
+        header,
+        source_content,
+        footer,
+    } = parts;
     ensure!(
         !client_id.is_empty()
             && client_id.len() <= 32

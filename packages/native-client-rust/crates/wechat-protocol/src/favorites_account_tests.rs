@@ -2400,11 +2400,13 @@ async fn favorites_mixed_registration_never_repeats_add_and_requires_both_media_
             )
             .unwrap(),
             vec![attachment],
-            "41700000000".into(),
-            "1".repeat(32),
-            "2".repeat(32),
-            "3".repeat(32),
-            1_700_000_000,
+            crate::favorites::MixedNoteIdentity {
+                client_id: "41700000000".into(),
+                source_id: "1".repeat(32),
+                body_id: "2".repeat(32),
+                summary_id: "3".repeat(32),
+                created: 1_700_000_000,
+            },
         )
         .unwrap()
     };
@@ -2521,11 +2523,13 @@ async fn favorites_structured_note_posts_once_and_reads_back_the_acknowledged_id
             )
             .unwrap(),
             Vec::new(),
-            "41700000000".into(),
-            source.clone(),
-            body.clone(),
-            summary.clone(),
-            1_700_000_000,
+            crate::favorites::MixedNoteIdentity {
+                client_id: "41700000000".into(),
+                source_id: source.clone(),
+                body_id: body.clone(),
+                summary_id: summary.clone(),
+                created: 1_700_000_000,
+            },
         )
         .unwrap();
         let content = if conflicting {
@@ -2659,11 +2663,13 @@ async fn favorites_location_only_note_registers_without_a_separate_asset_upload(
             )
             .unwrap(),
             Vec::new(),
-            "41700000000".into(),
-            source_id.clone(),
-            body_id.clone(),
-            String::new(),
-            1_700_000_000,
+            crate::favorites::MixedNoteIdentity {
+                client_id: "41700000000".into(),
+                source_id: source_id.clone(),
+                body_id: body_id.clone(),
+                summary_id: String::new(),
+                created: 1_700_000_000,
+            },
         )
         .unwrap()
     };

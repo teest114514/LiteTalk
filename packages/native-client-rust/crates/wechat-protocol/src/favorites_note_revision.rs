@@ -1477,66 +1477,24 @@ fn canonical_divider_body(html: &[u8]) -> bool {
     parse(&wrapped).is_ok_and(|document| is_dividers(document.root_element(), &wrapped))
 }
 
-fn parse_owned_shape<'a>(
-    prior: &'a Detail,
-    owner: &str,
-    allow_summaryless_body_only: bool,
-    retain_authored_voice: bool,
-) -> Result<(&'a str, Shape)> {
-    validate_note_owner(owner)?;
-    ensure!(
-        prior.id != 0 && !prior.deleted && (1..=MAX_XML).contains(&prior.content.len()),
-        "Unsupported favorite note revision"
-    );
-    let xml = std::str::from_utf8(&prior.content)?;
-    let doc = parse(xml)?;
-    let root = doc.root_element();
-    ensure!(
-        root.has_tag_name("favitem")
-            && root.attribute("type") == Some("18")
-            && root.attribute("version").is_none()
-            && root.descendants().filter(Node::is_element).all(|node| {
-                node.tag_name().namespace().is_none()
-                    && node.attributes().all(|attr| attr.namespace().is_none())
-            }),
-        "Unsupported legacy favorite note XML"
-    );
-    let version_node = required(root, "version")?;
-    let version = canonical_positive(scalar(version_node)?)?;
-    ensure!(version < u32::MAX, "Favorite edit version exhausted");
-    let source = required(root, "source")?;
-    let source_id = source
-        .attribute("sourceid")
-        .filter(|id| is_hex_id(id))
-        .ok_or_else(|| anyhow!("Missing owned favorite source ID"))?;
-    ensure!(
-        source.attribute("sourcetype") == Some("6")
-            && scalar(required(source, "fromusr")?)? == owner,
-        "Favorite note is not owned by this account"
-    );
-    if let Some(to) = single(source, "tousr")? {
-        ensure!(
-            scalar(to)? == owner,
-            "Favorite note has another source recipient"
-        );
-    }
-    canonical_positive(scalar(required(source, "createtime")?)?)?;
-    let device_node = single(root, "deviceid")?;
-    let description_insert_at = device_node.map_or(source.range().start, |device| {
-        device.range().start.min(source.range().start)
-    });
-    let device_value = device_node
-        .map(|node| {
-            let encoded = scalar(node)?;
-            let raw = STANDARD.decode(encoded)?;
-            ensure!(
-                raw.len() == 16 && STANDARD.encode(&raw) == encoded,
-                "Unsupported favorite device encoding"
-            );
-            content_range(xml, node)
-        })
-        .transpose()?;
+struct OwnedNoteRows<'a, 'input> {
+    ids: BTreeSet<String>,
+    body: Node<'a, 'input>,
+    body_id: Range<usize>,
+    summary: Option<(Node<'a, 'input>, Range<usize>)>,
+    media: Vec<OldMedia>,
+    datalist_count: Option<Range<usize>>,
+    datalist_end: usize,
+    canonical_link_summary_order: bool,
+}
 
+fn parse_owned_rows<'a, 'input>(
+    xml: &str,
+    root: Node<'a, 'input>,
+    source_id: &str,
+    mut canonical_link_summary_order: bool,
+    retain_authored_voice: bool,
+) -> Result<OwnedNoteRows<'a, 'input>> {
     let mut ids = BTreeSet::from([source_id.to_owned()]);
     let mut roles = BTreeSet::new();
     let mut body = None;
@@ -1545,7 +1503,6 @@ fn parse_owned_shape<'a>(
     let datalist = required(root, "datalist")?;
     let mut row_count = 0;
     let mut location_count = 0;
-    let mut canonical_link_summary_order = version_node.range().end <= description_insert_at;
     for row in datalist.children().filter(Node::is_element) {
         row_count += 1;
         ensure!(
@@ -1647,6 +1604,94 @@ fn parse_owned_shape<'a>(
         media.len() <= MAX_ASSETS,
         "Too many prior favorite attachments"
     );
+    Ok(OwnedNoteRows {
+        ids,
+        body,
+        body_id,
+        summary,
+        media,
+        datalist_count,
+        datalist_end,
+        canonical_link_summary_order,
+    })
+}
+
+fn parse_owned_shape<'a>(
+    prior: &'a Detail,
+    owner: &str,
+    allow_summaryless_body_only: bool,
+    retain_authored_voice: bool,
+) -> Result<(&'a str, Shape)> {
+    validate_note_owner(owner)?;
+    ensure!(
+        prior.id != 0 && !prior.deleted && (1..=MAX_XML).contains(&prior.content.len()),
+        "Unsupported favorite note revision"
+    );
+    let xml = std::str::from_utf8(&prior.content)?;
+    let doc = parse(xml)?;
+    let root = doc.root_element();
+    ensure!(
+        root.has_tag_name("favitem")
+            && root.attribute("type") == Some("18")
+            && root.attribute("version").is_none()
+            && root.descendants().filter(Node::is_element).all(|node| {
+                node.tag_name().namespace().is_none()
+                    && node.attributes().all(|attr| attr.namespace().is_none())
+            }),
+        "Unsupported legacy favorite note XML"
+    );
+    let version_node = required(root, "version")?;
+    let version = canonical_positive(scalar(version_node)?)?;
+    ensure!(version < u32::MAX, "Favorite edit version exhausted");
+    let source = required(root, "source")?;
+    let source_id = source
+        .attribute("sourceid")
+        .filter(|id| is_hex_id(id))
+        .ok_or_else(|| anyhow!("Missing owned favorite source ID"))?;
+    ensure!(
+        source.attribute("sourcetype") == Some("6")
+            && scalar(required(source, "fromusr")?)? == owner,
+        "Favorite note is not owned by this account"
+    );
+    if let Some(to) = single(source, "tousr")? {
+        ensure!(
+            scalar(to)? == owner,
+            "Favorite note has another source recipient"
+        );
+    }
+    canonical_positive(scalar(required(source, "createtime")?)?)?;
+    let device_node = single(root, "deviceid")?;
+    let description_insert_at = device_node.map_or(source.range().start, |device| {
+        device.range().start.min(source.range().start)
+    });
+    let device_value = device_node
+        .map(|node| {
+            let encoded = scalar(node)?;
+            let raw = STANDARD.decode(encoded)?;
+            ensure!(
+                raw.len() == 16 && STANDARD.encode(&raw) == encoded,
+                "Unsupported favorite device encoding"
+            );
+            content_range(xml, node)
+        })
+        .transpose()?;
+
+    let OwnedNoteRows {
+        ids,
+        body,
+        body_id,
+        summary,
+        media,
+        datalist_count,
+        datalist_end,
+        mut canonical_link_summary_order,
+    } = parse_owned_rows(
+        xml,
+        root,
+        source_id,
+        version_node.range().end <= description_insert_at,
+        retain_authored_voice,
+    )?;
     ensure!(
         body.children().filter(Node::is_element).all(|node| {
             let name = node.tag_name().name();

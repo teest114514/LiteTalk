@@ -753,6 +753,276 @@ async fn read_exact_bounded(
     Ok(())
 }
 
+fn kv<'a>(key: &'static [u8], value: &'a [u8]) -> SnsCdnKvEntry<'a> {
+    SnsCdnKvEntry { key, value }
+}
+
+fn upload_header(
+    config: &CdnConfig,
+    request: &SnsUploadRequest,
+    upload_key: &SnsCdnUploadKey,
+    uin32: u32,
+    declared_u32: u32,
+) -> Result<Vec<u8>> {
+    let mut task_id_bytes = crypto::random::<8>()?;
+    let numeric_task_id = u64::from_le_bytes(task_id_bytes).max(1);
+    task_id_bytes.zeroize();
+
+    let seq = next_sns_seq();
+    let raw_file_md5 = hex::encode(crypto::md5(&request.data));
+    let file_crc = adler32_zero(&request.data);
+
+    let ver_s = config.version.to_string();
+    let uin_s = config.uin.to_string();
+    let seq_s = seq.to_string();
+    let client_ver_s = config.client_version.to_string();
+    let filetype_s = request.file_type.to_string();
+    let taskid_s = numeric_task_id.to_string();
+    let total_s = declared_u32.to_string();
+    let raw_total_s = request.data.len().to_string();
+    let apptype_s = request.app_type.to_string();
+    let file_crc_s = file_crc.to_string();
+    let (prov_s, city_s, isp_s) = match config.location {
+        Some(loc) => (
+            loc.province.to_string(),
+            loc.city.to_string(),
+            loc.isp.to_string(),
+        ),
+        None => ("0".into(), "0".into(), "0".into()),
+    };
+
+    let mut thumb_wire: Vec<u8> = Vec::new();
+    let mut thumb_total_s = String::new();
+    let mut thumb_raw_s = String::new();
+    let mut thumb_md5_s = String::new();
+    let mut thumb_crc_s = String::new();
+    let mut thumb_ft_s = String::new();
+    if let Some(thumb) = &request.thumb_data {
+        thumb_raw_s = thumb.len().to_string();
+        thumb_md5_s = hex::encode(crypto::md5(thumb));
+        thumb_wire = match request.file_mode {
+            SnsCdnFileMode::Plaintext => thumb.clone(),
+            SnsCdnFileMode::Aes128Ecb => {
+                crypto::aes_128_ecb_encrypt(upload_key.key_bytes(), thumb)?
+            }
+        };
+        thumb_total_s = thumb_wire.len().to_string();
+        thumb_crc_s = adler32_zero(&thumb_wire).to_string();
+        if let Some(ft) = request.thumb_file_type {
+            thumb_ft_s = ft.to_string();
+        }
+    }
+
+    let mut width_s = String::new();
+    let mut height_s = String::new();
+    if let Some((w, h)) = request.image_dimensions {
+        width_s = w.to_string();
+        height_s = h.to_string();
+    }
+
+    let has_thumb_val: &[u8] = if request.thumb_data.is_some() {
+        b"1"
+    } else {
+        b"0"
+    };
+
+    let mut entries: Vec<SnsCdnKvEntry<'_>> = Vec::with_capacity(48);
+    // PacketCtor (0x04f81554)
+    entries.extend([
+        kv(b"ver", ver_s.as_bytes()),
+        kv(b"weixinnum", uin_s.as_bytes()),
+        kv(b"province", prov_s.as_bytes()),
+        kv(b"city", city_s.as_bytes()),
+        kv(b"isp", isp_s.as_bytes()),
+        kv(b"seq", seq_s.as_bytes()),
+        kv(b"clientversion", client_ver_s.as_bytes()),
+        kv(b"clientostype", config.client_os_type.as_bytes()),
+        kv(b"authkey", &config.auth_key),
+        kv(b"nettype", b"1"),
+        kv(b"acceptdupack", b"1"),
+    ]);
+    // PackCommonHeader (0x05021a14)
+    entries.extend([
+        kv(b"rsaver", request.rsa_key.version.as_bytes()),
+        kv(b"rsavalue", upload_key.rsa_value()),
+    ]);
+    if let Some(sig) = request
+        .wx_msg_signature
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        entries.push(kv(b"wxmsgsignature", sig.as_bytes()));
+    }
+    entries.extend([
+        kv(b"filetype", filetype_s.as_bytes()),
+        kv(b"wxchattype", b"0"),
+        kv(b"taskid", taskid_s.as_bytes()),
+        kv(b"totalsize", total_s.as_bytes()),
+        kv(b"rawtotalsize", raw_total_s.as_bytes()),
+        kv(b"lastretcode", b"0"),
+        kv(b"cli-quic-flag", b"0"),
+        kv(b"hasthumb", has_thumb_val),
+        kv(b"touser", b""),
+        kv(b"compresstype", b"0"),
+        kv(b"enablehit", b"1"),
+        kv(b"existancecheck", b"0"),
+        kv(b"apptype", apptype_s.as_bytes()),
+        kv(b"filekey", request.task_id.as_bytes()),
+        kv(b"offset", b"0"),
+    ]);
+    // PackThumbHeader (0x05022f90)
+    if request.thumb_data.is_some() {
+        entries.push(kv(b"thumbtotalsize", thumb_total_s.as_bytes()));
+        entries.push(kv(b"rawthumbsize", thumb_raw_s.as_bytes()));
+        entries.push(kv(b"rawthumbmd5", thumb_md5_s.as_bytes()));
+        if request.thumb_file_type.is_some() {
+            entries.push(kv(b"thumbfiletype", thumb_ft_s.as_bytes()));
+        }
+        let crc_key: &[u8] = match request.file_mode {
+            SnsCdnFileMode::Plaintext => b"thumbcrc",
+            SnsCdnFileMode::Aes128Ecb => b"encthumbcrc",
+        };
+        entries.push(kv(crc_key, thumb_crc_s.as_bytes()));
+        entries.push(kv(b"thumbdata", &thumb_wire));
+    }
+    // PackImageHeader (0x050236a8)
+    if request.image_dimensions.is_some() {
+        entries.push(kv(b"imgheight", height_s.as_bytes()));
+        entries.push(kv(b"imgwidth", width_s.as_bytes()));
+    }
+    // PackVideoHeader (0x05023d9c)
+    entries.extend([
+        kv(b"largesvideo", b"0"),
+        kv(b"sourceflag", b"0"),
+        kv(b"advideoflag", b"0"),
+    ]);
+    // PackDataHeader (0x05024350) metadata
+    entries.extend([
+        kv(b"filemd5", raw_file_md5.as_bytes()),
+        kv(b"rawfilemd5", raw_file_md5.as_bytes()),
+        kv(b"filecrc", file_crc_s.as_bytes()),
+    ]);
+    // PackFormatHeader (0x05024634)
+    entries.extend([
+        kv(b"file_format", b"0"),
+        kv(b"mid_format", b"0"),
+        kv(b"setofpicformat", b""),
+    ]);
+
+    frame_upload_header(&entries, request.header_selector, uin32, declared_u32)
+}
+
+fn frame_upload_header(
+    entries: &[SnsCdnKvEntry<'_>],
+    selector: u16,
+    uin32: u32,
+    declared_u32: u32,
+) -> Result<Vec<u8>> {
+    let mut kv_prefix = encode_sns_kv(entries)?;
+    // Streamed "filedata" KV entry MUST be last so raw/encrypted file chunks immediately follow.
+    kv_prefix.extend_from_slice(&(8u32).to_be_bytes());
+    kv_prefix.extend_from_slice(b"filedata");
+    kv_prefix.extend_from_slice(&declared_u32.to_be_bytes());
+    ensure!(
+        kv_prefix.len() <= MAX_SNS_KV_HEADER_BYTES,
+        "SNS CDN KV header exceeds local budget"
+    );
+
+    let total_body_len = kv_prefix
+        .len()
+        .checked_add(declared_u32 as usize)
+        .ok_or_else(|| anyhow::anyhow!("SNS CDN body size overflow"))?;
+    let header = SnsCdnHeader::new(selector, uin32, total_body_len)?;
+    let mut header_and_kv = Vec::with_capacity(SNS_CDN_HEADER_BYTES + kv_prefix.len());
+    header_and_kv.extend_from_slice(&header.encode());
+    header_and_kv.extend_from_slice(&kv_prefix);
+
+    Ok(header_and_kv)
+}
+
+async fn read_upload_receipt(
+    stream: &mut dyn AsyncByteStream,
+    clock: &dyn Clock,
+    deadline_ms: u64,
+    declared_total: u64,
+    thumb_required: bool,
+) -> Result<SnsUploadReceipt> {
+    let mut max_received: u64 = 0;
+    let mut file_url: Option<String> = None;
+    let mut thumb_url: Option<String> = None;
+    let mut ext_md5: Option<String> = None;
+    let mut biz_rsp_payload: Option<Vec<u8>> = None;
+
+    for _ in 0..MAX_SNS_RESPONSE_FRAMES {
+        let mut reply_hdr_bytes = [0u8; SNS_CDN_HEADER_BYTES];
+        read_exact_bounded(stream, &mut reply_hdr_bytes, clock, deadline_ms).await?;
+        let reply_hdr = SnsCdnHeader::decode(&reply_hdr_bytes)
+            .map_err(|e| e.context(SnsUploadError::InvalidResponse))?;
+        ensure!(
+            reply_hdr.body_len() <= MAX_SNS_RESPONSE_BYTES,
+            SnsUploadError::InvalidResponse
+        );
+        let mut reply_body = vec![0u8; reply_hdr.body_len()];
+        if !reply_body.is_empty() {
+            read_exact_bounded(stream, &mut reply_body, clock, deadline_ms).await?;
+        }
+
+        let response = SnsCdnUploadResponse::decode(&reply_body)
+            .map_err(|e| e.context(SnsUploadError::InvalidResponse))?;
+        if response.return_code() != 0 {
+            return Err(SnsUploadError::ServerRejected(response.return_code()).into());
+        }
+        if response.control_pending() {
+            return Err(SnsUploadError::ControlSignal.into());
+        }
+        if let Some(received) = response.received_bytes() {
+            ensure!(received <= declared_total, SnsUploadError::InvalidResponse);
+            max_received = max_received.max(received);
+        }
+        if let Some(raw_url) = response.file_url().filter(|v| !v.is_empty()) {
+            file_url = Some(
+                validate_returned_locator(raw_url)
+                    .map_err(|e| e.context(SnsUploadError::InvalidResponse))?,
+            );
+        }
+        if let Some(raw_thumb) = response.thumbnail_url().filter(|v| !v.is_empty()) {
+            thumb_url = Some(
+                validate_returned_locator(raw_thumb)
+                    .map_err(|e| e.context(SnsUploadError::InvalidResponse))?,
+            );
+        }
+        if let Some(raw_md5) = response.ext_md5.filter(|v| !v.is_empty()) {
+            ext_md5 = Some(
+                std::str::from_utf8(raw_md5)
+                    .map(str::to_owned)
+                    .map_err(|e| anyhow::Error::from(e).context(SnsUploadError::InvalidResponse))?,
+            );
+        }
+        if let Some(payload) = response.biz_rsp_payload.filter(|v| !v.is_empty()) {
+            biz_rsp_payload = Some(payload.to_vec());
+        }
+
+        if let Some(resolved_file_url) = file_url
+            .as_ref()
+            .filter(|_| !thumb_required || thumb_url.is_some())
+        {
+            return Ok(SnsUploadReceipt {
+                file_url: resolved_file_url.clone(),
+                thumb_url,
+                received_bytes: if max_received > 0 {
+                    max_received
+                } else {
+                    declared_total
+                },
+                ext_md5,
+                biz_rsp_payload,
+            });
+        }
+    }
+
+    Err(SnsUploadError::Incomplete.into())
+}
+
 /// Upload one prepared image or video asset to a validated normal-domain SNS
 /// CDN route using the confirmed streaming 25-byte `0xAB` frame + KV protocol.
 ///
@@ -803,296 +1073,7 @@ pub async fn upload_sns_media_async(
     };
 
     let result = async {
-        let mut task_id_bytes = crypto::random::<8>()?;
-        let numeric_task_id = u64::from_le_bytes(task_id_bytes).max(1);
-        task_id_bytes.zeroize();
-
-        let seq = next_sns_seq();
-        let raw_file_md5 = hex::encode(crypto::md5(&request.data));
-        let file_crc = adler32_zero(&request.data);
-
-        let ver_s = config.version.to_string();
-        let uin_s = config.uin.to_string();
-        let seq_s = seq.to_string();
-        let client_ver_s = config.client_version.to_string();
-        let filetype_s = request.file_type.to_string();
-        let taskid_s = numeric_task_id.to_string();
-        let total_s = declared_total.to_string();
-        let raw_total_s = raw_total.to_string();
-        let apptype_s = request.app_type.to_string();
-        let file_crc_s = file_crc.to_string();
-        let (prov_s, city_s, isp_s) = match config.location {
-            Some(loc) => (
-                loc.province.to_string(),
-                loc.city.to_string(),
-                loc.isp.to_string(),
-            ),
-            None => ("0".into(), "0".into(), "0".into()),
-        };
-
-        let mut thumb_wire: Vec<u8> = Vec::new();
-        let mut thumb_total_s = String::new();
-        let mut thumb_raw_s = String::new();
-        let mut thumb_md5_s = String::new();
-        let mut thumb_crc_s = String::new();
-        let mut thumb_ft_s = String::new();
-        if let Some(thumb) = &request.thumb_data {
-            thumb_raw_s = thumb.len().to_string();
-            thumb_md5_s = hex::encode(crypto::md5(thumb));
-            thumb_wire = match request.file_mode {
-                SnsCdnFileMode::Plaintext => thumb.clone(),
-                SnsCdnFileMode::Aes128Ecb => {
-                    crypto::aes_128_ecb_encrypt(upload_key.key_bytes(), thumb)?
-                }
-            };
-            thumb_total_s = thumb_wire.len().to_string();
-            thumb_crc_s = adler32_zero(&thumb_wire).to_string();
-            if let Some(ft) = request.thumb_file_type {
-                thumb_ft_s = ft.to_string();
-            }
-        }
-
-        let mut width_s = String::new();
-        let mut height_s = String::new();
-        if let Some((w, h)) = request.image_dimensions {
-            width_s = w.to_string();
-            height_s = h.to_string();
-        }
-
-        let has_thumb_val: &[u8] = if request.thumb_data.is_some() {
-            b"1"
-        } else {
-            b"0"
-        };
-
-        let mut entries: Vec<SnsCdnKvEntry<'_>> = Vec::with_capacity(48);
-        // PacketCtor (0x04f81554)
-        entries.push(SnsCdnKvEntry {
-            key: b"ver",
-            value: ver_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"weixinnum",
-            value: uin_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"province",
-            value: prov_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"city",
-            value: city_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"isp",
-            value: isp_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"seq",
-            value: seq_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"clientversion",
-            value: client_ver_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"clientostype",
-            value: config.client_os_type.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"authkey",
-            value: &config.auth_key,
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"nettype",
-            value: b"1",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"acceptdupack",
-            value: b"1",
-        });
-        // PackCommonHeader (0x05021a14)
-        entries.push(SnsCdnKvEntry {
-            key: b"rsaver",
-            value: request.rsa_key.version.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"rsavalue",
-            value: upload_key.rsa_value(),
-        });
-        if let Some(sig) = request
-            .wx_msg_signature
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            entries.push(SnsCdnKvEntry {
-                key: b"wxmsgsignature",
-                value: sig.as_bytes(),
-            });
-        }
-        entries.push(SnsCdnKvEntry {
-            key: b"filetype",
-            value: filetype_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"wxchattype",
-            value: b"0",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"taskid",
-            value: taskid_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"totalsize",
-            value: total_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"rawtotalsize",
-            value: raw_total_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"lastretcode",
-            value: b"0",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"cli-quic-flag",
-            value: b"0",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"hasthumb",
-            value: has_thumb_val,
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"touser",
-            value: b"",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"compresstype",
-            value: b"0",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"enablehit",
-            value: b"1",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"existancecheck",
-            value: b"0",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"apptype",
-            value: apptype_s.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"filekey",
-            value: request.task_id.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"offset",
-            value: b"0",
-        });
-        // PackThumbHeader (0x05022f90)
-        if request.thumb_data.is_some() {
-            entries.push(SnsCdnKvEntry {
-                key: b"thumbtotalsize",
-                value: thumb_total_s.as_bytes(),
-            });
-            entries.push(SnsCdnKvEntry {
-                key: b"rawthumbsize",
-                value: thumb_raw_s.as_bytes(),
-            });
-            entries.push(SnsCdnKvEntry {
-                key: b"rawthumbmd5",
-                value: thumb_md5_s.as_bytes(),
-            });
-            if request.thumb_file_type.is_some() {
-                entries.push(SnsCdnKvEntry {
-                    key: b"thumbfiletype",
-                    value: thumb_ft_s.as_bytes(),
-                });
-            }
-            let crc_key: &[u8] = match request.file_mode {
-                SnsCdnFileMode::Plaintext => b"thumbcrc",
-                SnsCdnFileMode::Aes128Ecb => b"encthumbcrc",
-            };
-            entries.push(SnsCdnKvEntry {
-                key: crc_key,
-                value: thumb_crc_s.as_bytes(),
-            });
-            entries.push(SnsCdnKvEntry {
-                key: b"thumbdata",
-                value: &thumb_wire,
-            });
-        }
-        // PackImageHeader (0x050236a8)
-        if request.image_dimensions.is_some() {
-            entries.push(SnsCdnKvEntry {
-                key: b"imgheight",
-                value: height_s.as_bytes(),
-            });
-            entries.push(SnsCdnKvEntry {
-                key: b"imgwidth",
-                value: width_s.as_bytes(),
-            });
-        }
-        // PackVideoHeader (0x05023d9c)
-        entries.push(SnsCdnKvEntry {
-            key: b"largesvideo",
-            value: b"0",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"sourceflag",
-            value: b"0",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"advideoflag",
-            value: b"0",
-        });
-        // PackDataHeader (0x05024350) metadata
-        entries.push(SnsCdnKvEntry {
-            key: b"filemd5",
-            value: raw_file_md5.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"rawfilemd5",
-            value: raw_file_md5.as_bytes(),
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"filecrc",
-            value: file_crc_s.as_bytes(),
-        });
-        // PackFormatHeader (0x05024634)
-        entries.push(SnsCdnKvEntry {
-            key: b"file_format",
-            value: b"0",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"mid_format",
-            value: b"0",
-        });
-        entries.push(SnsCdnKvEntry {
-            key: b"setofpicformat",
-            value: b"",
-        });
-
-        let mut kv_prefix = encode_sns_kv(&entries)?;
-        // Streamed "filedata" KV entry MUST be last so raw/encrypted file chunks immediately follow.
-        kv_prefix.extend_from_slice(&(8u32).to_be_bytes());
-        kv_prefix.extend_from_slice(b"filedata");
-        kv_prefix.extend_from_slice(&declared_u32.to_be_bytes());
-        ensure!(
-            kv_prefix.len() <= MAX_SNS_KV_HEADER_BYTES,
-            "SNS CDN KV header exceeds local budget"
-        );
-
-        let total_body_len = kv_prefix
-            .len()
-            .checked_add(declared_total as usize)
-            .ok_or_else(|| anyhow::anyhow!("SNS CDN body size overflow"))?;
-        let header = SnsCdnHeader::new(request.header_selector, uin32, total_body_len)?;
-        let mut header_and_kv = Vec::with_capacity(SNS_CDN_HEADER_BYTES + kv_prefix.len());
-        header_and_kv.extend_from_slice(&header.encode());
-        header_and_kv.extend_from_slice(&kv_prefix);
-
+        let header_and_kv = upload_header(config, request, &upload_key, uin32, declared_u32)?;
         let deadline_ms = clock
             .monotonic_ms()
             .saturating_add(request.timeout.as_millis().min(u128::from(u64::MAX)) as u64);
@@ -1131,82 +1112,14 @@ pub async fn upload_sns_media_async(
         }
         ensure!(wire_offset == declared_total, SnsUploadError::Incomplete);
 
-        let mut max_received: u64 = 0;
-        let mut file_url: Option<String> = None;
-        let mut thumb_url: Option<String> = None;
-        let mut ext_md5: Option<String> = None;
-        let mut biz_rsp_payload: Option<Vec<u8>> = None;
-
-        for _ in 0..MAX_SNS_RESPONSE_FRAMES {
-            let mut reply_hdr_bytes = [0u8; SNS_CDN_HEADER_BYTES];
-            read_exact_bounded(stream.as_mut(), &mut reply_hdr_bytes, clock, deadline_ms).await?;
-            let reply_hdr = SnsCdnHeader::decode(&reply_hdr_bytes)
-                .map_err(|e| e.context(SnsUploadError::InvalidResponse))?;
-            ensure!(
-                reply_hdr.body_len() <= MAX_SNS_RESPONSE_BYTES,
-                SnsUploadError::InvalidResponse
-            );
-            let mut reply_body = vec![0u8; reply_hdr.body_len()];
-            if !reply_body.is_empty() {
-                read_exact_bounded(stream.as_mut(), &mut reply_body, clock, deadline_ms).await?;
-            }
-
-            let response = SnsCdnUploadResponse::decode(&reply_body)
-                .map_err(|e| e.context(SnsUploadError::InvalidResponse))?;
-            if response.return_code() != 0 {
-                return Err(SnsUploadError::ServerRejected(response.return_code()).into());
-            }
-            if response.control_pending() {
-                return Err(SnsUploadError::ControlSignal.into());
-            }
-            if let Some(received) = response.received_bytes() {
-                ensure!(received <= declared_total, SnsUploadError::InvalidResponse);
-                max_received = max_received.max(received);
-            }
-            if let Some(raw_url) = response.file_url().filter(|v| !v.is_empty()) {
-                file_url = Some(
-                    validate_returned_locator(raw_url)
-                        .map_err(|e| e.context(SnsUploadError::InvalidResponse))?,
-                );
-            }
-            if let Some(raw_thumb) = response.thumbnail_url().filter(|v| !v.is_empty()) {
-                thumb_url = Some(
-                    validate_returned_locator(raw_thumb)
-                        .map_err(|e| e.context(SnsUploadError::InvalidResponse))?,
-                );
-            }
-            if let Some(raw_md5) = response.ext_md5.filter(|v| !v.is_empty()) {
-                ext_md5 = Some(
-                    std::str::from_utf8(raw_md5)
-                        .map(str::to_owned)
-                        .map_err(|e| {
-                            anyhow::Error::from(e).context(SnsUploadError::InvalidResponse)
-                        })?,
-                );
-            }
-            if let Some(payload) = response.biz_rsp_payload.filter(|v| !v.is_empty()) {
-                biz_rsp_payload = Some(payload.to_vec());
-            }
-
-            if let Some(resolved_file_url) = file_url
-                .as_ref()
-                .filter(|_| !thumb_required || thumb_url.is_some())
-            {
-                return Ok(SnsUploadReceipt {
-                    file_url: resolved_file_url.clone(),
-                    thumb_url,
-                    received_bytes: if max_received > 0 {
-                        max_received
-                    } else {
-                        declared_total
-                    },
-                    ext_md5,
-                    biz_rsp_payload,
-                });
-            }
-        }
-
-        Err(SnsUploadError::Incomplete.into())
+        read_upload_receipt(
+            stream.as_mut(),
+            clock,
+            deadline_ms,
+            declared_total,
+            thumb_required,
+        )
+        .await
     }
     .await;
 

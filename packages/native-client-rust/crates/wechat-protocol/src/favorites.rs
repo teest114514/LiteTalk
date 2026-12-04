@@ -25,10 +25,10 @@ mod note;
 pub(crate) use note::favorite_pdf_bytes;
 pub use note::{
     valid_favorite_pdf_name, FavoriteDirectChatMediaSource, FavoriteNoteLocation, MixedNoteBlock,
-    MixedNoteDocument, MixedNoteMediaFormat, MixedNoteMediaKind, MixedNoteMediaRef,
-    MixedNoteOriginalUpload, MixedNoteThumbnailUpload, NoteDocumentUpload, NoteRegistration,
-    TextNoteDocument, UploadedFavoriteChatMedia, UploadedMixedNote, UploadedMixedNoteAttachment,
-    UploadedTextNote,
+    MixedNoteDocument, MixedNoteIdentity, MixedNoteMediaFormat, MixedNoteMediaKind,
+    MixedNoteMediaRef, MixedNoteOriginalUpload, MixedNoteThumbnailUpload, NoteDocumentUpload,
+    NoteRegistration, TextNoteDocument, UploadedFavoriteChatMedia, UploadedMixedNote,
+    UploadedMixedNoteAttachment, UploadedTextNote,
 };
 
 #[path = "favorites_note_revision.rs"]

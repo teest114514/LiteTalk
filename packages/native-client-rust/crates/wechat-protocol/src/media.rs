@@ -2388,14 +2388,7 @@ impl<'a> DownloadState<'a> {
         (path, fields)
     }
 
-    fn accept_reply_plaintext(
-        &mut self,
-        sequence: u32,
-        reply: &CdnFields,
-    ) -> Result<(usize, bool)> {
-        let requested_end = self.requested_end();
-        let code = integer(reply, "retcode")?;
-        ServiceRejected::check_wide(Service::CdnDownload, code)?;
+    fn check_reply_representation(&mut self, reply: &CdnFields) -> Result<bool> {
         let response_digest = reply
             .get("rawfilemd5")
             .and_then(|v| std::str::from_utf8(v).ok())
@@ -2484,6 +2477,18 @@ impl<'a> DownloadState<'a> {
                 anyhow::bail!("media_integrity_failed");
             }
         }
+        Ok(server_selected)
+    }
+
+    fn accept_reply_plaintext(
+        &mut self,
+        sequence: u32,
+        reply: &CdnFields,
+    ) -> Result<(usize, bool)> {
+        let requested_end = self.requested_end();
+        let code = integer(reply, "retcode")?;
+        ServiceRejected::check_wide(Service::CdnDownload, code)?;
+        let server_selected = self.check_reply_representation(reply)?;
         if self.strict_transfer || reply.contains_key("seq") {
             ensure!(
                 integer(reply, "seq")? == i64::from(sequence),

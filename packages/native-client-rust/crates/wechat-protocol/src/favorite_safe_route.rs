@@ -254,6 +254,51 @@ fn decode_for(
     )
 }
 
+fn select_route_rule(table: &[p::Field], expected: [u32; 4]) -> Result<(u32, [u32; 4])> {
+    let mut winner = None::<(i32, u32, [u32; 4], bool)>;
+    for encoded in rows(table, 8, 512)? {
+        let rule = p::decode(encoded)?;
+        ensure!(
+            rule.iter().all(|f| (1..=6).contains(&f.number)),
+            "Extended favorite safe rule is unsupported"
+        );
+        let priority = number(&rule, 1)? as i32;
+        let predicates = [
+            optional_number(&rule, 2)?,
+            optional_number(&rule, 3)?,
+            optional_number(&rule, 4)?,
+            optional_number(&rule, 5)?,
+        ];
+        let config_id = number(&rule, 6)?;
+        ensure!(config_id != 0, "Invalid favorite safe route target");
+        if !predicates
+            .into_iter()
+            .zip(expected)
+            .all(|(option, actual)| option == 0 || option == actual)
+        {
+            continue;
+        }
+        match winner {
+            Some((best, id, matched, _)) if best == priority => {
+                winner = Some((best, id, matched, true))
+            }
+            Some((best, ..)) if best < priority => {}
+            _ => winner = Some((priority, config_id, predicates, false)),
+        }
+    }
+    let (_, config_id, predicates, ambiguous) =
+        winner.ok_or_else(|| anyhow::anyhow!("No matching favorite safe route"))?;
+    ensure!(!ambiguous, "Ambiguous favorite safe route priority");
+    // A protocol wildcard alone is not evidence that this account was
+    // offered the supported classic profile rather than an alternate family.
+    ensure!(
+        predicates[0] == expected[0],
+        "No explicit classic favorite profile"
+    );
+
+    Ok((config_id, predicates))
+}
+
 fn decode_for_tracked(
     raw: &[u8],
     account: &AccountState,
@@ -356,47 +401,7 @@ fn decode_for_tracked(
     }
 
     *stage = FavoriteHtmlRouteCheck::RuleSelection;
-    let mut winner = None::<(i32, u32, [u32; 4], bool)>;
-    for encoded in rows(&table, 8, 512)? {
-        let rule = p::decode(encoded)?;
-        ensure!(
-            rule.iter().all(|f| (1..=6).contains(&f.number)),
-            "Extended favorite safe rule is unsupported"
-        );
-        let priority = number(&rule, 1)? as i32;
-        let predicates = [
-            optional_number(&rule, 2)?,
-            optional_number(&rule, 3)?,
-            optional_number(&rule, 4)?,
-            optional_number(&rule, 5)?,
-        ];
-        let config_id = number(&rule, 6)?;
-        ensure!(config_id != 0, "Invalid favorite safe route target");
-        if !predicates
-            .into_iter()
-            .zip(expected)
-            .all(|(option, actual)| option == 0 || option == actual)
-        {
-            continue;
-        }
-        match winner {
-            Some((best, id, matched, _)) if best == priority => {
-                winner = Some((best, id, matched, true))
-            }
-            Some((best, ..)) if best < priority => {}
-            _ => winner = Some((priority, config_id, predicates, false)),
-        }
-    }
-    let (_, config_id, predicates, ambiguous) =
-        winner.ok_or_else(|| anyhow::anyhow!("No matching favorite safe route"))?;
-    ensure!(!ambiguous, "Ambiguous favorite safe route priority");
-    // A protocol wildcard alone is not evidence that this account was
-    // offered the supported classic profile rather than an alternate family.
-    ensure!(
-        predicates[0] == expected[0],
-        "No explicit classic favorite profile"
-    );
-
+    let (config_id, predicates) = select_route_rule(&table, expected)?;
     let mut configs = BTreeMap::new();
     for encoded in rows(&table, 7, 64)? {
         let config = p::decode(encoded)?;
