@@ -481,6 +481,11 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                 if let Some(ids) = &mentions {
                     row["mentionIDs"] = json!(ids);
                 }
+                // A replay of a previously public fallback may now be restricted.
+                // Persist a negative decision even when the display reverts to a placeholder.
+                if row["applicationMessage"]["subtype"].as_u64().and_then(|n|u32::try_from(n).ok()).is_some_and(forward_app::public_fallback){
+                    row["forwardAppType"]=json!(if row["applicationMessage"]["placeholder"]==false {message_projection::permitted_app_type(&msg,account).unwrap_or(0)}else{0});
+                }
                 if msg.message_type==49 && (row.get("attachedLink").is_some() || row.get("applicationMessage").is_some_and(|v|v["placeholder"]==false)){
                     if row["applicationMessage"]["subtype"].as_u64().is_some_and(|k|matches!(k,1|24|33|36|63|87)){
                         row["forwardAppType"]=json!(message_projection::permitted_app_type(&msg,account).unwrap_or(0));

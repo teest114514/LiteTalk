@@ -60,12 +60,39 @@ fn child_kind(k: u32) -> Option<&'static str> {
         _ => None,
     }
 }
+/// These upstream 49 subtypes have no specialized combined representation:
+/// only their inert public link or text is sent. Never submit the native subtype.
+pub(super) fn public_fallback(kind: u32) -> bool {
+    matches!(
+        kind,
+        50 | 53 | 68 | 82 | 92 | 93 | 101 | 105 | 111 | 130 | 132 | 135 | 139
+    )
+}
+fn public_url(v: &str) -> bool {
+    let Some(url) = crate::message_projection::canonical_web(v) else {
+        return false;
+    };
+    let Ok(url) = wechat_protocol::media::validate_shared_link_url(&url) else {
+        return false;
+    };
+    // Opaque application URLs are not an authorization to publish bearer data.
+    url.fragment().is_none()
+        && url.query_pairs().all(|(k, _)| {
+            matches!(
+                k.to_ascii_lowercase().as_str(),
+                "id" | "page" | "lang" | "v"
+            )
+        })
+}
 fn valid_field(kind: u32, k: &str, v: &str) -> bool {
     if !clean(v, if k == "des" { 64 * 1024 } else { 16 * 1024 }) {
         return false;
     }
     match k {
-        "title" | "des" => !matches!(kind, 24 | 33 | 36 | 51 | 63) || public_text(v),
+        "title" | "des" => {
+            (!public_fallback(kind) && !matches!(kind, 24 | 33 | 36 | 51 | 63)) || public_text(v)
+        }
+        "url" if kind == 87 || public_fallback(kind) => public_url(v),
         "url" => matches!(kind, 3 | 4) && crate::message_projection::canonical_web(v).is_some(),
         "sourcedisplayname" => matches!(kind, 3 | 4 | 33 | 36) && public_text(v) && v.len() <= 1024,
         "textannouncement" => kind == 87 && public_text(v),
@@ -98,11 +125,9 @@ fn valid_identity(kind: u32, k: &str, v: &str) -> bool {
     }
 }
 fn text(n: Node<'_, '_>) -> Option<String> {
-    n.children().all(|c| c.is_text()).then(|| {
-        n.children()
-            .filter_map(|c| c.text())
-            .collect::<String>()
-    })
+    n.children()
+        .all(|c| c.is_text())
+        .then(|| n.children().filter_map(|c| c.text()).collect::<String>())
 }
 impl Share {
     pub fn preview(&self) -> &str {
@@ -139,6 +164,13 @@ impl Share {
         let f = &self.fields;
         let id = &self.identity;
         match self.kind {
+            k if public_fallback(k) => {
+                !self.separate
+                    && id.is_empty()
+                    && !f.is_empty()
+                    && f.keys()
+                        .all(|k| matches!(k.as_str(), "title" | "des" | "url"))
+            }
             1 => f.contains_key("title") || f.contains_key("des"),
             3 | 4 => f.contains_key("url"),
             24 => !self.separate && (f.contains_key("title") || f.contains_key("des")),
@@ -151,7 +183,10 @@ impl Share {
             // notification XML. Do not manufacture it from a display label.
             87 => {
                 f.contains_key("textannouncement")
-                    && (self.separate || f.contains_key("title") || f.contains_key("des"))
+                    && (self.separate
+                        || f.contains_key("url")
+                        || f.contains_key("title")
+                        || f.contains_key("des"))
             }
             _ => false,
         }
@@ -187,7 +222,14 @@ impl Share {
         let url = f.get("url").cloned();
         if !separate {
             item.datatype = match self.kind {
-                1 | 87 => 1,
+                k if k == 87 || public_fallback(k) => {
+                    if url.is_some() {
+                        5
+                    } else {
+                        1
+                    }
+                }
+                1 => 1,
                 3 => 7,
                 4 => 5,
                 24 => 21,
@@ -277,6 +319,63 @@ pub(super) fn checked_record_child(node: Node<'_, '_>, kind: u32) -> Option<Stri
     s.child_xml().ok()?
 }
 
+/// Verify the whole incoming shape before making a new preview for an otherwise
+/// unsupported card. Refuse unknown non-empty payloads rather than promoting a
+/// payment prompt, route, ticket or client action into the forwarding picker.
+pub(super) fn fallback_from_node(app: Node<'_, '_>) -> Option<Share> {
+    let kind = crate::message_projection::checked_app_type(app)?;
+    if !public_fallback(kind) {
+        return None;
+    }
+    if app.attributes().any(|a| {
+        a.namespace().is_some()
+            || !(a.value().is_empty()
+                || (a.name() == "appid" && appid(a.value()))
+                || (a.name() == "sdkver" && a.value().parse::<u32>().is_ok()))
+    }) {
+        return None;
+    }
+    let mut fields = BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for n in app.children() {
+        if n.is_text() && n.text().is_some_and(|v| v.trim().is_empty()) {
+            continue;
+        }
+        if !n.is_element() || n.tag_name().namespace().is_some() || n.attributes().len() != 0 {
+            return None;
+        }
+        let k = n.tag_name().name();
+        if !seen.insert(k) {
+            return None;
+        }
+        if matches!(k, "type" | "disableforward") {
+            continue;
+        }
+        let v = text(n)?;
+        if v.trim().is_empty() {
+            continue;
+        }
+        match k {
+            "title" | "des" | "url" if valid_field(kind, k, &v) => {
+                fields.insert(k.to_owned(), v);
+            }
+            "action" if v == "view" => (),
+            "showtype" if v == "0" => (),
+            _ => return None,
+        }
+    }
+    // No generated "[App Message]" and no extra text beside what the record carries.
+    if !fields.contains_key("url") && fields.contains_key("title") {
+        fields.remove("des");
+    }
+    let s = Share {
+        kind,
+        fields,
+        separate: false,
+        identity: BTreeMap::new(),
+    };
+    s.valid().then_some(s)
+}
 pub(super) fn project_message(msg: &AddMessage, own: &str) -> Option<Share> {
     if msg.message_type != 49 || (msg.from != own && msg.to != own) {
         return None;
@@ -284,6 +383,9 @@ pub(super) fn project_message(msg: &AddMessage, own: &str) -> Option<Share> {
     let doc = crate::message_projection::message_xml(msg, own)?;
     let app = crate::message_projection::link_app(doc.root_element())?;
     let kind = crate::message_projection::checked_app_type(app)?;
+    if public_fallback(kind) {
+        return fallback_from_node(app);
+    }
     if !matches!(kind, 1 | 3 | 4 | 24 | 33 | 36 | 51 | 63 | 87) {
         return None;
     }
@@ -349,11 +451,17 @@ pub(super) fn project_message(msg: &AddMessage, own: &str) -> Option<Share> {
                 out.separate = false
             }
             let Some(v) = text(n) else {
+                if kind == 87 && k == "url" {
+                    return None;
+                }
                 out.separate = false;
                 continue;
             };
             if v.is_empty() {
                 continue;
+            }
+            if kind == 87 && k == "url" && !public_url(&v) {
+                return None;
             }
             if matches!(
                 k,
@@ -462,6 +570,61 @@ mod tests {
         }
     }
     #[test]
+    fn public_fallback_covers_upstream_codes_without_relaying_original_app_payload() {
+        for k in [50, 53, 68, 82, 92, 93, 101, 105, 111, 130, 132, 135, 139] {
+            for (fields, expected) in [
+                ("<title>Text</title><des>Unsent</des>", 1),
+                ("<des>Text</des>", 1),
+                (
+                    "<title>View</title><des>Desc</des><url>https://example.com/item?id=4</url>",
+                    5,
+                ),
+            ] {
+                let share = project(k, fields).unwrap();
+                assert!(!share.separate);
+                let mut item = RecordDataItem::default();
+                share.project("self", &mut item, false).unwrap();
+                assert_eq!(item.datatype, expected);
+                assert!(item.preserved_child_xml.is_none());
+                if expected == 1 {
+                    assert_eq!(item.data_desc.as_deref(), Some("Text"));
+                    assert!(item.link.is_none())
+                } else {
+                    assert_eq!(item.link.as_deref(), Some("https://example.com/item?id=4"));
+                    assert_eq!(item.data_desc.as_deref(), Some("Desc"))
+                }
+                assert!(project(k, fields)
+                    .unwrap()
+                    .project("self", &mut item, true)
+                    .is_err());
+            }
+        }
+        for body in [
+            "",
+            "<type>42</type><title>T</title>",
+            "<title>T</title><action>pay</action>",
+            "<title>T</title><wcpayinfo><transid>secret</transid></wcpayinfo>",
+            "<title>T</title><url>file:///secret</url>",
+            "<title>T</title><url>https://example.com/?ticket=secret</url>",
+            "<des>XME1:secret</des>",
+            "<title>T</title><disableforward>1</disableforward>",
+            "<title>A</title><title>B</title>",
+            "<title>T</title><private>hidden</private>",
+        ] {
+            assert!(project(53, body).is_none(), "{body}");
+        }
+        let mut item = RecordDataItem::default();
+        project(87,"<title>T</title><url>https://example.com/notice</url><textannouncement>A</textannouncement>").unwrap()
+            .project("self",&mut item,false).unwrap();
+        assert_eq!(item.datatype, 5);
+        assert!(project(
+            87,
+            "<url>wxpay://foo</url><textannouncement>A</textannouncement>"
+        )
+        .is_none());
+    }
+
+    #[test]
     fn rich_app_refuses_secrets_disabled_sources_and_opaque_actions() {
         let base="<title>Menu</title><weappinfo><username>gh_fixture@app</username><appid>wx1234567890abcdef</appid>X</weappinfo>";
         for hidden in [
@@ -473,7 +636,7 @@ mod tests {
         ] {
             assert!(project(33, &base.replace("X", hidden)).is_none())
         }
-        for k in [17, 50, 74, 2000, 2001] {
+        for k in [17, 74, 2000, 2001] {
             assert!(project(k, "<title>Do not relay</title>").is_none());
         }
         let link = "<title>T</title><url>https://example.com/public</url>";

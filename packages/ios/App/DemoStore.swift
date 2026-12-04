@@ -282,7 +282,7 @@ struct ApplicationMessageProjection: Codable, Equatable {
                   ["creator", "payer", "notInvolved"].contains(paymentRole) else { return false }
         }
         if placeholder { return body == Self.unsupportedBody }
-        guard [1, 17, 24, 33, 36, 63, 74, 87, 2000, 2001].contains(subtype),
+        guard [1, 17, 24, 33, 36, 63, 74, 87, 2000, 2001].contains(subtype) || ForwardRichInfo.publicFallback(subtype),
               !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, body.utf8.count <= 16 * 1024 + 64
         else { return false }
         return !body.unicodeScalars.contains { scalar in
@@ -6096,6 +6096,11 @@ final class DemoStore {
                         confirmed.applicationMessage = enriched
                     }
                 }
+                if sameContext, let old=previous.applicationMessage, ForwardRichInfo.publicFallback(old.subtype),
+                   confirmed.applicationMessage?.subtype==old.subtype, confirmed.forwardAppType==0, confirmed.isUnsupportedApplicationMessage {
+                    // An authenticated replay withdrew sharing authority. Do not keep the earlier public preview.
+                    merged=confirmed
+                }
                 if let stub = previous.applicationMessage, stub.placeholder, sameContext,
                    confirmed.validApplicationMessage, !confirmed.isUnsupportedApplicationMessage,
                    confirmed.applicationMessage?.subtype == stub.subtype ||
@@ -6109,7 +6114,8 @@ final class DemoStore {
                 // A still-unresolved command can never replace a recognized
                 // row from the same application-message subtype.
                 if let stub = confirmed.applicationMessage, stub.placeholder, sameContext,
-                   previous.applicationMessage?.subtype == stub.subtype, !previous.isUnsupportedApplicationMessage {
+                   previous.applicationMessage?.subtype == stub.subtype, !previous.isUnsupportedApplicationMessage,
+                   !(ForwardRichInfo.publicFallback(stub.subtype) && confirmed.forwardAppType==0) {
                     continue
                 }
                 if let sticker = previous.attachedSticker, let enriched = confirmed.attachedSticker,

@@ -375,6 +375,19 @@ private enum ForwardedChecks {
         precondition(DemoStore.projectVisible([local,echo],recalled:[]).contains{$0.key==local.key})
         await appAfter.refreshLive(authorized:{true}) { _ in .init(cursor:[18],hasMore:false,messages:[],deferred:[],recalls:[app.key]) }
         precondition(!appAfter.permitsMessageForward(mixedApps))
+        let fallback=try shared(53,"<title>Public</title><url>https://example.com/post?id=4</url>",180)
+        let privateFallback=try shared(68,"<title>T</title><url>https://example.com/?ticket=private</url>",181)
+        let revokedFallback=try shared(53,"<title>Public</title><disableforward>1</disableforward><url>https://example.com/post?id=4</url>",180)
+        await appAfter.refreshLive(authorized:{true}) { _ in .init(cursor:[19],hasMore:false,messages:[fallback,privateFallback],deferred:[]) }
+        let fallbackStore=DemoStore(liveAccount:"fixture_self",disk:disk)
+        precondition(fallback.forwardRich?.separate==false && privateFallback.forwardRich==nil && privateFallback.isUnsupportedApplicationMessage)
+        precondition(review(fallbackStore,[fallback.key]) == nil && review(fallbackStore,[privateFallback.key],"two",.combine)==nil)
+        let publicRecord=review(fallbackStore,[fallback.key],"two",.combine)!
+        precondition(publicRecord.items[0].card?.rich?.fields["url"]=="https://example.com/post?id=4")
+        await fallbackStore.refreshLive(authorized:{true}) { _ in .init(cursor:[20],hasMore:false,messages:[revokedFallback],deferred:[]) }
+        let checkedAgain=DemoStore(liveAccount:"fixture_self",disk:disk)
+        precondition(checkedAgain.snapshot.cursor==[20] && !checkedAgain.permitsMessageForward(publicRecord))
+        precondition(review(checkedAgain,[fallback.key],"two",.combine)==nil)
         print("Forwarded checks passed: scoped retrieval, checked text/cards/media, original-file staging, typed outbox, recall and no ambiguous replay.")
     }
 }

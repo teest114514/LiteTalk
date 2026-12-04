@@ -32,7 +32,7 @@ struct PlainForwardPanel: View {
     init(selection: PlainForwardSelection, store: DemoStore, workspace: NativeWorkspace) {
         self.selection = selection; self.store = store; self.workspace = workspace
         _selected = State(initialValue: [selection.id])
-        if let row = store.localReadMessage(selection.id, thread: selection.id.threadID), store.reviewedMedia(row) != nil {
+        if let row = store.localReadMessage(selection.id, thread: selection.id.threadID), (store.reviewedMedia(row) != nil || row.forwardRich?.separate == false) {
             _mode = State(initialValue: .combine)
         }
     }
@@ -68,6 +68,10 @@ struct PlainForwardPanel: View {
         }
     }
 
+    private var requiresCombine: Bool {
+        selected.contains { key in store.localReadMessage(key,thread:key.threadID)?.forwardRich?.separate == false }
+    }
+
     private var selectionForm: some View {
         Form {
             Section("选择当前窗口中的消息（最多 100 条）") {
@@ -85,11 +89,12 @@ struct PlainForwardPanel: View {
                 Text("逐条转发").tag(ManualForwardMode.separate)
                 Text("合并转发").tag(ManualForwardMode.combine)
             }.pickerStyle(.segmented)
+            if requiresCombine && mode == .separate { Text("所选应用卡片只能以公开内容收入合并转发，请选择合并转发。").font(.caption) }
             if includesMedia { Text(mode == .combine ? "合并卡片只包含可分享的媒体。" : "逐条发送会读取完整媒体，未缓存时需要下载。图片和视频按本机发送格式处理，不会用缩略图或单帧替代原内容。").font(.caption) }
             if mode == .combine { TextField("聊天记录标题", text: $title) }
             TextField("附言（选填，最后单独发送）", text: $note, axis: .vertical)
             Button("选择收件人") { choosingRecipient = true }
-                .disabled(selected.isEmpty || !permitted || note.utf8.count > MessageForwardReview.textLimit || (mode == .combine && !MessageForwardReview.validTitle(title)))
+                .disabled(selected.isEmpty || !permitted || (requiresCombine && mode == .separate) || note.utf8.count > MessageForwardReview.textLimit || (mode == .combine && !MessageForwardReview.validTitle(title)))
         }
     }
 
@@ -124,6 +129,9 @@ struct PlainForwardPanel: View {
                     if r.mode == .combine { Text(verbatim: "\(item.name) · \(item.sender) · #\(item.key.serverOrLocalID)").font(.caption)
                         Text(Date(timeIntervalSince1970: Double(item.time)), format: .dateTime.year().month().day().hour().minute().second()).font(.caption) }
                     Text(verbatim: item.card?.detail ?? item.text)
+                    if let info=item.card?.rich, ForwardRichInfo.publicFallback(info.kind) {
+                        Text(info.fields["url"] == nil ? "仅作为文字收入聊天记录，不发送原应用卡片。" : "仅作为网页链接收入聊天记录，不发送原应用卡片。").font(.caption)
+                    }
                     if item.card?.rich?.kind == 24 { Text("合并转发笔记仅包含标题与说明，不附带原笔记。").font(.caption) }
                     if let record = item.card?.record {
                         DisclosureGroup("查看记录中的内容与来源信息") { Text(verbatim:record.reviewedFields).font(.caption) }

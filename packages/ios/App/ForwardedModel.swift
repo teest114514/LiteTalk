@@ -198,11 +198,12 @@ struct ForwardRichInfo: Codable, Equatable {
     let identity: [String:String]
     let separate: Bool
     var title: String { fields["title"] ?? fields["des"] ?? fields["textannouncement"] ?? identity["desc"] ?? label }
+    static func publicFallback(_ k: UInt32) -> Bool { [50,53,68,82,92,93,101,105,111,130,132,135,139].contains(k) }
     var label: String { [1:"应用文本",3:"音乐分享",4:"视频链接",24:"笔记",33:"小程序",36:"小程序",51:"视频号",63:"视频号直播",87:"群公告"][kind] ?? "应用卡片" }
     var evidenceBytes: Int { [fields,identity].reduce(0) { total, map in total + map.reduce(0){ $0 + $1.key.utf8.count + $1.value.utf8.count } } }
     var receipt: String { label + " · " + String(title.prefix(120)) }
-    var combined: Bool { kind != 87 || fields["title"] != nil || fields["des"] != nil }
-    var valid: Bool { [1,3,4,24,33,36,51,63,87].contains(kind) && !(fields.isEmpty && identity.isEmpty) &&
+    var combined: Bool { kind != 87 || fields["url"] != nil || fields["title"] != nil || fields["des"] != nil }
+    var valid: Bool { (Self.publicFallback(kind) ? (!separate && identity.isEmpty && !fields.isEmpty && fields.keys.allSatisfy { ["title","des","url"].contains($0) }) : [1,3,4,24,33,36,51,63,87].contains(kind)) && !(fields.isEmpty && identity.isEmpty) &&
         (kind != 24 || !separate) && evidenceBytes <= 128*1024 && fields.count <= 10 && identity.count <= 12 &&
         fields.keys.allSatisfy { ["title","des","url","sourcedisplayname","textannouncement","appid","sdkver","showtype","action"].contains($0) } &&
         identity.keys.allSatisfy { ["appid","username","pagepath","sourcedisplayname","nickname","bizNickname","desc","type","version","objectId","feedId","liveId"].contains($0) } &&

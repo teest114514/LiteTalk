@@ -1100,6 +1100,11 @@ includes its title and description, not the contents of the original note.
 A music or video link with a private playback field can contribute its public
 link to a combined record; it is not sent separately as if it were the original.
 Forwarding does not download thumbnails or launch the app or link.
+For the other upstream-approved app types that have no dedicated history item,
+a simple public title or link can be included as text or a webpage in a combined
+record. The review shows that representation explicitly. An unknown nonempty
+payload, signed link, missing public content or forwarding restriction leaves
+the card unsupported. The original opaque app action is never relayed.
 
 A fully loaded chat history can itself be forwarded. Choose **逐条转发** to send
 the history as a card, or **合并转发** to nest it within another history.

@@ -1127,6 +1127,11 @@ pub(crate) fn application_preview(
                 ],
             )
         }),
+        k if crate::forward_app::public_fallback(k as u32) =>
+            crate::forward_app::fallback_from_node(app).map(|s|{
+                let text=s.fields.get("title").or(s.fields.get("des")).or(s.fields.get("url")).expect("validated public field");
+                format!("应用消息\n{}",text.chars().take(512).collect::<String>())
+            }),
         74 => text("title").map(|text| format!("文件上传通知\n{text}")),
         87 => text("textannouncement").map(|text| format!("群公告\n{text}")),
         2000 | 2001 => readonly_payment(app, subtype, message, account),
