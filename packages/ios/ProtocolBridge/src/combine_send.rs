@@ -17,6 +17,7 @@ pub(crate) struct Item {
     time: u32,
     time_label: String,
     text: String,
+    card: Option<crate::forward_card::Card>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -34,8 +35,33 @@ pub(crate) struct Draft {
 fn identity(s: &str) -> bool {
     !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
 }
+pub(crate) enum Prepared {
+    App(AppMsgSendParams),
+    Location {
+        recipient: String,
+        operation: String,
+        created_at: u32,
+        xml: String,
+    },
+}
+impl Prepared {
+    pub(crate) fn operation(&self) -> &str {
+        match self {
+            Self::App(params) => &params.client_id,
+            Self::Location { operation, .. } => operation,
+        }
+    }
+}
 impl Draft {
-    pub(crate) fn build(self, own: &str) -> Result<AppMsgSendParams> {
+    #[cfg(test)]
+    fn build(self, own: &str) -> Result<AppMsgSendParams> {
+        match self.prepare(own, false)? {
+            Prepared::App(params) => Ok(params),
+            _ => anyhow::bail!("not a combined card"),
+        }
+    }
+    pub(crate) fn prepare(self, own: &str, separate: bool) -> Result<Prepared> {
+        ensure!(!separate || self.items.len() == 1, "single card required");
         ensure!(
             own == self.account
                 && identity(own)
@@ -100,7 +126,7 @@ impl Draft {
                 lines.push(format!(
                     "{}: {}",
                     row.name.chars().take(80).collect::<String>(),
-                    row.text
+                    row.card.as_ref().map_or(row.text.as_str(), |card| card.preview())
                         .split_whitespace()
                         .collect::<Vec<_>>()
                         .join(" ")
@@ -109,7 +135,7 @@ impl Draft {
                         .collect::<String>()
                 ));
             }
-            items.push(RecordDataItem {
+            let mut item = RecordDataItem {
                 datatype: 1,
                 data_id: format!(
                     "{:x}",
@@ -122,9 +148,39 @@ impl Draft {
                 real_chat_name: group.then(|| self.source.clone()),
                 src_msg_create_time: u64::from(row.time),
                 from_new_msg_id: Some(row.id),
-                data_desc: Some(row.text),
+                data_desc: if row.card.is_none() {
+                    Some(row.text)
+                } else {
+                    None
+                },
                 ..Default::default()
-            });
+            };
+            if let Some(card) = row.card {
+                let ready = card.project(own, &mut item)?;
+                if separate {
+                    return Ok(match ready {
+                        crate::forward_card::Single::Location(xml) => Prepared::Location {
+                            xml,
+                            recipient: self.recipient,
+                            operation: self.operation,
+                            created_at: self.created_at,
+                        },
+                        crate::forward_card::Single::Web(xml) => Prepared::App(AppMsgSendParams {
+                            destination: self.recipient,
+                            client_id: self.operation,
+                            created_at: self.created_at,
+                            subtype: 5,
+                            content_xml: xml,
+                            md5: None,
+                            file_type: None,
+                            msg_forward_type: 2,
+                        }),
+                    });
+                }
+            } else {
+                ensure!(!separate, "plain text uses the text outbox");
+            }
+            items.push(item);
         }
         let content_xml = combine_record_xml(
             own,
@@ -136,7 +192,7 @@ impl Draft {
                 items,
             },
         )?;
-        Ok(AppMsgSendParams {
+        Ok(Prepared::App(AppMsgSendParams {
             destination: self.recipient,
             client_id: self.operation,
             created_at: self.created_at,
@@ -145,7 +201,7 @@ impl Draft {
             md5: None,
             file_type: None,
             msg_forward_type: 2,
-        })
+        }))
     }
 }
 
@@ -196,6 +252,67 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["42", "43"]
         );
+    }
+
+    #[test]
+    fn reviewed_rich_cards_round_trip_both_modes() {
+        let mut v = fixture();
+        v["items"][0]["card"] = json!({"location":{"lat":31.25,"lng":121.5,"address":"A & B","name":"x\" /><extra/>","map_type":"map","scale":16,"poi_id":"poi"}});
+        v["items"][1]["card"] = json!({"web":{"title":"A & B","url":"https://example.com/page?q=1&v=2","summary":"page"}});
+        let d = |v: Value| serde_json::from_value::<Draft>(v).unwrap();
+        let params = d(v.clone()).build("owner").unwrap();
+        let envelope = format!("<msg>{}</msg>", params.content_xml);
+        let xml = roxmltree::Document::parse(&envelope).unwrap();
+        let raw = xml
+            .descendants()
+            .find(|n| n.has_tag_name("recorditem"))
+            .unwrap()
+            .text()
+            .unwrap();
+        let inner = roxmltree::Document::parse(raw).unwrap();
+        assert_eq!(
+            inner
+                .descendants()
+                .filter(|n| n.has_tag_name("dataitem"))
+                .map(|n| n.attribute("datatype").unwrap())
+                .collect::<Vec<_>>(),
+            ["6", "5"]
+        );
+        assert!(inner
+            .descendants()
+            .any(|n| n.has_tag_name("clean_url")
+                && n.text() == Some("https://example.com/page?q=1&v=2")));
+        assert!(d(v.clone()).prepare("owner", true).is_err());
+        for index in 0..2 {
+            let mut one = v.clone();
+            one["items"] = json!([v["items"][index]]);
+            match d(one).prepare("owner", true).unwrap() {
+                Prepared::Location { xml, .. } => {
+                    let parsed = roxmltree::Document::parse(&xml).unwrap();
+                    let pin = parsed
+                        .descendants()
+                        .find(|n| n.has_tag_name("location"))
+                        .unwrap();
+                    assert_eq!(pin.attribute("x"), Some("31.25"));
+                    assert_eq!(pin.attribute("y"), Some("121.5"));
+                    assert_eq!(pin.attribute("poiname"), Some("x\" /><extra/>"));
+                    assert_eq!(pin.attribute("label"), Some("A & B"));
+                    assert!(!parsed.descendants().any(|n| n.has_tag_name("extra")));
+                }
+                Prepared::App(params) => {
+                    assert_eq!(params.subtype, 5);
+                    assert!(params.content_xml.contains("A &amp; B"))
+                }
+            }
+        }
+        v["items"][0]["card"]["location"]["lat"] = json!(91);
+        assert!(d(v.clone()).build("owner").is_err());
+        v["items"] = json!([{"id":"42","sender":"source","name":"N","time":1,"time_label":"1970-01-01 00:00:01","text":"card",
+            "card":{"web":{"title":"invalid target","url":"file:///tmp/not-a-web-link"}}}]);
+        assert!(d(v.clone()).prepare("owner", true).is_err());
+        v["items"][0]["card"]["web"]["url"] = json!("https://example.com/");
+        v["items"][0]["card"]["web"]["thumbnail_url"] = json!("http://127.0.0.1/image");
+        assert!(d(v).prepare("owner", true).is_err());
     }
 
     #[test]

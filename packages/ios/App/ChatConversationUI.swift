@@ -1766,13 +1766,13 @@ private struct ConversationScreen: View {
             }
             .disabled(native.cloudFavoritesWriting)
         }
-        if let native, canView, store.forwardablePlainText(message) != nil {
+        if let native, canView, store.forwardCandidateLabel(message) != nil {
             Button {
                 guard scenePhase == .active, canView, let scope = native.interactiveSendScope(store: store),
                       message.threadID == chat.id else { return }
-                let window = messages.filter { $0.threadID == chat.id && store.forwardablePlainText($0) != nil }
+                let window = messages.filter { $0.threadID == chat.id && store.forwardCandidateLabel($0) != nil }
                 plainForwardSelection = .init(id: message.key, scope: scope, candidates: window.map(\.key))
-            } label: { Label("转发文字", systemImage: "arrowshape.turn.up.right") }
+            } label: { Label("转发消息", systemImage: "arrowshape.turn.up.right") }
             .disabled(native.interactiveSendScope(store: store) == nil)
         }
         if store.copyableChatText(message) != nil {

@@ -75,7 +75,7 @@ struct TextDelivery: Codable, Equatable {
             (phase != .cancelled || Self.canBeQueued(message)) &&
             (forwardBatch.map { $0.valid && manualForwardFingerprint != nil } ?? true) &&
             (manualForwardFingerprint.map { digest in
-                AttachedFile.validDigest(digest) && (forwardBatch?.combinedCard == true ? message.isLocalForwardPreview : Self.canBeQueued(message)) && !message.isSystemNotice &&
+                AttachedFile.validDigest(digest) && validForwardBody(message) && !message.isSystemNotice &&
                     message.callHistory == nil && message.applicationMessage == nil && message.quoteKey == nil &&
                     message.mentionIDs == nil && message.localMentionEveryone == nil && retryOperation == nil &&
                     [.submitting, .accepted, .notSubmitted, .rejected, .needsReview].contains(phase) &&
@@ -194,6 +194,17 @@ struct TextDelivery: Codable, Equatable {
                     message.localMentionEveryone == nil && !message.isSystemNotice && message.callHistory == nil &&
                     (message.body == KeywordForwardTest.body || (phase == .accepted && message.body == "消息已撤回"))
             } ?? true)
+    }
+
+    private func validForwardBody(_ row: ChatMessage) -> Bool {
+        if forwardBatch?.combinedCard == true { return row.isLocalForwardPreview }
+        switch forwardBatch?.card {
+        case .location: return row.attachedLocation != nil && row.validStaticCard && row.originalPhotoSource == nil
+        case .web: return row.body == "链接卡片" && row.attachedLink?.canSend == true && !row.hasStaticCard &&
+            row.attachedImage == nil && row.attachedVideo == nil && row.attachedFile == nil && row.attachedVoice == nil &&
+            row.attachedSticker == nil && row.attachedForward == nil && row.localPicture == nil && row.originalPhotoSource == nil
+        case nil: return Self.canBeQueued(row)
+        }
     }
 
     static func canBeQueued(_ row: ChatMessage) -> Bool {

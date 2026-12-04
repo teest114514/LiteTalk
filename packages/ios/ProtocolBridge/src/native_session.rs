@@ -6090,19 +6090,20 @@ impl NativeSession {
         }))
     }
 
-    pub(crate) async fn send_combined_forward(
+    pub(crate) async fn send_reviewed_forward(
         &mut self,
         draft: crate::combine_send::Draft,
+        separate: bool,
         allowed: Arc<AtomicBool>,
         scope: Arc<AtomicBool>,
     ) -> Result<serde_json::Value, SessionError> {
         use crate::text_send::{classify_quote, TextOutcome};
         self.ensure_identity()?;
-        let Ok(params) = draft.build(&self.expected_account) else {
+        let Ok(params) = draft.prepare(&self.expected_account, separate) else {
             return Ok(serde_json::json!({"kind":"combined_forward_not_submitted"}));
         };
         let lease = self.client.account_lease().map_err(classify)?;
-        let id = crate::text_send::client_id(params.client_id.as_bytes());
+        let id = crate::text_send::client_id(params.operation().as_bytes());
         if self.attempted_send.contains(&id) {
             return Ok(serde_json::json!({"kind":"combined_forward_unconfirmed"}));
         }
@@ -6120,14 +6121,15 @@ impl NativeSession {
                     .context(NativeRequestNotSubmitted))
             }
         };
-        let response = self.client.send_app_msg_guarded(&params, handoff).await;
-        let outcome = if response.as_ref().is_ok_and(|receipt| {
-            receipt.status == wechat_protocol::media_send::SendStatus::Rejected
-                && receipt.service_code != 0 && receipt.server_message_id.is_none()
-        }) {
-            TextOutcome::Rejected
-        } else {
-            classify_quote(response)
+        let outcome = match params {
+            crate::combine_send::Prepared::Location {recipient,operation:_,created_at,xml} => {
+                crate::text_send::classify_send(self.client.send_location_guarded(&recipient,&xml,created_at,id,handoff).await)
+            }
+            crate::combine_send::Prepared::App(params) => {
+                let response = self.client.send_app_msg_guarded(&params, handoff).await;
+                if response.as_ref().is_ok_and(|receipt| receipt.status == wechat_protocol::media_send::SendStatus::Rejected
+                    && receipt.service_code != 0 && receipt.server_message_id.is_none()) { TextOutcome::Rejected } else { classify_quote(response) }
+            }
         };
         self.ensure_identity()?;
         Ok(match outcome {
@@ -8650,11 +8652,11 @@ mod tests {
             "operation":"55555555-5555-4555-8555-555555555555",
             "items":[{"id":"42","sender":"one","name":"Nick","time":1,"time_label":"1970-01-01 00:00:01","text":"hello"}]
         })).unwrap();
-        assert_eq!(rt.block_on(session.send_combined_forward(draft(), allowed.clone(), scope.clone())).unwrap()["kind"],"combined_forward_not_submitted");
+        assert_eq!(rt.block_on(session.send_reviewed_forward(draft(), false, allowed.clone(), scope.clone())).unwrap()["kind"],"combined_forward_not_submitted");
         assert_eq!(counter.0.load(Ordering::Relaxed),0);
         scope.store(true,Ordering::Release);
         for _ in 0..2 {
-            assert_eq!(rt.block_on(session.send_combined_forward(draft(), allowed.clone(), scope.clone())).unwrap()["kind"],"combined_forward_unconfirmed");
+            assert_eq!(rt.block_on(session.send_reviewed_forward(draft(), false, allowed.clone(), scope.clone())).unwrap()["kind"],"combined_forward_unconfirmed");
         }
         assert_eq!(counter.0.load(Ordering::Relaxed),1);
         rt.block_on(session.shutdown()).unwrap();

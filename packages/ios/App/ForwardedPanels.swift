@@ -52,7 +52,7 @@ struct PlainForwardPanel: View {
                 else if choosingRecipient { recipients }
                 else { selectionForm }
             }
-            .navigationTitle("转发文字")
+            .navigationTitle("转发消息")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { ended = true; dismiss() } } }
             .interactiveDismissDisabled(busy)
         }
@@ -63,7 +63,7 @@ struct PlainForwardPanel: View {
         Form {
             Section("选择当前窗口中的消息（最多 100 条）") {
                 ForEach(selection.candidates, id: \.self) { key in
-                    if let row = store.localReadMessage(key, thread: selection.id.threadID), let body = store.forwardablePlainText(row) {
+                    if let row = store.localReadMessage(key, thread: selection.id.threadID), let body = store.forwardCandidateLabel(row) {
                         Button {
                             if selected.contains(key) { selected.remove(key) } else if selected.count < 100 { selected.insert(key) }
                         } label: {
@@ -113,7 +113,7 @@ struct PlainForwardPanel: View {
                 ForEach(r.items, id: \.key) { item in
                     if r.mode == .combine { Text(verbatim: "\(item.name) · \(item.sender) · #\(item.key.serverOrLocalID)").font(.caption)
                         Text(Date(timeIntervalSince1970: Double(item.time)), format: .dateTime.year().month().day().hour().minute().second()).font(.caption) }
-                    Text(verbatim: item.text)
+                    Text(verbatim: item.card?.detail ?? item.text)
                 }
             }
             if !r.note.isEmpty { Section("附言") { Text(verbatim: r.note) } }

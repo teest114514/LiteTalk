@@ -681,6 +681,7 @@ enum Request {
         chat_username: String,
         patted_username: String,
     },
+    SendSavedCardForward { generation: u64, draft: crate::combine_send::Draft },
     SendCombinedForward {
         generation: u64,
         draft: crate::combine_send::Draft,
@@ -3512,6 +3513,23 @@ impl XMNativeSession {
                     Err(error) => session_problem(error),
                 }
             }
+            Request::SendSavedCardForward { generation, draft } => {
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &mut *state else {
+                    return problem("invalid_state");
+                };
+                match self.runtime.block_on(session.send_reviewed_forward(
+                    draft,
+                    true,
+                    self.allowed.clone(),
+                    scope,
+                )) {
+                    Ok(v) => v,
+                    Err(error) => session_problem(error),
+                }
+            }
             Request::SendCombinedForward { generation, draft } => {
                 let Some(scope) = self.foreground.permit(generation) else {
                     return problem("cancelled");
@@ -3519,8 +3537,9 @@ impl XMNativeSession {
                 let SessionState::Active(session) = &mut *state else {
                     return problem("invalid_state");
                 };
-                match self.runtime.block_on(session.send_combined_forward(
+                match self.runtime.block_on(session.send_reviewed_forward(
                     draft,
+                    false,
                     self.allowed.clone(),
                     scope,
                 )) {

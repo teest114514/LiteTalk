@@ -125,6 +125,35 @@ private enum ForwardedChecks {
             .init(cursor: [6], hasMore: false, messages: [], deferred: [], recalls: [text.key])
         }
         precondition(!restart.permitsMessageForward(card) && review(restart,[text.key]) == nil)
+        let pin = StaticLocationCard(latitude: 23.125, longitude: -50.5, name: "图书馆", address: "A & B",
+                                     scale: 16, mapType: nil, poiId: "poi", coordinateSystem: "unknown")
+        let web = LinkCard(kind: .link, title: "图书馆", summary: "开放时间", url: "https://example.com/library", source: nil, durationSeconds: nil)
+        let pinRow = ChatMessage(id: "120", threadID: "one", body: "位置", outgoing: false, timestamp: 6, attachedLocation: pin)
+        let webRow = ChatMessage(id: "121", threadID: "one", body: "链接卡片", outgoing: true, timestamp: 7, attachedLink: web)
+        await restart.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [7], hasMore: false, messages: [pinRow,webRow], deferred: [])
+        }
+        let rich = review(restart, [pinRow.key,webRow.key])!
+        precondition(rich.items.map(\.card) == [.location(pin),.web(web)])
+        precondition(rich.items[0].wire["card"] != nil && rich.items[1].wire["card"] != nil)
+        var sent: [ForwardCardKind] = []
+        let done = await restart.submitMessageForward(rich, permitted: { true }) { intent, combined in
+            precondition(!combined && restart.ownsForwardHandoff(intent, review: rich))
+            let d = intent.delivery
+            sent.append(d.forwardBatch!.card!)
+            let saved = try! JSONDecoder().decode(InboxSnapshot.self, from: disk.bytes!)
+            let row = saved.messages.last!
+            precondition(row.delivery == d && (sent.count == 1 ? row.attachedLocation == pin : row.attachedLink == web))
+            return .accepted(sent.count == 1 ? "230" : "231")
+        }
+        precondition(done.accepted == 2 && sent == [.location,.web])
+        let restored = DemoStore(liveAccount: "fixture_self", disk: disk)
+        let mixed = review(restored, [pinRow.key,webRow.key,another.key], "two", .combine)!
+        precondition(mixed.items.count == 3 && mixed.body(at: 0) == "合并转发")
+        let pending = await restored.submitMessageForward(mixed, permitted: { true }) { intent, combined in
+            precondition(combined && restored.ownsForwardHandoff(intent, review: mixed)); return .needsReview
+        }
+        precondition(pending.outcome == .needsReview)
         print("Forwarded checks passed: scoped retrieval, durable expansion, confirmed text forwarding, no ambiguous replay and recall.")
     }
 }

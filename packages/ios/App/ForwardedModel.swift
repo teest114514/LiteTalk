@@ -121,6 +121,40 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
 
 enum ManualForwardMode: String, Codable { case separate, combine }
 
+enum ForwardCardKind: String, Codable { case location, web }
+
+enum ReviewedForwardCard: Equatable {
+    case location(StaticLocationCard), web(LinkCard)
+
+    var kind: ForwardCardKind { switch self { case .location: .location; case .web: .web } }
+    var body: String { switch self { case .location: "位置"; case .web: "链接卡片" } }
+    var detail: String {
+        switch self {
+        case .location(let pin):
+            return [pin.name, pin.address, "\(pin.latitude), \(pin.longitude)", pin.scale.map { "缩放：\($0)" },
+                    pin.mapType, pin.poiId].compactMap { $0 }.joined(separator: "\n")
+        case .web(let card):
+            return [card.title, card.url, card.summary, card.thumbnailURL].compactMap { $0 }.joined(separator: "\n")
+        }
+    }
+    var wire: [String: Any] {
+        switch self {
+        case .location(let pin):
+            var value: [String:Any] = ["lat":pin.latitude, "lng":pin.longitude]
+            value["name"] = pin.name; value["address"] = pin.address; value["scale"] = pin.scale
+            value["poi_id"] = pin.poiId; value["map_type"] = pin.mapType
+            return ["location": value]
+        case .web(let card):
+            var value: [String:Any] = [:]
+            value["title"] = card.title; value["url"] = card.url; value["summary"] = card.summary
+            value["thumbnail_url"] = card.thumbnailURL
+            return ["web": value]
+        }
+    }
+    var location: StaticLocationCard? { if case .location(let pin) = self { return pin }; return nil }
+    var web: LinkCard? { if case .web(let card) = self { return card }; return nil }
+}
+
 /// Only operational identifiers, never source text or private contact metadata.
 struct ForwardBatchStamp: Codable, Equatable {
     let digest: String
@@ -128,7 +162,8 @@ struct ForwardBatchStamp: Codable, Equatable {
     let part: Int
     let count: Int
     let mode: ManualForwardMode
-    var valid: Bool { AttachedFile.validDigest(digest) && (1...101).contains(count) && (0..<count).contains(part) }
+    var card: ForwardCardKind? = nil
+    var valid: Bool { (card == nil || mode == .separate) && AttachedFile.validDigest(digest) && (1...101).contains(count) && (0..<count).contains(part) }
     var combinedCard: Bool { mode == .combine && part == 0 }
 }
 
@@ -138,11 +173,14 @@ struct ReviewedForwardItem: Equatable {
     let sender: String
     let name: String
     let text: String
+    var card: ReviewedForwardCard? = nil
     var wire: [String: Any] {
         let format = Date.VerbatimFormatStyle(format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
             locale: Locale(identifier: "en_US_POSIX"), timeZone: TimeZone(secondsFromGMT: 0)!, calendar: Calendar(identifier: .gregorian))
-        return ["id":key.serverOrLocalID, "sender":sender, "name":name, "text":text, "time":time,
+        var result: [String:Any] = ["id":key.serverOrLocalID, "sender":sender, "name":name, "text":text, "time":time,
                 "time_label":Date(timeIntervalSince1970: Double(time)).formatted(format)]
+        result["card"] = card?.wire
+        return result
     }
 }
 
@@ -168,7 +206,7 @@ struct MessageForwardReview: Identifiable {
     func body(at part: Int) -> String? {
         guard (0..<count).contains(part) else { return nil }
         if !note.isEmpty, part == count - 1 { return note }
-        return mode == .combine ? "合并转发" : items[part].text
+        return mode == .combine ? "合并转发" : items[part].card?.body ?? items[part].text
     }
     var digest: String {
         // A different order must not replay a partially submitted selection.

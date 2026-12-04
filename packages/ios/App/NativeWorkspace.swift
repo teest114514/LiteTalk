@@ -1599,14 +1599,17 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                        scope: UUID, store: DemoStore, permitted: () -> Bool) async -> TextSubmissionOutcome {
         let authorized = { self.foregroundInboxScope(store: store) == scope && store.ownsForwardHandoff(intent, review: review) }
         guard authorized(), permitted(), intent.delivery.forwardBatch?.combinedCard == combined else { return .notSubmitted }
-        if !combined { return await submitText(intent, authorized: { authorized() && permitted() }) }
+        let card = intent.delivery.forwardBatch?.card
+        if !combined && card == nil { return await submitText(intent, authorized: { authorized() && permitted() }) }
+        guard let part = intent.delivery.forwardBatch?.part, combined || review.items.indices.contains(part) else { return .notSubmitted }
+        let items = combined ? review.items : [review.items[part]]
         guard let owner = link, canAccessPairingData, receptionGeneration != 0, !Task.isCancelled else { return .notSubmitted }
         let generation = receptionGeneration
         let draft: [String: Any] = ["account": account, "source": review.source, "recipient": review.recipient,
             "operation": intent.delivery.operation, "created_at": intent.delivery.createdAt,
-            "title": review.title, "items": review.items.map(\.wire)]
+            "title": combined ? review.title : "转发", "items": items.map(\.wire)]
         do {
-            let reply = try await owner.call(["action":"send_combined_forward","generation":generation,"draft":draft])
+            let reply = try await owner.call(["action":combined ? "send_combined_forward" : "send_saved_card_forward","generation":generation,"draft":draft])
             guard acceptsRead(reply, owner: owner, request: scope), receiving(owner, scope, generation) else { return .needsReview }
             switch reply.kind {
             case "combined_forward_accepted":

@@ -1060,8 +1060,8 @@ separate confirmation. Local requests show what the service acknowledged;
 a request is not a confirmed relationship. The app does not replay an
 uncertain submission, even after restart.
 
-To forward saved text, long-press a message and choose **转发文字**. Select up
-to 100 text messages from the current conversation window. Choose **逐条转发**
+To forward saved text, static location pins or ordinary webpage cards,
+long-press a message and choose **转发消息**. Select up to 100 eligible messages from the current conversation window. Choose **逐条转发**
 to send them individually or **合并转发** to make one chat-history card. A
 card includes sender identifiers and timestamps; the review shows which
 messages and recipient you selected. An optional note is sent separately,

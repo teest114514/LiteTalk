@@ -2178,6 +2178,7 @@ dependencies = [
  "image",
  "md-5",
  "pinyin",
+ "quick-xml",
  "reqwest",
  "roxmltree",
  "rustls",

@@ -20,6 +20,7 @@ mod contact_privacy;
 mod contact_remark;
 mod contact_sort;
 mod combine_send;
+mod forward_card;
 mod contact_removal;
 mod directory;
 mod file_send;

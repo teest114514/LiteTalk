@@ -386,7 +386,9 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var hasStaticCard: Bool { attachedContact != nil || attachedLocation != nil }
     var validStaticCard: Bool {
         guard hasStaticCard else { return true }
-        guard !isLocal, delivery == nil, TextDelivery.validServerID(id),
+        let localForward = isLocal && outgoing && delivery?.forwardBatch?.card == .location &&
+            attachedContact == nil && attachedLocation != nil && mentionIDs == nil && embeddedQuote == nil
+        guard localForward || (!isLocal && delivery == nil && TextDelivery.validServerID(id)),
               quoteServerID == nil, localPicture == nil, attachedImage == nil,
               attachedFile == nil, attachedVideo == nil, attachedVoice == nil, attachedSticker == nil,
               attachedLink == nil, attachedForward == nil else { return false }
@@ -3681,6 +3683,9 @@ final class DemoStore {
         guard message.isLocal, message.outgoing, message.delivery?.phase == .accepted,
               !canonical.isLocal, canonical.outgoing, canonical.key == message.serviceKey,
               canonical.callHistory == nil, !canonical.isSystemNotice else { return false }
+        if message.delivery?.forwardBatch?.card == .location, let pin = message.attachedLocation {
+            return canonical.attachedLocation == pin
+        }
         if message.delivery?.forwardBatch?.combinedCard == true { return canonical.attachedForward != nil }
         if message.localPicture == true { return canonical.attachedImage != nil }
         if let file = message.attachedFile {
@@ -4433,8 +4438,25 @@ final class DemoStore {
         return text
     }
 
+    func forwardCandidateLabel(_ row: ChatMessage) -> String? {
+        if let card = reviewedCard(row) { return card.body + " · " + String(card.detail.prefix(120)) }
+        return forwardablePlainText(row)
+    }
+
+    private func reviewedCard(_ row: ChatMessage) -> ReviewedForwardCard? {
+        guard hasOpenLiveInbox, isLocalReadRecord(row), TextDelivery.validServerID(row.id),
+              row.delivery == nil, row.quoteServerID == nil, row.embeddedQuote == nil, row.applicationMessage == nil,
+              !row.isSystemNotice, row.callHistory == nil, canReadLocalThread(row.threadID),
+              !PrivateThread(account: boundAccount, peer: row.threadID).enabled,
+              !isRecalled(row.key), !isRecalled(row.serviceKey),
+              ConversationCategory.peerFamily(row.threadID) != 2 || row.outgoing || verifiedSender(row) != nil else { return nil }
+        if let pin = row.attachedLocation, row.validStaticCard { return .location(pin) }
+        if let web = row.attachedLink, web.canSend, !row.hasStaticCard, row.body == "链接卡片" { return .web(web) }
+        return nil
+    }
+
     private func reviewedForwardItem(_ key: MessageKey) -> ReviewedForwardItem? {
-        guard let row = localReadMessage(key, thread: key.threadID), let body = forwardablePlainText(row),
+        guard let row = localReadMessage(key, thread: key.threadID), let body = forwardCandidateLabel(row),
               let time = UInt32(exactly: row.timestamp), time > 0 else { return nil }
         let sender: String
         if row.outgoing { sender = boundAccount }
@@ -4444,7 +4466,7 @@ final class DemoStore {
         } else { sender = key.threadID }
         // Do not transmit this user's private remark or room alias.
         let nickname = isContactRemoved(sender) ? nil : snapshot.directory?.contacts[sender]?.nickname
-        return .init(key: key, time: time, sender: sender, name: nickname ?? sender, text: body)
+        return .init(key: key, time: time, sender: sender, name: nickname ?? sender, text: body, card: reviewedCard(row))
     }
 
     func reviewMessageForward(keys: [MessageKey], to recipient: String, mode: ManualForwardMode,
@@ -4480,13 +4502,18 @@ final class DemoStore {
     func ownsForwardHandoff(_ intent: TextSubmission, review: MessageForwardReview) -> Bool {
         let d = intent.delivery
         guard let stamp = d.forwardBatch, stamp.valid, stamp.attempt == review.id, stamp.digest == review.digest,
-              stamp.mode == review.mode, stamp.count == review.count, let expectedBody = review.body(at: stamp.part),
+              stamp.mode == review.mode, stamp.count == review.count,
+              stamp.card == (review.mode == .separate && review.items.indices.contains(stamp.part) ? review.items[stamp.part].card?.kind : nil),
+              let expectedBody = review.body(at: stamp.part),
               intent.body.utf8.elementsEqual(expectedBody.utf8),
               d.phase == .submitting, d.recipient == review.recipient, intent.confirmedRecipient == d.recipient,
               d.account == review.account, d.account == boundAccount, intent.mentions.isEmpty,
               !intent.mentionEveryone, intent.quote == nil,
               let row = storedRow(.init(threadID: d.recipient, serverOrLocalID: "local-" + d.operation))
         else { return false }
+        if stamp.card != nil {
+            guard let card = review.items[stamp.part].card, row.attachedLocation == card.location, row.attachedLink == card.web else { return false }
+        }
         return row.body.utf8.elementsEqual(intent.body.utf8) && row.delivery == d &&
             (!stamp.combinedCard || row.attachedForward?.title == review.title) && permitsMessageForward(review, part: stamp.part)
     }
@@ -4523,7 +4550,8 @@ final class DemoStore {
             let client = TextDelivery.protocolID(for: operation)
             guard let stamp = UInt32(exactly: time), client != 0,
                   !snapshot.messages.contains(where: { $0.delivery?.clientID == client }) else { return result }
-            let marker = ForwardBatchStamp(digest: digest, attempt: r.id, part: index, count: r.count, mode: r.mode)
+            let card = combined || isNote ? nil : r.items[index].card
+            let marker = ForwardBatchStamp(digest: digest, attempt: r.id, part: index, count: r.count, mode: r.mode, card: card?.kind)
             let fingerprint = combined || isNote ? MessageForwardReview.hash([digest, String(index)]) : fingerprints[index]
             guard !snapshot.messages.contains(where: { row in
                 guard let d = row.delivery else { return false }
@@ -4533,7 +4561,7 @@ final class DemoStore {
                                         recipient: r.recipient, phase: .submitting, forwardBatch: marker, manualForwardFingerprint: fingerprint)
             let record: ForwardedRecord? = combined ? .init(title: r.title, summary: nil, truncated: false, locatorHash: nil) : nil
             let row = ChatMessage(id: "local-" + operation, threadID: r.recipient, body: body, outgoing: true,
-                                  timestamp: time, delivery: delivery, attachedForward: record)
+                                  timestamp: time, delivery: delivery, attachedLink: card?.web, attachedForward: record, attachedLocation: card?.location)
             guard delivery.validates(message: row, in: boundAccount), edit({ state in
                 state.messages.append(row); state.deletedConversations?.remove(r.recipient)
             }) else { return result }
