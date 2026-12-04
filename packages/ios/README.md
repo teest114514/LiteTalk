@@ -1063,9 +1063,13 @@ uncertain submission, even after restart.
 To forward saved text, static location pins or ordinary webpage cards,
 long-press a message and choose **转发消息**. Select up to 100 eligible messages from the current conversation window. Choose **逐条转发**
 to send them individually or **合并转发** to make one chat-history card. A
-combined card can also include saved photos, standard videos, files and ordinary
-stickers. Media must have a shareable source; the app never substitutes a
-thumbnail for the full object. If one item fails validation, the combined card
+separate forward can also send saved photos, videos, files and ordinary stickers.
+After confirmation the app reads a verified copy (downloading it if needed) and
+prepares it for the recipient. Photos use the original or standard image; the
+app does not send a thumbnail or silently reduce an animation to its first frame.
+Videos use a full original or standard copy within the usual iOS sending limits.
+Combined cards use shareable media references instead. Private message envelopes
+cannot be forwarded, even when private mode is off. If one item fails validation, the combined card
 is not sent. A card includes sender identifiers and timestamps; the review shows which
 messages and recipient you selected. An optional note is sent separately,
 after the preceding items are accepted. If a send stops partway through,

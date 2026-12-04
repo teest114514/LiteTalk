@@ -163,22 +163,52 @@ struct ForwardBatchStamp: Codable, Equatable {
     let count: Int
     let mode: ManualForwardMode
     var card: ForwardCardKind? = nil
-    var valid: Bool { (card == nil || mode == .separate) && AttachedFile.validDigest(digest) && (1...101).contains(count) && (0..<count).contains(part) }
+    var media: ReviewedForwardMedia.Kind? = nil
+    var assetHash: String? = nil
+    var valid: Bool { (media == nil ? assetHash == nil : assetHash.map(AttachedFile.validDigest) == true) && (media == nil || (mode == .separate && card == nil)) && (card == nil || mode == .separate) && AttachedFile.validDigest(digest) && (1...101).contains(count) && (0..<count).contains(part) }
     var combinedCard: Bool { mode == .combine && part == 0 }
 }
 
 /// The packet is used only for the local bridge call, not as outgoing card content.
 struct ReviewedForwardMedia: Equatable {
-    enum Kind: String { case photo, video, file, sticker }
+    enum Kind: String, Codable { case photo, video, file, sticker }
     let kind: Kind
     let packet: Data
     let label: String
     var name: String? = nil
     var digest: String? = nil
+    var combineEligible = true
     var wire: [String:Any] {
         var value: [String:Any] = ["kind":kind.rawValue, "packet":packet.base64EncodedString()]
         value["name"] = name; value["digest"] = digest
         return value
+    }
+}
+
+enum ForwardAsset {
+    case picture(OutgoingPicture), video(OutgoingVideo), file(PickedOutgoingFile), sticker(OutgoingSticker)
+    var kind: ReviewedForwardMedia.Kind {
+        switch self { case .picture: .photo; case .video: .video; case .file: .file; case .sticker: .sticker }
+    }
+    var fingerprint: String? {
+        switch self {
+        case .file(let v): v.sha256
+        case .picture(let v): v.retryFingerprint
+        case .video(let v): v.retryFingerprint.map { MessageForwardReview.hash([$0, MCPFileIdentity.digest(v.movie), MCPFileIdentity.digest(v.poster), String(v.seconds)]) }
+        case .sticker(let v): MCPFileIdentity.digest(v.original)
+        }
+    }
+    var preview: SentMediaSource {
+        switch self { case .picture(let v): .picture(v); case .video(let v): .video(v); case .file(let v): .file(v); case .sticker(let v): .sticker(v) }
+    }
+    func matches(_ media: ReviewedForwardMedia) -> Bool {
+        guard kind == media.kind else { return false }
+        switch self {
+        case .file(let v): return v.ready && v.summary.name == media.name && PrivateMessageCodec.id(for: v.summary.name) == nil
+        case .sticker(let v): return v.id == media.digest
+        case .picture(let v): return v.original != nil && v.original?.staging.ready == true
+        case .video(let v): return v.retryFingerprint != nil && v.summary.isValid && v.original?.staging.ready == true
+        }
     }
 }
 
@@ -190,6 +220,13 @@ struct ReviewedForwardItem: Equatable {
     let text: String
     var card: ReviewedForwardCard? = nil
     var media: ReviewedForwardMedia? = nil
+    func mediaAvailable(account: String, mode: ManualForwardMode) -> Bool {
+        guard let media else { return true }
+        let lookup: [String:Any] = ["source":key.threadID, "account":account, "id":key.serverOrLocalID,
+            "time":time, "sender":sender, "media":media.wire, "combined":mode == .combine]
+        guard let json = try? JSONSerialization.data(withJSONObject: lookup) else { return false }
+        return json.withUnsafeBytes { xm_forward_source_eligible($0.bindMemory(to: UInt8.self).baseAddress, $0.count) != 0 }
+    }
     var wire: [String: Any] {
         let format = Date.VerbatimFormatStyle(format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
             locale: Locale(identifier: "en_US_POSIX"), timeZone: TimeZone(secondsFromGMT: 0)!, calendar: Calendar(identifier: .gregorian))
@@ -216,7 +253,7 @@ struct MessageForwardReview: Identifiable {
     var validShape: Bool {
         (1...100).contains(items.count) && source != recipient && source != account && recipient != account &&
             Set(items.map(\.key)).count == items.count && items.allSatisfy { $0.key.threadID == source } &&
-            items.allSatisfy { $0.media == nil || (mode == .combine && $0.card == nil) } &&
+            items.allSatisfy { $0.media == nil || ($0.card == nil && (mode == .separate || $0.media?.combineEligible == true)) } &&
             (mode != .combine || ForwardedRecord.safe(title, max: 512)) &&
             (note.isEmpty || (!note.utf8.contains(0) && note.utf8.count <= 4096 &&
                 !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))

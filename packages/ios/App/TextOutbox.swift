@@ -198,6 +198,17 @@ struct TextDelivery: Codable, Equatable {
 
     private func validForwardBody(_ row: ChatMessage) -> Bool {
         if forwardBatch?.combinedCard == true { return row.isLocalForwardPreview }
+        if let media = forwardBatch?.media {
+            guard !row.hasStaticCard, row.attachedForward == nil, row.attachedLink == nil, row.attachedImage == nil, row.attachedVoice == nil,
+                  [row.localPicture == true,row.attachedVideo != nil,row.attachedFile != nil,row.attachedSticker != nil].filter({ $0 }).count == 1,
+                  row.localPicture == true || row.originalPhotoSource == nil else { return false }
+            switch media {
+            case .photo: return Self.isLocalPictureSend(row) && row.originalPhotoSource?.isValid == true
+            case .video: return Self.isLocalVideoSend(row) && row.attachedVideo?.originalSource?.isValid == true
+            case .file: return row.body == "文件" && row.attachedFile.map { $0.isValid && $0.protectedPacket == nil && ($0.byteCount ?? 0) > 0 && PrivateMessageCodec.id(for: $0.name) == nil } == true
+            case .sticker: return row.body == "表情" && row.attachedSticker.map { $0.isValid && $0.digest != nil && !$0.hasRenderableSource } == true
+            }
+        }
         switch forwardBatch?.card {
         case .location: return row.attachedLocation != nil && row.validStaticCard && row.originalPhotoSource == nil
         case .web: return row.body == "链接卡片" && row.attachedLink?.canSend == true && !row.hasStaticCard &&

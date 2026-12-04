@@ -330,6 +330,15 @@ fn matches_copy(receipt: &DownloadReceipt, plan: &DownloadPlan) -> bool {
         && md5.is_none_or(|hash| hash.eq_ignore_ascii_case(&receipt.md5))
 }
 
+pub(crate) fn verifies_forward_standard(receipt:&DownloadReceipt, plan:&DownloadPlan)->bool {
+    receipt.requested_quality==MediaQuality::Standard && matches_copy(receipt,plan)
+        && match plan.expected_bytes() {
+            Some(n)=>receipt.advertised_size_matches==Some(true) && n==receipt.byte_length,
+            None=>receipt.advertised_size_matches.is_none()
+        } && (1..=MAX_SOURCE as u64).contains(&receipt.byte_length)
+        && crate::file_send::digest_shape(&receipt.sha256)
+}
+
 pub(crate) fn verifies_original(receipt: &DownloadReceipt, plan: &DownloadPlan) -> bool {
     receipt.requested_quality == MediaQuality::Original
         && matches_copy(receipt, plan)

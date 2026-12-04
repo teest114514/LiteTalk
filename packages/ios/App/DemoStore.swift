@@ -2138,6 +2138,7 @@ final class DemoStore {
     private(set) var lastReceivedRows: [ChatMessage] = []
     @ObservationIgnored private var databaseSummary: SQLiteInbox.Summary?
     private var isOpen = false
+    private var forwardingBatch = false
     private var activeText: Set<MessageKey> = []
     private(set) var voiceSendProgress: VoiceSendProgress?
     private var reservedVoiceKeys: Set<MessageKey> = []
@@ -4462,11 +4463,11 @@ final class DemoStore {
            let packet = photo.protectedPacket {
             return .init(kind: .photo, packet: packet, label: "图片 · #"+row.id)
         }
-        if let video = row.attachedVideo, video.isValid, video.copies.contains(where: { $0.kind == .standard }),
+        if let video = row.attachedVideo, video.isValid, !video.copies.isEmpty,
            let packet = video.protectedPacket {
-            return .init(kind: .video, packet: packet, label: "视频 · #"+row.id)
+            return .init(kind: .video, packet: packet, label: "视频 · #"+row.id, combineEligible: video.copies.contains { $0.kind == .standard })
         }
-        if let file = row.attachedFile, file.isValid, let packet = file.protectedPacket {
+        if let file = row.attachedFile, file.isValid, PrivateMessageCodec.id(for: file.name) == nil, let packet = file.protectedPacket {
             return .init(kind: .file, packet: packet, label: "文件 · "+file.name, name: file.name)
         }
         if let sticker = row.attachedSticker, sticker.isValid, let packet = sticker.protectedPacket, let digest = sticker.digest {
@@ -4506,7 +4507,7 @@ final class DemoStore {
               mode != .combine || (DirectoryCache.validLabel(title) && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         else { return nil }
         let items = keys.compactMap(reviewedForwardItem)
-        guard items.count == keys.count, mode == .combine || items.allSatisfy({ $0.media == nil }) else { return nil }
+        guard items.count == keys.count, items.allSatisfy({ $0.mediaAvailable(account: boundAccount, mode: mode) }) else { return nil }
         return .init(account: boundAccount, source: first.threadID, recipient: recipient,
                      recipientTitle: currentTitle(describe(recipient)), mode: mode, items: items, title: title, note: note)
     }
@@ -4526,9 +4527,29 @@ final class DemoStore {
         return r.items.allSatisfy(stillMatches)
     }
 
+    func ownsForwardAsset(_ asset: ForwardAsset, delivery: TextDelivery, review: MessageForwardReview) -> Bool {
+        guard let stamp = delivery.forwardBatch, stamp.valid, stamp.mode == .separate, review.mode == .separate,
+              stamp.attempt == review.id, stamp.digest == review.digest, stamp.count == review.count,
+              review.items.indices.contains(stamp.part), let media = review.items[stamp.part].media,
+              asset.matches(media), stamp.media == asset.kind, stamp.assetHash == asset.fingerprint, delivery.phase == .submitting,
+              delivery.account == boundAccount, delivery.recipient == review.recipient,
+              delivery.manualForwardFingerprint == MessageForwardReview.hash(["separate-text-v1",review.account,review.source,
+                review.items[stamp.part].key.serverOrLocalID,review.recipient]),
+              permitsMessageForward(review, part: stamp.part) else { return false }
+        let key = MessageKey(threadID: review.recipient, serverOrLocalID: "local-" + delivery.operation)
+        guard activeText.contains(key), let row = storedRow(key), row.delivery == delivery,
+              delivery.validates(message: row, in: boundAccount) else { return false }
+        switch asset {
+        case .picture(let v): return row.originalPhotoSource == v.originalSource
+        case .video(let v): return row.attachedVideo == v.summary
+        case .file(let v): return row.attachedFile == v.summary
+        case .sticker(let v): return row.attachedSticker?.digest == v.id
+        }
+    }
+
     func ownsForwardHandoff(_ intent: TextSubmission, review: MessageForwardReview) -> Bool {
         let d = intent.delivery
-        guard let stamp = d.forwardBatch, stamp.valid, stamp.attempt == review.id, stamp.digest == review.digest,
+        guard let stamp = d.forwardBatch, stamp.media == nil, stamp.valid, stamp.attempt == review.id, stamp.digest == review.digest,
               stamp.mode == review.mode, stamp.count == review.count,
               stamp.card == (review.mode == .separate && review.items.indices.contains(stamp.part) ? review.items[stamp.part].card?.kind : nil),
               let expectedBody = review.body(at: stamp.part),
@@ -4549,9 +4570,13 @@ final class DemoStore {
     /// outcome stop, including after restarting the app; never enqueue the rest.
     @MainActor
     func submitMessageForward(_ r: MessageForwardReview, permitted: () -> Bool,
+                              prepareAsset: ((ReviewedForwardItem) async -> ForwardAsset?)? = nil,
+                              submitAsset: ((ForwardAsset, TextDelivery) async -> TextSubmissionOutcome)? = nil,
                               submit: (TextSubmission, Bool) async -> TextSubmissionOutcome) async -> ForwardProgress {
         var result = ForwardProgress()
-        guard permitted(), permitsMessageForward(r), canReserveSendSlots(r.count) else { return result }
+        guard !forwardingBatch, permitted(), permitsMessageForward(r), canReserveSendSlots(r.count) else { return result }
+        forwardingBatch = true
+        defer { forwardingBatch = false }
         let digest = r.digest
         let prior = snapshot.messages.compactMap(\.delivery).filter { $0.forwardBatch?.digest == digest }
         let groups = Dictionary(grouping: prior) { $0.forwardBatch!.attempt }
@@ -4573,6 +4598,31 @@ final class DemoStore {
             let combined = r.mode == .combine && index == 0
             let isNote = !r.note.isEmpty && index == r.count - 1
             guard let body = r.body(at: index) else { return result }
+            if !combined, !isNote, let media = r.items[index].media {
+                guard let prepareAsset, let submitAsset, let asset = await prepareAsset(r.items[index]), asset.matches(media),
+                      permitted(), !Task.isCancelled, permitsMessageForward(r, part: index) else { result.outcome = .notSubmitted; return result }
+                let stamp = ForwardBatchStamp(digest: digest, attempt: r.id, part: index, count: r.count, mode: .separate, media: media.kind, assetHash: asset.fingerprint)
+                let local: LocalMedia
+                switch asset {
+                case .picture(let v): local = .picture(v.originalSource)
+                case .video(let v): local = .video(v.summary)
+                case .file(let v): local = .file(v.summary)
+                case .sticker(let v): local = .sticker(v.id)
+                }
+                let outcome = await performMediaSend(to: r.recipient, confirmed: r.recipient, account: r.account,
+                    media: local, now: .now, preview: asset.preview, forward: (stamp,fingerprints[index])) { delivery in
+                    guard permitted(), !Task.isCancelled, self.permitsMessageForward(r, part: index) else { return .notSubmitted }
+                    return await submitAsset(asset, delivery)
+                }
+                switch outcome {
+                case .notStarted: result.outcome = .notSubmitted
+                case .receiptNotSaved: result.outcome = .needsReview
+                case .recorded(let phase): result.outcome = phase
+                }
+                guard result.outcome == .accepted else { return result }
+                result.accepted += 1
+                continue
+            }
             let operation = UUID().uuidString.lowercased(), time = Date.now.timeIntervalSince1970.rounded(.down)
             let client = TextDelivery.protocolID(for: operation)
             guard let stamp = UInt32(exactly: time), client != 0,
@@ -7653,6 +7703,7 @@ final class DemoStore {
                                   retrying: ManualMediaRetry? = nil, preview: SentMediaSource? = nil,
                                   privateMessage: Bool = false,
                                   imageGroupID: String? = nil,
+                                  forward: (ForwardBatchStamp,String)? = nil,
                                   submit: (TextDelivery) async -> TextSubmissionOutcome) async -> MediaSendResult {
         let time = now.timeIntervalSince1970.rounded(.down)
         guard source != nil || PrivateThread(account: boundAccount, peer: recipient).enabled == privateMessage else { return .notStarted }
@@ -7684,6 +7735,12 @@ final class DemoStore {
         else { return .notStarted }
         var record = TextDelivery(operation: operation, clientID: clientID, createdAt: UInt32(time),
                                   account: snapshot.account, recipient: recipient, phase: .submitting)
+        if let (stamp, digest) = forward {
+            guard stamp.valid, stamp.media != nil, reviewed == nil, retrying == nil, !privateMessage, !snapshot.messages.contains(where: {
+                $0.delivery?.manualForwardFingerprint == digest && ($0.delivery?.phase == .submitting || $0.delivery?.phase == .needsReview)
+            }) else { return .notStarted }
+            record.forwardBatch = stamp; record.manualForwardFingerprint = digest
+        }
         if case .link(_, let digest) = reviewed { record.mcpShareFingerprint = digest }
         if case .sticker(_, let digest) = reviewed { record.mcpStickerDigest = digest }
         if case .file(_, let fingerprint) = reviewed { record.mcpFileFingerprint = fingerprint }
@@ -7716,6 +7773,7 @@ final class DemoStore {
             row = .init(id: id, threadID: recipient, body: "链接卡片", outgoing: true,
                         timestamp: time, delivery: record, attachedLink: card)
         }
+        guard forward == nil || record.validates(message: row, in: boundAccount) else { return .notStarted }
         guard edit({ state in
             if let retryIndex { state.messages[retryIndex].delivery?.retryOperation = record.operation }
             state.messages.append(row)
@@ -7725,7 +7783,8 @@ final class DemoStore {
         activeText.insert(key)
         defer { activeText.remove(key) }
         var outcome = await submit(record)
-        if reviewed != nil, case .simulated = outcome { outcome = .needsReview }
+        if forward != nil, case .completedFileUpload = outcome { outcome = .notSubmitted }
+        if reviewed != nil || forward != nil, case .simulated = outcome { outcome = .needsReview }
         if case .accepted(let serverID) = outcome,
            snapshot.messages.contains(where: { $0.key != key && $0.threadID == recipient &&
                $0.delivery?.serverID == serverID }) {

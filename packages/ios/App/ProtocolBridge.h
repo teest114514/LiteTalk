@@ -79,6 +79,7 @@ XMNativeReply xm_session_fetch_file_into(const XMNativeSession *session, const u
 XMNativeReply xm_session_fetch_video_into(const XMNativeSession *session, const uint8_t *input, size_t len, int32_t fd, const XMFileTransfer *transfer);
 /// 0: unavailable; UINT64_MAX: available, no size announced; otherwise exact bytes.
 uint64_t xm_original_picture_offer(const uint8_t *input, size_t len);
+uint8_t xm_forward_source_eligible(const uint8_t *input, size_t len);
 uint64_t xm_media_prefetch_reservation(const uint8_t *input, size_t len);
 XMNativeReply xm_session_fetch_picture_preview(const XMNativeSession *session, const uint8_t *input, size_t len,
                                               const XMFileTransfer *transfer);

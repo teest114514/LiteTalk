@@ -505,6 +505,8 @@ struct OriginalPictureDownloadInput {
     packet: String,
     #[serde(default)]
     transcoded: bool,
+    #[serde(default)]
+    forward_standard: bool,
 }
 
 #[derive(Deserialize)]
@@ -1768,6 +1770,8 @@ impl XMNativeSession {
             return problem("cancelled");
         }
         let transcoded = input.transcoded;
+        let standard = input.forward_standard;
+        if standard && transcoded { return problem("invalid_request"); }
         let input = FileLookupInput {
             thread: input.thread,
             server_id: input.server_id,
@@ -1794,7 +1798,9 @@ impl XMNativeSession {
             packet.as_slice(),
         );
         let outcome = self.runtime.block_on(async {
-            if transcoded {
+            if standard {
+                media_session.download_forward_standard_into(locator,file,self.allowed.clone(),allowed.clone()).await
+            } else if transcoded {
                 media_session
                     .download_transcoded_picture_into(
                         locator,
@@ -1824,7 +1830,9 @@ impl XMNativeSession {
                     "format": format
                 })
             }),
-            if transcoded {
+            if standard {
+                "verifiedForwardStandard"
+            } else if transcoded {
                 "verifiedTranscodedPicture"
             } else {
                 "verifiedPicture"
@@ -5319,6 +5327,15 @@ fn picture_packet(input: &FileLookupInput) -> Option<Vec<u8>> {
         return None;
     }
     STANDARD.decode(&input.packet).ok()
+}
+
+/// Check a saved media record and its sender before starting a separate forward.
+///
+/// # Safety
+/// The JSON buffer must remain readable for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn xm_forward_source_eligible(control:*const u8, len:usize) -> u8 {
+    u8::from(unsafe { checked_bytes(control,len,MAX_REQUEST) }.and_then(|b| serde_json::from_slice::<crate::forward_media::Lookup>(b).ok()).is_some_and(|lookup| lookup.eligible()))
 }
 
 /// Read an export offer from a stored, message-bound packet without networking.

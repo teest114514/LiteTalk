@@ -154,20 +154,95 @@ private enum ForwardedChecks {
             precondition(combined && restored.ownsForwardHandoff(intent, review: mixed)); return .needsReview
         }
         precondition(pending.outcome == .needsReview)
+        let envelope = ChatMessage(id: "124", threadID: "one", body: "文件", outgoing: false, timestamp: 8,
+                                   attachedFile: .init(name: PrivateMessageCodec.filename(UUID()), byteCount: 8, protectedPacket: packet))
+        precondition(restored.forwardCandidateLabel(envelope) == nil)
+        // A synthetic AddMsg so Swift exercises the same offline Rust preflight as the UI.
+        func addMsg(_ kind: Int, _ xml: String, id: Int, at: Int) -> Data {
+            func n(_ value: Int) -> [UInt8] {
+                var v = value, b: [UInt8] = []
+                while v >= 128 { b.append(UInt8(v & 127) | 128); v >>= 7 }
+                return b + [UInt8(v)]
+            }
+            func field(_ tag:Int,_ bytes:[UInt8]) -> [UInt8] { n(tag * 8 + 2) + n(bytes.count) + bytes }
+            var b: [UInt8] = [8,1]
+            b += field(2,field(1,Array("one".utf8))); b += field(3,field(1,Array("fixture_self".utf8)))
+            b += [32] + n(kind); b += field(5,field(1,Array(xml.utf8))); b += [48,0,56,0]
+            b += field(8,[8,0,18,0]); b += [72] + n(at) + [96] + n(id)
+            return Data(b)
+        }
+        let aes = "000102030405060708090a0b0c0d0e0f", sum = "0123456789abcdef0123456789abcdef"
+        let imagePacket = addMsg(3,"<msg><img cdnmidimgurl='standard' aeskey='\(aes)' length='32'/></msg>",id:125,at:8)
         let eligiblePhoto = ChatMessage(id: "125", threadID: "one", body: "图片", outgoing: false, timestamp: 8,
-                                        attachedImage: .init(variants: [.standard], protectedPacket: packet))
+                                        attachedImage: .init(variants: [.standard], protectedPacket: imagePacket))
         let thumbnail = ChatMessage(id: "126", threadID: "one", body: "图片", outgoing: false, timestamp: 9,
                                     attachedImage: .init(variants: [.thumbnail], protectedPacket: packet))
         await restored.refreshLive(authorized: { true }) { _ in
             .init(cursor: [8], hasMore: false, messages: [eligiblePhoto,thumbnail], deferred: [])
         }
-        precondition(review(restored,[eligiblePhoto.key]) == nil && review(restored,[thumbnail.key],"two",.combine) == nil)
+        precondition(review(restored,[eligiblePhoto.key]) != nil && review(restored,[thumbnail.key],"two",.combine) == nil)
         let media = review(restored,[eligiblePhoto.key,pinRow.key],"two",.combine)!
         precondition(media.items[0].media?.kind == .photo && media.items[0].wire["media"] != nil && restored.permitsMessageForward(media))
         await restored.refreshLive(authorized: { true }) { _ in
             .init(cursor: [9], hasMore: false, messages: [], deferred: [], recalls: [eligiblePhoto.key])
         }
         precondition(!restored.permitsMessageForward(media))
-        print("Forwarded checks passed: scoped retrieval, durable expansion, confirmed text forwarding, no ambiguous replay and recall.")
+        let bytes = Data("fixture only".utf8)
+        let file = try OutgoingFile(name: "notes.txt", bytes: bytes)
+        let filePacket = addMsg(49,"<msg><appmsg><type>6</type><title>notes.txt</title><md5>\(sum)</md5><appattach><cdnattachurl>file</cdnattachurl><aeskey>\(aes)</aeskey><totallen>\(bytes.count)</totallen></appattach></appmsg></msg>",id:130,at:10)
+        let fileRow = ChatMessage(id:"130", threadID:"one", body:"文件", outgoing:false, timestamp:10,
+                                  attachedFile:.init(name:file.name, byteCount:UInt64(bytes.count), protectedPacket:filePacket))
+        let sticker = try OutgoingSticker.builtin(0)
+        let stickerPacket = addMsg(47,"<msg><emoji len='\(sticker.original.count)' md5='\(sticker.id)' cdnurl='https://wxapp.tc.qq.com/example'/></msg>",id:131,at:11)
+        let stickerRow = ChatMessage(id:"131", threadID:"one", body:"表情", outgoing:false, timestamp:11,
+                                    attachedSticker:.init(digest:sticker.id, protectedPacket:stickerPacket))
+        await restored.refreshLive(authorized:{true}) { _ in .init(cursor:[10],hasMore:false,messages:[fileRow,stickerRow],deferred:[]) }
+        let individual = review(restored,[fileRow.key,stickerRow.key],"two",.separate,"附言")!
+        var positions:[Int] = []
+        let unknown = await restored.submitMessageForward(individual, permitted:{true}, prepareAsset:{ item in
+            item.key == fileRow.key ? .file(.ordinary(file)) : .sticker(sticker)
+        }, submitAsset:{ asset,d in
+            precondition(restored.ownsForwardAsset(asset,delivery:d,review:individual))
+            let changed = try! OutgoingFile(name:file.name,bytes:Data("other bytes".utf8))
+            precondition(!restored.ownsForwardAsset(.file(.ordinary(changed)),delivery:d,review:individual))
+            positions.append(d.forwardBatch!.part)
+            return d.forwardBatch!.part == 0 ? .accepted("260") : .needsReview
+        }) { _,_ in preconditionFailure("must stop before note") }
+        precondition(unknown.accepted == 1 && unknown.outcome == .needsReview && positions == [0,1])
+        let restarted = DemoStore(liveAccount:"fixture_self",disk:disk)
+        let again = review(restarted,[fileRow.key,stickerRow.key],"two",.separate,"附言")!
+        let held = await restarted.submitMessageForward(again, permitted:{true}, prepareAsset:{ _ in preconditionFailure("must not read") },
+            submitAsset:{ _,_ in preconditionFailure("must not replay") }) { _,_ in preconditionFailure("must not send") }
+        precondition(held.outcome == .needsReview)
+        // Prepare a real movie and JPEG through the normal iOS outgoing importers.
+        let fixtureURL = URL(fileURLWithPath:#filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("native-client-rust/crates/wechat-simulator/fixtures/sample.mp4")
+        let movie = try await PickedVideo.importMovie(fixtureURL, original:true).payload
+        let tempPhoto = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
+        defer { try? FileManager.default.removeItem(at: tempPhoto) }
+        try movie.poster.write(to: tempPhoto)
+        let photo = try PickedOriginalPhoto.importImage(tempPhoto).picture
+        let movieSize = movie.original!.staging.expectedBytes
+        let moviePacket = addMsg(43,"<msg><videomsg cdnvideourl='movie' aeskey='\(aes)' length='\(movieSize)' playlength='\(movie.seconds)'/></msg>",id:132,at:12)
+        let movieRow = ChatMessage(id:"132",threadID:"one",body:"视频",outgoing:false,timestamp:12,
+            attachedVideo:.init(seconds:movie.seconds,copies:[.init(kind:.standard,byteCount:movieSize)],protectedPacket:moviePacket))
+        let photoPacket = addMsg(3,"<msg><img cdnmidimgurl='photo' aeskey='\(aes)' length='\(movie.poster.count)'/></msg>",id:133,at:13)
+        let photoRow = ChatMessage(id:"133",threadID:"one",body:"图片",outgoing:false,timestamp:13,
+            attachedImage:.init(variants:[.standard],protectedPacket:photoPacket))
+        await restarted.refreshLive(authorized:{true}) { _ in .init(cursor:[11],hasMore:false,messages:[movieRow,photoRow],deferred:[]) }
+        let pair = review(restarted,[movieRow.key,photoRow.key])!
+        var permitted = true
+        let cancelled = await restarted.submitMessageForward(pair,permitted:{permitted},prepareAsset:{ _ in
+            permitted = false; return .video(movie)
+        },submitAsset:{ _,_ in preconditionFailure("revoked during download") }) { _,_ in preconditionFailure("unexpected text") }
+        precondition(cancelled.outcome == .notSubmitted && cancelled.accepted == 0)
+        let movieThenPhoto = await restarted.submitMessageForward(pair,permitted:{true},prepareAsset:{ item in
+            item.key == movieRow.key ? .video(movie) : .picture(photo)
+        },submitAsset:{ asset,d in
+            precondition(restarted.ownsForwardAsset(asset,delivery:d,review:pair))
+            return .accepted(asset.kind == .video ? "262" : "263")
+        }) { _,_ in preconditionFailure("media flattened") }
+        precondition(movieThenPhoto.accepted == 2)
+        print("Forwarded checks passed: scoped retrieval, checked text/cards/media, original-file staging, typed outbox, recall and no ambiguous replay.")
     }
 }

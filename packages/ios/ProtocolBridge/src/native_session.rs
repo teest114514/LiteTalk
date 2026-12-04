@@ -980,6 +980,7 @@ enum ReceivedMedia {
     File,
     Video { representation_cap: Option<u64> },
     OriginalPicture,
+    ForwardStandardPicture,
     TranscodedPicture,
 }
 
@@ -2342,6 +2343,16 @@ impl NativeSession {
         Ok((receipt, kind.ok_or(SessionError::MediaUnavailable)?))
     }
 
+    pub(crate) async fn download_forward_standard_into(
+        &self, locator:(&str,&str,&[u8]), file:std::fs::File, authorized:Arc<AtomicBool>, transfer_allowed:Arc<AtomicBool>,
+    ) -> Result<(wechat_protocol::media::DownloadReceipt,&'static str),SessionError> {
+        self.ensure_identity()?;
+        let (thread,id,packet)=locator;
+        let plan=pictures::plan_for(packet,&self.expected_account,thread,id,pictures::Variant::Standard).ok_or(SessionError::InvalidPage)?;
+        let (receipt,format)=self.receive_media_into(&plan,file,authorized,transfer_allowed,ReceivedMedia::ForwardStandardPicture).await?;
+        Ok((receipt,format.ok_or(SessionError::MediaUnavailable)?))
+    }
+
     pub(crate) async fn download_transcoded_picture_into(
         &self,
         locator: (&str, &str, &[u8]),
@@ -2399,6 +2410,7 @@ impl NativeSession {
             ) => cap,
             (_, ReceivedMedia::TranscodedPicture) => MAX_CDN_TRANSFER_BYTES as u64,
             (Some(n), _) => n,
+            (None, ReceivedMedia::ForwardStandardPicture) => pictures::MAX_SOURCE as u64,
             (None, ReceivedMedia::OriginalPicture) => MAX_CDN_TRANSFER_BYTES as u64,
             (None, _) => return Err(SessionError::InvalidPage),
         };
@@ -2492,6 +2504,7 @@ impl NativeSession {
             let verified = match media {
                 ReceivedMedia::File => plan.verifies(&receipt),
                 ReceivedMedia::Video { .. } => videos::verifies(&receipt, plan),
+                ReceivedMedia::ForwardStandardPicture => pictures::verifies_forward_standard(&receipt, plan),
                 ReceivedMedia::OriginalPicture => pictures::verifies_original(&receipt, plan),
                 ReceivedMedia::TranscodedPicture => pictures::verifies_transcoded(&receipt),
             };
@@ -2524,7 +2537,7 @@ impl NativeSession {
                     "video/quicktime" => Some("mov"),
                     _ => return Err(SessionError::MediaFormat),
                 },
-                ReceivedMedia::OriginalPicture => Some(
+                ReceivedMedia::OriginalPicture | ReceivedMedia::ForwardStandardPicture => Some(
                     sink.inspect_original_picture(receipt.byte_length)
                         .await
                         .map_err(|_| SessionError::MediaFormat)?,
@@ -7922,6 +7935,22 @@ mod tests {
             }
             assert_eq!(closed.0.load(Ordering::Relaxed), 0);
             assert_eq!(fixture.calls.load(Ordering::Relaxed), calls);
+            if success && size.is_some() {
+                for (route, expected) in [("tpurl",true),("tpthumburl",false)] {
+                    let xml=xml.replace("tphdurl",route).replace("tphdlength","tplength");
+                    let packet=crate::fixture_message_kind("peer","fixture_account",&xml,39,100,3);
+                    let (target,file)=Temporary::new();
+                    let fetched=rt.block_on(session.download_forward_standard_into(("peer","39",&packet),file,
+                        Arc::new(AtomicBool::new(true)),Arc::new(AtomicBool::new(true))));
+                    if expected {
+                        let (receipt, format)=fetched.unwrap();
+                        assert_eq!((format,receipt.requested_quality),("jpg",MediaQuality::Standard));
+                        assert_eq!(receipt.sha256,upload.sha256);
+                        let mut actual=Vec::new(); target.open().read_to_end(&mut actual).unwrap();
+                        assert_eq!(actual,bytes);
+                    } else {assert!(fetched.is_err()); assert_eq!(target.size(),0)}
+                }
+            }
         }
     }
 

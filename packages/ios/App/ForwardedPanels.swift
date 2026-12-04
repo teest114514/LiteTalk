@@ -85,11 +85,11 @@ struct PlainForwardPanel: View {
                 Text("逐条转发").tag(ManualForwardMode.separate)
                 Text("合并转发").tag(ManualForwardMode.combine)
             }.pickerStyle(.segmented)
-            if includesMedia { Text("所选媒体仅支持合并转发。没有可分享的媒体原件时，不会发送这张卡片。").font(.caption) }
+            if includesMedia { Text(mode == .combine ? "合并卡片只包含可分享的媒体。" : "逐条发送会读取完整媒体，未缓存时需要下载。图片和视频按本机发送格式处理，不会用缩略图或单帧替代原内容。").font(.caption) }
             if mode == .combine { TextField("聊天记录标题", text: $title) }
             TextField("附言（选填，最后单独发送）", text: $note, axis: .vertical)
             Button("选择收件人") { choosingRecipient = true }
-                .disabled(selected.isEmpty || (mode == .separate && includesMedia) || !permitted || note.utf8.count > 4096 || (mode == .combine && !DirectoryCache.validLabel(title)))
+                .disabled(selected.isEmpty || !permitted || note.utf8.count > 4096 || (mode == .combine && !DirectoryCache.validLabel(title)))
         }
     }
 
@@ -104,7 +104,7 @@ struct PlainForwardPanel: View {
                     let keys = selection.candidates.filter { selected.contains($0) }
                     guard keys.count == selected.count else { notice = "部分消息已不在当前选择中。"; return }
                     review = store.reviewMessageForward(keys: keys, to: chat.id, mode: mode, title: title, note: note)
-                    if review == nil { notice = "消息、收件人或输入已不可用。" }
+                    if review == nil { notice = "未发送。所选消息或收件人已不可用，或其中有媒体不支持此转发方式。" }
                 } label: {
                     VStack(alignment: .leading) { Text(verbatim: store.currentTitle(chat)); Text(verbatim: chat.id).font(.caption) }
                 }
@@ -136,7 +136,11 @@ struct PlainForwardPanel: View {
         busy = true
         Task { @MainActor in
             defer { busy = false }
-            let result = await store.submitMessageForward(r, permitted: { permitted }) { intent, combined in
+            let result = await store.submitMessageForward(r, permitted: { permitted }, prepareAsset: { item in
+                await workspace.prepareForwardAsset(item, review: r, store: store, scope: selection.scope, allowed: { visible && !ended })
+            }, submitAsset: { asset, delivery in
+                await workspace.submitForwardAsset(asset, delivery: delivery, review: r, store: store, scope: selection.scope, permitted: { permitted })
+            }) { intent, combined in
                 await workspace.submitForward(intent, combined: combined, review: r, scope: selection.scope, store: store, permitted: { permitted })
             }
             guard visible, !ended else { return }

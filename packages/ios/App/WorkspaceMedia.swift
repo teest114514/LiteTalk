@@ -1613,7 +1613,7 @@ extension NativeWorkspace {
     }
 
     func submitPicture(_ intent: PictureSubmission) async -> TextSubmissionOutcome {
-        await submitPicture(intent, permitted: { intent.delivery.mcpPictureFingerprint == nil })
+        await submitPicture(intent, permitted: { intent.delivery.forwardBatch == nil && intent.delivery.mcpPictureFingerprint == nil })
     }
 
     private func submitPicture(_ intent: PictureSubmission, permitted: () -> Bool) async -> TextSubmissionOutcome {
@@ -1783,7 +1783,7 @@ extension NativeWorkspace {
 
     func submitFile(_ intent: FileSubmission) async -> TextSubmissionOutcome {
         await submitFile(intent, permitted: {
-            self.permitsOrdinaryMessage(to: intent.confirmedRecipient) && intent.delivery.mcpFileFingerprint == nil
+            self.permitsOrdinaryMessage(to: intent.confirmedRecipient) && intent.delivery.forwardBatch == nil && intent.delivery.mcpFileFingerprint == nil
         })
     }
 
@@ -1935,9 +1935,13 @@ extension NativeWorkspace {
     }
 
     func submitDiskFile(_ intent: DiskFileSubmission) async -> TextSubmissionOutcome {
+        await submitDiskFile(intent, permitted: { intent.delivery.forwardBatch == nil })
+    }
+
+    private func submitDiskFile(_ intent: DiskFileSubmission, permitted: () -> Bool) async -> TextSubmissionOutcome {
         guard permitsOrdinaryMessage(to: intent.confirmedRecipient), !Task.isCancelled, phase == .connected, let owner = link,
               !syncing, activeScopedSends == 0, diskFileSignal == nil,
-              inbox?.ownsPendingDiskFile(intent) == true,
+              inbox?.ownsPendingDiskFile(intent) == true, permitted(),
               let signal = try? FileTransferSignal() else { return .notSubmitted }
         let operation = intent.delivery.operation
         let id = intent.confirmedRecipient
@@ -2035,7 +2039,7 @@ extension NativeWorkspace {
     }
 
     func submitVideo(_ intent: VideoSubmission) async -> TextSubmissionOutcome {
-        await submitVideo(intent, permitted: { intent.delivery.mcpVideoFingerprint == nil })
+        await submitVideo(intent, permitted: { intent.delivery.forwardBatch == nil && intent.delivery.mcpVideoFingerprint == nil })
     }
 
     private func submitVideo(_ intent: VideoSubmission, permitted: () -> Bool) async -> TextSubmissionOutcome {
@@ -2318,8 +2322,102 @@ extension NativeWorkspace {
         return data
     }
 
+    /// Work on one reviewed source at a time. Media download and staging are
+    /// read-only; there is no upload until the store has journaled this part.
+    func prepareForwardAsset(_ item: ReviewedForwardItem, review: MessageForwardReview, store: DemoStore,
+                             scope: UUID, allowed: () -> Bool) async -> ForwardAsset? {
+        guard let index = review.items.firstIndex(of: item), let media = item.media, review.mode == .separate,
+              interactiveSendScope(store: store) == scope, let owner = link else { return nil }
+        func current() -> Bool {
+            allowed() && !Task.isCancelled && foregroundInboxScope(store: store) == scope && link === owner &&
+                store.permitsMessageForward(review, part: index)
+        }
+        guard current(), item.mediaAvailable(account: review.account, mode: .separate) else { return nil }
+        do {
+            let asset: ForwardAsset
+            switch media.kind {
+            case .sticker:
+                let data = try await downloadSticker(item.key, permits: current)
+                guard current(), AttachedSticker.identity(data) == media.digest else { return nil }
+                asset = .sticker(try await OutgoingSticker.prepare(data))
+            case .file:
+                guard let file = store.file(for: item.key), file.name == media.name,
+                      PrivateMessageCodec.id(for: file.name) == nil else { return nil }
+                let staging = try AttachmentStaging(file: file)
+                try await downloadFile(item.key, into: staging, permits: current)
+                guard current(), let verified = staging.keepableOriginal?.receipt, staging.matches(verified) else { return nil }
+                let copy = try await Task.detached(priority: .userInitiated) {
+                    try PickedOutgoingFile.read(staging.url, allowDisk: true)
+                }.value
+                guard copy.sha256 == verified.sha256, copy.summary.byteCount == verified.byteCount else { return nil }
+                asset = .file(copy)
+            case .video:
+                guard let movie = store.video(for: item.key), let source = movie.copies.first(where: { $0.kind == .original }) ?? movie.copies.first(where: { $0.kind == .standard }) else { return nil }
+                let staging = try source.makeStaging(allowStandardRepresentation: source.kind == .standard)
+                let checked = try await downloadVideo(item.key, copy: source.kind, into: staging, permits: current)
+                guard current() else { return nil }
+                let copy = try StagedVideo(staging: staging, kind: source.kind, receipt: checked)
+                let url = copy.url, name = "original." + checked.format.rawValue
+                let input = try await Task.detached(priority: .userInitiated) {
+                    try DiskOutgoingFile.stage(url, name: name, minimum: 1, maximum: AttachedVideo.maxReceiveBytes)
+                }.value
+                guard current(), input.sha256 == checked.file.sha256 else { return nil }
+                asset = .video(try await PickedVideo.importStagedMovie(input, original: true).payload)
+            case .photo:
+                let url: URL, staging: AttachmentStaging, receipt: AttachmentReceipt
+                if let original = originalPictureOffer(item.key) {
+                    staging = try StagedOriginalPicture.prepare(original)
+                    let copy = try await downloadOriginalPicture(item.key, into: staging, permits: current)
+                    guard current(), copy.ready, let checked = staging.keepableOriginal?.receipt else { return nil }
+                    url = copy.url; receipt = checked
+                } else {
+                    guard store.picture(for: item.key)?.variants.contains(.standard) == true else { return nil }
+                    staging = try AttachmentStaging(name: "standard.part", boundary: .atMost(12 * 1024 * 1024), readable: true)
+                    var control: [String:Any] = pictureLookup(item.key, packet: media.packet)
+                    control["forward_standard"] = true
+                    let generation = receptionGeneration
+                    guard !syncing, activeScopedSends == 0 else { return nil }
+                    let reply = try await { () async throws -> NativeReply in
+                        activeScopedSends += 1; defer { activeScopedSends -= 1 }
+                        return try await owner.streamFile(control, into: staging, kind: .originalPicture)
+                    }()
+                    guard current(), receiving(owner, scope, generation), reply.kind == "verifiedForwardStandard",
+                          let checked = reply.verifiedForwardStandard, checked.file.isValid,
+                          staging.ready(at: staging.url, confirmedBytes: checked.file.byteCount) else { return nil }
+                    url = staging.url; receipt = checked.file
+                }
+                defer { withExtendedLifetime(staging) {} }
+                let photo = try await Task.detached(priority: .userInitiated) {
+                    let input = try DiskOutgoingFile.stage(url, name: "photo.jpg", minimum: 1, maximum: OutgoingPicture.maxOriginalBytes)
+                    guard receipt.byteCount == input.staging.expectedBytes, receipt.sha256 == input.sha256 else { throw FileChoiceError.changed }
+                    return try PickedOriginalPhoto.importStagedImage(input)
+                }.value
+                guard !photo.firstFrameOnly else { return nil }
+                asset = .picture(photo.picture)
+            }
+            return current() && asset.matches(media) ? asset : nil
+        } catch { return nil }
+    }
+
+    func submitForwardAsset(_ asset: ForwardAsset, delivery: TextDelivery, review: MessageForwardReview,
+                            store: DemoStore, scope: UUID, permitted: () -> Bool) async -> TextSubmissionOutcome {
+        guard permitted(), interactiveSendScope(store: store) == scope,
+              store.ownsForwardAsset(asset, delivery: delivery, review: review) else { return .notSubmitted }
+        func allowed() -> Bool {
+            permitted() && foregroundInboxScope(store: store) == scope && store.ownsForwardAsset(asset, delivery: delivery, review: review)
+        }
+        let to = review.recipient
+        switch asset {
+        case .file(.ordinary(let v)): return await submitFile(.init(delivery: delivery, file: v, confirmedRecipient: to), permitted: allowed)
+        case .file(.disk(let v)): return await submitDiskFile(.init(delivery: delivery, file: v, confirmedRecipient: to), permitted: allowed)
+        case .sticker(let v): return await submitSticker(.init(delivery: delivery, sticker: v, confirmedRecipient: to), permitted: allowed)
+        case .video(let v): return await submitVideo(.init(delivery: delivery, video: v, confirmedRecipient: to), permitted: allowed)
+        case .picture(let v): return await submitPicture(.init(delivery: delivery, picture: v, confirmedRecipient: to), permitted: allowed)
+        }
+    }
+
     func submitSticker(_ intent: StickerSubmission) async -> TextSubmissionOutcome {
-        await submitSticker(intent, permitted: { intent.delivery.mcpStickerDigest == nil })
+        await submitSticker(intent, permitted: { intent.delivery.forwardBatch == nil && intent.delivery.mcpStickerDigest == nil })
     }
 
 
