@@ -901,7 +901,10 @@ async fn run(
         let mut connected_at = None;
         let result = async {
             permit()?;
-            let mut link = client.open_push_connection().await?;
+            let mut link = client
+                .open_push_connection()
+                .await?
+                .with_mobile_notifications();
             permit()?;
             let beat = link.heartbeat_guarded(&feed.cursor()?, permit).await?;
             permit()?;

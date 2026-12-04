@@ -345,7 +345,10 @@ fn media_fingerprint_ignores_reactions_but_changes_with_source_material() {
     let changed = post("https://mmsns.qpic.cn/fixture-two", 2);
     assert_eq!(first.media[0].cache_key, reacted.media[0].cache_key);
     assert_ne!(first.media[0].cache_key, changed.media[0].cache_key);
-    assert_eq!(first.media[0].cache_key.len(), 64);
+    assert_eq!(
+        first.media[0].cache_key,
+        "a26d3a39d10daf10952c04183d763f1e9577c64241d62563b27650ffa544e997"
+    );
     assert_ne!(first.raw, reacted.raw);
 }
 

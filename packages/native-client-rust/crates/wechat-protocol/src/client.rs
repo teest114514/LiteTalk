@@ -933,12 +933,7 @@ impl NativeClient {
             let Some(response) = self.pairing_notification_async(attempt, || Ok(())).await? else {
                 return Ok(LoginStatus::Expired);
             };
-            if response.lan_challenge && matches!(response.status, Some(0..=2)) {
-                clear_lan_pending_credentials(attempt);
-                return Err(crate::lan_login::failure("unsupported_transport"));
-            }
-            apply_ordinary_login_notification(attempt, response);
-            Ok(attempt.status)
+            apply_login_notification_without_lan(attempt, response)
         }
     }
 
@@ -995,14 +990,10 @@ impl NativeClient {
         let Some(response) = self.pairing_notification_async(attempt, guard).await? else {
             return Ok(LoginStatus::Expired);
         };
-        if !lan_login_required(&response) {
-            return apply_login_notification(attempt, response, |_| {
-                Err(lan::failure("unexpected_lan_start"))
-            });
-        }
-        if peer.is_none() && !self.require_transport()?.lan_login() {
-            clear_lan_pending_credentials(attempt);
-            return Err(lan::failure("unsupported_transport"));
+        if !lan_login_required(&response)
+            || (peer.is_none() && !self.require_transport()?.lan_login())
+        {
+            return apply_login_notification_without_lan(attempt, response);
         }
         if !reserve_lan_login(attempt)? {
             return Ok(LoginStatus::Scanned);
@@ -1019,12 +1010,7 @@ impl NativeClient {
             Some(peer) => lan::Challenge::bind_peer(peer, scope)?,
             None => lan::Challenge::bind(scope)?,
         });
-        let random = zeroize::Zeroizing::new(crate::crypto::random::<16>()?);
-        let request = zeroize::Zeroizing::new(challenge.request(
-            &attempt.device,
-            &attempt.identifier,
-            &random,
-        )?);
+        let request = lan_upload_request(&challenge, attempt)?;
         let (reply, cookie, _) = self
             .prelogin_rpc_async_with_guard(
                 self.require_transport()?,
@@ -1046,13 +1032,7 @@ impl NativeClient {
             )
             .await
             .map_err(|_| lan::failure("upload_failed"))?;
-        let reply = zeroize::Zeroizing::new(reply);
-        let token =
-            lan::response(&reply).map_err(|_| lan::failure("upload_rejected_or_invalid"))?;
-        challenge.arm(&token)?;
-        if !cookie.is_empty() {
-            attempt.cookie = cookie;
-        }
+        accept_lan_upload(&challenge, attempt, reply, cookie)?;
         attempt.lan_challenge = Some(challenge);
         Ok(LoginStatus::Scanned)
     }
@@ -1506,12 +1486,7 @@ impl NativeClient {
     ) -> Result<std::sync::Arc<crate::lan_login::Challenge>> {
         use crate::lan_login as lan;
         let challenge = std::sync::Arc::new(lan::Challenge::bind(scope)?);
-        let random = zeroize::Zeroizing::new(crate::crypto::random::<16>()?);
-        let request = zeroize::Zeroizing::new(challenge.request(
-            &attempt.device,
-            &attempt.identifier,
-            &random,
-        )?);
+        let request = lan_upload_request(&challenge, attempt)?;
         let (reply, cookie, _) = self
             .prelogin_rpc(
                 &attempt.long_host,
@@ -1524,13 +1499,7 @@ impl NativeClient {
                 Some(attempt.key_version),
             )
             .map_err(|_| lan::failure("upload_failed"))?;
-        let reply = zeroize::Zeroizing::new(reply);
-        let token =
-            lan::response(&reply).map_err(|_| lan::failure("upload_rejected_or_invalid"))?;
-        challenge.arm(&token)?;
-        if !cookie.is_empty() {
-            attempt.cookie = cookie;
-        }
+        accept_lan_upload(&challenge, attempt, reply, cookie)?;
         Ok(challenge)
     }
     /// Exchange an approved challenge for secret account credentials once.
@@ -2298,12 +2267,11 @@ fn apply_ordinary_login_notification(attempt: &mut LoginAttempt, response: wire:
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn lan_login_required(response: &wire::PollResponse) -> bool {
     response.lan_challenge && matches!(response.status, Some(0..=2))
 }
 
-fn clear_lan_pending_credentials(attempt: &mut LoginAttempt) {
+fn refuse_lan_challenge(attempt: &mut LoginAttempt) {
     attempt.credential3.zeroize();
     attempt.credential4.zeroize();
     attempt.credential3 = None;
@@ -2311,9 +2279,42 @@ fn clear_lan_pending_credentials(attempt: &mut LoginAttempt) {
     attempt.status = LoginStatus::Scanned;
 }
 
+/// The LAN upload request advertising `challenge`'s addresses for `attempt`.
+#[cfg(not(target_arch = "wasm32"))]
+fn lan_upload_request(
+    challenge: &crate::lan_login::Challenge,
+    attempt: &LoginAttempt,
+) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let random = zeroize::Zeroizing::new(crate::crypto::random::<16>()?);
+    Ok(zeroize::Zeroizing::new(challenge.request(
+        &attempt.device,
+        &attempt.identifier,
+        &random,
+    )?))
+}
+
+/// Arm `challenge` with the token from a verified LAN upload reply and adopt
+/// the reply's cookie.
+#[cfg(not(target_arch = "wasm32"))]
+fn accept_lan_upload(
+    challenge: &crate::lan_login::Challenge,
+    attempt: &mut LoginAttempt,
+    reply: Vec<u8>,
+    cookie: Vec<u8>,
+) -> Result<()> {
+    use crate::lan_login as lan;
+    let reply = zeroize::Zeroizing::new(reply);
+    let token = lan::response(&reply).map_err(|_| lan::failure("upload_rejected_or_invalid"))?;
+    challenge.arm(&token)?;
+    if !cookie.is_empty() {
+        attempt.cookie = cookie;
+    }
+    Ok(())
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn reserve_lan_login(attempt: &mut LoginAttempt) -> Result<bool> {
-    clear_lan_pending_credentials(attempt);
+    refuse_lan_challenge(attempt);
     if let Some(challenge) = &attempt.lan_challenge {
         if challenge.active() {
             return Ok(false);
@@ -2342,7 +2343,21 @@ fn apply_login_notification(
         }
         return Ok(attempt.status);
     }
+    apply_login_notification_without_lan(attempt, response)
+}
+
+/// Handle an ordinary notification without starting a listener. A challenge
+/// cannot authorize itself, even if it carries an approval status.
+fn apply_login_notification_without_lan(
+    attempt: &mut LoginAttempt,
+    response: wire::PollResponse,
+) -> Result<LoginStatus> {
+    if lan_login_required(&response) {
+        refuse_lan_challenge(attempt);
+        return Err(crate::lan_login::failure("unsupported_transport"));
+    }
     apply_ordinary_login_notification(attempt, response);
+    #[cfg(not(target_arch = "wasm32"))]
     if attempt
         .lan_challenge
         .as_ref()
@@ -2534,6 +2549,20 @@ mod tests {
             assert!(!challenge.active());
         }
     }
+    #[test]
+    fn polling_without_lan_never_accepts_credentials_from_a_challenge() {
+        let mut attempt = attempt(LoginStatus::Scanned, true);
+        let error =
+            apply_login_notification_without_lan(&mut attempt, notification(2, true)).unwrap_err();
+        assert_eq!(
+            crate::login_lan_error_reason(&error),
+            Some("unsupported_transport")
+        );
+        assert_eq!(attempt.status, LoginStatus::Scanned);
+        assert!(attempt.credential3.is_none() && attempt.credential4.is_none());
+        assert!(!attempt.lan_upload_attempted);
+    }
+
     #[test]
     fn ordinary_login_does_not_open_a_lan_listener() {
         let mut attempt = attempt(LoginStatus::Pending, true);

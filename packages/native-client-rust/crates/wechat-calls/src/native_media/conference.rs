@@ -188,8 +188,8 @@ pub fn run_conference_media_with_video<H: ConferenceMediaHost>(
         stage = "receive_failed";
         let mut application_connected = false;
         let ready_at = Instant::now();
-        let mut video_tx =
-            VideoTxPacer::new(selected.own_member, 1, host.outgoing_video_orientation());
+        let mut video_tx = VideoTxPacer::new(selected.own_member, 1)
+            .with_orientation(host.outgoing_video_orientation());
         let mut observation_deadline = if audio.is_some() || options.multi_speaker {
             None
         } else {

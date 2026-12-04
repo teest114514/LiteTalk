@@ -149,8 +149,19 @@ const MAX_JPEG_BYTES: usize = 25 * 1024 * 1024 - 17;
 /// JPEGs above this many pixels are checked with a reduced-resolution decode.
 const FULL_DECODE_PIXELS: u64 = 16_777_216;
 
-/// Inspect a still JPEG of up to 8,192 pixels per edge and 64 million pixels,
-/// the size of an unchanged camera original. Every scan is decoded; photos
+// Still images only. Animated images always retain the upstream limits.
+const MOBILE_STILLS: bool = cfg!(feature = "ios-still-image-limits");
+const JPEG_EDGE: u32 = if MOBILE_STILLS { 32768 } else { 8192 };
+const STILL_EDGE: u32 = if MOBILE_STILLS { 32768 } else { 4096 };
+const STILL_ALLOC: u64 = if MOBILE_STILLS { 128 << 20 } else { 64 << 20 };
+const WEBP_PIXELS: u64 = if MOBILE_STILLS { 32_000_000 } else { 4_000_000 };
+const PNG_PIXELS: u64 = if MOBILE_STILLS {
+    32_000_000
+} else {
+    16_777_216
+};
+
+/// Inspect a still JPEG of up to 64 million pixels. Every scan is decoded; photos
 /// above [`FULL_DECODE_PIXELS`] decode at one-eighth scale so checking one does
 /// not allocate the full pixel buffer.
 fn inspect_jpeg(bytes: &[u8]) -> Result<ImageInspection> {
@@ -163,16 +174,20 @@ fn inspect_jpeg(bytes: &[u8]) -> Result<ImageInspection> {
             .map_err(|_| failed())?;
     let pixels = u64::from(width) * u64::from(height);
     ensure!(
-        width > 0 && height > 0 && width <= 32768 && height <= 32768 && pixels <= 64_000_000,
+        width > 0
+            && height > 0
+            && width <= JPEG_EDGE
+            && height <= JPEG_EDGE
+            && pixels <= 64_000_000,
         "image_decode_limit"
     );
     if pixels <= FULL_DECODE_PIXELS {
         let mut reader =
             image::ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Jpeg);
         let mut limits = image::Limits::default();
-        limits.max_image_width = Some(32768);
-        limits.max_image_height = Some(32768);
-        limits.max_alloc = Some(128 * 1024 * 1024);
+        limits.max_image_width = Some(JPEG_EDGE);
+        limits.max_image_height = Some(JPEG_EDGE);
+        limits.max_alloc = Some(STILL_ALLOC);
         reader.limits(limits);
         let decoded = reader.decode().map_err(|_| failed())?;
         ensure!(
@@ -217,9 +232,9 @@ pub(crate) fn inspect_standard_image(bytes: &[u8]) -> Result<ImageInspection> {
     ensure!(bytes.len() <= 16 * 1024 * 1024, "image_size_limit");
     let still_limits = || {
         let mut l = image::Limits::default();
-        l.max_image_width = Some(32768);
-        l.max_image_height = Some(32768);
-        l.max_alloc = Some(128 * 1024 * 1024);
+        l.max_image_width = Some(STILL_EDGE);
+        l.max_image_height = Some(STILL_EDGE);
+        l.max_alloc = Some(STILL_ALLOC);
         l
     };
     let mut frames = 0u32;
@@ -278,7 +293,11 @@ pub(crate) fn inspect_standard_image(bytes: &[u8]) -> Result<ImageInspection> {
                 decoder.set_limits(still_limits())?;
                 let (w, h) = decoder.dimensions();
                 ensure!(
-                    w > 0 && h > 0 && w <= 32768 && h <= 32768 && w as u64 * h as u64 <= 32_000_000,
+                    w > 0
+                        && h > 0
+                        && w <= STILL_EDGE
+                        && h <= STILL_EDGE
+                        && w as u64 * h as u64 <= WEBP_PIXELS,
                     "image_decode_limit"
                 );
                 image::DynamicImage::from_decoder(decoder)
@@ -301,9 +320,9 @@ pub(crate) fn inspect_standard_image(bytes: &[u8]) -> Result<ImageInspection> {
             ensure!(
                 width > 0
                     && height > 0
-                    && width <= 32768
-                    && height <= 32768
-                    && width as u64 * height as u64 <= 32_000_000,
+                    && width <= STILL_EDGE
+                    && height <= STILL_EDGE
+                    && width as u64 * height as u64 <= PNG_PIXELS,
                 "image_decode_limit"
             );
             frames = 1;
@@ -458,8 +477,8 @@ mod tests {
                 .unwrap();
             bytes.into_inner()
         };
-        // Past the 4,096-pixel edge, then past the full-decode pixel count and tall screenshots.
-        for (width, height) in [(5000, 16), (8192, 2064), (600, 9000)] {
+        // Past the 4,096-pixel edge, then past the full-decode pixel count under either policy.
+        for (width, height) in [(5000, 16), (8192, 2064)] {
             let inspection = inspect_image(&encode(width, height, image::ImageFormat::Jpeg));
             let inspection = inspection.unwrap();
             assert_eq!((inspection.width, inspection.height), (width, height));
@@ -470,8 +489,19 @@ mod tests {
         let mut truncated = encode(8192, 2064, image::ImageFormat::Jpeg);
         truncated.truncate(truncated.len() / 2);
         assert!(inspect_image(&truncated).is_err());
-        let tall_png = inspect_image(&encode(400, 5000, image::ImageFormat::Png)).unwrap();
-        assert_eq!((tall_png.width, tall_png.height), (400, 5000));
+        for (w, h, format) in [
+            (600, 9000, image::ImageFormat::Jpeg),
+            (400, 5000, image::ImageFormat::Png),
+            (400, 5000, image::ImageFormat::WebP),
+        ] {
+            let result = inspect_image(&encode(w, h, format));
+            if cfg!(feature = "ios-still-image-limits") {
+                let image = result.unwrap();
+                assert_eq!((image.width, image.height), (w, h));
+            } else {
+                assert!(result.is_err(), "{format:?} exceeded the standard limit");
+            }
+        }
     }
     #[test]
     fn jpeg_with_trailing_data_decodes_without_changing_source_bytes() {

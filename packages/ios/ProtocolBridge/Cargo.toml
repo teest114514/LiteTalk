@@ -14,7 +14,7 @@ anyhow = "1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 wechat-calls = { path = "../../native-client-rust/crates/wechat-calls" }
-wechat-media = { path = "../../native-client-rust/crates/wechat-media" }
+wechat-media = { path = "../../native-client-rust/crates/wechat-media", features = ["ios-still-image-limits"] }
 serde = { version = "1", features = ["derive"] }
 roxmltree = "0.21"
 md-5 = "0.10"

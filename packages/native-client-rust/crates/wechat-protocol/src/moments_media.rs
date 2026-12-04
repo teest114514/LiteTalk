@@ -1,5 +1,5 @@
+use crate::crypto::sha256_array;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 /// Non-secret display metadata. Source addresses are deliberately not serialized.
 #[derive(Clone, Serialize, Deserialize)]
@@ -346,7 +346,7 @@ pub(super) fn parse_comment_image(
 
     Ok(MomentCommentImage {
         index,
-        cache_key: format!("{:x}", Sha256::digest(raw_bytes)),
+        cache_key: hex::encode(sha256_array(raw_bytes)),
         width,
         height,
         preview_available: thumbnail.is_some() || original.is_some(),
@@ -567,10 +567,9 @@ pub(super) fn parse(doc: &roxmltree::Document<'_>) -> Vec<MomentMedia> {
             };
             MomentMedia {
                 index: index as u32,
-                cache_key: format!(
-                    "{:x}",
-                    Sha256::digest(doc.input_text()[finder.unwrap_or(node).range()].as_bytes())
-                ),
+                cache_key: hex::encode(sha256_array(
+                    doc.input_text()[finder.unwrap_or(node).range()].as_bytes(),
+                )),
                 media_type,
                 width: dimension(node, "width"),
                 height: dimension(node, "height"),

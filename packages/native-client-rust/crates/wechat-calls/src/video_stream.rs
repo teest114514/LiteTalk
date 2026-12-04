@@ -420,16 +420,24 @@ pub(crate) struct VideoTxPacer {
 }
 
 impl VideoTxPacer {
-    /// Use the host's orientation for both video packets and virtual-frame metadata.
-    pub(crate) fn new(own_member: u16, stream_id: u8, orientation: u8) -> Self {
+    /// Construct a pacer bound to `own_member` and `stream_id` with default `+90° CW` orientation.
+    pub(crate) fn new(own_member: u16, stream_id: u8) -> Self {
+        // Outgoing wire frames are pre-rotated 90° CCW to match mobile/conference WeChat
+        // receivers, which apply +90° CW display rotation; orientation = 1 signals +90° CW
+        // for desktop/native peers.
         Self {
-            packetizer: RsmVideoPacketizer::new(own_member, stream_id)
-                .with_orientation(orientation),
+            packetizer: RsmVideoPacketizer::new(own_member, stream_id).with_orientation(1),
             queue: TxVideoQueue::new(),
             pending_packets: VecDeque::new(),
             exhausted: false,
             last_vf_tx_ms: None,
         }
+    }
+
+    /// Override the orientation for both media packets and virtual-frame metadata.
+    pub(crate) fn with_orientation(mut self, orientation: u8) -> Self {
+        self.packetizer = self.packetizer.with_orientation(orientation);
+        self
     }
 
     /// Return `true` while paced packets of a multi-packet frame are still queued for transmit.
@@ -789,8 +797,12 @@ mod tests {
 
     #[test]
     fn video_tx_pacer_paces_bursts_emits_orientation_vf_and_handles_exhaustion() {
+        check_pacer_orientation(VideoTxPacer::new(3, 1), 1);
+        check_pacer_orientation(VideoTxPacer::new(3, 1).with_orientation(2), 2);
+    }
+
+    fn check_pacer_orientation(mut pacer: VideoTxPacer, orientation: u8) {
         let (tx, rx) = mpsc::channel();
-        let mut pacer = VideoTxPacer::new(3, 1, 1);
 
         // Build a large keyframe that splits into >= 6 packets so burst=4 spans two ticks.
         let mut big_idr = vec![0, 0, 0, 1, 0x65, 0x88];
@@ -841,7 +853,11 @@ mod tests {
         assert!(!pacer.has_pending_packets());
         let last_hdr = parse_rsm_packet_header(sent.last().unwrap()).unwrap();
         assert!(last_hdr.is_virtual_frame);
-        assert_eq!(last_hdr.virtual_frame_orientation, Some(1));
+        assert_eq!(
+            parse_rsm_packet_header(&sent[0]).unwrap().orientation,
+            orientation
+        );
+        assert_eq!(last_hdr.virtual_frame_orientation, Some(orientation));
 
         // Sequence exhaustion clears pending queues and stops further sends cleanly.
         tx.send(DirectVideoTx {

@@ -3,9 +3,6 @@
 use super::*;
 use std::collections::HashSet;
 
-const CREATE_CHATROOM: u16 = 119;
-const CREATE_CHATROOM_PATH: &str = "/cgi-bin/micromsg-bin/createchatroom";
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(
     tag = "action",
@@ -430,8 +427,8 @@ pub fn group_mutation_requests(
             ];
             fields.extend(members.iter().map(|m| p::bytes(4, &p::bytes(1, &sk(m)))));
             vec![rpc(
-                CREATE_CHATROOM,
-                CREATE_CHATROOM_PATH,
+                119,
+                "/cgi-bin/micromsg-bin/createchatroom",
                 p::message(&fields)?,
             )]
         }
@@ -466,10 +463,10 @@ pub fn group_mutation_requests(
             p::message(&[p::bytes(1, &sk(target)), p::bytes(2, &sk(name))])?,
         )?],
         GroupMutation::Leave { .. } => vec![
-            oplog(LEAVE_ROOM_OPCODES[0], p::bytes(1, &sk(target)))?,
-            oplog(LEAVE_ROOM_OPCODES[1], p::bytes(1, &sk(target)))?,
+            oplog(4, p::bytes(1, &sk(target)))?,
+            oplog(7, p::bytes(1, &sk(target)))?,
             oplog(
-                LEAVE_ROOM_OPCODES[2],
+                16,
                 p::message(&[
                     p::bytes(1, &sk(target)),
                     p::bytes(2, &sk(&state.own_username)),
@@ -570,7 +567,7 @@ pub fn decode_group_mutation(
         return Ok(out);
     }
     out.service_code = p::base_code(&f)?;
-    if rpc.cgi == CREATE_CHATROOM {
+    if rpc.cgi == 119 {
         out.group_id = observed_created_group(raw);
     }
     if out.service_code != 0 {
@@ -581,7 +578,7 @@ pub fn decode_group_mutation(
         out.accepted = true;
         return Ok(out);
     }
-    let create = rpc.cgi == CREATE_CHATROOM;
+    let create = rpc.cgi == 119;
     let remove = rpc.cgi == 179;
     ensure!(create || remove || rpc.cgi == 120, "invalid_group_rpc");
     out.declared_count = Some(u32_field(&f, if create { 5 } else { 2 })?);
@@ -630,8 +627,8 @@ pub(crate) fn decode_group_creation(
 ) -> Result<GroupMutationReply> {
     decode_group_mutation(
         &GroupRpc {
-            cgi: CREATE_CHATROOM,
-            path: CREATE_CHATROOM_PATH.into(),
+            cgi: 119,
+            path: "/cgi-bin/micromsg-bin/createchatroom".into(),
             opcode: None,
             body: vec![],
         },
@@ -661,6 +658,7 @@ pub(crate) fn edit_room_reply_shape(action: &GroupMutation) -> Result<(GroupRpc,
     ))
 }
 
+// The guarded mobile submitter independently checks each upstream request before handoff.
 pub(super) const LEAVE_ROOM_OPCODES: [u32; 3] = [4, 7, 16];
 
 /// Decode server-supplied nickname pinyin (`MemberResp` fields 4 and 5) from an

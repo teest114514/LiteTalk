@@ -38,6 +38,7 @@ pure-rust-crypto = [
     "dep:poly1305",
     "dep:rand_core",
     "dep:rsa",
+    "dep:sha2",
     "dep:subtle",
 ]
 # Compatibility alias; this feature no longer selects a different build.
@@ -67,7 +68,7 @@ pkcs8 = { version = "0.10", default-features = false, features = ["alloc", "pem"
 poly1305 = { version = "0.8", default-features = false, features = ["zeroize"], optional = true }
 rand_core = { version = "0.6", default-features = false, optional = true }
 rsa = { version = "0.9", default-features = false, features = ["pem", "u64_digit"], optional = true }
-sha2.workspace = true
+sha2 = { workspace = true, optional = true }
 subtle = { version = "2", default-features = false, optional = true }
 flate2 = "1"
 base64 = "0.22"

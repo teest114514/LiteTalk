@@ -16,6 +16,10 @@ include = ["src/**", "tests/**", "examples/**", "README.md", "LICENSE", "NOTICE"
 [lints]
 workspace = true
 
+[features]
+# The standalone iPhone bridge also inspects long screenshots and large static images.
+ios-still-image-limits = []
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

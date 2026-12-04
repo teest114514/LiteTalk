@@ -28,7 +28,7 @@ pub struct Notification {
 
 /// Unknown commands are retained as transport traffic, not interpreted as sync
 /// work. Command 24 has a four-byte big-endian selector, not protobuf data.
-fn notification(packet: &Longlink) -> Result<Option<Notification>> {
+fn notification(packet: &Longlink, mobile: bool) -> Result<Option<Notification>> {
     if packet.sequence != 0 {
         return Ok(None);
     }
@@ -71,7 +71,8 @@ fn notification(packet: &Longlink) -> Result<Option<Notification>> {
     }
     ensure!(packet.payload.len() == 4, "Invalid native push selector");
     let selector = u32::from_be_bytes(packet.payload.as_slice().try_into()?);
-    Ok((selector & 0x307 != 0).then_some(Notification {
+    let mask = if mobile { 0x307 } else { 7 };
+    Ok((selector & mask != 0).then_some(Notification {
         command: 24,
         selector,
     }))
@@ -79,6 +80,7 @@ fn notification(packet: &Longlink) -> Result<Option<Notification>> {
 
 #[derive(Default)]
 struct Inbox {
+    mobile: bool,
     pending: VecDeque<Notification>,
     noop_sent_ms: Option<u64>,
 }
@@ -87,7 +89,7 @@ impl Inbox {
         if packet.command == NOOP + REPLY_OFFSET && packet.sequence == NOOP_SEQUENCE {
             ensure!(packet.payload.is_empty(), "Invalid keepalive reply");
             self.noop_sent_ms = None;
-        } else if let Some(next) = notification(packet)? {
+        } else if let Some(next) = notification(packet, self.mobile)? {
             // Repeated notifications announce work; they are not message IDs.
             // Coalesce them while a business response is in flight.
             match self
@@ -276,6 +278,10 @@ pub(crate) struct AsyncConnection {
 }
 
 impl AsyncConnection {
+    pub(crate) fn enable_mobile_notifications(&mut self) {
+        self.inbox.mobile = true;
+    }
+
     pub(crate) async fn open(
         state: &AccountState,
         timeout: Duration,
@@ -455,36 +461,41 @@ mod tests {
     #[test]
     fn selectors_are_strict_big_endian_work_hints() {
         assert_eq!(
-            notification(&push(0, &6u32.to_be_bytes())).unwrap(),
+            notification(&push(0, &6u32.to_be_bytes()), false).unwrap(),
             Some(Notification {
                 command: 24,
                 selector: 6
             })
         );
-        assert_eq!(
-            notification(&push(0, &0x100u32.to_be_bytes())).unwrap(),
-            Some(Notification {
-                command: 24,
-                selector: 0x100
-            })
-        );
-        assert_eq!(
-            notification(&push(0, &0x200u32.to_be_bytes())).unwrap(),
-            Some(Notification {
-                command: 24,
-                selector: 0x200
-            })
-        );
-        assert!(notification(&push(0, &8u32.to_be_bytes()))
+        assert!(notification(&push(0, &8u32.to_be_bytes()), false)
             .unwrap()
             .is_none());
-        assert!(notification(&push(12, &6u32.to_be_bytes()))
+        assert!(notification(&push(12, &6u32.to_be_bytes()), false)
             .unwrap()
             .is_none());
         for invalid in [&[][..], &[6][..], &[0, 0, 6][..], &[0; 5][..]] {
-            assert!(notification(&push(0, invalid)).is_err());
+            assert!(notification(&push(0, invalid), false).is_err());
         }
     }
+    #[test]
+    fn only_the_mobile_inbox_accepts_mobile_only_command24_hints() {
+        for mobile in [false, true] {
+            let mut inbox = Inbox {
+                mobile,
+                ..Inbox::default()
+            };
+            for selector in [0x100u32, 0x200] {
+                inbox.observe(&push(0, &selector.to_be_bytes())).unwrap();
+            }
+            assert_eq!(
+                inbox.pending.pop_front().map(|n| n.selector),
+                mobile.then_some(0x300)
+            );
+            inbox.observe(&push(0, &6u32.to_be_bytes())).unwrap();
+            assert_eq!(inbox.pending.pop_front().unwrap().selector, 6);
+        }
+    }
+
     #[test]
     fn unmapped_contact_notices_without_selectors_leave_the_inbox_intact() {
         use crate::protobuf as p;
@@ -528,7 +539,7 @@ mod tests {
         };
         for selector in [0x20004, 0x4000004, 0x20000] {
             assert_eq!(
-                notification(&notice(selector)).unwrap(),
+                notification(&notice(selector), false).unwrap(),
                 Some(Notification {
                     command: 356,
                     selector: selector as u32
@@ -536,7 +547,7 @@ mod tests {
             );
         }
         for selector in [0, 0x8, 0x4000000] {
-            assert_eq!(notification(&notice(selector)).unwrap(), None);
+            assert_eq!(notification(&notice(selector), false).unwrap(), None);
         }
     }
     #[test]
@@ -581,7 +592,7 @@ mod tests {
         );
         let mut malformed = hint;
         malformed.payload = p::message(&[p::uint(2, 11), p::bytes(3, b"invalid")]).unwrap();
-        assert!(notification(&malformed).is_err());
+        assert!(notification(&malformed, false).is_err());
     }
     #[test]
     fn interleaved_pushes_coalesce_without_confusing_keepalive_or_unknown_commands() {
