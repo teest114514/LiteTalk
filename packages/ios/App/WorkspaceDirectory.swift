@@ -248,14 +248,25 @@ extension NativeWorkspace {
         let operation = UUID().uuidString.lowercased()
         let clientID = TextDelivery.protocolID(for: operation)
         let createdAt = UInt32(max(1, Int(Date().timeIntervalSince1970)))
-        let reply = try await owner.call([
+        var payload: [String: Any] = [
             "action": "send_contact_card",
             "generation": receptionGeneration,
             "recipient": recipient,
             "contact_username": contactUsername,
             "client_id": clientID,
             "created_at": createdAt,
-        ])
+        ]
+        // A card may disclose the contact's nickname, never our private remark or alias.
+        let target = contactUsername == "self" ? account : contactUsername
+        if let inbox, inbox.snapshot.account == account, !inbox.isContactRemoved(target) {
+            let row = inbox.snapshot.directory?.contacts[target]
+            let stored = row?.id == target ? row?.nickname : nil
+            if let nick = (stored ?? (target == account ? ownNickname : nil))?.trimmingCharacters(in: .whitespacesAndNewlines),
+               DirectoryCache.validLabel(nick) {
+                payload["nickname_hint"] = ["account": account, "username": target, "nickname": nick]
+            }
+        }
+        let reply = try await owner.call(payload)
         guard acceptsRead(reply, owner: owner, request: request), !Task.isCancelled else {
             throw NativeIssue.unavailable
         }

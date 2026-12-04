@@ -13,7 +13,8 @@ impl NativeClient {
     }
 
     pub async fn heartbeat(&self, cursor: &[u8]) -> Result<crate::Heartbeat> {
-        self.heartbeat_guarded(cursor, || Ok(())).await
+        self.heartbeat_with_decoder(cursor, || Ok(()), crate::wire::decode_heartbeat)
+            .await
     }
 
     /// Request heartbeat hints only while the caller's receive scope remains
@@ -22,6 +23,19 @@ impl NativeClient {
         &self,
         cursor: &[u8],
         before_submit: F,
+    ) -> Result<crate::Heartbeat>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.heartbeat_with_decoder(cursor, before_submit, crate::wire::decode_mobile_heartbeat)
+            .await
+    }
+
+    async fn heartbeat_with_decoder<F>(
+        &self,
+        cursor: &[u8],
+        before_submit: F,
+        decode: fn(&[u8]) -> Result<crate::Heartbeat>,
     ) -> Result<crate::Heartbeat>
     where
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
@@ -47,7 +61,7 @@ impl NativeClient {
                     crate::wire::heartbeat_request_at(state, &cursor, now_secs)?,
                 ))
             },
-            move |_, reply| crate::wire::decode_heartbeat(&reply),
+            move |_, reply| decode(&reply),
             before_submit,
         )
         .await
@@ -1702,8 +1716,51 @@ impl NativeClient {
         self.send_pat_guarded_impl(input, before_submit).await
     }
 
+    /// Compatibility spelling for callers of the iOS port.
+    pub async fn send_typed_contact_card(
+        &self,
+        destination: &str,
+        content: &str,
+        msg_type: u32,
+        created_at: u32,
+        client_message_id: u32,
+    ) -> Result<crate::TextSendResult> {
+        self.send_contact_card(
+            destination,
+            content,
+            msg_type,
+            created_at,
+            client_message_id,
+        )
+        .await
+    }
+
+    /// Compatibility spelling; preserves the final submission guard.
+    pub async fn send_typed_contact_card_guarded<F>(
+        &self,
+        destination: &str,
+        content: &str,
+        msg_type: u32,
+        created_at: u32,
+        client_message_id: u32,
+        before_submit: F,
+    ) -> Result<crate::TextSendResult>
+    where
+        F: FnOnce() -> Result<()> + MaybeSend + 'static,
+    {
+        self.send_contact_card_guarded(
+            destination,
+            content,
+            msg_type,
+            created_at,
+            client_message_id,
+            before_submit,
+        )
+        .await
+    }
+
     /// Submit one type-42 contact card message (`/cgi-bin/micromsg-bin/newsendmsg`, CGI 522).
-    pub async fn send_contact_card_guarded<F>(
+    pub async fn send_contact_card_type42_guarded<F>(
         &self,
         destination: &str,
         card_xml: &str,
@@ -1713,7 +1770,7 @@ impl NativeClient {
     where
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
-        self.send_contact_card_guarded_impl(destination, card_xml, options, before_submit)
+        self.send_contact_card_type42_guarded_impl(destination, card_xml, options, before_submit)
             .await
     }
 
@@ -1754,7 +1811,7 @@ impl NativeClient {
         .await
     }
 
-    pub(super) async fn send_contact_card_guarded_impl<F>(
+    pub(super) async fn send_contact_card_type42_guarded_impl<F>(
         &self,
         destination: &str,
         card_xml: &str,
@@ -1764,26 +1821,12 @@ impl NativeClient {
     where
         F: FnOnce() -> Result<()> + MaybeSend + 'static,
     {
-        let destination_req = destination.to_owned();
-        let destination_dec = destination.to_owned();
-        let card_xml = card_xml.to_owned();
-        let client_message_id = options.client_message_id;
-        self.account_single_rpc_guarded(
-            move |_| {
-                Ok((
-                    522,
-                    Cow::Borrowed("/cgi-bin/micromsg-bin/newsendmsg"),
-                    crate::wire::contact_card_send_request(
-                        &destination_req,
-                        &card_xml,
-                        options.created_at,
-                        options.client_message_id,
-                    )?,
-                ))
-            },
-            move |_, reply| {
-                crate::wire::decode_text_send(&reply, &destination_dec, client_message_id)
-            },
+        self.send_contact_card_guarded_impl(
+            destination,
+            card_xml,
+            42,
+            options.created_at,
+            options.client_message_id,
             before_submit,
         )
         .await
@@ -1815,7 +1858,7 @@ impl NativeClient {
 
     /// Submit one contact-card message (`Type` 42, 66, or 67) over CGI `522`
     /// (`/cgi-bin/micromsg-bin/newsendmsg`). No automatic renewal or retry is performed.
-    pub async fn send_typed_contact_card(
+    pub async fn send_contact_card(
         &self,
         destination: &str,
         content: &str,
@@ -1823,7 +1866,7 @@ impl NativeClient {
         created_at: u32,
         client_message_id: u32,
     ) -> Result<crate::TextSendResult> {
-        self.send_typed_contact_card_guarded(
+        self.send_contact_card_guarded(
             destination,
             content,
             msg_type,
@@ -1837,7 +1880,7 @@ impl NativeClient {
     /// Submit one contact-card message with a final pre-submission guard invoked
     /// right before transport handoff. No automatic renewal or retry is performed.
     #[cfg(not(target_arch = "wasm32"))]
-    pub async fn send_typed_contact_card_guarded<F>(
+    pub async fn send_contact_card_guarded<F>(
         &self,
         destination: &str,
         content: &str,
@@ -1849,7 +1892,7 @@ impl NativeClient {
     where
         F: FnOnce() -> Result<()> + Send + 'static,
     {
-        self.send_typed_contact_card_guarded_impl(
+        self.send_contact_card_guarded_impl(
             destination,
             content,
             msg_type,
@@ -1863,7 +1906,7 @@ impl NativeClient {
     /// Submit one contact-card message with a final pre-submission guard invoked
     /// right before transport handoff. No automatic renewal or retry is performed.
     #[cfg(target_arch = "wasm32")]
-    pub async fn send_typed_contact_card_guarded<F>(
+    pub async fn send_contact_card_guarded<F>(
         &self,
         destination: &str,
         content: &str,
@@ -1875,7 +1918,7 @@ impl NativeClient {
     where
         F: FnOnce() -> Result<()> + 'static,
     {
-        self.send_typed_contact_card_guarded_impl(
+        self.send_contact_card_guarded_impl(
             destination,
             content,
             msg_type,
@@ -1886,7 +1929,7 @@ impl NativeClient {
         .await
     }
 
-    pub(super) async fn send_typed_contact_card_guarded_impl<F>(
+    pub(super) async fn send_contact_card_guarded_impl<F>(
         &self,
         destination: &str,
         content: &str,

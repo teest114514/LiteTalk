@@ -916,18 +916,43 @@ impl NativeClient {
     /// Asynchronously poll an issued login challenge using this client's
     /// [`crate::transport::ProtocolTransport`].
     ///
-    /// With no explicit peer grant this fails closed if LAN confirmation is
+    /// Without a LAN grant this fails closed if local confirmation is
     /// required (see [`crate::login_lan_error_reason`]).
     pub async fn poll_login_async(&self, attempt: &mut LoginAttempt) -> Result<LoginStatus> {
-        let Some(response) = self.pairing_notification_async(attempt, || Ok(())).await? else {
-            return Ok(LoginStatus::Expired);
-        };
-        if response.lan_challenge && matches!(response.status, Some(0..=2)) {
-            clear_lan_pending_credentials(attempt);
-            return Err(crate::lan_login::failure("unsupported_transport"));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.poll_login_guarded_async(
+                attempt,
+                std::time::Instant::now() + Duration::from_secs(900),
+                || false,
+            )
+            .await
         }
-        apply_ordinary_login_notification(attempt, response);
-        Ok(attempt.status)
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Some(response) = self.pairing_notification_async(attempt, || Ok(())).await? else {
+                return Ok(LoginStatus::Expired);
+            };
+            if response.lan_challenge && matches!(response.status, Some(0..=2)) {
+                clear_lan_pending_credentials(attempt);
+                return Err(crate::lan_login::failure("unsupported_transport"));
+            }
+            apply_ordinary_login_notification(attempt, response);
+            Ok(attempt.status)
+        }
+    }
+
+    /// Poll with the caller's deadline and cancellation scope. An ordinary
+    /// transport does not grant LAN access; iOS requires a specific peer grant.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn poll_login_guarded_async(
+        &self,
+        attempt: &mut LoginAttempt,
+        deadline: std::time::Instant,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<LoginStatus> {
+        self.poll_login_scoped_async(attempt, None, deadline, cancelled)
+            .await
     }
 
     /// Optionally perform the server-requested LAN challenge for one exact,
@@ -941,9 +966,28 @@ impl NativeClient {
         peer: crate::LanLoginPeer,
         cancelled: impl Fn() -> bool + Send + Sync + Clone + 'static,
     ) -> Result<LoginStatus> {
+        self.poll_login_scoped_async(
+            attempt,
+            Some(peer),
+            std::time::Instant::now() + Duration::from_secs(120),
+            cancelled,
+        )
+        .await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn poll_login_scoped_async(
+        &self,
+        attempt: &mut LoginAttempt,
+        peer: Option<crate::LanLoginPeer>,
+        deadline: std::time::Instant,
+        cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<LoginStatus> {
         use crate::lan_login as lan;
+        let stopped =
+            std::sync::Arc::new(move || std::time::Instant::now() >= deadline || cancelled());
         let guard = || {
-            if cancelled() {
+            if stopped() {
                 return Err(lan::failure("cancelled_or_expired"));
             }
             Ok(())
@@ -956,18 +1000,25 @@ impl NativeClient {
                 Err(lan::failure("unexpected_lan_start"))
             });
         }
+        if peer.is_none() && !self.require_transport()?.lan_login() {
+            clear_lan_pending_credentials(attempt);
+            return Err(lan::failure("unsupported_transport"));
+        }
         if !reserve_lan_login(attempt)? {
             return Ok(LoginStatus::Scanned);
         }
         let remaining = attempt
             .approval_deadline()
-            .saturating_sub(wire::unix_time()?)
-            .min(120);
+            .saturating_sub(self.require_transport()?.clock.unix_time_secs()?);
+        let stop_listener = stopped.clone();
         let scope = lan::Scope::new(
-            std::time::Instant::now() + Duration::from_secs(u64::from(remaining)),
-            cancelled.clone(),
+            deadline.min(std::time::Instant::now() + Duration::from_secs(u64::from(remaining))),
+            move || stop_listener(),
         );
-        let challenge = std::sync::Arc::new(lan::Challenge::bind_peer(peer, scope)?);
+        let challenge = std::sync::Arc::new(match peer {
+            Some(peer) => lan::Challenge::bind_peer(peer, scope)?,
+            None => lan::Challenge::bind(scope)?,
+        });
         let random = zeroize::Zeroizing::new(crate::crypto::random::<16>()?);
         let request = zeroize::Zeroizing::new(challenge.request(
             &attempt.device,

@@ -522,6 +522,10 @@ pub struct ProtocolTransport {
     /// Monotonic and wall-clock time source.
     pub clock: Arc<dyn Clock>,
     spawner: Option<Arc<dyn TaskSpawner>>,
+    /// Whether async login may open a local TCP listener for a LAN risk
+    /// challenge.
+    #[cfg(not(target_arch = "wasm32"))]
+    lan_login: bool,
 }
 
 impl ProtocolTransport {
@@ -537,6 +541,8 @@ impl ProtocolTransport {
             http,
             clock,
             spawner: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            lan_login: false,
         }
     }
 
@@ -551,6 +557,8 @@ impl ProtocolTransport {
             http,
             clock,
             spawner: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            lan_login: false,
         }
     }
 
@@ -565,6 +573,21 @@ impl ProtocolTransport {
     /// Return the configured [`TaskSpawner`], if any.
     pub fn spawner(&self) -> Option<&Arc<dyn TaskSpawner>> {
         self.spawner.as_ref()
+    }
+
+    /// Let async QR login answer a LAN risk challenge by opening a temporary
+    /// local TCP listener (ports 8050–8100 on this host's IPv4 addresses), as
+    /// the blocking login does. Enable only on an explicitly authorized host.
+    /// iOS uses a scoped peer grant instead of this general listener.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_lan_login(mut self) -> Self {
+        self.lan_login = !cfg!(target_os = "ios");
+        self
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn lan_login(&self) -> bool {
+        self.lan_login
     }
 }
 
@@ -1029,13 +1052,7 @@ impl<S: StreamTransport> HttpTransport for HttpOverStream<S> {
             }
             .await;
             let _ = stream.close().await;
-            response.map_err(|error| {
-                if find_transport_error(&error) == Some(TransportError::Disconnected) {
-                    TransportError::Interrupted.into()
-                } else {
-                    error
-                }
-            })
+            response
         })
     }
 }
@@ -1168,7 +1185,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn http_over_stream_distinguishes_connect_failure_from_interrupted_reply() {
+    async fn http_over_stream_preserves_stream_errors_and_reports_truncated_http() {
         let address = "203.0.113.10";
         let request = || HttpRequest {
             method: HttpMethod::Post,
@@ -1192,24 +1209,24 @@ mod tests {
         );
         assert!(refused.written.lock().unwrap().is_empty());
 
-        for reads in [
-            vec![ReadOutcomeOrBytes::Eof],
-            vec![
-                ReadOutcomeOrBytes::Data(
-                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe".to_vec(),
-                ),
-                ReadOutcomeOrBytes::Disconnected,
-            ],
+        for (reads, expected) in [
+            (vec![ReadOutcomeOrBytes::Eof], TransportError::Interrupted),
+            (
+                vec![
+                    ReadOutcomeOrBytes::Data(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhe".to_vec(),
+                    ),
+                    ReadOutcomeOrBytes::Disconnected,
+                ],
+                TransportError::Disconnected,
+            ),
         ] {
             let interrupted = Arc::new(SingleStreamTransport::new(address, 443, reads));
             let error = HttpOverStream::new(interrupted.clone(), clock.clone())
                 .send(request())
                 .await
                 .unwrap_err();
-            assert_eq!(
-                find_transport_error(&error),
-                Some(TransportError::Interrupted)
-            );
+            assert_eq!(find_transport_error(&error), Some(expected));
             assert!(interrupted.written.lock().unwrap().ends_with(b"request"));
             assert!(*interrupted.closed.lock().unwrap());
         }

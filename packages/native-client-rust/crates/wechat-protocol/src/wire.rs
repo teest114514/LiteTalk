@@ -534,6 +534,17 @@ pub fn decode_heartbeat(input: &[u8]) -> Result<Heartbeat> {
     let f = p::decode(input)?;
     let code = p::base_code(&f)?;
     ServiceRejected::check(Service::Heartbeat, code)?;
+    Ok(Heartbeat {
+        next_interval: u32::try_from(p::scalar(&f, 2)?)?,
+        selector: u32::try_from(p::scalar(&f, 3)?)?,
+    })
+}
+
+// The scoped mobile receiver also accepts omitted protobuf zero defaults.
+pub(crate) fn decode_mobile_heartbeat(input: &[u8]) -> Result<Heartbeat> {
+    let f = p::decode(input)?;
+    let code = p::base_code(&f)?;
+    ServiceRejected::check(Service::Heartbeat, code)?;
     let next_interval = match p::optional(&f, 2)? {
         Some(p::Value::Varint(v)) => u32::try_from(*v)?,
         None => 0,
@@ -571,19 +582,20 @@ pub fn text_send_request_with_source(
 }
 
 /// Compatibility entry points for callers using the iOS type-42 API.
-pub fn contact_card_send_request(
+pub fn contact_card_type42_send_request(
     destination: &str,
     content: &str,
     created_at: u32,
     client_id: u32,
 ) -> Result<Vec<u8>> {
-    typed_contact_card_send_request(destination, content, 42, created_at, client_id)
+    contact_card_send_request(destination, content, 42, created_at, client_id)
 }
 
+pub use contact_card_send_request as typed_contact_card_send_request;
 pub use typed_send_request_with_source as message_send_request_with_type;
 
 /// Encode a CGI `522` (`newsendmsg`) request for a contact-card message (`Type` 42, 66, or 67).
-pub fn typed_contact_card_send_request(
+pub fn contact_card_send_request(
     destination: &str,
     content: &str,
     msg_type: u32,
@@ -2070,15 +2082,17 @@ mod tests {
     }
 
     #[test]
-    fn decode_heartbeat_allows_omitted_zero_default_fields() {
+    fn mobile_heartbeat_accepts_omitted_fields_without_loosening_shared_decoder() {
         let ok_base = p::bytes(1, &p::int32(1, 0));
         let only_next_time = p::message(&[ok_base.clone(), p::uint(2, 60)]).unwrap();
-        let decoded = decode_heartbeat(&only_next_time).unwrap();
+        let decoded = decode_mobile_heartbeat(&only_next_time).unwrap();
         assert_eq!(decoded.next_interval, 60);
         assert_eq!(decoded.selector, 0);
 
         let neither = p::message(&[ok_base]).unwrap();
-        let decoded = decode_heartbeat(&neither).unwrap();
+        assert!(decode_heartbeat(&only_next_time).is_err());
+        assert!(decode_heartbeat(&neither).is_err());
+        let decoded = decode_mobile_heartbeat(&neither).unwrap();
         assert_eq!(decoded.next_interval, 0);
         assert_eq!(decoded.selector, 0);
     }
@@ -2099,8 +2113,7 @@ mod tests {
             "<msg username=\"wxid_alice\" nickname=\"Alice\" antispamticket=\"\" scene=\"17\" />";
         for msg_type in [42u32, 66, 67] {
             let encoded =
-                typed_contact_card_send_request("wxid_bob", xml, msg_type, 1_700_000_000, 4242)
-                    .unwrap();
+                contact_card_send_request("wxid_bob", xml, msg_type, 1_700_000_000, 4242).unwrap();
             let outer = p::decode(&encoded).unwrap();
             assert_eq!(p::scalar(&outer, 1).unwrap(), 1);
             let item = p::decode(p::data(&outer, 2).unwrap()).unwrap();
@@ -2133,14 +2146,14 @@ mod tests {
 
         // Enforce 64 KiB Content limit, type allowlist, and non-empty/non-zero guards.
         let max_content = "x".repeat(64 * 1024);
-        assert!(typed_contact_card_send_request("wxid_bob", &max_content, 42, 1, 1).is_ok());
+        assert!(contact_card_send_request("wxid_bob", &max_content, 42, 1, 1).is_ok());
         let oversized = "x".repeat(64 * 1024 + 1);
-        assert!(typed_contact_card_send_request("wxid_bob", &oversized, 42, 1, 1).is_err());
-        assert!(typed_contact_card_send_request("wxid_bob", "   ", 42, 1, 1).is_err());
-        assert!(typed_contact_card_send_request("wxid_bob", xml, 1, 1, 1).is_err());
-        assert!(typed_contact_card_send_request("wxid_bob", xml, 43, 1, 1).is_err());
-        assert!(typed_contact_card_send_request("wxid_bob", xml, 42, 0, 1).is_err());
-        assert!(typed_contact_card_send_request("wxid_bob", xml, 42, 1, 0).is_err());
-        assert!(typed_contact_card_send_request("wxid_bob", "<msg\0/>", 42, 1, 1).is_err());
+        assert!(contact_card_send_request("wxid_bob", &oversized, 42, 1, 1).is_err());
+        assert!(contact_card_send_request("wxid_bob", "   ", 42, 1, 1).is_err());
+        assert!(contact_card_send_request("wxid_bob", xml, 1, 1, 1).is_err());
+        assert!(contact_card_send_request("wxid_bob", xml, 43, 1, 1).is_err());
+        assert!(contact_card_send_request("wxid_bob", xml, 42, 0, 1).is_err());
+        assert!(contact_card_send_request("wxid_bob", xml, 42, 1, 0).is_err());
+        assert!(contact_card_send_request("wxid_bob", "<msg\0/>", 42, 1, 1).is_err());
     }
 }

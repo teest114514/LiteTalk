@@ -124,7 +124,8 @@ impl AsyncPushConnection {
     /// Send a long-link heartbeat (CGI 518 / command 238) and associate the
     /// authenticated account with this persistent connection.
     pub async fn heartbeat(&mut self, cursor: &[u8]) -> Result<wire::Heartbeat> {
-        self.heartbeat_guarded(cursor, || Ok(())).await
+        self.heartbeat_with_decoder(cursor, || Ok(()), wire::decode_heartbeat)
+            .await
     }
 
     /// Associate or check this connection under a foreground scope.
@@ -136,11 +137,24 @@ impl AsyncPushConnection {
     where
         F: Fn() -> Result<()>,
     {
+        self.heartbeat_with_decoder(cursor, allowed, wire::decode_mobile_heartbeat)
+            .await
+    }
+
+    async fn heartbeat_with_decoder<F>(
+        &mut self,
+        cursor: &[u8],
+        allowed: F,
+        decode: fn(&[u8]) -> Result<wire::Heartbeat>,
+    ) -> Result<wire::Heartbeat>
+    where
+        F: Fn() -> Result<()>,
+    {
         allowed().map_err(|error| error.context(NativeRequestNotSubmitted))?;
         let (exchange, mut state) = begin_push_request(&self.client, self.credential_generation)?;
         let result = self
             .connection
-            .heartbeat_guarded(&mut state, cursor, || {
+            .heartbeat_with_decoder(&mut state, cursor, decode, || {
                 (|| {
                     allowed()?;
                     exchange.check()

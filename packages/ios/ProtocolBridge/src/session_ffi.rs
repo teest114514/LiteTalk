@@ -664,6 +664,7 @@ enum Request {
         generation: u64,
         recipient: String,
         contact_username: String,
+        nickname_hint: Option<crate::native_session::ContactCardNicknameHint>,
         client_id: u32,
         created_at: u32,
     },
@@ -3490,6 +3491,7 @@ impl XMNativeSession {
                 generation,
                 recipient,
                 contact_username,
+                nickname_hint,
                 client_id,
                 created_at,
             } => {
@@ -3502,6 +3504,7 @@ impl XMNativeSession {
                 match self.runtime.block_on(session.send_contact_card(
                     recipient,
                     contact_username,
+                    nickname_hint,
                     client_id,
                     created_at,
                     self.allowed.clone(),

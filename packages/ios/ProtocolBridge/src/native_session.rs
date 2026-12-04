@@ -1060,9 +1060,27 @@ pub struct NativeSession {
     direct_cdn: Option<Arc<AtomicBool>>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContactCardNicknameHint {
+    account: String,
+    username: String,
+    nickname: String,
+}
+
+fn contact_card_target<'a>(account: &'a str, requested: &'a str) -> &'a str {
+    if requested == "self" {
+        account
+    } else {
+        requested
+    }
+}
+
 fn resolved_contact_card_xml(
     lookup: wire::ContactLookup,
+    account: &str,
     contact_username: &str,
+    hint: Option<&ContactCardNicknameHint>,
 ) -> Result<String, SessionError> {
     if lookup.results.iter().any(|code| *code != 0) {
         return Err(SessionError::InvalidPage);
@@ -1074,10 +1092,22 @@ fn resolved_contact_card_xml(
     else {
         return Err(SessionError::InvalidPage);
     };
-    let profile = wechat_protocol::contact_card::decode_contact_card_profile(&record.raw)
+    let mut profile = wechat_protocol::contact_card::decode_contact_card_profile(&record.raw)
         .map_err(|_| SessionError::InvalidPage)?;
     if profile.username != contact_username {
         return Err(SessionError::InvalidPage);
+    }
+    if profile.nickname.is_empty() {
+        if let Some(hint) =
+            hint.filter(|hint| hint.account == account && hint.username == contact_username)
+        {
+            let nick = hint.nickname.trim();
+            if !nick.is_empty() && nick.len() <= 512 && !nick.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fffe}' | '\u{ffff}')
+            }) {
+                profile.nickname = nick.to_owned();
+            }
+        }
     }
     wechat_protocol::contact_card::contact_card_xml(&profile)
         .map_err(|_| SessionError::InvalidConfiguration)
@@ -6064,15 +6094,17 @@ impl NativeSession {
         &mut self,
         recipient: String,
         contact_username: String,
+        nickname_hint: Option<ContactCardNicknameHint>,
         client_id: u32,
         created_at: u32,
         allowed: Arc<AtomicBool>,
         scope: Arc<AtomicBool>,
     ) -> Result<serde_json::Value, SessionError> {
         self.ensure_identity()?;
+        let contact_username = contact_card_target(&self.expected_account, &contact_username);
         if !valid_account(&recipient)
             || recipient.chars().any(char::is_whitespace)
-            || wechat_protocol::ordinary_identity(&contact_username).is_err()
+            || wechat_protocol::ordinary_identity(contact_username).is_err()
             || contact_username.ends_with("@openim")
             || contact_username.ends_with("@kefu.openim")
             || contact_username.ends_with("@stranger")
@@ -6083,18 +6115,23 @@ impl NativeSession {
         }
         let lookup = self
             .client
-            .lookup_contacts(&[contact_username.clone()])
+            .lookup_contacts(&[contact_username.to_owned()])
             .await
             .map_err(classify)?;
         self.ensure_identity()?;
-        let card_xml = resolved_contact_card_xml(lookup, &contact_username)?;
+        let card_xml = resolved_contact_card_xml(
+            lookup,
+            &self.expected_account,
+            contact_username,
+            nickname_hint.as_ref(),
+        )?;
         let lease = self.client.account_lease().map_err(classify)?;
         if !lease.current() || !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire) {
             return Err(SessionError::Terminal);
         }
         let reply = self
             .client
-            .send_typed_contact_card_guarded(
+            .send_contact_card_guarded(
                 &recipient,
                 &card_xml,
                 42,
@@ -6868,19 +6905,60 @@ mod tests {
             contacts: vec![wire::decode_contact_record(&raw).unwrap()],
             results: vec![code],
         };
-        let xml = resolved_contact_card_xml(lookup(0), "wxid_sample").unwrap();
+        let xml = resolved_contact_card_xml(lookup(0), "account", "wxid_sample", None).unwrap();
         let doc = roxmltree::Document::parse(&xml).unwrap();
         let card = doc.root_element();
         assert_eq!(card.attribute("nickname"), Some("A & B"));
         assert_eq!(card.attribute("sign"), Some("example signature"));
         assert_eq!(
-            resolved_contact_card_xml(lookup(1), "wxid_sample"),
+            resolved_contact_card_xml(lookup(1), "account", "wxid_sample", None),
             Err(SessionError::InvalidPage)
         );
         assert_eq!(
-            resolved_contact_card_xml(lookup(0), "wxid_other"),
+            resolved_contact_card_xml(lookup(0), "account", "wxid_other", None),
             Err(SessionError::InvalidPage)
         );
+    }
+
+    #[test]
+    fn contact_card_self_and_scoped_nickname_fallback() {
+        use wechat_protocol::protobuf as p;
+        let own = "wxid_owner";
+        let target = contact_card_target(own, "self");
+        assert_eq!(target, own);
+        assert_eq!(contact_card_target(own, "wxid_friend"), "wxid_friend");
+        let make = |nick: &str| {
+            let raw = p::message(&[
+                p::bytes(1, &p::bytes(1, own.as_bytes())),
+                p::bytes(2, &p::bytes(1, nick.as_bytes())),
+            ])
+            .unwrap();
+            wire::ContactLookup {
+                contacts: vec![wire::decode_contact_record(&raw).unwrap()],
+                results: vec![0],
+            }
+        };
+        for (account, user, cached, service, expected) in [
+            (own, own, "  A & B  ", "", "A & B"),
+            (own, own, "cached", "remote", "remote"),
+            ("other", own, "private", "", ""),
+            (own, "other", "private", "", ""),
+            (own, own, "bad\u{202e}name", "", ""),
+        ] {
+            let hint = ContactCardNicknameHint {
+                account: account.into(),
+                username: user.into(),
+                nickname: cached.into(),
+            };
+            let xml = resolved_contact_card_xml(make(service), own, target, Some(&hint)).unwrap();
+            assert_eq!(
+                roxmltree::Document::parse(&xml)
+                    .unwrap()
+                    .root_element()
+                    .attribute("nickname"),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

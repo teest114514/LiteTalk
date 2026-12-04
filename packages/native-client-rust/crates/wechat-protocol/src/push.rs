@@ -360,15 +360,16 @@ impl AsyncConnection {
         anyhow::bail!("Native longlink response frame limit")
     }
 
-    pub(crate) async fn heartbeat_guarded(
+    pub(crate) async fn heartbeat_with_decoder(
         &mut self,
         state: &mut AccountState,
         cursor: &[u8],
+        decode: fn(&[u8]) -> Result<wire::Heartbeat>,
         before_submit: impl FnOnce() -> Result<()>,
     ) -> Result<wire::Heartbeat> {
         let now_secs = self.clock.unix_time_secs()?;
         let request = wire::heartbeat_request_at(state, cursor, now_secs)?;
-        wire::decode_heartbeat(&self.rpc(state, 518, 238, &request, before_submit).await?)
+        decode(&self.rpc(state, 518, 238, &request, before_submit).await?)
     }
 
     pub(crate) async fn sticker_chunk_guarded(
@@ -755,7 +756,7 @@ mod tests {
 
         // Heartbeat sees interleaved command 24 first, queues it, then decodes heartbeat reply + cookie.
         let hb = conn
-            .heartbeat_guarded(&mut state, &[], || Ok(()))
+            .heartbeat_with_decoder(&mut state, &[], wire::decode_heartbeat, || Ok(()))
             .await
             .unwrap();
         assert_eq!(hb.next_interval, 60);

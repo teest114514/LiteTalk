@@ -738,17 +738,10 @@ async fn read_exact_async_deadline(
 ) -> Result<()> {
     while !bytes.is_empty() {
         let now = clock.monotonic_ms();
-        if now >= deadline_ms {
-            return Err(
-                anyhow::Error::new(TransportError::Timeout).context("MMTLS deadline exceeded")
-            );
-        }
+        ensure!(now < deadline_ms, "MMTLS deadline exceeded");
         let remaining = Duration::from_millis(deadline_ms - now);
         match stream.read(bytes, remaining).await? {
-            ReadOutcome::Bytes(0) => {
-                return Err(anyhow::Error::new(TransportError::Disconnected)
-                    .context("Empty transport stream read"));
-            }
+            ReadOutcome::Bytes(0) => anyhow::bail!("Empty transport stream read"),
             ReadOutcome::Bytes(n) => {
                 ensure!(n <= bytes.len(), "Transport stream read exceeded buffer");
                 bytes = &mut bytes[n..];
@@ -787,11 +780,7 @@ async fn read_record_async(
     ensure!(*received <= budget, "MMTLS receive budget exceeded");
     let mut body = vec![0; n];
     read_exact_async_deadline(stream, &mut body, clock, deadline_ms).await?;
-    if h[0] == 0x15 {
-        return Err(
-            anyhow::Error::new(TransportError::Disconnected).context("Server returned MMTLS alert")
-        );
-    }
+    ensure!(h[0] != 0x15, "Server returned MMTLS alert");
     Ok(Record { header: h, body })
 }
 
@@ -940,11 +929,7 @@ impl AsyncSession {
         let deadline_ms = clock.monotonic_ms().saturating_add(timeout_ms);
         let remaining_for = |clock: &dyn Clock| -> Result<Duration> {
             let now = clock.monotonic_ms();
-            if now >= deadline_ms {
-                return Err(
-                    anyhow::Error::new(TransportError::Timeout).context("MMTLS deadline exceeded")
-                );
-            }
+            ensure!(now < deadline_ms, "MMTLS deadline exceeded");
             Ok(Duration::from_millis(deadline_ms - now))
         };
         let mut stream = streams
@@ -1068,10 +1053,7 @@ impl AsyncSession {
             }
             let remaining = Duration::from_millis(deadline_ms - now);
             match self.stream.read(&mut bytes, remaining).await? {
-                ReadOutcome::Bytes(0) => {
-                    return Err(anyhow::Error::new(TransportError::Disconnected)
-                        .context("Empty transport stream read"));
-                }
+                ReadOutcome::Bytes(0) => anyhow::bail!("Empty transport stream read"),
                 ReadOutcome::Bytes(n) => {
                     ensure!(n <= bytes.len(), "Transport stream read exceeded buffer");
                     self.core.push_pending_bytes(&bytes[..n])?;
@@ -1309,19 +1291,11 @@ pub fn short_exchange(
         .header("Connection", "close")
         .body(wire)
         .send()?;
-    if response.status() != 200 {
-        let status = response.status().as_u16();
-        let message = format!("Native shortlink HTTP status {status}");
-        if matches!(status, 408 | 429 | 500 | 502 | 503 | 504) {
-            let kind = if status == 408 {
-                TransportError::Timeout
-            } else {
-                TransportError::Interrupted
-            };
-            return Err(anyhow::Error::new(kind).context(message));
-        }
-        anyhow::bail!(message);
-    }
+    ensure!(
+        response.status() == 200,
+        "Native shortlink HTTP status {}",
+        response.status().as_u16()
+    );
     let mut bytes = Vec::new();
     response
         .by_ref()
@@ -1368,18 +1342,11 @@ pub async fn short_exchange_async(
             max_response_bytes: crate::MAX_MESSAGE_BYTES,
         })
         .await?;
-    if response.status != 200 {
-        let message = format!("Native shortlink HTTP status {}", response.status);
-        if matches!(response.status, 408 | 429 | 500 | 502 | 503 | 504) {
-            let kind = if response.status == 408 {
-                TransportError::Timeout
-            } else {
-                TransportError::Interrupted
-            };
-            return Err(anyhow::Error::new(kind).context(message));
-        }
-        anyhow::bail!(message);
-    }
+    ensure!(
+        response.status == 200,
+        "Native shortlink HTTP status {}",
+        response.status
+    );
     ensure!(
         response.body.len() <= crate::MAX_MESSAGE_BYTES,
         "Shortlink receive budget exceeded"
@@ -1467,19 +1434,11 @@ pub(crate) async fn short_exchange_interruptible(
         .body(wire)
         .send()
         .await?;
-    if response.status() != 200 {
-        let status = response.status().as_u16();
-        let message = format!("Native shortlink HTTP status {status}");
-        if matches!(status, 408 | 429 | 500 | 502 | 503 | 504) {
-            let kind = if status == 408 {
-                TransportError::Timeout
-            } else {
-                TransportError::Interrupted
-            };
-            return Err(anyhow::Error::new(kind).context(message));
-        }
-        anyhow::bail!(message);
-    }
+    ensure!(
+        response.status() == 200,
+        "Native shortlink HTTP status {}",
+        response.status().as_u16()
+    );
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(

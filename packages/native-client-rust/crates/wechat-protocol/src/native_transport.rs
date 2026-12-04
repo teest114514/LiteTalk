@@ -1070,5 +1070,10 @@ mod tests {
             .unwrap());
         let native = ProtocolTransport::native().unwrap();
         assert!(native.spawner().is_none());
+        assert!(!native.lan_login());
+        assert_eq!(
+            native.with_lan_login().lan_login(),
+            !cfg!(target_os = "ios")
+        );
     }
 }
