@@ -24,6 +24,7 @@ struct SharedContactCard: Codable, Equatable {
     var alias: String? = nil
     var avatarUrl: String? = nil
     var canAddFriend: Bool? = nil
+    var forwardInfo: ForwardContactInfo? = nil
     var hasTicket: Bool? = nil
     var protectedPacket: Data? = nil
 
@@ -33,6 +34,7 @@ struct SharedContactCard: Codable, Equatable {
             (nickname.map { safeCardText($0, max: 4096) } ?? true) &&
             (alias.map { safeCardText($0, max: 256) } ?? true) &&
             (avatarUrl.map { $0.utf8.count <= 2048 && ($0.hasPrefix("https://") || $0.hasPrefix("http://")) } ?? true) &&
+            (forwardInfo.map { $0.matches(self) } ?? true) &&
             (protectedPacket.map { !$0.isEmpty && $0.count <= 24 * 1024 } ?? true)
     }
 
@@ -328,6 +330,8 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var callHistory: CallHistorySummary? = nil
     var applicationMessage: ApplicationMessageProjection? = nil
     var expandedFromBigXML: Bool? = nil
+    var forwardAppType: UInt32? = nil
+    var forwardQuote: ForwardQuoteOrigin? = nil
 
     var pendingCardPacket: Data? {
         applicationMessage?.expansionPacket ?? attachedForward?.protectedPacket
@@ -386,8 +390,10 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var hasStaticCard: Bool { attachedContact != nil || attachedLocation != nil }
     var validStaticCard: Bool {
         guard hasStaticCard else { return true }
-        let localForward = isLocal && outgoing && delivery?.forwardBatch?.card == .location &&
-            attachedContact == nil && attachedLocation != nil && mentionIDs == nil && embeddedQuote == nil
+        let localForward = isLocal && outgoing && mentionIDs == nil && embeddedQuote == nil && (
+            (delivery?.forwardBatch?.card == .location && attachedContact == nil && attachedLocation != nil) ||
+            (delivery?.forwardBatch?.card == .contact && attachedLocation == nil && attachedContact?.forwardInfo != nil &&
+                attachedContact?.protectedPacket == nil && attachedContact?.hasTicket == nil))
         guard localForward || (!isLocal && delivery == nil && TextDelivery.validServerID(id)),
               quoteServerID == nil, localPicture == nil, attachedImage == nil,
               attachedFile == nil, attachedVideo == nil, attachedVoice == nil, attachedSticker == nil,
@@ -4439,15 +4445,25 @@ final class DemoStore {
         return text
     }
 
+    private func forwardReply(_ row: ChatMessage) -> String? {
+        guard row.forwardAppType == 57, let target = row.quoteKey, target.threadID == row.threadID,
+              permitsSavedForward(row, reply: true), !row.hasStaticCard, row.attachedLink == nil, row.attachedForward == nil,
+              row.attachedImage == nil, row.attachedFile == nil, row.attachedSticker == nil, row.attachedVoice == nil, row.attachedVideo == nil,
+              !isRecalled(target), snapshot.quoteBlockedThreads?.contains(target.threadID) != true,
+              !row.body.contains("XME1:"), !row.body.contains(".xmepriv"), ForwardedRecord.safe(row.body,max:4096) else { return nil }
+        return row.body
+    }
+
     func forwardCandidateLabel(_ row: ChatMessage) -> String? {
+        if let reply = forwardReply(row) { return "引用回复 · " + reply }
         if let card = reviewedCard(row) { return card.body + " · " + String(card.detail.prefix(120)) }
         if let media = reviewedMedia(row) { return media.label }
         return forwardablePlainText(row)
     }
 
-    private func permitsSavedForward(_ row: ChatMessage) -> Bool {
+    private func permitsSavedForward(_ row: ChatMessage, reply: Bool = false) -> Bool {
         guard hasOpenLiveInbox, isLocalReadRecord(row), TextDelivery.validServerID(row.id),
-              row.delivery == nil, row.quoteServerID == nil, row.embeddedQuote == nil, row.applicationMessage == nil,
+              row.delivery == nil, (reply || (row.quoteServerID == nil && row.embeddedQuote == nil)), row.applicationMessage == nil,
               !row.isSystemNotice, row.callHistory == nil, canReadLocalThread(row.threadID),
               !PrivateThread(account: boundAccount, peer: row.threadID).enabled,
               !isRecalled(row.key), !isRecalled(row.serviceKey),
@@ -4479,7 +4495,17 @@ final class DemoStore {
     private func reviewedCard(_ row: ChatMessage) -> ReviewedForwardCard? {
         guard permitsSavedForward(row) else { return nil }
         if let pin = row.attachedLocation, row.validStaticCard { return .location(pin) }
-        if let web = row.attachedLink, web.canSend, !row.hasStaticCard, row.body == "链接卡片" { return .web(web) }
+        if let contact = row.attachedContact, row.validStaticCard, !isContactRemoved(contact.username), contactRemovalAttempt(for: contact.username) == nil {
+            var info = contact.forwardInfo
+            // Older personal cards already kept their individually scoped AddMsg for Add Friend.
+            if info == nil, let bytes = contact.protectedPacket, let decoded = try? RustSync.reproject([.init(kind: 5, payload: Array(bytes))], account: boundAccount),
+               decoded.messages.count == 1, let original = decoded.messages.first, original.key == row.key,
+               original.timestamp == row.timestamp, original.outgoing == row.outgoing, original.groupSenderID == row.groupSenderID {
+                info = original.attachedContact?.forwardInfo
+            }
+            if let info, info.matches(contact) { return .contact(info) }
+        }
+        if row.forwardAppType == 5, let web = row.attachedLink, web.canSend, !row.hasStaticCard, row.body == "链接卡片" { return .web(web) }
         return nil
     }
 
@@ -4494,6 +4520,14 @@ final class DemoStore {
         } else { sender = key.threadID }
         // Do not transmit this user's private remark or room alias.
         let nickname = isContactRemoved(sender) ? nil : snapshot.directory?.contacts[sender]?.nickname
+        if let reply = forwardReply(row) {
+            var reference = row.forwardQuote?.using(row.embeddedQuote)
+            if reference?.id != row.quoteServerID || reference?.valid != true { reference = nil }
+            if let original = quoteContext(for: row)?.original, original.body.contains("XME1:") || original.attachedFile.map({ PrivateMessageCodec.id(for:$0.name) != nil }) == true || original.forwardAppType == 0 {
+                reference = nil
+            }
+            return .init(key:key,time:time,sender:sender,name:nickname ?? sender,text:reply,quoteID:row.quoteServerID,quote:reference)
+        }
         return .init(key: key, time: time, sender: sender, name: nickname ?? sender, text: body, card: reviewedCard(row), media: reviewedMedia(row))
     }
 
@@ -4507,7 +4541,7 @@ final class DemoStore {
               mode != .combine || (DirectoryCache.validLabel(title) && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         else { return nil }
         let items = keys.compactMap(reviewedForwardItem)
-        guard items.count == keys.count, items.allSatisfy({ $0.mediaAvailable(account: boundAccount, mode: mode) }) else { return nil }
+        guard items.count == keys.count, items.allSatisfy({ (mode != .combine || $0.allowsCombine) && $0.mediaAvailable(account: boundAccount, mode: mode) }) else { return nil }
         return .init(account: boundAccount, source: first.threadID, recipient: recipient,
                      recipientTitle: currentTitle(describe(recipient)), mode: mode, items: items, title: title, note: note)
     }
@@ -4560,7 +4594,7 @@ final class DemoStore {
               let row = storedRow(.init(threadID: d.recipient, serverOrLocalID: "local-" + d.operation))
         else { return false }
         if stamp.card != nil {
-            guard let card = review.items[stamp.part].card, row.attachedLocation == card.location, row.attachedLink == card.web else { return false }
+            guard let card = review.items[stamp.part].card, row.attachedLocation == card.location, row.attachedLink == card.web, row.attachedContact == card.contactSummary else { return false }
         }
         return row.body.utf8.elementsEqual(intent.body.utf8) && row.delivery == d &&
             (!stamp.combinedCard || row.attachedForward?.title == review.title) && permitsMessageForward(review, part: stamp.part)
@@ -4638,7 +4672,7 @@ final class DemoStore {
                                         recipient: r.recipient, phase: .submitting, forwardBatch: marker, manualForwardFingerprint: fingerprint)
             let record: ForwardedRecord? = combined ? .init(title: r.title, summary: nil, truncated: false, locatorHash: nil) : nil
             let row = ChatMessage(id: "local-" + operation, threadID: r.recipient, body: body, outgoing: true,
-                                  timestamp: time, delivery: delivery, attachedLink: card?.web, attachedForward: record, attachedLocation: card?.location)
+                                  timestamp: time, delivery: delivery, attachedLink: card?.web, attachedForward: record, attachedContact: card?.contactSummary, attachedLocation: card?.location)
             guard delivery.validates(message: row, in: boundAccount), edit({ state in
                 state.messages.append(row); state.deletedConversations?.remove(r.recipient)
             }) else { return result }
@@ -4776,7 +4810,7 @@ final class DemoStore {
             var verified = card
             verified.expandedFromBigXML = true
             if verified.quoteKey.map({ state.recalled?.contains($0) == true }) == true {
-                verified.embeddedQuote = nil
+                verified.embeddedQuote = nil; verified.forwardQuote = nil
             }
             state.messages[index] = verified
             state.recordSyncActivity([.init(kind: .messageUpdated, message: card.key)])
@@ -5883,7 +5917,7 @@ final class DemoStore {
             }
             var message = redacted ? raw.redacted() : raw
             if message.quoteKey.map({ staged.recalled?.contains($0) == true }) == true {
-                message.embeddedQuote = nil
+                message.embeddedQuote = nil; message.forwardQuote = nil
             }
             let wantsUnread = countUnread && !redacted && !message.isSystemNotice && !message.outgoing &&
                 (staged.readCutoffs?[message.threadID].map { message.timestamp > TimeInterval($0) } ?? true)
@@ -5935,6 +5969,16 @@ final class DemoStore {
                 if merged.embeddedQuote == nil { merged.embeddedQuote = message.embeddedQuote }
                 if merged.imageGroupID == nil { merged.imageGroupID = message.imageGroupID }
                 var confirmed = message
+                if merged.forwardQuote == nil { merged.forwardQuote = confirmed.forwardQuote }
+                if confirmed.forwardQuote == nil { confirmed.forwardQuote = merged.forwardQuote }
+                if merged.forwardAppType == nil { merged.forwardAppType = confirmed.forwardAppType }
+                if confirmed.forwardAppType == nil { confirmed.forwardAppType = merged.forwardAppType }
+                if merged.forwardAppType == 0 || confirmed.forwardAppType == 0 {
+                    merged.forwardAppType = 0; confirmed.forwardAppType = 0
+                    merged.forwardQuote = nil; confirmed.forwardQuote = nil
+                }
+                if merged.attachedContact?.forwardInfo == nil { merged.attachedContact?.forwardInfo = confirmed.attachedContact?.forwardInfo }
+                if confirmed.attachedContact?.forwardInfo == nil { confirmed.attachedContact?.forwardInfo = merged.attachedContact?.forwardInfo }
                 if confirmed.groupSenderID == nil { confirmed.groupSenderID = previous.groupSenderID }
                 if confirmed.mentionIDs == nil { confirmed.mentionIDs = previous.mentionIDs }
                 if confirmed.embeddedQuote == nil { confirmed.embeddedQuote = previous.embeddedQuote }
@@ -6071,7 +6115,7 @@ final class DemoStore {
                     }
                 }
                 else {
-                    staged.messages[index].embeddedQuote = nil
+                    staged.messages[index].embeddedQuote = nil; staged.messages[index].forwardQuote = nil
                     known[staged.messages[index].key] = staged.messages[index]
                 }
             }
@@ -6276,7 +6320,7 @@ final class DemoStore {
         state.recallAttempts?.removeAll { keys.contains($0.key) }
         for i in state.messages.indices {
             if state.messages[i].quoteKey.map(keys.contains) == true {
-                state.messages[i].embeddedQuote = nil
+                state.messages[i].embeddedQuote = nil; state.messages[i].forwardQuote = nil
             }
         }
     }

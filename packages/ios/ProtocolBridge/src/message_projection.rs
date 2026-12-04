@@ -156,6 +156,29 @@ pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<serde_
     Some(serde_json::json!({"detail":detail}))
 }
 
+/// A missing restriction is allowed; a malformed, duplicated, nested or
+/// nonzero restriction is not. Never let an outer zero mask a Mini Program prohibition.
+pub(crate) fn permitted_app_type(msg:&AddMessage,account:&str)->Option<u32>{
+    if msg.message_type!=49 || (msg.from!=account && msg.to!=account){return None}
+    let doc=message_xml(msg,account)?;let root=doc.root_element();
+    let app=if root.has_tag_name("msg") {child(root,"appmsg")?} else if root.has_tag_name("appmsg") {root} else{return None};
+    checked_app_type(app)
+}
+
+fn checked_app_type(app:Node<'_,'_>)->Option<u32>{
+    for name in ["disableforward","weappinfo"] {
+        if app.children().filter(|n| n.is_element() && n.tag_name().name()==name).count()>1{return None}
+    }
+    // Check every direct restriction in either policy location, including namespaced or ambiguous fields.
+    for parent in std::iter::once(app).chain(app.children().filter(|n|n.is_element() && n.tag_name().name()=="weappinfo")) {
+        let mut flags=parent.children().filter(|n|n.is_element() && n.tag_name().name()=="disableforward");
+        if let Some(flag)=flags.next(){
+            if flags.next().is_some() || flag.tag_name().namespace().is_some() || !matches!(leaf(flag)?.trim().to_ascii_lowercase().as_str(),""|"0"|"false"){return None}
+        }
+    }
+    field(app,"type")?.trim().parse().ok().filter(|n|*n>0)
+}
+
 pub(crate) fn static_card(
     message: &AddMessage,
     account: &str,
@@ -184,6 +207,9 @@ pub(crate) fn static_card(
             return None;
         }
         let mut value = serde_json::to_value(&card).ok()?;
+        if let Some(offer)=crate::forward_contact::Contact::from_card(message.message_type,content,&card) {
+            value["forwardInfo"]=serde_json::to_value(offer).ok()?;
+        }
         if message.message_type == 42 && card.can_add_friend {
             if let Some(obj) = value.as_object_mut() {
                 obj.insert("hasTicket".into(), serde_json::json!(ticket.is_some()));
@@ -259,6 +285,7 @@ pub(crate) struct QuoteProjection {
     pub body: String,
     pub target: String,
     pub excerpt: Option<serde_json::Value>,
+    pub forward_ref: Option<serde_json::Value>,
 }
 
 /// Names and IDs in received quote XML never authorize cross-thread lookups.
@@ -295,7 +322,23 @@ pub(crate) fn quote(message: &AddMessage, account: &str) -> Option<QuoteProjecti
             }
         }
     }
+    let forward_ref=(|| {
+        let from=from.as_deref()?;
+        let content=quote_content(reference,from)?;
+        if kind==49 {
+            let doc=bounded_xml(&content)?; let app=link_app(doc.root_element())?;
+            // Private, payment, system and forward-disabled cards cannot reappear via a quote.
+            if !matches!(checked_app_type(app)?,1|3|4|5|6|8|19|24|33|36|51|57|63) {return None}
+        }
+        if content.contains("XME1:") || content.contains(".xmepriv"){return None}
+        let display_name=field(reference,"displayname").unwrap_or_default();
+        if display_name.len()>256 || display_name.chars().any(char::is_control) || excerpt.is_none(){return None}
+        // Store only provenance, not a second copy of the quoted content. Use
+        // the retained, read-authorized excerpt at the time the user confirms.
+        Some(serde_json::json!({"id":target_id,"type":kind,"name":display_name}))
+    })();
     Some(QuoteProjection {
+        forward_ref,
         body,
         target: target_id,
         excerpt,

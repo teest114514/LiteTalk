@@ -129,7 +129,7 @@ private enum ForwardedChecks {
                                      scale: 16, mapType: nil, poiId: "poi", coordinateSystem: "unknown")
         let web = LinkCard(kind: .link, title: "图书馆", summary: "开放时间", url: "https://example.com/library", source: nil, durationSeconds: nil)
         let pinRow = ChatMessage(id: "120", threadID: "one", body: "位置", outgoing: false, timestamp: 6, attachedLocation: pin)
-        let webRow = ChatMessage(id: "121", threadID: "one", body: "链接卡片", outgoing: true, timestamp: 7, attachedLink: web)
+        let webRow = ChatMessage(id: "121", threadID: "one", body: "链接卡片", outgoing: true, timestamp: 7, attachedLink: web, forwardAppType: 5)
         await restart.refreshLive(authorized: { true }) { _ in
             .init(cursor: [7], hasMore: false, messages: [pinRow,webRow], deferred: [])
         }
@@ -243,6 +243,34 @@ private enum ForwardedChecks {
             return .accepted(asset.kind == .video ? "262" : "263")
         }) { _,_ in preconditionFailure("media flattened") }
         precondition(movieThenPhoto.accepted == 2)
+        func projected(_ kind: Int, _ xml: String, _ id: Int, _ at: Int) throws -> ChatMessage {
+            try RustSync.reproject([.init(kind: 5, payload:Array(addMsg(kind,xml,id:id,at:at)))],account:"fixture_self").messages.first!
+        }
+        let contact = try projected(42,"<msg username='wxid_shared' nickname='F &amp; S' alias='public' antispamticket='test-only-ticket'/>",140,20)
+        let replyXML = "<msg><appmsg><type>57</type><title>Reply</title><refermsg><type>1</type><svrid>111</svrid><fromusr>fixture_self</fromusr><displayname>A</displayname><content>next</content></refermsg></appmsg></msg>"
+        let reply = try projected(49,replyXML,141,21)
+        let blocked = try projected(49,replyXML.replacingOccurrences(of:"</title>",with:"</title><disableforward>1</disableforward>"),142,22)
+        let disabledLink = try projected(49,"<msg><appmsg><type>5</type><title>D</title><url>https://example.com</url><weappinfo><disableforward>1</disableforward></weappinfo></appmsg></msg>",143,23)
+        var legacyContact = contact
+        legacyContact.attachedContact?.forwardInfo = nil
+        await restarted.refreshLive(authorized:{true}) { _ in .init(cursor:[12],hasMore:false,messages:[legacyContact,reply,blocked,disabledLink],deferred:[]) }
+        let single = review(restarted,[legacyContact.key,reply.key])!
+        precondition(single.items[0].card?.contactSummary?.protectedPacket == nil && single.body(at:1) == "Reply")
+        precondition(review(restarted,[legacyContact.key],"two",.combine) == nil && review(restarted,[blocked.key]) == nil && review(restarted,[disabledLink.key]) == nil)
+        let combined = review(restarted,[reply.key],"two",.combine)!
+        precondition(combined.items[0].quote?.content == "next" && combined.items[0].quote?.id == "111")
+        var issued = 0
+        let completed = await restarted.submitMessageForward(single,permitted:{true}) { intent,isCombined in
+            precondition(!isCombined && restarted.ownsForwardHandoff(intent,review:single))
+            if issued == 0 {
+                let row = try! JSONDecoder().decode(InboxSnapshot.self,from:disk.bytes!).messages.last!
+                precondition(row.attachedContact?.username == "wxid_shared" && row.attachedContact?.protectedPacket == nil && row.attachedContact?.hasTicket == nil && intent.delivery.forwardBatch?.card == .contact)
+            } else {precondition(intent.body == "Reply" && intent.delivery.forwardBatch?.card == nil && intent.quote == nil)}
+            issued += 1; return .accepted(String(270 + issued))
+        }
+        precondition(completed.accepted == 2)
+        await restarted.refreshLive(authorized:{true}) { _ in .init(cursor:[13],hasMore:false,messages:[],deferred:[],recalls:[another.key]) }
+        precondition(!restarted.permitsMessageForward(combined))
         print("Forwarded checks passed: scoped retrieval, checked text/cards/media, original-file staging, typed outbox, recall and no ambiguous replay.")
     }
 }

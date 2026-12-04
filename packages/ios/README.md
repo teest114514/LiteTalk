@@ -1077,6 +1077,16 @@ check the destination conversation before starting another forward. The
 app does not automatically replay uncertain sends. Private, recalled and
 unsent messages cannot be selected.
 
+Received personal, official and customer-service contact cards can be forwarded
+individually. Review the public card fields first. Forwarding never uses the
+address book to look up a stranger or passes on a friend-request ticket.
+WeCom cards are not forwarded. For a quoted reply, a separate forward sends
+only the reply text. A combined card can also show the checked excerpt, name
+and referenced message ID displayed at confirmation; it does not include a
+quoted attachment's private download details. App messages marked not to be
+forwarded remain readable but cannot be forwarded. Older links and quotes
+without saved permission evidence are not offered for forwarding.
+
 Tap a forwarded-conversation card to read its messages in order. Nested
 records remain readable as text, and their media stay as placeholders.
 If the card needs a separate download, tap Load Record to use the connected

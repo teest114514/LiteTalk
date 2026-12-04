@@ -141,6 +141,10 @@ impl Media {
         let msg = wire::decode_add_message(&packet, account)
             .ok()
             .context("invalid saved message")?;
+        if msg.message_type==49 {
+            anyhow::ensure!(matches!((&self.kind,crate::message_projection::permitted_app_type(&msg,account)),
+                (Kind::File,Some(6))|(Kind::Sticker,Some(8))),"forward not permitted");
+        }
         let group_sender = crate::message_projection::group_sender(&msg, account);
         let sender = if msg.outgoing {
             ensure!(msg.from == account && msg.to == source, "invalid recipient");

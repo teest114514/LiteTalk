@@ -109,7 +109,7 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
         SHA256.hash(data: packet).map { String(format: "%02x", $0) }.joined()
     }
 
-    fileprivate static func safe(_ value: String, max: Int) -> Bool {
+    static func safe(_ value: String, max: Int) -> Bool {
         !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         value.utf8.count <= max && !value.unicodeScalars.contains { scalar in
             (scalar.properties.generalCategory == .control && scalar != "\t" && scalar != "\n") ||
@@ -121,15 +121,41 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
 
 enum ManualForwardMode: String, Codable { case separate, combine }
 
-enum ForwardCardKind: String, Codable { case location, web }
+enum ForwardCardKind: String, Codable { case location, web, contact }
+
+/// These are the public fields from the selected card, not this account's address-book entry.
+struct ForwardContactInfo: Codable, Equatable {
+    let messageType: UInt32
+    let username: String
+    var nickname: String?, alias: String?, avatarUrl: String?
+    var certFlag: UInt32?, certInfo: String?, organization: String?, openImAppId: String?
+    func matches(_ c: SharedContactCard) -> Bool {
+        let suffix = "@kefu.openim"
+        let simple = !username.contains("@") || (username.hasSuffix(suffix) && !username.dropLast(suffix.count).isEmpty && !username.dropLast(suffix.count).contains("@"))
+        return [42,67].contains(messageType) && simple && c.username == username && c.nickname == nickname &&
+            c.alias == alias && c.avatarUrl == avatarUrl && [certInfo,organization,openImAppId].compactMap { $0 }.allSatisfy { ForwardedRecord.safe($0, max: 4096) }
+    }
+    var summary: SharedContactCard {
+        .init(username: username, nickname: nickname, alias: alias, avatarUrl: avatarUrl, canAddFriend: false, forwardInfo: self)
+    }
+    var wire: [String:Any] {
+        var d: [String:Any] = ["messageType":messageType, "username":username]
+        d["nickname"] = nickname; d["alias"] = alias; d["avatarUrl"] = avatarUrl
+        d["certFlag"] = certFlag; d["certInfo"] = certInfo; d["organization"] = organization; d["openImAppId"] = openImAppId
+        return d
+    }
+}
 
 enum ReviewedForwardCard: Equatable {
-    case location(StaticLocationCard), web(LinkCard)
+    case location(StaticLocationCard), web(LinkCard), contact(ForwardContactInfo)
 
-    var kind: ForwardCardKind { switch self { case .location: .location; case .web: .web } }
-    var body: String { switch self { case .location: "位置"; case .web: "链接卡片" } }
+    var kind: ForwardCardKind { switch self { case .location: .location; case .web: .web; case .contact: .contact } }
+    var body: String { switch self { case .location: "位置"; case .web: "链接卡片"; case .contact: "联系人名片" } }
     var detail: String {
         switch self {
+        case .contact(let info):
+            return [info.nickname, info.username, info.alias, info.organization, info.certInfo,
+                    info.certFlag.map { "认证标记：\($0)" }, info.openImAppId, info.avatarUrl].compactMap { $0 }.joined(separator: "\n")
         case .location(let pin):
             return [pin.name, pin.address, "\(pin.latitude), \(pin.longitude)", pin.scale.map { "缩放：\($0)" },
                     pin.mapType, pin.poiId].compactMap { $0 }.joined(separator: "\n")
@@ -139,6 +165,7 @@ enum ReviewedForwardCard: Equatable {
     }
     var wire: [String: Any] {
         switch self {
+        case .contact(let info): return ["contact":info.wire]
         case .location(let pin):
             var value: [String:Any] = ["lat":pin.latitude, "lng":pin.longitude]
             value["name"] = pin.name; value["address"] = pin.address; value["scale"] = pin.scale
@@ -151,6 +178,7 @@ enum ReviewedForwardCard: Equatable {
             return ["web": value]
         }
     }
+    var contactSummary: SharedContactCard? { if case .contact(let info) = self { return info.summary }; return nil }
     var location: StaticLocationCard? { if case .location(let pin) = self { return pin }; return nil }
     var web: LinkCard? { if case .web(let card) = self { return card }; return nil }
 }
@@ -212,6 +240,22 @@ enum ForwardAsset {
     }
 }
 
+struct ForwardQuoteOrigin: Codable, Equatable {
+    let id: String, type: Int, name: String
+    func using(_ excerpt: EmbeddedQuoteExcerpt?) -> ForwardQuoteInfo? {
+        guard let excerpt, excerpt.isValid else { return nil }
+        let content = type == 1 ? excerpt.label : "[" + excerpt.kind.title + "]" + (excerpt.text == nil ? "" : " " + excerpt.label)
+        let info = ForwardQuoteInfo(id:id,type:type,name:name,content:content)
+        return info.valid ? info : nil
+    }
+}
+struct ForwardQuoteInfo: Equatable {
+    let id: String, type: Int, name: String, content: String
+    var valid: Bool { TextDelivery.validServerID(id) && [1,3,42,47,48,49,66,67].contains(type) &&
+        (name.isEmpty || ForwardedRecord.safe(name,max:256)) && ForwardedRecord.safe(content,max:4096) &&
+        !content.contains("XME1:") && !content.contains(".xmepriv") }
+    var wire: [String:Any] { ["id":id,"type":type,"name":name,"content":content] }
+}
 struct ReviewedForwardItem: Equatable {
     let key: MessageKey
     let time: UInt32
@@ -220,6 +264,9 @@ struct ReviewedForwardItem: Equatable {
     let text: String
     var card: ReviewedForwardCard? = nil
     var media: ReviewedForwardMedia? = nil
+    var quoteID: String? = nil
+    var quote: ForwardQuoteInfo? = nil
+    var allowsCombine: Bool { card?.kind != .contact && (quoteID == nil || (quote?.id == quoteID && quote?.valid == true)) }
     func mediaAvailable(account: String, mode: ManualForwardMode) -> Bool {
         guard let media else { return true }
         let lookup: [String:Any] = ["source":key.threadID, "account":account, "id":key.serverOrLocalID,
@@ -234,6 +281,7 @@ struct ReviewedForwardItem: Equatable {
                 "time_label":Date(timeIntervalSince1970: Double(time)).formatted(format)]
         result["card"] = card?.wire
         result["media"] = media?.wire
+        result["quote"] = quote?.wire
         return result
     }
 }
@@ -254,7 +302,7 @@ struct MessageForwardReview: Identifiable {
         (1...100).contains(items.count) && source != recipient && source != account && recipient != account &&
             Set(items.map(\.key)).count == items.count && items.allSatisfy { $0.key.threadID == source } &&
             items.allSatisfy { $0.media == nil || ($0.card == nil && (mode == .separate || $0.media?.combineEligible == true)) } &&
-            (mode != .combine || ForwardedRecord.safe(title, max: 512)) &&
+            (mode != .combine || (ForwardedRecord.safe(title, max: 512) && items.allSatisfy { $0.allowsCombine })) &&
             (note.isEmpty || (!note.utf8.contains(0) && note.utf8.count <= 4096 &&
                 !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
     }

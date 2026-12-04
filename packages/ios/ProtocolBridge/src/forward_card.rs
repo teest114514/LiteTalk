@@ -32,10 +32,12 @@ pub(super) struct Web {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Card {
+    Contact(crate::forward_contact::Contact),
     Location(Pin),
     Web(Web),
 }
 pub(super) enum Single {
+    Contact(u32,String),
     Location(String),
     Web(String),
 }
@@ -43,12 +45,14 @@ pub(super) enum Single {
 impl Card {
     pub(super) fn preview(&self) -> &str {
         match self {
+            Self::Contact(c) => c.nickname.as_deref().unwrap_or(&c.username),
             Self::Location(pin) => pin.name.as_deref().unwrap_or("位置"),
             Self::Web(card) => &card.title,
         }
     }
     pub(super) fn project(self, own: &str, item: &mut RecordDataItem) -> Result<Single> {
         match self {
+            Self::Contact(c) => Ok(Single::Contact(c.message_type,c.xml()?)),
             Self::Location(pin) => {
                 ensure!(
                     pin.lat.is_finite()

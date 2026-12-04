@@ -19,6 +19,42 @@ pub(crate) struct Item {
     text: String,
     card: Option<crate::forward_card::Card>,
     media: Option<crate::forward_media::Media>,
+    quote: Option<Quote>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Quote {
+    id: String,
+    r#type: i32,
+    name: String,
+    content: String,
+}
+impl Quote {
+    fn record(self, parent: &str) -> Result<wechat_protocol::forward::RecordReferMsgItem> {
+        ensure!(
+            self.id != parent
+                && self
+                    .id
+                    .parse::<u64>()
+                    .is_ok_and(|n| n > 0 && n.to_string() == self.id)
+                && matches!(self.r#type, 1 | 3 | 42 | 47 | 48 | 49 | 66 | 67)
+                && self.name.len() <= 256
+                && !self.name.chars().any(char::is_control)
+                && !self.content.trim().is_empty()
+                && self.content.len() <= 4096
+                && !self.content.contains('\0')
+                && !self.content.contains("XME1:")
+                && !self.content.contains(".xmepriv"),
+            "invalid quote"
+        );
+        Ok(wechat_protocol::forward::RecordReferMsgItem {
+            content: self.content,
+            svrid: self.id,
+            display_name: self.name,
+            msg_type: self.r#type,
+        })
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -38,6 +74,13 @@ fn identity(s: &str) -> bool {
 }
 pub(crate) enum Prepared {
     App(AppMsgSendParams),
+    Contact {
+        recipient: String,
+        operation: String,
+        created_at: u32,
+        kind: u32,
+        xml: String,
+    },
     Location {
         recipient: String,
         operation: String,
@@ -49,7 +92,7 @@ impl Prepared {
     pub(crate) fn operation(&self) -> &str {
         match self {
             Self::App(params) => &params.client_id,
-            Self::Location { operation, .. } => operation,
+            Self::Location { operation, .. } | Self::Contact { operation, .. } => operation,
         }
     }
 }
@@ -142,7 +185,13 @@ impl Draft {
                         .collect::<String>()
                 ));
             }
+            ensure!(
+                row.quote.is_none() || (!separate && row.media.is_none() && row.card.is_none()),
+                "invalid quote mode"
+            );
+            let refer_msg = row.quote.map(|q| q.record(&row.id)).transpose()?;
             let mut item = RecordDataItem {
+                refer_msg,
                 datatype: 1,
                 data_id: format!(
                     "{:x}",
@@ -165,9 +214,20 @@ impl Draft {
             if let Some(media) = row.media {
                 media.project(own, &self.source, &mut item)?;
             } else if let Some(card) = row.card {
+                ensure!(
+                    separate || !matches!(&card, crate::forward_card::Card::Contact(_)),
+                    "contact cards are separate only"
+                );
                 let ready = card.project(own, &mut item)?;
                 if separate {
                     return Ok(match ready {
+                        crate::forward_card::Single::Contact(kind, xml) => Prepared::Contact {
+                            kind,
+                            xml,
+                            recipient: self.recipient,
+                            operation: self.operation,
+                            created_at: self.created_at,
+                        },
                         crate::forward_card::Single::Location(xml) => Prepared::Location {
                             xml,
                             recipient: self.recipient,
@@ -296,6 +356,7 @@ mod tests {
             let mut one = v.clone();
             one["items"] = json!([v["items"][index]]);
             match d(one).prepare("owner", true).unwrap() {
+                Prepared::Contact { .. } => panic!("unexpected contact"),
                 Prepared::Location { xml, .. } => {
                     let parsed = roxmltree::Document::parse(&xml).unwrap();
                     let pin = parsed
@@ -322,6 +383,86 @@ mod tests {
         v["items"][0]["card"]["web"]["url"] = json!("https://example.com/");
         v["items"][0]["card"]["web"]["thumbnail_url"] = json!("http://127.0.0.1/image");
         assert!(d(v).prepare("owner", true).is_err());
+    }
+
+    #[test]
+    fn saved_contact_and_quote_preserve_wire_type_visibility_and_restrictions() {
+        use crate::message_projection::{permitted_app_type, static_card};
+        use wechat_protocol::wire;
+        let get = |ty, text: &str| {
+            wire::decode_add_message(
+                &crate::fixture_message_kind("source", "owner", text, 42, 1, ty),
+                "owner",
+            )
+            .unwrap()
+        };
+        let parse = |v| serde_json::from_value::<Draft>(v).unwrap();
+        for (ty, u) in [
+            (42, "wxid_fixture"),
+            (42, "gh_fixture"),
+            (67, "desk@kefu.openim"),
+        ] {
+            let source=get(ty,&format!("<msg username='{u}' nickname='A &amp; B' alias='public' certflag='8' openimdesc='Support' antispamticket='receiver-only' privateNote='never-copy'/>"));
+            let (_, _, projected) = static_card(&source, "owner").unwrap();
+            let mut v = fixture();
+            v["items"] = json!([v["items"][0]]);
+            v["items"][0]["card"] = json!({"contact":projected["forwardInfo"]});
+            assert!(parse(v.clone()).prepare("owner", false).is_err());
+            let Prepared::Contact { kind, xml, .. } = parse(v).prepare("owner", true).unwrap()
+            else {
+                panic!("wrong route")
+            };
+            assert_eq!(u64::from(kind), ty);
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let root = doc.root_element();
+            assert_eq!(root.attribute("username"), Some(u));
+            assert_eq!(root.attribute("nickname"), Some("A & B"));
+            assert!(
+                !xml.contains("receiver-only")
+                    && !xml.contains("never-copy")
+                    && !xml.contains("antispamticket")
+            );
+            if ty == 67 {
+                assert_eq!(root.attribute("openimdesc"), Some("Support"))
+            }
+        }
+        for (ty, u) in [
+            (66, "work@openim"),
+            (42, "work@openim"),
+            (42, "bound@stranger"),
+        ] {
+            let source = get(ty, &format!("<msg username='{u}' nickname='Display'/>"));
+            assert!(static_card(&source, "owner").unwrap().2["forwardInfo"].is_null());
+        }
+        for (flag,ok) in [("",true),("<disableforward>0</disableforward>",true),("<disableforward>1</disableforward>",false),
+            ("<disableforward>0</disableforward><weappinfo><disableforward>TRUE</disableforward></weappinfo>",false),
+            ("<disableforward>0</disableforward><disableforward>1</disableforward>",false),
+            ("<disableforward><x/></disableforward>",false)] {
+            for ty in [5,6,8,19,57] { let src=get(49,&format!("<msg><appmsg><type>{ty}</type>{flag}</appmsg></msg>"));
+                assert_eq!(permitted_app_type(&src,"owner"),ok.then_some(ty)); }
+        }
+        let mut v = fixture();
+        v["items"][0]["quote"] =
+            json!({"id":"123","type":1,"name":"Nick","content":"<text> & quoted"});
+        let result = parse(v.clone()).build("owner").unwrap();
+        let outer = format!("<msg>{}</msg>", result.content_xml);
+        let doc = roxmltree::Document::parse(&outer).unwrap();
+        let raw = doc
+            .descendants()
+            .find(|n| n.has_tag_name("recorditem"))
+            .unwrap()
+            .text()
+            .unwrap();
+        let inner = roxmltree::Document::parse(raw).unwrap();
+        let q = inner
+            .descendants()
+            .find(|n| n.has_tag_name("refermsgitem"))
+            .unwrap();
+        assert!(q
+            .descendants()
+            .any(|n| n.has_tag_name("content") && n.text() == Some("<text> & quoted")));
+        v["items"][0]["quote"]["id"] = json!("42");
+        assert!(parse(v).build("owner").is_err());
     }
 
     #[test]

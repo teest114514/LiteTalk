@@ -6135,6 +6135,9 @@ impl NativeSession {
             }
         };
         let outcome = match params {
+            crate::combine_send::Prepared::Contact {recipient, created_at, kind, xml, ..} => {
+                crate::text_send::classify_send(self.client.send_contact_card_guarded(&recipient,&xml,kind,created_at,id,handoff).await)
+            }
             crate::combine_send::Prepared::Location {recipient,operation:_,created_at,xml} => {
                 crate::text_send::classify_send(self.client.send_location_guarded(&recipient,&xml,created_at,id,handoff).await)
             }

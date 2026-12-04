@@ -21,6 +21,7 @@ mod contact_remark;
 mod contact_sort;
 mod combine_send;
 mod forward_card;
+mod forward_contact;
 mod forward_media;
 mod contact_removal;
 mod directory;
@@ -469,6 +470,12 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
             // Reuse the validated source metadata regardless of how the
             // body is projected, including unsupported media placeholders.
             let mut emit = |mut row: Value| {
+                // Persist positive permission from the actual message, not its display label.
+                if msg.message_type == 49 && (row.get("attachedLink").is_some() || row.get("quoteServerID").is_some() || row.get("attachedForward").is_some()) {
+                    let permitted=message_projection::permitted_app_type(&msg,account).unwrap_or(0);
+                    row["forwardAppType"]=json!(permitted);
+                    if permitted!=57 {row.as_object_mut().and_then(|object|object.remove("forwardQuote"));}
+                }
                 if let Some(ids) = &mentions {
                     row["mentionIDs"] = json!(ids);
                 }
@@ -481,6 +488,7 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                         "outgoing":msg.outgoing, "timestamp":msg.created_at,
                         "groupSenderID":group_sender
                     });
+                    if let Some(info) = quote.forward_ref { row["forwardQuote"] = info; }
                     if let Some(excerpt) = quote.excerpt {
                         row["embeddedQuote"] = excerpt;
                     }
@@ -624,7 +632,7 @@ fn project_commands(commands: Vec<wire::SyncCommand>, account: &str) -> Option<P
                     continue;
                 }
                 if msg.message_type == 1 {
-                    if let Some(body) = msg.content_text {
+                    if let Some(body) = msg.content_text.as_deref() {
                         emit(json!({
                             "id":id, "threadID":msg.peer, "body":body,
                             "outgoing":msg.outgoing, "timestamp":msg.created_at, "groupSenderID":group_sender
