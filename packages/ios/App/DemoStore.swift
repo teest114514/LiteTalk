@@ -415,7 +415,7 @@ struct ChatMessage: Codable, Identifiable, Equatable {
     var nonQuoteAttachmentBytes: Int {
         [attachedImage?.protectedPacket, attachedFile?.protectedPacket, attachedVideo?.protectedPacket,
          attachedVoice?.protectedPacket, attachedForward?.protectedPacket,
-         attachedLink?.channelsPacket, applicationMessage?.expansionPacket].compactMap { $0?.count }.reduce(0, +) + (attachedSticker?.packetBytes ?? 0)
+         attachedLink?.channelsPacket, applicationMessage?.expansionPacket].compactMap { $0?.count }.reduce(0, +) + (attachedSticker?.packetBytes ?? 0) + (attachedForward?.shareRecord?.utf8.count ?? 0)
     }
 
     var date: Date { Date(timeIntervalSince1970: timestamp) }
@@ -1870,7 +1870,7 @@ struct InboxSnapshot: Codable, Equatable {
                                   : $0.thumbnailURL == nil)
                       } ?? true) &&
                       (message.attachedForward.map {
-                          $0.isValid && (!message.isLocal || (message.delivery?.forwardBatch?.combinedCard == true && message.isLocalForwardPreview)) && message.body == "合并转发" &&
+                          $0.isValid && (!message.isLocal || ((message.delivery?.forwardBatch?.combinedCard == true || message.delivery?.forwardBatch?.card == .record) && message.isLocalForwardPreview)) && message.body == "合并转发" &&
                               message.attachedImage == nil && message.attachedFile == nil &&
                               message.attachedVideo == nil && message.attachedVoice == nil &&
                               message.attachedSticker == nil && message.attachedLink == nil &&
@@ -3700,7 +3700,10 @@ final class DemoStore {
         if message.delivery?.forwardBatch?.card == .location, let pin = message.attachedLocation {
             return canonical.attachedLocation == pin
         }
-        if message.delivery?.forwardBatch?.combinedCard == true { return canonical.attachedForward != nil }
+        if message.delivery?.forwardBatch?.combinedCard == true || message.delivery?.forwardBatch?.card == .record {
+            guard let title = message.attachedForward?.title else { return false }
+            return canonical.attachedForward?.title == title
+        }
         if message.localPicture == true { return canonical.attachedImage != nil }
         if let file = message.attachedFile {
             return canonical.attachedFile?.name == file.name && canonical.attachedFile?.byteCount == file.byteCount
@@ -4501,6 +4504,24 @@ final class DemoStore {
 
     private func reviewedCard(_ row: ChatMessage) -> ReviewedForwardCard? {
         guard permitsSavedForward(row) else { return nil }
+        if let saved = row.attachedForward, row.body == "合并转发", saved.isValid,
+           let title = saved.title, ForwardedRecord.safe(title, max:1024), let transcript = saved.transcript, !saved.truncated {
+            var content = saved.shareRecord
+            var permitted = row.forwardAppType
+            // Old media records sometimes still own the original scoped AddMsg.
+            // Rendered text or a downloaded fragment cannot prove the parent's permission.
+            if content == nil, permitted != 0, let packet = saved.protectedPacket,
+               let result = try? RustSync.reproject([.init(kind:5, payload:Array(packet))], account:boundAccount),
+               result.messages.count == 1, let orig = result.messages.first, orig.key == row.key,
+               orig.timestamp == row.timestamp, orig.outgoing == row.outgoing, orig.groupSenderID == row.groupSenderID,
+               let record = orig.attachedForward, record.title == title, record.summary == saved.summary,
+               record.transcript == transcript, record.items == saved.items, !record.truncated {
+                content = record.shareRecord; permitted = orig.forwardAppType
+            }
+            if permitted == 19 || permitted == 40, let xml = content {
+                return .record(.init(title:title, summary:saved.summary, xml:xml, transcript:transcript))
+            }
+        }
         if let pin = row.attachedLocation, row.validStaticCard { return .location(pin) }
         if let contact = row.attachedContact, row.validStaticCard, !isContactRemoved(contact.username), contactRemovalAttempt(for: contact.username) == nil {
             var info = contact.forwardInfo
@@ -4601,7 +4622,7 @@ final class DemoStore {
               let row = storedRow(.init(threadID: d.recipient, serverOrLocalID: "local-" + d.operation))
         else { return false }
         if stamp.card != nil {
-            guard let card = review.items[stamp.part].card, row.attachedLocation == card.location, row.attachedLink == card.web, row.attachedContact == card.contactSummary else { return false }
+            guard let card = review.items[stamp.part].card, row.attachedLocation == card.location, row.attachedLink == card.web, row.attachedContact == card.contactSummary, row.attachedForward == card.record?.receipt else { return false }
         }
         return row.body.utf8.elementsEqual(intent.body.utf8) && row.delivery == d &&
             (!stamp.combinedCard || row.attachedForward?.title == review.title) && permitsMessageForward(review, part: stamp.part)
@@ -4677,7 +4698,7 @@ final class DemoStore {
             }) else { result.outcome = .needsReview; return result }
             let delivery = TextDelivery(operation: operation, clientID: client, createdAt: stamp, account: boundAccount,
                                         recipient: r.recipient, phase: .submitting, forwardBatch: marker, manualForwardFingerprint: fingerprint)
-            let record: ForwardedRecord? = combined ? .init(title: r.title, summary: nil, truncated: false, locatorHash: nil) : nil
+            let record: ForwardedRecord? = combined ? .init(title: r.title, summary: nil, truncated: false, locatorHash: nil) : card?.record?.receipt
             let row = ChatMessage(id: "local-" + operation, threadID: r.recipient, body: body, outgoing: true,
                                   timestamp: time, delivery: delivery, attachedLink: card?.web, attachedForward: record, attachedContact: card?.contactSummary, attachedLocation: card?.location)
             guard delivery.validates(message: row, in: boundAccount), edit({ state in
@@ -4805,7 +4826,11 @@ final class DemoStore {
     @discardableResult
     func retainForwarded(_ text: ForwardedText, for key: MessageKey, expected stub: ForwardedRecord) -> Bool {
         guard forwarded(for: key) == stub,
-              let verified = stub.replacingStub(with: text) else { return false }
+              var verified = stub.replacingStub(with: text) else { return false }
+        if ![19, 40].contains(storedRow(key)?.forwardAppType ?? 0) { verified.shareRecord = nil }
+        if sqliteInbox == nil, let xml = verified.shareRecord, snapshot.messages.reduce(0, { $0 + $1.protectedAttachmentBytes }) + xml.utf8.count > InboxSnapshot.maxAttachmentEvidenceBytes {
+            verified.shareRecord = nil
+        }
         return edit { state in
             guard let index = state.messages.firstIndex(where: { !$0.isLocal && $0.key == key }),
                   state.messages[index].attachedForward != verified else { return }
@@ -5696,6 +5721,7 @@ final class DemoStore {
             // Evicting a preview packet to stay within the inbox storage
             // budget is not a remote message update.
             if row.attachedLink?.channelsCoverPacket == nil { old.attachedLink?.channelsCoverPacket = nil }
+            if row.attachedForward?.shareRecord == nil { old.attachedForward?.shareRecord = nil }
             if old != row { changes.append(.init(kind: .messageUpdated, message: row.key)) }
         }
         let newlyRecalled = recalled.subtracting(baseline.recalled ?? [])
@@ -5995,6 +6021,11 @@ final class DemoStore {
                     merged.forwardAppType = 0; confirmed.forwardAppType = 0
                     merged.forwardQuote = nil; confirmed.forwardQuote = nil
                 }
+                if merged.forwardAppType == 0 || confirmed.forwardAppType == 0 {
+                    merged.attachedForward?.shareRecord = nil; confirmed.attachedForward?.shareRecord = nil
+                } else if merged.attachedForward?.shareRecord == nil {
+                    merged.attachedForward?.shareRecord = confirmed.attachedForward?.shareRecord
+                }
                 if merged.attachedContact?.forwardInfo == nil { merged.attachedContact?.forwardInfo = confirmed.attachedContact?.forwardInfo }
                 if confirmed.attachedContact?.forwardInfo == nil { confirmed.attachedContact?.forwardInfo = merged.attachedContact?.forwardInfo }
                 if confirmed.groupSenderID == nil { confirmed.groupSenderID = previous.groupSenderID }
@@ -6112,6 +6143,13 @@ final class DemoStore {
                     staged.messages[index].attachedLink?.channelsCoverPacket = nil
                     known[staged.messages[index].key] = staged.messages[index]
                 }
+            }
+            let fixedEvidence = staged.messages.reduce(0) { $0 + $1.nonQuoteAttachmentBytes - ($1.attachedForward?.shareRecord?.utf8.count ?? 0) }
+            var recordBudget = max(0, InboxSnapshot.maxAttachmentEvidenceBytes - fixedEvidence)
+            for i in staged.messages.indices.reversed() {
+                guard let size = staged.messages[i].attachedForward?.shareRecord?.utf8.count else { continue }
+                if size <= recordBudget { recordBudget -= size }
+                else { staged.messages[i].attachedForward?.shareRecord = nil; known[staged.messages[i].key] = staged.messages[i] }
             }
             var quoteBudget = InboxSnapshot.maxEmbeddedQuoteBytes
             let directEvidence = staged.messages.reduce(0) { $0 + $1.nonQuoteAttachmentBytes }

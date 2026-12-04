@@ -26,9 +26,11 @@ struct ForwardedText: Codable, Equatable, Sendable {
     let truncated: Bool
     var items: [ForwardedItem]? = nil
     var hasMedia: Bool? = nil
+    var shareRecord: String? = nil
     var expandedXml: Data? = nil
 
-    var isValid: Bool { ForwardedRecord.safe(transcript, max: 64 * 1024) }
+    var isValid: Bool { ForwardedRecord.safe(transcript, max: 64 * 1024) &&
+        (shareRecord.map { !truncated && !$0.isEmpty && $0.utf8.count <= 256 * 1024 } ?? true) }
 }
 
 struct ForwardedRecord: Codable, Equatable, Sendable {
@@ -41,6 +43,7 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
     var truncated: Bool
     var needsExpansion: Bool? = nil
     var hasMedia: Bool? = nil
+    var shareRecord: String? = nil
     var expandedXml: Data? = nil
     let locatorHash: String?
     var protectedPacket: Data?
@@ -52,7 +55,7 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
                 truncated: truncated,
                 items: items,
                 hasMedia: hasMedia,
-                expandedXml: expandedXml
+                shareRecord: shareRecord, expandedXml: expandedXml
             )
         }
     }
@@ -61,6 +64,7 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
         guard (title.map { Self.safe($0, max: 4096) } ?? true),
               (summary.map { Self.safe($0, max: 4096) } ?? true),
               (text?.isValid ?? true) else { return false }
+        if shareRecord != nil && (transcript == nil || truncated || needsExpansion == true) { return false }
         if let locatorHash {
             guard locatorHash.utf8.count == 64, locatorHash.utf8.allSatisfy({
                 (48...57).contains($0) || (97...102).contains($0)
@@ -87,6 +91,7 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
         result.truncated = verified.truncated
         result.needsExpansion = false
         result.hasMedia = verified.hasMedia
+        result.shareRecord = verified.shareRecord
         result.expandedXml = verified.expandedXml
         if verified.expandedXml != nil || verified.hasMedia != true {
             result.protectedPacket = nil
@@ -121,7 +126,7 @@ struct ForwardedRecord: Codable, Equatable, Sendable {
 
 enum ManualForwardMode: String, Codable { case separate, combine }
 
-enum ForwardCardKind: String, Codable { case location, web, contact }
+enum ForwardCardKind: String, Codable { case location, web, contact, record }
 
 /// These are the public fields from the selected card, not this account's address-book entry.
 struct ForwardContactInfo: Codable, Equatable {
@@ -146,13 +151,52 @@ struct ForwardContactInfo: Codable, Equatable {
     }
 }
 
-enum ReviewedForwardCard: Equatable {
-    case location(StaticLocationCard), web(LinkCard), contact(ForwardContactInfo)
+struct ForwardRecordInfo: Equatable {
+    let title: String, summary: String?, xml: String, transcript: String
+    var wire: [String:Any] {
+        var d: [String:Any] = ["title":title, "xml":xml, "transcript":transcript]; d["summary"] = summary; return d
+    }
+    var receipt: ForwardedRecord { .init(title:title, summary:nil, truncated:false, locatorHash:nil) }
+}
 
-    var kind: ForwardCardKind { switch self { case .location: .location; case .web: .web; case .contact: .contact } }
-    var body: String { switch self { case .location: "位置"; case .web: "链接卡片"; case .contact: "联系人名片" } }
+// Read only canonical, already bounded record XML; show public values omitted
+// from a transcript (e.g. the actual link, coordinates and source identity).
+// Media object keys are transport data, never presented as shareable URLs.
+private final class RecordReviewFields: NSObject, XMLParserDelegate {
+    var lines: [String] = [], leaf = ""
+    let labels = ["datatitle":"标题", "datadesc":"内容", "sourcename":"发送者", "displayname":"显示名",
+                  "sourcetime":"时间", "fromusr":"发送者标识", "realchatname":"来源群", "fromnewmsgid":"消息编号",
+                  "link":"链接", "clean_url":"链接地址", "pagetitle":"网页标题", "pagedesc":"网页说明",
+                  "pagethumb_url":"网页缩略图", "lat":"纬度", "lng":"经度", "label":"地址", "poiname":"位置",
+                  "content":"引用内容", "svrid":"引用编号", "title":"标题", "desc":"说明",
+                  "datafmt":"格式", "datasize":"字节数", "srcMsgCreateTime":"来源时间"]
+    func parser(_ parser: XMLParser, didStartElement element: String, namespaceURI: String?, qualifiedName: String?,
+                attributes: [String:String] = [:]) {
+        leaf = ""
+        if element == "dataitem" { lines.append("— " + (["1":"文本","2":"图片","4":"视频","5":"链接","6":"位置","7":"音乐",
+            "8":"文件","17":"嵌套聊天记录","21":"笔记","37":"表情"][attributes["datatype"] ?? ""] ?? "记录项")) }
+    }
+    func parser(_ parser: XMLParser, foundCharacters string: String) { leaf += string }
+    func parser(_ parser: XMLParser, didEndElement element: String, namespaceURI: String?, qualifiedName: String?) {
+        if let label = labels[element], !leaf.isEmpty { lines.append(label + "：" + leaf) }
+        leaf = ""
+    }
+}
+extension ForwardRecordInfo {
+    var reviewedFields: String {
+        let delegate = RecordReviewFields(), parser = XMLParser(data:Data(xml.utf8))
+        parser.shouldResolveExternalEntities = false; parser.delegate = delegate
+        return parser.parse() ? delegate.lines.joined(separator:"\n") : transcript
+    }
+}
+enum ReviewedForwardCard: Equatable {
+    case location(StaticLocationCard), web(LinkCard), contact(ForwardContactInfo), record(ForwardRecordInfo)
+
+    var kind: ForwardCardKind { switch self { case .location: .location; case .web: .web; case .contact: .contact; case .record: .record } }
+    var body: String { switch self { case .location: "位置"; case .web: "链接卡片"; case .contact: "联系人名片"; case .record: "合并转发" } }
     var detail: String {
         switch self {
+        case .record(let r): return [r.title, r.summary, r.transcript].compactMap { $0 }.joined(separator: "\n")
         case .contact(let info):
             return [info.nickname, info.username, info.alias, info.organization, info.certInfo,
                     info.certFlag.map { "认证标记：\($0)" }, info.openImAppId, info.avatarUrl].compactMap { $0 }.joined(separator: "\n")
@@ -165,6 +209,7 @@ enum ReviewedForwardCard: Equatable {
     }
     var wire: [String: Any] {
         switch self {
+        case .record(let r): return ["record":r.wire]
         case .contact(let info): return ["contact":info.wire]
         case .location(let pin):
             var value: [String:Any] = ["lat":pin.latitude, "lng":pin.longitude]
@@ -178,6 +223,7 @@ enum ReviewedForwardCard: Equatable {
             return ["web": value]
         }
     }
+    var record: ForwardRecordInfo? { if case .record(let r) = self { return r }; return nil }
     var contactSummary: SharedContactCard? { if case .contact(let info) = self { return info.summary }; return nil }
     var location: StaticLocationCard? { if case .location(let pin) = self { return pin }; return nil }
     var web: LinkCard? { if case .web(let card) = self { return card }; return nil }

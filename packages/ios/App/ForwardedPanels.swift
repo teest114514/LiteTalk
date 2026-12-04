@@ -124,6 +124,9 @@ struct PlainForwardPanel: View {
                     if r.mode == .combine { Text(verbatim: "\(item.name) · \(item.sender) · #\(item.key.serverOrLocalID)").font(.caption)
                         Text(Date(timeIntervalSince1970: Double(item.time)), format: .dateTime.year().month().day().hour().minute().second()).font(.caption) }
                     Text(verbatim: item.card?.detail ?? item.text)
+                    if let record = item.card?.record {
+                        DisclosureGroup("查看记录中的内容与来源信息") { Text(verbatim:record.reviewedFields).font(.caption) }
+                    }
                     if item.quoteID != nil {
                         if r.mode == .combine, let q = item.quote { Text(verbatim: "引用 · \(q.name) · #\(q.id)\n\(q.content)").font(.caption) }
                         else { Text("只发送回复正文，不附带引用内容。").font(.caption) }

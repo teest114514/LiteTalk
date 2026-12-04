@@ -160,12 +160,20 @@ pub(crate) fn call_history(message: &AddMessage, account: &str) -> Option<serde_
 /// nonzero restriction is not. Never let an outer zero mask a Mini Program prohibition.
 pub(crate) fn permitted_app_type(msg:&AddMessage,account:&str)->Option<u32>{
     if msg.message_type!=49 || (msg.from!=account && msg.to!=account){return None}
-    let doc=message_xml(msg,account)?;let root=doc.root_element();
+    let Some(doc)=message_xml(msg,account) else {
+        // Some complete records exceed the small general card parser's node or byte limit.
+        // The larger parser may attest history subtypes only, not other app messages.
+        let raw=msg.content_text.as_deref()?;
+        let xml=group_sender(msg,account).filter(|s|msg.sender_id.as_deref().is_none_or(|id|id==*s))
+            .and_then(|s|raw.strip_prefix(s)?.strip_prefix(":\n")).unwrap_or(raw);
+        return crate::forward_record::record_type(xml);
+    };
+    let root=doc.root_element();
     let app=if root.has_tag_name("msg") {child(root,"appmsg")?} else if root.has_tag_name("appmsg") {root} else{return None};
     checked_app_type(app)
 }
 
-fn checked_app_type(app:Node<'_,'_>)->Option<u32>{
+pub(super) fn checked_app_type(app:Node<'_,'_>)->Option<u32>{
     for name in ["disableforward","weappinfo"] {
         if app.children().filter(|n| n.is_element() && n.tag_name().name()==name).count()>1{return None}
     }

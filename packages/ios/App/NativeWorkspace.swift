@@ -1610,9 +1610,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             "operation": intent.delivery.operation, "created_at": intent.delivery.createdAt,
             "title": combined ? review.title : "转发", "items": items.map(\.wire)]
         do {
-            let request: [String:Any] = ["action":combined ? "send_combined_forward" : "send_saved_card_forward","generation":generation,"draft":draft]
+            let request: [String:Any] = ["action":combined ? "send_combined_forward" : (card == .record ? "send_saved_record_forward" : "send_saved_card_forward"),"generation":generation,"draft":draft]
             guard let bytes = try? JSONSerialization.data(withJSONObject: request),
-                  bytes.count <= (combined ? 3 * 1024 * 1024 : 64 * 1024),
+                  bytes.count <= (combined ? 3 * 1024 * 1024 : (card == .record ? 1024 * 1024 : 64 * 1024)),
                   authorized(), permitted(), !Task.isCancelled else { return .notSubmitted }
             let reply = try await owner.callSerializedControl(bytes)
             guard acceptsRead(reply, owner: owner, request: scope), receiving(owner, scope, generation) else { return .needsReview }

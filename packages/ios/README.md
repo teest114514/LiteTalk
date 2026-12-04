@@ -1087,6 +1087,14 @@ quoted attachment's private download details. App messages marked not to be
 forwarded remain readable but cannot be forwarded. Older links and quotes
 without saved permission evidence are not offered for forwarding.
 
+A fully loaded chat history can itself be forwarded. Choose **逐条转发** to send
+the history as a card, or **合并转发** to nest it within another history.
+At confirmation, expand the record details to check links, locations, text
+and source identifiers. Forwarding uses the checked record, not the original
+attachment download request. An incomplete history, an unknown item or a
+private download credential leaves the whole card read-only; a transcript
+alone is not enough to reconstruct it.
+
 Tap a forwarded-conversation card to read its messages in order. Nested
 records remain readable as text, and their media stay as placeholders.
 If the card needs a separate download, tap Load Record to use the connected

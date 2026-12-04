@@ -46,11 +46,16 @@ fn decode_control(bytes: &[u8]) -> Option<Request> {
         }
         match serde_json::from_slice::<Tag>(bytes).ok()?.action {
             "send_combined_forward" => (),
+            "send_saved_record_forward" if bytes.len() <= 1024 * 1024 => (),
             "contact_changes" if bytes.len() <= MAX_CONTACT_REQUEST => (),
             _ => return None,
         }
     }
-    serde_json::from_slice(bytes).ok()
+    let request=serde_json::from_slice(bytes).ok()?;
+    if let Request::SendSavedRecordForward { draft,.. } = &request {
+        if !draft.single_record() {return None}
+    }
+    Some(request)
 }
 
 const MAX_CONTACT_REQUEST: usize = 112 * 1024;
@@ -683,6 +688,7 @@ enum Request {
         chat_username: String,
         patted_username: String,
     },
+    SendSavedRecordForward { generation:u64, draft:crate::combine_send::Draft },
     SendSavedCardForward { generation: u64, draft: crate::combine_send::Draft },
     SendCombinedForward {
         generation: u64,
@@ -3521,7 +3527,7 @@ impl XMNativeSession {
                     Err(error) => session_problem(error),
                 }
             }
-            Request::SendSavedCardForward { generation, draft } => {
+            Request::SendSavedRecordForward {generation,draft} | Request::SendSavedCardForward { generation, draft } => {
                 let Some(scope) = self.foreground.permit(generation) else {
                     return problem("cancelled");
                 };
@@ -6094,6 +6100,14 @@ mod tests {
         let forward = serde_json::json!({"action":"send_combined_forward","generation":1,"draft":draft});
         assert!(matches!(decode_control(&padded(forward.clone(), MAX_CONTACT_REQUEST+1)), Some(Request::SendCombinedForward { .. })));
         assert!(decode_control(&padded(forward, MAX_FORWARD_REQUEST+1)).is_none());
+        let mut one = serde_json::json!({"action":"send_saved_record_forward","generation":1,"draft":draft});
+        one["draft"]["items"]=serde_json::json!([{"id":"42","sender":"s","time":1,"name":"S","time_label":"now","text":"history","card":{"record":{"xml":"x","title":"t","transcript":"x"}}}]);
+        assert!(matches!(decode_control(&padded(one.clone(),MAX_REQUEST+1)),Some(Request::SendSavedRecordForward{..})));
+        assert!(decode_control(&padded(one.clone(),1024*1024+1)).is_none());
+        one["draft"]["items"][0]["card"]=serde_json::json!({"web":{"url":"https://example.com","title":"web"}});
+        assert!(decode_control(&padded(one.clone(),MAX_REQUEST+1)).is_none());
+        one["action"]=serde_json::json!("send_saved_card_forward");
+        assert!(decode_control(&padded(one,MAX_REQUEST+1)).is_none());
         let contacts = serde_json::json!({"action":"contact_changes","generation":1,"contact_cursor":"","message_cursor":[],"continuation":false});
         assert!(matches!(decode_control(&padded(contacts.clone(), MAX_CONTACT_REQUEST)),Some(Request::ContactChanges { .. })));
         assert!(decode_control(&padded(contacts, MAX_CONTACT_REQUEST+1)).is_none());

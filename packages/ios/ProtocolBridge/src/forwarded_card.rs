@@ -44,6 +44,14 @@ fn has_any_media(items: &[forwarded::ForwardedItem]) -> bool {
 
 pub(crate) fn project(message: &wire::AddMessage, account: &str) -> Option<Value> {
     let item = preview(message, account)?;
+    let share = (!item.truncated && item.transcript.is_some() && matches!(
+        crate::message_projection::permitted_app_type(message,account), Some(19|40)
+    )).then(|| {
+        let raw=message.content_text.as_deref()?;
+        let xml=crate::message_projection::group_sender(message,account)
+            .and_then(|s|raw.strip_prefix(s)?.strip_prefix(":\n")).unwrap_or(raw);
+        crate::forward_record::from_app(xml)
+    }).flatten();
     let needs_expansion = item.download.is_some();
     let has_media = has_any_media(&item.items);
     let has_locator = (needs_expansion || has_media)
@@ -56,7 +64,7 @@ pub(crate) fn project(message: &wire::AddMessage, account: &str) -> Option<Value
         "transcript":visible(item.transcript),
         "items":item.items,
         "truncated":item.truncated,
-        "needsExpansion":needs_expansion,
+        "needsExpansion":needs_expansion, "shareRecord":share,
         "hasMedia":has_media,
         "locatorHash":has_locator.then(|| format!("{:x}", Sha256::digest(&message.raw))),
         "protectedPacket":has_locator.then(|| STANDARD.encode(&message.raw)),
@@ -139,6 +147,7 @@ impl Transfer {
             "items":result.items,
             "truncated":result.truncated,
             "hasMedia":has_media,
+             "shareRecord": (!result.truncated).then(||crate::forward_record::from_expanded(&bytes)).flatten(),
             "expandedXml": has_media.then(|| STANDARD.encode(&bytes)),
         }))
     }

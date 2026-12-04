@@ -97,6 +97,9 @@ impl Prepared {
     }
 }
 impl Draft {
+    pub(super) fn single_record(&self)->bool {
+        matches!(self.items.as_slice(), [Item {card:Some(crate::forward_card::Card::Record(_)), media:None, quote:None,..}])
+    }
     #[cfg(test)]
     fn build(self, own: &str) -> Result<AppMsgSendParams> {
         match self.prepare(own, false)? {
@@ -234,11 +237,11 @@ impl Draft {
                             operation: self.operation,
                             created_at: self.created_at,
                         },
-                        crate::forward_card::Single::Web(xml) => Prepared::App(AppMsgSendParams {
+                        crate::forward_card::Single::App(subtype,xml) => Prepared::App(AppMsgSendParams {
                             destination: self.recipient,
                             client_id: self.operation,
                             created_at: self.created_at,
-                            subtype: 5,
+                            subtype,
                             content_xml: xml,
                             md5: None,
                             file_type: None,
@@ -321,6 +324,23 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["42", "43"]
         );
+    }
+
+    #[test]
+    fn scoped_record_round_trips_checked_handoffs_in_both_modes(){
+        let record="<recordinfo><datalist><dataitem datatype=\"1\"><datadesc>contents</datadesc></dataitem></datalist></recordinfo>";
+        let mut v=fixture();v["items"].as_array_mut().unwrap().truncate(1);
+        v["items"][0]["card"]=json!({"record":{"title":"History","xml":record,"transcript":"contents"}});
+        for separate in [true,false] {
+            let draft:Draft=serde_json::from_value(v.clone()).unwrap();assert!(draft.single_record());
+            let Prepared::App(p)=draft.prepare("owner",separate).unwrap() else {panic!("wrong message kind")};
+            assert_eq!((p.subtype,p.destination.as_str()),(19,"target"));
+            let envelope=format!("<msg>{}</msg>",p.content_xml);let decoded=wechat_media::forwarded::preview(&envelope).unwrap();
+            if separate{assert_eq!(decoded.items[0].desc.as_deref(),Some("contents"));}
+            else{assert_eq!(decoded.items[0].data_type,17);assert_eq!(decoded.items[0].nested_items[0].desc.as_deref(),Some("contents"));}
+        }
+        v["items"][0]["card"]["record"]["transcript"]=json!("changed");
+        assert!(serde_json::from_value::<Draft>(v).unwrap().prepare("owner",true).is_err());
     }
 
     #[test]

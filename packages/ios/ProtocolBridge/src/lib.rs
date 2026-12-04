@@ -22,6 +22,7 @@ mod contact_sort;
 mod combine_send;
 mod forward_card;
 mod forward_contact;
+mod forward_record;
 mod forward_media;
 mod contact_removal;
 mod directory;

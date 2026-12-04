@@ -301,6 +301,28 @@ private enum ForwardedChecks {
 
         await restarted.refreshLive(authorized:{true}) { _ in .init(cursor:[13],hasMore:false,messages:[],deferred:[],recalls:[another.key]) }
         precondition(!restarted.permitsMessageForward(combined))
+        let recordItem = "<recordinfo><title>Fixture</title><datalist count='1'><dataitem datatype='1' dataid='d1'><sourcename>A</sourcename><datadesc>T &amp; T</datadesc><fromnewmsgid>45</fromnewmsgid></dataitem></datalist></recordinfo>"
+        let recordXML = "<msg><appmsg><type>19</type><title>Fixture</title><recorditem>\(recordItem)</recorditem><appattach><attachid>outer-private-field</attachid></appattach></appmsg></msg>"
+        let originalHistory = try projected(49, recordXML, 150, 30)
+        let restrictedHistory = try projected(49, recordXML.replacingOccurrences(of:"</title><recorditem>",with:"</title><disableforward>1</disableforward><recorditem>"),151,31)
+        let unknownHistory = try projected(49, recordXML.replacingOccurrences(of:"</datadesc>",with:"</datadesc><tpauthkey>hidden</tpauthkey>"),152,32)
+        await restarted.refreshLive(authorized:{true}) { _ in .init(cursor:[14],hasMore:false,messages:[originalHistory,restrictedHistory,unknownHistory],deferred:[]) }
+        let historyStore = DemoStore(liveAccount:"fixture_self",disk:disk)
+        let once = review(historyStore,[originalHistory.key])!, nested = review(historyStore,[originalHistory.key],"two",.combine)!
+        let info = once.items[0].card!.record!
+        precondition(info.transcript.contains("T & T") && info.reviewedFields.contains("消息编号：45") && !info.xml.contains("outer-private"))
+        precondition(once.body(at:0) == "合并转发" && nested.items[0].card?.record == info)
+        precondition(review(historyStore,[unknownHistory.key]) == nil && review(historyStore,[restrictedHistory.key]) == nil)
+        let sentHistory = await historyStore.submitMessageForward(once,permitted:{true}) { intent,combined in
+            precondition(!combined && historyStore.ownsForwardHandoff(intent,review:once))
+            let row = try! JSONDecoder().decode(InboxSnapshot.self,from:disk.bytes!).messages.last!
+            precondition(row.isLocalForwardPreview && row.attachedForward == info.receipt && row.attachedForward?.shareRecord == nil)
+            return .accepted("291")
+        }
+        precondition(sentHistory.accepted == 1)
+        await historyStore.refreshLive(authorized:{true}) { _ in .init(cursor:[15],hasMore:false,messages:[],deferred:[],recalls:[originalHistory.key]) }
+        let refused = await historyStore.submitMessageForward(nested,permitted:{true}) { _,_ in preconditionFailure("recalled record sent") }
+        precondition(refused.accepted == 0)
         print("Forwarded checks passed: scoped retrieval, checked text/cards/media, original-file staging, typed outbox, recall and no ambiguous replay.")
     }
 }

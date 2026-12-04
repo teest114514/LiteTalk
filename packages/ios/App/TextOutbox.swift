@@ -210,6 +210,7 @@ struct TextDelivery: Codable, Equatable {
             }
         }
         switch forwardBatch?.card {
+        case .record: return row.isLocalForwardPreview
         case .contact: return row.attachedContact?.forwardInfo != nil && row.validStaticCard && row.originalPhotoSource == nil
         case .location: return row.attachedLocation != nil && row.validStaticCard && row.originalPhotoSource == nil
         case .web: return row.body == "链接卡片" && row.attachedLink?.canSend == true && !row.hasStaticCard &&

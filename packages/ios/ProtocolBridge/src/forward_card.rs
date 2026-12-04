@@ -35,11 +35,12 @@ pub(super) enum Card {
     Contact(crate::forward_contact::Contact),
     Location(Pin),
     Web(Web),
+    Record(crate::forward_record::Record),
 }
 pub(super) enum Single {
     Contact(u32,String),
     Location(String),
-    Web(String),
+    App(u32, String),
 }
 
 impl Card {
@@ -48,6 +49,7 @@ impl Card {
             Self::Contact(c) => c.nickname.as_deref().unwrap_or(&c.username),
             Self::Location(pin) => pin.name.as_deref().unwrap_or("位置"),
             Self::Web(card) => &card.title,
+            Self::Record(card) => &card.title,
         }
     }
     pub(super) fn project(self, own: &str, item: &mut RecordDataItem) -> Result<Single> {
@@ -99,6 +101,7 @@ impl Card {
                 });
                 Ok(Single::Location(xml))
             }
+            Self::Record(r) => Ok(Single::App(19,r.project(own,item)?)),
             Self::Web(web) => {
                 let fields = crate::text_send::ShareFields {
                     title: web.title,
@@ -122,7 +125,7 @@ impl Card {
                         .as_deref()
                         .and_then(crate::message_projection::canonical_thumbnail),
                 });
-                Ok(Single::Web(xml))
+                Ok(Single::App(5,xml))
             }
         }
     }
