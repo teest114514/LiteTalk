@@ -6102,6 +6102,16 @@ impl NativeSession {
             return Ok(serde_json::json!({"kind":"combined_forward_not_submitted"}));
         };
         let lease = self.client.account_lease().map_err(classify)?;
+        let id = crate::text_send::client_id(params.client_id.as_bytes());
+        if self.attempted_send.contains(&id) {
+            return Ok(serde_json::json!({"kind":"combined_forward_unconfirmed"}));
+        }
+        if id == 0 || self.attempted_send.len() >= 8_000 || !lease.current()
+            || !allowed.load(Ordering::Acquire) || !scope.load(Ordering::Acquire)
+        {
+            return Ok(serde_json::json!({"kind":"combined_forward_not_submitted"}));
+        }
+        self.attempted_send.insert(id);
         let handoff = move || {
             if lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire) {
                 Ok(())
@@ -6110,7 +6120,15 @@ impl NativeSession {
                     .context(NativeRequestNotSubmitted))
             }
         };
-        let outcome = classify_quote(self.client.send_app_msg_guarded(&params, handoff).await);
+        let response = self.client.send_app_msg_guarded(&params, handoff).await;
+        let outcome = if response.as_ref().is_ok_and(|receipt| {
+            receipt.status == wechat_protocol::media_send::SendStatus::Rejected
+                && receipt.service_code != 0 && receipt.server_message_id.is_none()
+        }) {
+            TextOutcome::Rejected
+        } else {
+            classify_quote(response)
+        };
         self.ensure_identity()?;
         Ok(match outcome {
             TextOutcome::Accepted { server_id } => {
@@ -8617,6 +8635,28 @@ mod tests {
             Err(SessionError::TransportUnavailable)
         );
         assert_eq!(closed.0.load(Ordering::Relaxed), 1);
+        rt.block_on(session.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn combined_forward_revocation_and_replay_never_start_another_transport() {
+        let counter = Arc::new(ClosedTransport::default());
+        let mut session = NativeSession::bind(fixture_state(), NativeOptions::default(), transport(counter.clone()), "fixture_account").unwrap();
+        let rt = runtime();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let scope = Arc::new(AtomicBool::new(false));
+        let draft = || serde_json::from_value(serde_json::json!({
+            "account":"fixture_account","source":"one","recipient":"two","title":"Title","created_at":10,
+            "operation":"55555555-5555-4555-8555-555555555555",
+            "items":[{"id":"42","sender":"one","name":"Nick","time":1,"time_label":"1970-01-01 00:00:01","text":"hello"}]
+        })).unwrap();
+        assert_eq!(rt.block_on(session.send_combined_forward(draft(), allowed.clone(), scope.clone())).unwrap()["kind"],"combined_forward_not_submitted");
+        assert_eq!(counter.0.load(Ordering::Relaxed),0);
+        scope.store(true,Ordering::Release);
+        for _ in 0..2 {
+            assert_eq!(rt.block_on(session.send_combined_forward(draft(), allowed.clone(), scope.clone())).unwrap()["kind"],"combined_forward_unconfirmed");
+        }
+        assert_eq!(counter.0.load(Ordering::Relaxed),1);
         rt.block_on(session.shutdown()).unwrap();
     }
 

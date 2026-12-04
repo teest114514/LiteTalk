@@ -1060,6 +1060,16 @@ separate confirmation. Local requests show what the service acknowledged;
 a request is not a confirmed relationship. The app does not replay an
 uncertain submission, even after restart.
 
+To forward saved text, long-press a message and choose **转发文字**. Select up
+to 100 text messages from the current conversation window. Choose **逐条转发**
+to send them individually or **合并转发** to make one chat-history card. A
+card includes sender identifiers and timestamps; the review shows which
+messages and recipient you selected. An optional note is sent separately,
+after the preceding items are accepted. If a send stops partway through,
+check the destination conversation before starting another forward. The
+app does not automatically replay uncertain sends. Private, recalled and
+unsent messages cannot be selected.
+
 Tap a forwarded-conversation card to read its messages in order. Nested
 records remain readable as text, and their media stay as placeholders.
 If the card needs a separate download, tap Load Record to use the connected
