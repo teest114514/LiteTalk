@@ -167,6 +167,21 @@ struct ForwardBatchStamp: Codable, Equatable {
     var combinedCard: Bool { mode == .combine && part == 0 }
 }
 
+/// The packet is used only for the local bridge call, not as outgoing card content.
+struct ReviewedForwardMedia: Equatable {
+    enum Kind: String { case photo, video, file, sticker }
+    let kind: Kind
+    let packet: Data
+    let label: String
+    var name: String? = nil
+    var digest: String? = nil
+    var wire: [String:Any] {
+        var value: [String:Any] = ["kind":kind.rawValue, "packet":packet.base64EncodedString()]
+        value["name"] = name; value["digest"] = digest
+        return value
+    }
+}
+
 struct ReviewedForwardItem: Equatable {
     let key: MessageKey
     let time: UInt32
@@ -174,12 +189,14 @@ struct ReviewedForwardItem: Equatable {
     let name: String
     let text: String
     var card: ReviewedForwardCard? = nil
+    var media: ReviewedForwardMedia? = nil
     var wire: [String: Any] {
         let format = Date.VerbatimFormatStyle(format: "\(year: .defaultDigits)-\(month: .twoDigits)-\(day: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
             locale: Locale(identifier: "en_US_POSIX"), timeZone: TimeZone(secondsFromGMT: 0)!, calendar: Calendar(identifier: .gregorian))
         var result: [String:Any] = ["id":key.serverOrLocalID, "sender":sender, "name":name, "text":text, "time":time,
                 "time_label":Date(timeIntervalSince1970: Double(time)).formatted(format)]
         result["card"] = card?.wire
+        result["media"] = media?.wire
         return result
     }
 }
@@ -199,6 +216,7 @@ struct MessageForwardReview: Identifiable {
     var validShape: Bool {
         (1...100).contains(items.count) && source != recipient && source != account && recipient != account &&
             Set(items.map(\.key)).count == items.count && items.allSatisfy { $0.key.threadID == source } &&
+            items.allSatisfy { $0.media == nil || (mode == .combine && $0.card == nil) } &&
             (mode != .combine || ForwardedRecord.safe(title, max: 512)) &&
             (note.isEmpty || (!note.utf8.contains(0) && note.utf8.count <= 4096 &&
                 !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))

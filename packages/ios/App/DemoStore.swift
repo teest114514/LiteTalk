@@ -4440,16 +4440,43 @@ final class DemoStore {
 
     func forwardCandidateLabel(_ row: ChatMessage) -> String? {
         if let card = reviewedCard(row) { return card.body + " · " + String(card.detail.prefix(120)) }
+        if let media = reviewedMedia(row) { return media.label }
         return forwardablePlainText(row)
     }
 
-    private func reviewedCard(_ row: ChatMessage) -> ReviewedForwardCard? {
+    private func permitsSavedForward(_ row: ChatMessage) -> Bool {
         guard hasOpenLiveInbox, isLocalReadRecord(row), TextDelivery.validServerID(row.id),
               row.delivery == nil, row.quoteServerID == nil, row.embeddedQuote == nil, row.applicationMessage == nil,
               !row.isSystemNotice, row.callHistory == nil, canReadLocalThread(row.threadID),
               !PrivateThread(account: boundAccount, peer: row.threadID).enabled,
               !isRecalled(row.key), !isRecalled(row.serviceKey),
-              ConversationCategory.peerFamily(row.threadID) != 2 || row.outgoing || verifiedSender(row) != nil else { return nil }
+              ConversationCategory.peerFamily(row.threadID) != 2 || row.outgoing || verifiedSender(row) != nil else { return false }
+        return true
+    }
+
+    func reviewedMedia(_ row: ChatMessage) -> ReviewedForwardMedia? {
+        guard permitsSavedForward(row), !row.hasStaticCard, row.attachedVoice == nil,
+              row.attachedLink == nil, row.attachedForward == nil,
+              [row.attachedImage != nil, row.attachedFile != nil, row.attachedVideo != nil, row.attachedSticker != nil].filter({ $0 }).count == 1 else { return nil }
+        if let photo = row.attachedImage, photo.isValid, photo.variants.contains(where: { $0 != .thumbnail }),
+           let packet = photo.protectedPacket {
+            return .init(kind: .photo, packet: packet, label: "图片 · #"+row.id)
+        }
+        if let video = row.attachedVideo, video.isValid, video.copies.contains(where: { $0.kind == .standard }),
+           let packet = video.protectedPacket {
+            return .init(kind: .video, packet: packet, label: "视频 · #"+row.id)
+        }
+        if let file = row.attachedFile, file.isValid, let packet = file.protectedPacket {
+            return .init(kind: .file, packet: packet, label: "文件 · "+file.name, name: file.name)
+        }
+        if let sticker = row.attachedSticker, sticker.isValid, let packet = sticker.protectedPacket, let digest = sticker.digest {
+            return .init(kind: .sticker, packet: packet, label: "表情 · #"+row.id, digest: digest)
+        }
+        return nil
+    }
+
+    private func reviewedCard(_ row: ChatMessage) -> ReviewedForwardCard? {
+        guard permitsSavedForward(row) else { return nil }
         if let pin = row.attachedLocation, row.validStaticCard { return .location(pin) }
         if let web = row.attachedLink, web.canSend, !row.hasStaticCard, row.body == "链接卡片" { return .web(web) }
         return nil
@@ -4466,7 +4493,7 @@ final class DemoStore {
         } else { sender = key.threadID }
         // Do not transmit this user's private remark or room alias.
         let nickname = isContactRemoved(sender) ? nil : snapshot.directory?.contacts[sender]?.nickname
-        return .init(key: key, time: time, sender: sender, name: nickname ?? sender, text: body, card: reviewedCard(row))
+        return .init(key: key, time: time, sender: sender, name: nickname ?? sender, text: body, card: reviewedCard(row), media: reviewedMedia(row))
     }
 
     func reviewMessageForward(keys: [MessageKey], to recipient: String, mode: ManualForwardMode,
@@ -4479,7 +4506,7 @@ final class DemoStore {
               mode != .combine || (DirectoryCache.validLabel(title) && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         else { return nil }
         let items = keys.compactMap(reviewedForwardItem)
-        guard items.count == keys.count else { return nil }
+        guard items.count == keys.count, mode == .combine || items.allSatisfy({ $0.media == nil }) else { return nil }
         return .init(account: boundAccount, source: first.threadID, recipient: recipient,
                      recipientTitle: currentTitle(describe(recipient)), mode: mode, items: items, title: title, note: note)
     }

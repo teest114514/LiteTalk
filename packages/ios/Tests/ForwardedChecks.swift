@@ -154,6 +154,20 @@ private enum ForwardedChecks {
             precondition(combined && restored.ownsForwardHandoff(intent, review: mixed)); return .needsReview
         }
         precondition(pending.outcome == .needsReview)
+        let eligiblePhoto = ChatMessage(id: "125", threadID: "one", body: "图片", outgoing: false, timestamp: 8,
+                                        attachedImage: .init(variants: [.standard], protectedPacket: packet))
+        let thumbnail = ChatMessage(id: "126", threadID: "one", body: "图片", outgoing: false, timestamp: 9,
+                                    attachedImage: .init(variants: [.thumbnail], protectedPacket: packet))
+        await restored.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [8], hasMore: false, messages: [eligiblePhoto,thumbnail], deferred: [])
+        }
+        precondition(review(restored,[eligiblePhoto.key]) == nil && review(restored,[thumbnail.key],"two",.combine) == nil)
+        let media = review(restored,[eligiblePhoto.key,pinRow.key],"two",.combine)!
+        precondition(media.items[0].media?.kind == .photo && media.items[0].wire["media"] != nil && restored.permitsMessageForward(media))
+        await restored.refreshLive(authorized: { true }) { _ in
+            .init(cursor: [9], hasMore: false, messages: [], deferred: [], recalls: [eligiblePhoto.key])
+        }
+        precondition(!restored.permitsMessageForward(media))
         print("Forwarded checks passed: scoped retrieval, durable expansion, confirmed text forwarding, no ambiguous replay and recall.")
     }
 }

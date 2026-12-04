@@ -54,6 +54,12 @@ final class NativeLink: @unchecked Sendable {
         catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
     }
 
+    /// Used when the caller has already size-checked the exact serialized control.
+    func callSerializedControl(_ request: Data) async throws -> NativeReply {
+        do { return try await session.call(request, as: NativeReply.self) }
+        catch RustSession.SessionReplyError.invalidReply { throw NativeIssue.invalidReply }
+    }
+
     func callForwarded(_ object: [String: Any]) async throws -> NativeReply {
         let request = try JSONSerialization.data(withJSONObject: object)
         do { return try await session.callForwarded(request, as: NativeReply.self) }

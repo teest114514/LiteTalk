@@ -32,6 +32,9 @@ struct PlainForwardPanel: View {
     init(selection: PlainForwardSelection, store: DemoStore, workspace: NativeWorkspace) {
         self.selection = selection; self.store = store; self.workspace = workspace
         _selected = State(initialValue: [selection.id])
+        if let row = store.localReadMessage(selection.id, thread: selection.id.threadID), store.reviewedMedia(row) != nil {
+            _mode = State(initialValue: .combine)
+        }
     }
     private var visible: Bool {
         scenePhase == .active && UIApplication.shared.isProtectedDataAvailable &&
@@ -59,6 +62,12 @@ struct PlainForwardPanel: View {
         .onDisappear { ended = true }
     }
 
+    private var includesMedia: Bool {
+        selected.contains { key in
+            store.localReadMessage(key, thread: key.threadID).flatMap { store.reviewedMedia($0) } != nil
+        }
+    }
+
     private var selectionForm: some View {
         Form {
             Section("选择当前窗口中的消息（最多 100 条）") {
@@ -76,10 +85,11 @@ struct PlainForwardPanel: View {
                 Text("逐条转发").tag(ManualForwardMode.separate)
                 Text("合并转发").tag(ManualForwardMode.combine)
             }.pickerStyle(.segmented)
+            if includesMedia { Text("所选媒体仅支持合并转发。没有可分享的媒体原件时，不会发送这张卡片。").font(.caption) }
             if mode == .combine { TextField("聊天记录标题", text: $title) }
             TextField("附言（选填，最后单独发送）", text: $note, axis: .vertical)
             Button("选择收件人") { choosingRecipient = true }
-                .disabled(selected.isEmpty || !permitted || note.utf8.count > 4096 || (mode == .combine && !DirectoryCache.validLabel(title)))
+                .disabled(selected.isEmpty || (mode == .separate && includesMedia) || !permitted || note.utf8.count > 4096 || (mode == .combine && !DirectoryCache.validLabel(title)))
         }
     }
 

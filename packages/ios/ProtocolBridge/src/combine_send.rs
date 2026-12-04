@@ -18,6 +18,7 @@ pub(crate) struct Item {
     time_label: String,
     text: String,
     card: Option<crate::forward_card::Card>,
+    media: Option<crate::forward_media::Media>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -122,11 +123,17 @@ impl Draft {
                     && !row.text.contains('\0'),
                 "invalid content"
             );
+            ensure!(
+                row.media.is_none() || (!separate && row.card.is_none()),
+                "media requires a combined record"
+            );
             if lines.len() < 4 {
                 lines.push(format!(
                     "{}: {}",
                     row.name.chars().take(80).collect::<String>(),
-                    row.card.as_ref().map_or(row.text.as_str(), |card| card.preview())
+                    row.card
+                        .as_ref()
+                        .map_or(row.text.as_str(), |card| card.preview())
                         .split_whitespace()
                         .collect::<Vec<_>>()
                         .join(" ")
@@ -148,14 +155,16 @@ impl Draft {
                 real_chat_name: group.then(|| self.source.clone()),
                 src_msg_create_time: u64::from(row.time),
                 from_new_msg_id: Some(row.id),
-                data_desc: if row.card.is_none() {
+                data_desc: if row.card.is_none() && row.media.is_none() {
                     Some(row.text)
                 } else {
                     None
                 },
                 ..Default::default()
             };
-            if let Some(card) = row.card {
+            if let Some(media) = row.media {
+                media.project(own, &self.source, &mut item)?;
+            } else if let Some(card) = row.card {
                 let ready = card.project(own, &mut item)?;
                 if separate {
                     return Ok(match ready {
@@ -312,6 +321,149 @@ mod tests {
         assert!(d(v.clone()).prepare("owner", true).is_err());
         v["items"][0]["card"]["web"]["url"] = json!("https://example.com/");
         v["items"][0]["card"]["web"]["thumbnail_url"] = json!("http://127.0.0.1/image");
+        assert!(d(v).prepare("owner", true).is_err());
+    }
+
+    #[test]
+    fn saved_media_round_trip_and_fail_closed() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let key = "000102030405060708090a0b0c0d0e0f";
+        let digest = "0123456789abcdef0123456789abcdef";
+        let photo=format!("<msg><img cdnmidimgurl='photo' cdnthumburl='small' aeskey='{key}' cdnthumbaeskey='{key}' length='16' cdnthumblength='8'/></msg>");
+        let video = format!(
+            "<msg><videomsg cdnvideourl='video' aeskey='{key}' length='64' playlength='2'/></msg>"
+        );
+        let file=format!("<msg><appmsg><type>6</type><title>note.txt</title><md5>{digest}</md5><appattach><cdnattachurl>file</cdnattachurl><aeskey>{key}</aeskey><totallen>4</totallen></appattach></appmsg></msg>");
+        let sticker=format!("<msg><emoji len='32' md5='{digest}' cdnurl='https://wxapp.tc.qq.com/test'/><gameext type='0'/></msg>");
+        let mut v = fixture();
+        let mut rows = vec![];
+        for (idx, (kind, ty, xml)) in [
+            ("photo", 3, &photo),
+            ("video", 43, &video),
+            ("file", 49, &file),
+            ("sticker", 47, &sticker),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut row = v["items"][0].clone();
+            let id = 42 + idx as u64;
+            row["id"] = json!(id.to_string());
+            let packet = crate::fixture_message_kind("source", "owner", xml, id, 1, ty);
+            row["media"] = json!({"kind":kind,"packet":STANDARD.encode(&packet)});
+            if ty == 49 {
+                row["media"]["name"] = json!("note.txt")
+            }
+            if ty == 47 {
+                row["media"]["digest"] = json!(digest)
+            }
+            rows.push(row);
+        }
+        v["items"] = json!(rows);
+        let d = |v: Value| serde_json::from_value::<Draft>(v).unwrap();
+        let params = d(v.clone()).build("owner").unwrap();
+        let envelope = format!("<msg>{}</msg>", params.content_xml);
+        let outer = roxmltree::Document::parse(&envelope).unwrap();
+        let raw = outer
+            .descendants()
+            .find(|n| n.has_tag_name("recorditem"))
+            .unwrap()
+            .text()
+            .unwrap();
+        let inner = roxmltree::Document::parse(raw).unwrap();
+        let entries: Vec<_> = inner
+            .descendants()
+            .filter(|n| n.has_tag_name("dataitem"))
+            .collect();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|n| n.attribute("datatype").unwrap())
+                .collect::<Vec<_>>(),
+            ["2", "4", "8", "37"]
+        );
+        for (i, tag, want) in [
+            (0, "cdndataurl", "photo"),
+            (0, "cdnthumburl", "small"),
+            (1, "duration", "2"),
+            (2, "datatitle", "note.txt"),
+            (3, "fullmd5", digest),
+        ] {
+            assert!(
+                entries[i]
+                    .descendants()
+                    .any(|n| n.has_tag_name(tag) && n.text() == Some(want)),
+                "absent {tag}"
+            );
+        }
+        assert!(
+            !raw.contains("https://") && !raw.contains("cdnmidimgurl") && !raw.contains("gameext")
+        );
+        for (xml, kind, ty) in [
+            (photo.replace("cdnmidimgurl='photo'", ""), "photo", 3),
+            (photo.replace("<img ", "<img expiretime='1' "), "photo", 3),
+            (
+                photo.replace("photo'", "https://example.invalid/x'"),
+                "photo",
+                3,
+            ),
+            (video.clone(), "photo", 43),
+            (
+                sticker.replace("gameext type='0'", "gameext type='1'"),
+                "sticker",
+                47,
+            ),
+        ] {
+            let mut bad = v.clone();
+            bad["items"][0]["media"] = json!({"kind":kind,"digest":digest,"packet":STANDARD.encode(crate::fixture_message_kind("source","owner",&xml,42,1,ty))});
+            assert!(d(bad).build("owner").is_err());
+        }
+        for (from, to, id, stamp) in [
+            ("source", "other", 42, 1),
+            ("owner", "other", 42, 1),
+            ("source", "owner", 43, 1),
+            ("source", "owner", 42, 2),
+        ] {
+            let mut bad = v.clone();
+            bad["items"][0]["media"]["packet"] =
+                json!(STANDARD.encode(crate::fixture_message_kind(from, to, &photo, id, stamp, 3)));
+            assert!(d(bad).build("owner").is_err());
+        }
+        let mut room = v.clone();
+        room["source"] = json!("room@chatroom");
+        room["items"] = json!([v["items"][0]]);
+        room["items"][0]["sender"] = json!("member");
+        let packet = crate::fixture_message_kind(
+            "room@chatroom",
+            "owner",
+            &format!("member:\n{photo}"),
+            42,
+            1,
+            3,
+        );
+        room["items"][0]["media"]["packet"] = json!(STANDARD.encode(packet));
+        assert!(d(room.clone()).build("owner").is_ok());
+        room["items"][0]["sender"] = json!("other-member");
+        assert!(d(room).build("owner").is_err());
+        let enterprise = format!("<msg><img tpurl='https://wwfile.work.weixin.qq.com/file' tpauthkey='fixture-token' aeskey='{key}' tplength='16'/></msg>");
+        let mut tp = v.clone();
+        let packet = crate::fixture_message_kind("source", "owner", &enterprise, 42, 1, 3);
+        assert!(matches!(
+            crate::pictures::plan_for(
+                &packet,
+                "owner",
+                "source",
+                "42",
+                crate::pictures::Variant::Standard
+            ),
+            Some(crate::attachments::DownloadPlan::Tp(_))
+        ));
+        tp["items"][0]["media"]["packet"] = json!(STANDARD.encode(packet));
+        assert!(d(tp).build("owner").is_err());
+        let mut bad = v.clone();
+        bad["items"][2]["media"]["name"] = json!("another.txt");
+        assert!(d(bad).build("owner").is_err());
+        v["items"] = json!([v["items"][0]]);
         assert!(d(v).prepare("owner", true).is_err());
     }
 
