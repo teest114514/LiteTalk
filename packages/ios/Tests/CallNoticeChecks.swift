@@ -57,6 +57,18 @@ private enum CallNoticeChecks {
         notices.apply([invalid], wall: wall, at: start)
         precondition(notices.active == nil)
 
+        var longerRing = ForegroundCallNotices()
+        let receiptWall = Date(timeIntervalSince1970: 100)
+        let live = ForegroundCallEvent(id: id, expiresAt: 158, kind: .voice, caller: "peer")
+        longerRing.apply([live], wall: receiptWall, at: start)
+        precondition(longerRing.active?.deadline == start.advanced(by: .seconds(58)))
+        longerRing.expire(at: start.advanced(by: .seconds(57)))
+        precondition(longerRing.active?.id == id)
+        longerRing.expire(at: start.advanced(by: .seconds(58)))
+        let lateReplay = ForegroundCallEvent(id: id, expiresAt: 217, kind: .voice, caller: "peer")
+        longerRing.apply([lateReplay], wall: receiptWall.addingTimeInterval(59), at: start.advanced(by: .seconds(59)))
+        precondition(longerRing.active == nil, "a fresh-enough replay cannot repeat a finished ring")
+
         let disk = CallNoticeDisk()
         let inbox = DemoStore(liveAccount: "isolated", disk: disk)
         let page = SyncPage(cursor: [1], hasMore: false, messages: [], deferred: [], callEvents: [voice])

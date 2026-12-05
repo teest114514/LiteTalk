@@ -36,6 +36,7 @@ use wechat_calls::{
 };
 use wechat_protocol::{
     calls::{
+        app_frame::{lz4_decode, TaskFrame},
         app_session::{AppAuthority, AppSession},
         audio_packet::MediaEpoch,
         host_policy::{is_reject_request, is_teardown_request, CallHostRoute},
@@ -535,6 +536,51 @@ impl Shared {
 const RING_WAIT: u8 = 0;
 const RING_ANSWER: u8 = 1;
 const RING_REJECT: u8 = 2;
+const RING_TIMEOUT: u8 = 3;
+// Bound the handoff of the winning action, not the answerable window.
+const RING_HANDOFF_GRACE: Duration = Duration::from_secs(5);
+
+fn claim_ring_intent(decision: &AtomicU8, action: u8, now: Instant, deadline: Instant) -> bool {
+    now < deadline
+        && decision
+            .compare_exchange(RING_WAIT, action, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+}
+
+fn resolve_ringing(
+    decision: &AtomicU8,
+    now: Instant,
+    deadline: Instant,
+    current: bool,
+) -> Option<u8> {
+    if !current || now >= deadline + RING_HANDOFF_GRACE {
+        return None;
+    }
+    if now < deadline {
+        return match decision.load(Ordering::Acquire) {
+            action @ (RING_ANSWER | RING_REJECT) => Some(action),
+            _ => None,
+        };
+    }
+    match decision.compare_exchange(RING_WAIT, RING_TIMEOUT, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(RING_TIMEOUT),
+        Err(action @ (RING_ANSWER | RING_REJECT)) => Some(action),
+        Err(_) => None,
+    }
+}
+
+fn permits_ring_handoff(
+    decision: &AtomicU8,
+    action: u8,
+    now: Instant,
+    deadline: Instant,
+    current: bool,
+) -> bool {
+    current
+        && now < deadline + RING_HANDOFF_GRACE
+        && (action != RING_TIMEOUT || now >= deadline)
+        && decision.load(Ordering::Acquire) == action
+}
 const APP_AUTH_TTL: Duration = Duration::from_secs(15 * 60);
 const RELAY_HANDSHAKE_BUDGET: Duration = Duration::from_secs(4);
 const RELAY_REUSE_AGE: Duration = Duration::from_secs(20);
@@ -617,9 +663,7 @@ impl VoiceCall {
     pub(crate) fn answer_prepared(&self) -> Phase {
         if !self.worker.is_finished()
             && self.ringing.as_ref().is_some_and(|decision| {
-                decision
-                    .compare_exchange(RING_WAIT, RING_ANSWER, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
+                claim_ring_intent(decision, RING_ANSWER, Instant::now(), self.offer_deadline)
             })
         {
             Phase::Connecting
@@ -635,9 +679,7 @@ impl VoiceCall {
         use crate::call_signaling::DeclineOutcome;
         if !self.worker.is_finished()
             && self.ringing.as_ref().is_some_and(|decision| {
-                decision
-                    .compare_exchange(RING_WAIT, RING_REJECT, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
+                claim_ring_intent(decision, RING_REJECT, Instant::now(), self.offer_deadline)
             })
         {
             while !self.worker.is_finished() && Instant::now() < deadline {
@@ -868,6 +910,23 @@ impl Owner {
             && self.clocks.expired(joined, now).is_none()
             && (joined
                 || (self.offer_current.load(Ordering::Acquire) && now < self.invitation_until()))
+    }
+
+    fn owns_ringing_offer(&self) -> bool {
+        self.current()
+            && !self.shared.stop.load(Ordering::Acquire)
+            && !self.joined.load(Ordering::Acquire)
+            && self.offer_current.load(Ordering::Acquire)
+    }
+
+    fn permits_ring_action(&self, decision: &AtomicU8, action: u8, now: Instant) -> bool {
+        permits_ring_handoff(
+            decision,
+            action,
+            now,
+            self.offer_deadline,
+            self.owns_ringing_offer(),
+        )
     }
 }
 
@@ -1148,6 +1207,19 @@ fn transfer_is(route: CallHostRoute, request: &[u8], operation: CallOperation) -
         && p::optional_data(&fields, 4)? == Some(operation.path().as_bytes()))
 }
 
+fn is_ring_timeout_exit(route: CallHostRoute, request: &[u8]) -> Result<bool> {
+    if route != CallHostRoute::Transfer || !is_teardown_request(route, request)? {
+        return Ok(false);
+    }
+    let common = CommonRequest::decode(request)?;
+    let delegate = p::decode(common.body.as_deref().context("Missing call delegate")?)?;
+    let frame = TaskFrame::decode(p::data(&delegate, 5)?, CallOperation::Exit.command_id())?;
+    let clear = zeroize::Zeroizing::new(lz4_decode(&frame.payload, 64 * 1024)?);
+    let cloud = p::decode(&clear)?;
+    let exit = p::decode(p::data(&cloud, 2)?)?;
+    Ok(p::scalar(&exit, 6)? == 4 && p::scalar(&exit, 8)? == 1)
+}
+
 fn admit_route(
     outgoing: bool,
     step: u8,
@@ -1194,17 +1266,33 @@ impl PersonalTransport for Signaling<'_> {
         } else {
             None
         };
-        let teardown = if switch.is_some() {
+        let ring = self.ring_decision.as_ref().filter(|_| {
+            !self.outgoing && step == 2 && route == CallHostRoute::Transfer && switch.is_none()
+        });
+        let ring_action = match ring.map(|decision| decision.load(Ordering::Acquire)) {
+            Some(RING_ANSWER) if is_join(route, request)? => Some(RING_ANSWER),
+            Some(RING_REJECT) if is_reject_request(route, request)? => Some(RING_REJECT),
+            Some(RING_TIMEOUT) if is_ring_timeout_exit(route, request)? => Some(RING_TIMEOUT),
+            _ => None,
+        };
+        let teardown = if ring_action == Some(RING_TIMEOUT) {
+            true
+        } else if switch.is_some() {
             false
         } else {
             admit_route(self.outgoing, step, route, request)?
                 .ok_or_else(|| anyhow::anyhow!("Unexpected iOS call action"))?
         };
-        if !(if teardown {
-            self.owner.current()
-        } else {
-            self.owner.progressing()
-        }) {
+        let ring_permit = ring.cloned().zip(ring_action);
+        let permit = self.owner.clone();
+        let still_permitted = move || match &ring_permit {
+            Some((decision, action)) => {
+                permit.permits_ring_action(decision, *action, Instant::now())
+            }
+            None if teardown => permit.current(),
+            None => permit.progressing(),
+        };
+        if !still_permitted() {
             return Err(CallRpcNotSubmitted.into());
         }
         if route != CallHostRoute::LiveSync && switch.is_none() {
@@ -1227,11 +1315,7 @@ impl PersonalTransport for Signaling<'_> {
         let ring_decision = ring_sync.then(|| self.ring_decision.clone()).flatten();
         let before_decision = ring_decision.clone();
         let before = move || {
-            if !(if teardown {
-                permit.current()
-            } else {
-                permit.progressing()
-            }) {
+            if !still_permitted() {
                 return Err(CallRpcNotSubmitted.into());
             }
             if before_decision
@@ -1275,6 +1359,11 @@ impl PersonalTransport for Signaling<'_> {
                     tokio::time::sleep(Duration::from_millis(if ring_sync { 25 } else { 80 }))
                         .await;
                 }
+                if ring_sync {
+                    // The shared poll selects interruption first. Yield once so a
+                    // remote Cancel reply already ready at the deadline is applied.
+                    yield_to_ready_ring_reply().await;
+                }
             };
             if ring_sync {
                 // Do not expire an otherwise live offer just because the server
@@ -1309,6 +1398,10 @@ impl PersonalTransport for Signaling<'_> {
         *state = latest;
         Ok(reply)
     }
+}
+
+async fn yield_to_ready_ring_reply() {
+    tokio::task::yield_now().await;
 }
 
 struct Tasks(u32);
@@ -1705,12 +1798,14 @@ fn voice_worker(
                         }
                     }
                 }
-                if !owner.progressing() {
-                    return Ok(Phase::Ended);
-                }
-                match decision.load(Ordering::Acquire) {
-                    RING_ANSWER => {}
-                    RING_REJECT => {
+                match resolve_ringing(
+                    &decision,
+                    Instant::now(),
+                    owner.offer_deadline,
+                    owner.owns_ringing_offer(),
+                ) {
+                    Some(RING_ANSWER) => {}
+                    Some(RING_REJECT) => {
                         drop(preconnected.take());
                         let result = session.reject(&host, &mut state, authority, tasks.next()?);
                         owner
@@ -1721,6 +1816,20 @@ fn voice_worker(
                         }
                         result.context(DialStage("CALL-REJECT"))?;
                         return Ok(Phase::Declined);
+                    }
+                    Some(RING_TIMEOUT) => {
+                        drop(preconnected.take());
+                        // The shared session and transport both enforce a one-shot handoff.
+                        let result =
+                            session.accept_timeout(&host, &mut state, authority, tasks.next()?);
+                        owner
+                            .shared
+                            .finish_terminal(Some(TerminalAction::Exit), result.is_ok());
+                        if let Err(error) = &result {
+                            cache.invalidate_on(error);
+                        }
+                        // End locally even when the server receipt is missing; never replay.
+                        return Ok(Phase::Ended);
                     }
                     _ => return Ok(Phase::Ended),
                 }
@@ -2651,6 +2760,171 @@ mod tests {
             admit_route(false, SIGNALING_CLOSED, LiveSync, &[]).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn ios_incoming_accepted_answer_or_reject_wins_at_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(58);
+        for action in [RING_ANSWER, RING_REJECT] {
+            let decision = AtomicU8::new(RING_WAIT);
+            assert!(claim_ring_intent(
+                &decision,
+                action,
+                deadline - Duration::from_millis(1),
+                deadline
+            ));
+            assert_eq!(
+                resolve_ringing(&decision, deadline, deadline, true),
+                Some(action)
+            );
+            assert!(permits_ring_handoff(
+                &decision, action, deadline, deadline, true
+            ));
+            assert!(!permits_ring_handoff(
+                &decision,
+                RING_TIMEOUT,
+                deadline,
+                deadline,
+                true
+            ));
+            assert_eq!(resolve_ringing(&decision, deadline, deadline, false), None);
+        }
+    }
+
+    #[test]
+    fn ios_incoming_timeout_is_claimed_once_and_only_while_owned() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(58);
+        let decision = AtomicU8::new(RING_WAIT);
+        assert_eq!(resolve_ringing(&decision, start, deadline, true), None);
+        assert_eq!(resolve_ringing(&decision, deadline, deadline, false), None);
+        assert_eq!(decision.load(Ordering::Acquire), RING_WAIT);
+        assert!(!claim_ring_intent(
+            &decision,
+            RING_ANSWER,
+            deadline,
+            deadline
+        ));
+        assert!(!claim_ring_intent(
+            &decision,
+            RING_REJECT,
+            deadline,
+            deadline
+        ));
+        assert_eq!(
+            resolve_ringing(&decision, deadline, deadline, true),
+            Some(RING_TIMEOUT)
+        );
+        assert!(permits_ring_handoff(
+            &decision,
+            RING_TIMEOUT,
+            deadline,
+            deadline,
+            true
+        ));
+        assert!(!permits_ring_handoff(
+            &decision,
+            RING_TIMEOUT,
+            deadline,
+            deadline,
+            false
+        ));
+        assert!(!permits_ring_handoff(
+            &decision,
+            RING_TIMEOUT,
+            deadline - Duration::from_millis(1),
+            deadline,
+            true
+        ));
+        assert_eq!(resolve_ringing(&decision, deadline, deadline, true), None);
+        assert_eq!(resolve_ringing(&decision, deadline, deadline, false), None);
+        let abandoned = AtomicU8::new(RING_WAIT);
+        assert_eq!(
+            resolve_ringing(&abandoned, deadline + RING_HANDOFF_GRACE, deadline, true),
+            None
+        );
+    }
+
+    #[test]
+    fn ios_incoming_ready_remote_cancel_wins_over_timeout_interrupt() {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                assert!(tokio::select! {
+                    biased;
+                    () = yield_to_ready_ring_reply() => false,
+                    () = std::future::ready(()) => true,
+                });
+                // A poll with no response may still be interrupted for the deadline.
+                tokio::select! {
+                    biased;
+                    () = yield_to_ready_ring_reply() => {},
+                    () = std::future::pending() => unreachable!(),
+                }
+            });
+    }
+
+    #[test]
+    fn ios_incoming_timeout_exit_gate_rejects_other_exit_reasons() {
+        use wechat_protocol::calls::{
+            app_frame::{prepare_transfer, AppFrameParameters},
+            app_session::PendingAppAuth,
+        };
+        let authority = AppAuthority {
+            account_generation: 1,
+            logout_epoch: 0,
+            credential_digest: [1; 32],
+        };
+        let pending = PendingAppAuth::new(authority, [9; 32]).unwrap();
+        let auth = message(&[p::bytes(9, b"fixture"), p::uint(11, 1)]);
+        let unify = message(&[p::bytes(2, &auth), p::bytes(3, &p::uint(1, 17))]);
+        let payload = message(&[p::bytes(1, &[8, 0]), p::bytes(2, &unify)]);
+        let reply = message(&[p::bytes(1, &[8, 0]), p::bytes(2, &payload)]);
+        let session = pending.complete(&reply, authority).unwrap();
+        let sdk = message(&[p::uint(1, 1), p::bytes(2, b"fixture")]);
+        let group = message(&[
+            p::bytes(1, b"wechat"),
+            p::bytes(3, b"voip-2p"),
+            p::uint(5, 1),
+        ]);
+        for (reason, talk_fail) in [(4, 1), (4, 0), (1, 1)] {
+            let exit = message(&[
+                p::bytes(1, &sdk),
+                p::bytes(2, &group),
+                p::uint(3, 7),
+                p::uint(4, 9),
+                p::uint(5, 0),
+                p::uint(6, reason),
+                p::uint(7, 4),
+                p::uint(8, talk_fail),
+            ]);
+            let delegate = prepare_transfer(
+                &session,
+                authority,
+                CallOperation::Exit,
+                &exit,
+                &AppFrameParameters {
+                    sdk_version: 1,
+                    cloud_device_id: b"test-device",
+                    host_client_version: 1,
+                    app_config_version: 0,
+                },
+            )
+            .unwrap();
+            let request = CommonRequest {
+                body: Some(delegate),
+                ..Default::default()
+            }
+            .encode()
+            .unwrap();
+            assert_eq!(
+                is_ring_timeout_exit(CallHostRoute::Transfer, &request).unwrap(),
+                (reason, talk_fail) == (4, 1)
+            );
+            assert!(!is_ring_timeout_exit(CallHostRoute::Cancel, &request).unwrap());
+        }
     }
 
     fn assert_direct_auth_reuse_is_bounded_by_scope(client: &NativeClient) {

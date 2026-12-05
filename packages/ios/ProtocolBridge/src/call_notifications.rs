@@ -20,6 +20,10 @@ use wechat_protocol::{
 };
 
 const NOTICE_SECONDS: u64 = 30;
+const DIRECT_RING_SECONDS: u64 = 58;
+const DIRECT_FRESH_SECONDS: u64 = 60;
+// Outlast the freshness window, including future skew and whole-second rounding.
+const DIRECT_REPLAY_GRACE: Duration = Duration::from_secs(10);
 const MAX_EVENTS: usize = 16;
 const MAX_OFFERS: usize = 64;
 
@@ -136,8 +140,13 @@ pub(crate) fn events(
             continue;
         };
         let created = u64::from(message.created_at);
-        let expires_at = created + NOTICE_SECONDS;
         let is_group = group_identity(&message.from);
+        let fresh_until = created
+            + if is_group {
+                NOTICE_SECONDS
+            } else {
+                DIRECT_FRESH_SECONDS
+            };
         if message.outgoing
             || message.to != account
             || message.from == account
@@ -145,7 +154,7 @@ pub(crate) fn events(
             || (!is_group && !identity(&message.from))
             || created < started_at
             || created > now.saturating_add(5)
-            || expires_at <= now
+            || fresh_until <= now
         {
             continue;
         }
@@ -174,7 +183,7 @@ pub(crate) fn events(
             }
             out.push(Event {
                 id: format!("{:x}", scope.finalize()),
-                expires_at,
+                expires_at: fresh_until,
                 effect,
                 invite: None,
                 conference,
@@ -250,7 +259,7 @@ pub(crate) fn events(
         }
         out.push(Event {
             id,
-            expires_at,
+            expires_at: now + DIRECT_RING_SECONDS,
             effect,
             invite: retained,
             conference: None,
@@ -332,7 +341,8 @@ impl Offers {
             }
             self.generation = generation;
         }
-        self.entries.retain(|_, entry| entry.deadline > at);
+        self.entries
+            .retain(|_, entry| entry.deadline + DIRECT_REPLAY_GRACE > at);
         self.conferences.retain(|_, entry| entry.deadline > at);
         for event in events {
             let duration = Duration::from_secs(event.expires_at.saturating_sub(now));
@@ -374,10 +384,14 @@ impl Offers {
                 }
             };
             if let Some(entry) = self.entries.get(&event.id) {
-                event.can_answer = entry.offer.as_ref().is_some_and(|offer| {
-                    offer.caller_username.as_deref() == Some(caller.as_str())
-                        && offer.room_type == Some(room_type)
-                });
+                // A replay can neither renew the displayed deadline nor re-arm the owner.
+                event.expires_at = now + entry.deadline.saturating_duration_since(at).as_secs();
+                event.can_answer = event.expires_at > now
+                    && entry.current.load(Ordering::Acquire)
+                    && entry.offer.as_ref().is_some_and(|offer| {
+                        offer.caller_username.as_deref() == Some(caller.as_str())
+                            && offer.room_type == Some(room_type)
+                    });
                 event.can_decline = event.can_answer;
                 continue;
             }
@@ -771,7 +785,7 @@ mod tests {
         assert!(offers.claim(2, &id, "peer", at).is_none());
         assert!(offers.claim(1, &id, "other", at).is_none());
         assert!(offers
-            .claim(1, &id, "peer", at + Duration::from_secs(30))
+            .claim(1, &id, "peer", at + Duration::from_secs(58))
             .is_none());
         assert!(offers.claim(1, &id, "peer", at).is_some());
         let mut replay = invite();
@@ -881,7 +895,7 @@ mod tests {
         ]);
         let notices = events(&packet, "self", 100, 102, &[0; 32]);
         assert_eq!(notices.len(), 5);
-        assert_eq!(notices[0].expires_at, 130);
+        assert_eq!(notices[0].expires_at, 160);
         assert_eq!(
             notices[0].effect,
             Effect::Voice {
@@ -902,13 +916,13 @@ mod tests {
             events(&packet, "self", 100, 102, &[1; 32])[0].id,
             notices[0].id
         );
-        assert!(events(&packet, "self", 100, 140, &[0; 32]).is_empty());
+        assert!(events(&packet, "self", 100, 169, &[0; 32]).is_empty());
         assert!(events(&packet, "other", 100, 102, &[0; 32]).is_empty());
         let json = serde_json::to_value(&notices[0]).unwrap();
         assert_eq!(json.as_object().unwrap().len(), 4);
         assert_eq!(json["kind"], "voice");
         assert_eq!(json["caller"], "peer");
-        assert_eq!(json["expiresAt"], 130);
+        assert_eq!(json["expiresAt"], 160);
 
         let overfull = batch(
             (0..=MAX_EVENTS)
@@ -916,5 +930,40 @@ mod tests {
                 .collect(),
         );
         assert!(events(&overfull, "self", 100, 102, &[0; 32]).is_empty());
+    }
+
+    #[test]
+    fn direct_offer_rings_from_receipt_and_replay_never_extends_it() {
+        let packet = batch(vec![control("system", "self", "self", 100, 1, 2)]);
+        assert!(events(&packet, "self", 100, 160, &[0; 32]).is_empty());
+        let mut late = events(&packet, "self", 100, 159, &[0; 32]);
+        assert_eq!(late[0].expires_at, 217);
+
+        let at = Instant::now();
+        let mut offers = Offers::default();
+        let mut first = events(&packet, "self", 100, 100, &[0; 32]);
+        offers.observe(1, 100, at, &mut first);
+        let (id, _, prepared) = offers.prepare(&first, at).unwrap();
+        assert_eq!(prepared.deadline, at + Duration::from_secs(58));
+        let mut replay = events(&packet, "self", 100, 157, &[0; 32]);
+        offers.observe(1, 157, at + Duration::from_secs(57), &mut replay);
+        assert_eq!(replay[0].expires_at, 158);
+        assert!(offers.prepare(&replay, at).is_none());
+        offers.observe(1, 159, at + Duration::from_secs(59), &mut late);
+        assert_eq!(late[0].expires_at, 159);
+        assert!(offers
+            .claim(1, &id, "peer", at + Duration::from_secs(59))
+            .is_none());
+
+        // A correlated cancel arriving during the final handoff can still revoke the owner.
+        let mut cancel = events(
+            &batch(vec![control("system", "self", "self", 158, 1, 0)]),
+            "self",
+            100,
+            159,
+            &[0; 32],
+        );
+        offers.observe(1, 159, at + Duration::from_secs(59), &mut cancel);
+        assert!(!prepared.current.load(Ordering::Acquire));
     }
 }

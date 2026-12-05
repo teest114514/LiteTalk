@@ -854,8 +854,9 @@ struct ForegroundCallNotices {
         consumed = consumed.filter { $0.value > now }
         consumedConferences = consumedConferences.filter { $0.value > now }
         for event in events {
+            let direct = event.kind != .conference && event.kind != .conferenceCancelled
             guard event.id.utf8.count == 64, event.id.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-                  epoch < event.expiresAt, event.expiresAt - epoch <= 35 else { continue }
+                  epoch < event.expiresAt, event.expiresAt - epoch <= (direct ? 58 : 35) else { continue }
             let delay = Double(event.expiresAt) - wall.timeIntervalSince1970
             guard delay > 0 else { continue }
             let deadline = now.advanced(by: .seconds(delay))
@@ -882,20 +883,21 @@ struct ForegroundCallNotices {
                 continue
             }
             guard event.groupId == nil else { continue }
+            let retainUntil = deadline.advanced(by: .seconds(10))
             if event.kind == .cancelled {
                 guard event.caller == nil else { continue }
                 if active?.id == event.id { active = nil }
                 if let seen = consumed[event.id] {
-                    consumed[event.id] = max(seen, deadline)
+                    consumed[event.id] = max(seen, retainUntil)
                 } else if consumed.count < 64 {
-                    consumed[event.id] = deadline
+                    consumed[event.id] = retainUntil
                 }
                 continue
             }
             guard let caller = event.caller, (1...128).contains(caller.utf8.count),
                   !caller.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
                   consumed[event.id] == nil, consumed.count < 64 else { continue }
-            consumed[event.id] = deadline
+            consumed[event.id] = retainUntil
             if active == nil {
                 active = .init(id: event.id, caller: caller, video: event.kind == .video,
                                canDecline: event.canDecline == true,
