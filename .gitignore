@@ -1,0 +1,7 @@
+ProtocolBridge/target/
+rust/target/
+CoreModules/.build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.DS_Store

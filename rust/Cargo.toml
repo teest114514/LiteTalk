@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/wechat-ext-rpc",
+    "crates/wechat-ext-moments",
+    "crates/wechat-ext-payments",
+    "crates/wechat-ext-favorites",
+    "crates/wechat-ext-compat",
+    "crates/protocol-bridge",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.93.1"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+wechat-protocol = { git = "https://github.com/thisnick/agent-wechat.git", rev = "90baeb1002cf9ec213f9c27367e248b13fab45de", default-features = false, features = ["voice-silk"] }
+wechat-media = { git = "https://github.com/thisnick/agent-wechat.git", rev = "90baeb1002cf9ec213f9c27367e248b13fab45de" }
+wechat-calls = { git = "https://github.com/thisnick/agent-wechat.git", rev = "90baeb1002cf9ec213f9c27367e248b13fab45de" }
+
+anyhow = "1"
+base64 = "0.22"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+md-5 = "0.10"
+pinyin = "0.11"
+quick-xml = "0.38"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+roxmltree = "0.21"
+rustls = { version = "0.23", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["fs", "io-util", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+url = "2"
+webpki-roots = "1"
+zeroize = { version = "1", features = ["derive"] }
+
+[patch."https://github.com/thisnick/agent-wechat.git"]
+wechat-platform = { path = "patches/wechat-platform" }

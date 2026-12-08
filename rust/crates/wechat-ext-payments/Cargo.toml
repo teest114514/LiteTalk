@@ -1,0 +1,15 @@
+[package]
+name = "wechat-ext-payments"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+md-5.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wechat-protocol.workspace = true
+wechat-ext-rpc = { path = "../wechat-ext-rpc" }

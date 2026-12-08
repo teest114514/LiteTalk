@@ -1,0 +1,10 @@
+[package]
+name = "wechat-platform"
+version = "4.0.0"
+edition = "2021"
+rust-version = "1.93.1"
+description = "Minimal iOS cfg patch for upstream wechat-platform"
+
+[dependencies]
+libc = "0.2"
+tempfile = "3"

@@ -1,0 +1,33 @@
+[package]
+name = "wechat-ext-moments"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aes = "0.8"
+anyhow.workspace = true
+base64.workspace = true
+cbc = { version = "0.1", default-features = false, features = ["alloc", "block-padding"] }
+flate2 = "1"
+getrandom = "0.4"
+hex.workspace = true
+quick-xml.workspace = true
+rand_core = { version = "0.6", default-features = false }
+roxmltree.workspace = true
+rsa = { version = "0.9", default-features = false, features = ["pem"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+url.workspace = true
+wechat-ext-compat = { path = "../wechat-ext-compat" }
+wechat-ext-rpc = { path = "../wechat-ext-rpc" }
+wechat-media.workspace = true
+wechat-protocol.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

@@ -1,0 +1,45 @@
+[package]
+name = "xiaomei-protocol-bridge"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+aes = "0.8"
+anyhow.workspace = true
+base64.workspace = true
+cbc = { version = "0.1", default-features = false, features = ["alloc", "block-padding"] }
+hex.workspace = true
+image.workspace = true
+md-5.workspace = true
+pinyin.workspace = true
+quick-xml.workspace = true
+reqwest.workspace = true
+roxmltree.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+
+wechat-protocol.workspace = true
+wechat-media.workspace = true
+wechat-calls.workspace = true
+
+wechat-ext-rpc = { path = "../wechat-ext-rpc" }
+wechat-ext-moments = { path = "../wechat-ext-moments" }
+wechat-ext-payments = { path = "../wechat-ext-payments" }
+wechat-ext-favorites = { path = "../wechat-ext-favorites" }
+wechat-ext-compat = { path = "../wechat-ext-compat" }
+
+[build-dependencies]
+cc = "1"
