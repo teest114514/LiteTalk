@@ -1,3 +1,4 @@
+import ChatCore
 import SwiftUI
 
 extension NativeWorkspace {
@@ -1441,7 +1442,6 @@ private struct CloudFavoriteDetail: View {
     let submit: (CloudFavoriteCommand) async throws -> CloudFavoriteOutcome
     @Environment(\.scenePhase) private var scene
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
     @State private var reviewedURL: URL?
     @State private var showingURL = false
     @State private var record: CloudFavoriteRecord?
@@ -1469,13 +1469,17 @@ private struct CloudFavoriteDetail: View {
         .onChange(of: canRead) { _, allowed in
             if !allowed { showingURL = false; reviewedURL = nil; record = nil }
         }
-        .sheet(isPresented: $showingURL, onDismiss: { reviewedURL = nil }) {
+        .fullScreenCover(isPresented: $showingURL, onDismiss: { reviewedURL = nil }) {
             if canRead, let url = reviewedURL, record?.rich.webAddress == url {
-                CloudFavoriteExternalAddressReview(address: url) {
-                    guard canRead, record?.rich.webAddress == url else { return }
-                    showingURL = false
-                    openURL(url)
-                }
+                WeChatWebViewer(
+                    initialURL: url,
+                    accountID: workspace.account,
+                    accountDisplayName: workspace.accountDisplayName,
+                    resolver: { url, reason, referer, cookie in
+                        await workspace.resolveWeChatWebPage(url: url, scene: .favorites, reason: reason,
+                                                             referer: referer, cookieBase64: cookie)
+                    }
+                )
             }
         }
         .sheet(isPresented: $editingTags) {
@@ -1616,29 +1620,6 @@ private struct CloudFavoriteDetail: View {
     }
 }
 
-
-private struct CloudFavoriteExternalAddressReview: View {
-    let address: URL
-    let open: () -> Void
-    @Environment(\.dismiss) private var dismiss
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("实际地址") {
-                    Text(verbatim: address.absoluteString).font(.footnote.monospaced()).textSelection(.enabled)
-                    if address.scheme?.lowercased() == "http" {
-                        Label("此地址使用未加密的 HTTP。", systemImage: "exclamationmark.triangle")
-                    }
-                }
-                Button("继续打开", action: open)
-            }
-            .navigationTitle("打开外部链接")
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
-        }
-        .privacySensitive()
-    }
-}
 
 private extension CloudFavoriteOutcome {
     var label: LocalizedStringKey {

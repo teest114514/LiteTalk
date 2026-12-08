@@ -1,3 +1,4 @@
+import ChatCore
 import AVFoundation
 import SwiftUI
 import UIKit
@@ -1196,44 +1197,26 @@ struct LinkComposePanel: View {
     }
 }
 
+/// Opens an address in the in-app WeChat browser; the address never leaves the app.
 @MainActor
 struct LinkOpenPanel: View {
     let link: ChatWebLink
-    let open: () -> Void
-    @Environment(\.dismiss) private var dismiss
+    var workspace: NativeWorkspace? = nil
+    var scene: WeChatWebScene = .unknown
+    var peerID: String? = nil
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    if let card = link.card { LinkCardView(card: card) }
-                    if link.isQuoted {
-                        Label("地址来自这条回复内嵌的卡片。", systemImage: "quote.bubble")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("实际地址").font(.caption).foregroundStyle(.secondary)
-                        Text(verbatim: link.host).font(.headline)
-                        Text(verbatim: link.address.absoluteString).font(.footnote.monospaced()).textSelection(.enabled)
-                    }
-                    if link.address.scheme == "http" {
-                        Label("此地址使用未加密的 HTTP。", systemImage: "exclamationmark.triangle")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Text("继续后将离开小而美。请先核对实际地址。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Button(action: open) {
-                        Label("继续打开", systemImage: "arrow.up.right.square")
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                    }
-                    .buttonStyle(.borderedProminent)
+        WeChatWebViewer(
+            initialURL: link.address,
+            initialTitle: link.card?.title,
+            accountID: workspace?.account,
+            accountDisplayName: workspace?.accountDisplayName,
+            resolver: workspace.map { workspace in
+                { url, reason, referer, cookie in
+                    await workspace.resolveWeChatWebPage(url: url, scene: scene, reason: reason, peerID: peerID,
+                                                         referer: referer, cookieBase64: cookie)
                 }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .navigationTitle("打开外部链接")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } } }
-        }
+        )
     }
 }

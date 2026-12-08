@@ -1,3 +1,4 @@
+import ChatCore
 import SwiftUI
 import UIKit
 import AVKit
@@ -532,7 +533,7 @@ private struct FavoriteDetail<Actions: View>: View {
                     Button {
                         linkPreview = .init(id: .init(threadID: "local-favorites", serverOrLocalID: item.id.uuidString),
                                             source: .plain(item.content.text), address: url)
-                    } label: { Label("核对并打开网页", systemImage: "arrow.up.right.square") }
+                    } label: { Label("打开网页", systemImage: "arrow.up.right.square") }
                 }
                 if let (chat, key) = source {
                     NavigationLink {
@@ -559,14 +560,8 @@ private struct FavoriteDetail<Actions: View>: View {
         }
         .onChange(of: item.id) { _, _ in linkPreview = nil }
         .onChange(of: scene) { _, value in if value != .active { linkPreview = nil } }
-        .sheet(item: $linkPreview) { link in
-            LinkOpenPanel(link: link) {
-                guard canDisplay, let current = try? workspace.localFavorites.items().first(where: { $0.id == item.id }),
-                      current.revision == item.revision,
-                      FavoriteContent.webAddress(current.content.text) == link.address else { return }
-                linkPreview = nil
-                openURL(link.address)
-            }
+        .fullScreenCover(item: $linkPreview) { link in
+            LinkOpenPanel(link: link, workspace: workspace, scene: .favorites)
         }
     }
 }

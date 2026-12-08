@@ -39,7 +39,7 @@ extension RustSession {
 
     public enum DiskSubmission: Sendable { case file, picture(Data), video(Data, Data) }
     public enum StreamKind: Sendable { case file, video, originalPicture, channels, moments }
-    public enum FetchKind: Sendable { case voice, sticker(traceBytes: Int), librarySticker, packArchive }
+    public enum FetchKind: Sendable { case voice, sticker(traceBytes: Int), librarySticker(traceBytes: Int), packArchive }
     public enum CallPortKind: Sendable { case audio, video, conferenceVideo }
 
     public struct PushEvents: Sendable {
@@ -184,7 +184,11 @@ extension RustSession {
                             xm_session_fetch_sticker(handle, raw.baseAddress, raw.count, signal?.pointer,
                                                      &stickerStatus, $0.baseAddress, $0.count)
                         }
-                    case .librarySticker: return xm_session_library_sticker(handle, raw.baseAddress, raw.count)
+                    case .librarySticker(let traceBytes):
+                        trace = [UInt8](repeating: 0, count: min(max(traceBytes, 0), 16_384))
+                        return trace.withUnsafeMutableBufferPointer {
+                            xm_session_library_sticker(handle, raw.baseAddress, raw.count, &stickerStatus, $0.baseAddress, $0.count)
+                        }
                     case .packArchive: return xm_session_download_sticker_pack(handle, raw.baseAddress, raw.count)
                     }
                 }

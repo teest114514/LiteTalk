@@ -137,4 +137,68 @@ enum ConversationTimestamp {
               locale: Locale(identifier: "en_US_POSIX"), timeZone: timeZone,
               calendar: Calendar(identifier: .gregorian))
     }
+
+    @MainActor private static var timeFormatters: [String: DateFormatter] = [:]
+    @MainActor private static var dayFormatters: [String: DateFormatter] = [:]
+    @MainActor private static let timeCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 2048
+        return c
+    }()
+    @MainActor private static let dayCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 512
+        return c
+    }()
+
+    @MainActor
+    static func format(_ date: Date, in timeZone: TimeZone) -> String {
+        let sec = Int64(date.timeIntervalSince1970.rounded(.towardZero))
+        let offset = timeZone.secondsFromGMT(for: date)
+        let key = "\(offset):\(sec)" as NSString
+        if let hit = timeCache.object(forKey: key) {
+            return hit as String
+        }
+        let formatter: DateFormatter
+        if let existing = timeFormatters[timeZone.identifier] {
+            formatter = existing
+        } else {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.calendar = Calendar(identifier: .gregorian)
+            f.timeZone = timeZone
+            f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            timeFormatters[timeZone.identifier] = f
+            formatter = f
+        }
+        let formatted = formatter.string(from: date)
+        timeCache.setObject(formatted as NSString, forKey: key)
+        return formatted
+    }
+
+    @MainActor
+    static func formatDayHeader(_ date: Date, in timeZone: TimeZone) -> String {
+        let localeID = Locale.current.identifier
+        let offset = timeZone.secondsFromGMT(for: date)
+        let localDay = (Int64(date.timeIntervalSince1970.rounded(.towardZero)) + Int64(offset)) / 86_400
+        let key = "\(localeID)|\(offset):\(localDay)" as NSString
+        if let hit = dayCache.object(forKey: key) {
+            return hit as String
+        }
+        let fmtKey = "\(localeID)|\(timeZone.identifier)"
+        let formatter: DateFormatter
+        if let existing = dayFormatters[fmtKey] {
+            formatter = existing
+        } else {
+            let f = DateFormatter()
+            f.locale = Locale.current
+            f.timeZone = timeZone
+            f.setLocalizedDateFormatFromTemplate("MMMdEEEE")
+            dayFormatters[fmtKey] = f
+            formatter = f
+        }
+        let formatted = formatter.string(from: date)
+        dayCache.setObject(formatted as NSString, forKey: key)
+        return formatted
+    }
 }

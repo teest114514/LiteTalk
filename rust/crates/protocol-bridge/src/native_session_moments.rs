@@ -106,8 +106,7 @@ impl NativeSession {
             let key = id.parse::<u64>().map_err(|_| SessionError::InvalidPage)?;
             let post = self
                 .moments
-                .posts
-                .get(&key)
+                .get_post(key)
                 .filter(|p| p.id == id)
                 .ok_or(SessionError::InvalidPage)?;
             serde_json::json!({"schema":2,"account":self.expected_account,"id":id,"raw":base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &post.raw),
@@ -1625,6 +1624,7 @@ impl NativeSession {
         {
             Ok(post) => {
                 let post_id = post.id.clone();
+                let post_view = self.moments.view_post(&post);
                 let updated = current() && self.moments.update_post(post);
                 let mut outcome = result(
                     if updated {
@@ -1638,6 +1638,7 @@ impl NativeSession {
                 );
                 if current() {
                     outcome["moments"] = self.moments.view(&self.expected_account);
+                    outcome["momentPost"] = post_view;
                 }
                 outcome
             }

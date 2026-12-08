@@ -6628,6 +6628,44 @@ impl NativeSession {
         Ok(labels)
     }
 
+    /// Ask WeChat to authorize a web address for this account's built-in browser.
+    pub(crate) async fn resolve_web_a8key(
+        &self,
+        req: wechat_ext_compat::webview_a8key::WebA8KeyRequest,
+        platform: String,
+        allowed: Arc<AtomicBool>,
+        scope: Arc<AtomicBool>,
+    ) -> Result<serde_json::Value, SessionError> {
+        self.ensure_identity()?;
+        let lease = self.client.account_lease().map_err(classify)?;
+        let current = move || {
+            lease.current() && allowed.load(Ordering::Acquire) && scope.load(Ordering::Acquire)
+        };
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        let before = current.clone();
+        let resolved = wechat_ext_compat::webview_a8key::resolve_web_a8key_guarded(
+            &self.rpc,
+            &req,
+            &platform,
+            move || {
+                anyhow::ensure!(before(), "Web address scope ended");
+                Ok(())
+            },
+        )
+        .await
+        .map_err(classify)?;
+        if !current() {
+            return Err(SessionError::Terminal);
+        }
+        Ok(serde_json::json!({
+            "kind": "web_a8key",
+            "account": self.moments_account(),
+            "webA8Key": resolved,
+        }))
+    }
+
     pub(crate) async fn avatar_preview(
         &mut self,
         peer: &str,

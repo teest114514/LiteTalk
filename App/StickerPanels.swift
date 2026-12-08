@@ -61,19 +61,73 @@ struct VisibleAnimatedSticker: View {
     }
 }
 
-extension View {
-    @ViewBuilder
-    func mediaRowVisibility(_ changed: @escaping (Bool) -> Void) -> some View {
-        if #available(iOS 18, macOS 15, *) {
-            onScrollVisibilityChange(threshold: 0.1, changed)
+@Observable
+@MainActor
+final class TimelineRowVisibility {
+    var isVisible = false
+    var isHalfVisible = false
+}
+
+private struct TimelineRowVisibilityKey: EnvironmentKey {
+    static let defaultValue: TimelineRowVisibility? = nil
+}
+
+extension EnvironmentValues {
+    var timelineRowVisibility: TimelineRowVisibility? {
+        get { self[TimelineRowVisibilityKey.self] }
+        set { self[TimelineRowVisibilityKey.self] = newValue }
+    }
+}
+
+private struct MediaRowVisibilityModifier: ViewModifier {
+    @Environment(\.timelineRowVisibility) private var rowVisibility
+    let changed: (Bool) -> Void
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if let rowVisibility {
+            content
+                .onChange(of: rowVisibility.isVisible, initial: true) { _, visible in
+                    changed(visible)
+                }
+                .onDisappear { changed(false) }
+        } else if #available(iOS 18, macOS 15, *) {
+            content
+                .onScrollVisibilityChange(threshold: 0.1, changed)
                 .onAppear { changed(true) }
                 .onDisappear { changed(false) }
         } else {
-            onGeometryChange(for: Bool.self) { proxy in
-                guard let viewport = proxy.bounds(of: .scrollView(axis: .vertical)) else { return false }
-                return AutomaticMediaItem.visibleEnough(proxy.frame(in: .scrollView(axis: .vertical)), in: viewport.size)
-            } action: { changed($0) }
+            content
+                .onGeometryChange(for: Bool.self) { proxy in
+                    guard let viewport = proxy.bounds(of: .scrollView(axis: .vertical)) else { return false }
+                    return AutomaticMediaItem.visibleEnough(proxy.frame(in: .scrollView(axis: .vertical)), in: viewport.size)
+                } action: { changed($0) }
         }
+    }
+}
+
+extension View {
+    func mediaRowVisibility(_ changed: @escaping (Bool) -> Void) -> some View {
+        modifier(MediaRowVisibilityModifier(changed: changed))
+    }
+}
+
+@MainActor
+private final class InlineStickerFramesCache {
+    static let shared = InlineStickerFramesCache()
+    private final class Box: NSObject {
+        let frames: StickerFrames
+        init(_ frames: StickerFrames) { self.frames = frames }
+    }
+    private let cache: NSCache<NSString, Box> = {
+        let c = NSCache<NSString, Box>()
+        c.countLimit = 24
+        return c
+    }()
+    func get(_ key: MessageKey, digest: String?) -> StickerFrames? {
+        cache.object(forKey: "\(key.threadID)|\(key.serverOrLocalID)|\(digest ?? "")" as NSString)?.frames
+    }
+    func put(_ frames: StickerFrames, key: MessageKey, digest: String?) {
+        cache.setObject(Box(frames), forKey: "\(key.threadID)|\(key.serverOrLocalID)|\(digest ?? "")" as NSString)
     }
 }
 
@@ -86,6 +140,7 @@ struct InlineStickerBubble: View {
     let sticker: AttachedSticker
     let store: DemoStore
     let workspace: NativeWorkspace?
+    var scrollState: TimelineScrollState? = nil
     @Environment(\.scenePhase) private var scene
     @State private var visible = true
     @State private var decoded: Decoded?
@@ -104,13 +159,14 @@ struct InlineStickerBubble: View {
 
     var body: some View {
         let onScreen = visible && scene == .active && store.sticker(for: key, cachedOnly: true) == sticker
-        let original = onScreen ? workspace?.cachedStickerAnimation(key, in: store, cachedOnly: true) : nil
-        let demand: Demand? = onScreen && (original != nil || sticker.protectedPacket != nil)
+        let cachedFrames = onScreen ? InlineStickerFramesCache.shared.get(key, digest: sticker.digest) : nil
+        let original = (onScreen && cachedFrames == nil) ? workspace?.cachedStickerAnimation(key, in: store, cachedOnly: true) : nil
+        let demand: Demand? = (onScreen && cachedFrames == nil && (original != nil || sticker.protectedPacket != nil))
             ? .init(source: sticker, data: original, cacheRevision: workspace?.verifiedStickerCacheRevision, queueRevision: workspace?.downloadQueueRevision) : nil
-        let still = onScreen ? workspace?.cachedStickerThumbnail(key, in: store, cachedOnly: true) : nil
+        let still = (onScreen && cachedFrames == nil) ? workspace?.cachedStickerThumbnail(key, in: store, cachedOnly: true) : nil
         Group {
-            if let decoded, decoded.demand == demand, onScreen {
-                AnimatedSticker(frames: decoded.frames)
+            if let frames = cachedFrames ?? (decoded?.demand == demand && onScreen ? decoded?.frames : nil) {
+                AnimatedSticker(frames: frames, animated: onScreen && scrollState?.isScrolling != true)
             } else if let still {
                 Image(decorative: still, scale: 1).resizable().scaledToFit()
             } else {
@@ -138,6 +194,7 @@ struct InlineStickerBubble: View {
                 } else { bytes = try store.demoSticker(for: key) }
                 let frames = try await StickerFrames.presentation(bytes, maxDisplayEdge: 144)
                 guard !Task.isCancelled, visible, scene == .active, store.sticker(for: key) == demand.source else { return }
+                InlineStickerFramesCache.shared.put(frames, key: key, digest: demand.source.digest)
                 decoded = .init(demand: demand, frames: frames)
             } catch { /* Keep the thumbnail or the manual-open placeholder. */ }
         }

@@ -23,12 +23,46 @@ enum RichInlineSegment: Equatable {
 }
 
 enum RichMessageParser {
+    fileprivate final class CacheBox<T>: NSObject {
+        let value: T
+        init(_ value: T) { self.value = value }
+    }
+
+    private static let richCheckCache: NSCache<NSString, NSNumber> = {
+        let c = NSCache<NSString, NSNumber>()
+        c.countLimit = 1024
+        return c
+    }()
+    private static let blocksCache: NSCache<NSString, CacheBox<[RichBlock]>> = {
+        let c = NSCache<NSString, CacheBox<[RichBlock]>>()
+        c.countLimit = 256
+        return c
+    }()
+    fileprivate static let markdownCache: NSCache<NSString, CacheBox<AttributedString>> = {
+        let c = NSCache<NSString, CacheBox<AttributedString>>()
+        c.countLimit = 512
+        return c
+    }()
+
     static func containsRichSyntax(_ source: String) -> Bool {
         guard !source.isEmpty else { return false }
+        let key = source as NSString
+        if let cached = richCheckCache.object(forKey: key) {
+            return cached.boolValue
+        }
+        let result = computeContainsRichSyntax(source)
+        richCheckCache.setObject(NSNumber(value: result), forKey: key)
+        return result
+    }
+
+    private static func computeContainsRichSyntax(_ source: String) -> Bool {
         let markers = ["```", "**", "__", "~~", "$$", "\\(", "\\[", "`", "](http"]
         if markers.contains(where: { source.contains($0) }) { return true }
         if hasInlineDollarMath(source) { return true }
-        for line in source.split(separator: "\n", omittingEmptySubsequences: false) {
+        var lineStart = source.startIndex
+        while lineStart < source.endIndex {
+            let lineEnd = source[lineStart...].firstIndex(of: "\n") ?? source.endIndex
+            let line = source[lineStart..<lineEnd]
             let trimmed = line.drop(while: { $0 == " " })
             if trimmed.hasPrefix("# ") || trimmed.hasPrefix("## ") || trimmed.hasPrefix("### ") ||
                 trimmed.hasPrefix("#### ") || trimmed.hasPrefix("> ") ||
@@ -42,6 +76,8 @@ enum RichMessageParser {
                trimmed[trimmed.index(after: dot)...].hasPrefix(" ") {
                 return true
             }
+            if lineEnd == source.endIndex { break }
+            lineStart = source.index(after: lineEnd)
         }
         return false
     }
@@ -66,6 +102,16 @@ enum RichMessageParser {
     }
 
     static func parseBlocks(_ source: String) -> [RichBlock] {
+        let key = source as NSString
+        if let cached = blocksCache.object(forKey: key) {
+            return cached.value
+        }
+        let blocks = computeParseBlocks(source)
+        blocksCache.setObject(CacheBox(blocks), forKey: key)
+        return blocks
+    }
+
+    private static func computeParseBlocks(_ source: String) -> [RichBlock] {
         let lines = source.components(separatedBy: "\n")
         var blocks: [RichBlock] = []
         var i = 0
@@ -454,10 +500,18 @@ struct RichMessageContentView: View {
 
     private func markdownText(_ raw: String) -> some View {
         let emojiRendered = WeChatEmojiDisplay.bundled.render(raw)
-        let attributed = (try? AttributedString(
-            markdown: emojiRendered,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        )) ?? AttributedString(emojiRendered)
+        let key = emojiRendered as NSString
+        let attributed: AttributedString
+        if let cached = RichMessageParser.markdownCache.object(forKey: key) {
+            attributed = cached.value
+        } else {
+            let parsed = (try? AttributedString(
+                markdown: emojiRendered,
+                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+            )) ?? AttributedString(emojiRendered)
+            RichMessageParser.markdownCache.setObject(.init(parsed), forKey: key)
+            attributed = parsed
+        }
         return Text(attributed)
             .textSelection(.enabled)
             .environment(\.openURL, OpenURLAction { url in

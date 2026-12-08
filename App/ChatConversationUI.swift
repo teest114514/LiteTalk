@@ -11,8 +11,57 @@ import UserNotifications
 
 @Observable
 @MainActor
-private final class TimelineScrollState {
+final class TimelineScrollState {
     var isScrolling = false
+    var nearLatest = true
+    @ObservationIgnored var firstVisibleMessage: MessageKey?
+    @ObservationIgnored var edge = ConversationTimelineEdge()
+
+    func recordEdge(_ sample: ConversationTimelineEdge.Sample) {
+        edge.record(sample)
+        let next = edge.nearLatest
+        if nearLatest != next { nearLatest = next }
+    }
+
+    func holdForJump() {
+        edge.holdForJump()
+        let next = edge.nearLatest
+        if nearLatest != next { nearLatest = next }
+    }
+
+    func finishedJump() {
+        edge.finishedJump()
+        let next = edge.nearLatest
+        if nearLatest != next { nearLatest = next }
+    }
+}
+
+private struct ReturnToLatestOverlay: View {
+    let scrollState: TimelineScrollState
+    let initialized: Bool
+    let readingSearchTarget: Bool
+    let historyNewer: Bool
+    let jumping: Bool
+    let hasLatest: Bool
+    let unreadCount: Int
+    let action: () -> Void
+
+    var body: some View {
+        if initialized && !readingSearchTarget && (historyNewer || !scrollState.nearLatest),
+           !jumping, hasLatest {
+            Button(action: action) {
+                Label(unreadCount > 0 ? "\(unreadCount) 条新消息" : AppLanguage.text("回到最新"), systemImage: "arrow.down")
+                    .font(.footnote.weight(.semibold))
+                    .padding(.horizontal, 13)
+                    .frame(minHeight: 44)
+                    .background(.regularMaterial, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.teal)
+            .padding(.trailing, 14)
+            .padding(.bottom, 6)
+        }
+    }
 }
 
 @MainActor
@@ -30,29 +79,37 @@ private struct VisibleHistoryMedia: ViewModifier {
 
     @ViewBuilder func body(content: Content) -> some View {
         if let workspace, AutomaticMediaItem.supportsVisibleHistory(row) || row.attachedImage?.protectedPacket != nil {
-            let policy = workspace.mediaPolicy
-            let requested = visible && baseEnabled && !scrollState.isScrolling && workspace.phase == .connected ? row : nil
-            content
-                .mediaRowVisibility { showing in
-                    visible = showing
-                    if !showing { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
-                }
-                .task(id: Demand(row: requested, policy: policy)) {
-                    guard !Task.isCancelled else { return }
-                    workspace.withdrawVisibleHistoryMedia(reader: reader, in: store)
-                    guard let requested else { return }
-                    do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-                    guard !Task.isCancelled else { return }
-                    await workspace.restoreVisibleCachedMedia(requested.key, in: store)
-                    guard !Task.isCancelled else { return }
-                    workspace.prefetchVisibleHistoryMedia(requested.key, reader: reader, in: store)
-                }
-                .onChange(of: workspace.automaticMediaWaiting < MediaDownloadPolicy.maxQueued) { _, hasRoom in
-                    // A row that remained visible while the queue was full
-                    // doesn't receive another geometry event.
-                    if hasRoom, let requested { workspace.prefetchVisibleHistoryMedia(requested.key, reader: reader, in: store) }
-                }
-                .onDisappear { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
+            let hasCachedImage = row.attachedImage != nil
+                && workspace.cachedConversationPicture(row.key, in: store, cachedOnly: true) != nil
+            let hasCachedPoster = row.attachedVideo != nil
+                && workspace.cachedVideoPoster(row.key, in: store, cachedOnly: true) != nil
+            if hasCachedImage || hasCachedPoster {
+                content
+            } else {
+                let policy = workspace.mediaPolicy
+                let requested = visible && baseEnabled && !scrollState.isScrolling && workspace.phase == .connected ? row : nil
+                content
+                    .mediaRowVisibility { showing in
+                        visible = showing
+                        if !showing { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
+                    }
+                    .task(id: Demand(row: requested, policy: policy)) {
+                        guard !Task.isCancelled else { return }
+                        workspace.withdrawVisibleHistoryMedia(reader: reader, in: store)
+                        guard let requested else { return }
+                        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                        guard !Task.isCancelled else { return }
+                        await workspace.restoreVisibleCachedMedia(requested.key, in: store)
+                        guard !Task.isCancelled else { return }
+                        workspace.prefetchVisibleHistoryMedia(requested.key, reader: reader, in: store)
+                    }
+                    .onChange(of: workspace.automaticMediaWaiting < MediaDownloadPolicy.maxQueued) { _, hasRoom in
+                        // A row that remained visible while the queue was full
+                        // doesn't receive another geometry event.
+                        if hasRoom, let requested { workspace.prefetchVisibleHistoryMedia(requested.key, reader: reader, in: store) }
+                    }
+                    .onDisappear { workspace.withdrawVisibleHistoryMedia(reader: reader, in: store) }
+            }
         } else {
             content
         }
@@ -67,6 +124,7 @@ private struct VisibleHistoryMedia: ViewModifier {
 /// A measured row must remain visible in the active conversation before it is read.
 @MainActor
 private struct VisibleMessageRead: ViewModifier {
+    @Environment(\.timelineRowVisibility) private var rowVisibility
     let row: ChatMessage
     let enabled: Bool
     let unread: Bool
@@ -75,7 +133,11 @@ private struct VisibleMessageRead: ViewModifier {
     struct Demand: Equatable { let key: MessageKey; let visible: Bool; let enabled: Bool; let unread: Bool }
     @ViewBuilder
     private func measured(_ content: Content) -> some View {
-        if #available(iOS 18.0, *) {
+        if let rowVisibility {
+            content.onChange(of: rowVisibility.isHalfVisible, initial: true) { _, isHalfVisible in
+                visible = isHalfVisible
+            }
+        } else if #available(iOS 18, macOS 15, *) {
             content.onScrollVisibilityChange(threshold: 0.5) { visible = $0 }
         } else {
             content.onGeometryChange(for: Bool.self) { proxy in
@@ -110,32 +172,1028 @@ private struct VisibleMessageRead: ViewModifier {
     }
 }
 
-/// Keep the message ID as the cell identity without allocating an enumerated
-/// copy of every already-loaded page on each scroll layout pass.
-private struct IndexedTimelineRows: RandomAccessCollection {
-    let rows: [ChatMessage]
-    let startIndex: Int
-    var endIndex: Int { rows.count }
+fileprivate enum TimelineDisplayItem: Identifiable, Equatable {
+    case single(index: Int, message: ChatMessage, showDateHeader: Bool)
+    case imageGroup(firstIndex: Int, groupID: String, messages: [ChatMessage], showDateHeader: Bool)
+    case imageGroupCollapse(groupID: String, count: Int, outgoing: Bool)
 
-    subscript(index: Int) -> (offset: Int, element: ChatMessage) {
-        (index, rows[index])
+    var id: String {
+        switch self {
+        case .single(_, let message, _): return "s-" + message.key.serverOrLocalID
+        case .imageGroup(_, let groupID, _, _): return "g-" + groupID
+        case .imageGroupCollapse(let groupID, _, _): return "gc-" + groupID
+        }
+    }
+
+    var primaryKey: MessageKey? {
+        switch self {
+        case .single(_, let message, _): return message.key
+        case .imageGroup(_, _, let messages, _): return messages.first?.key
+        case .imageGroupCollapse: return nil
+        }
     }
 }
 
-private struct TimelineScrollObserver: ViewModifier {
-    let changed: (Bool) -> Void
-    @GestureState private var touching = false
+fileprivate struct TimelineJump: Identifiable, Equatable {
+    enum Placement: Equatable { case top, center, latest }
+    let id = UUID()
+    let key: MessageKey
+    let placement: Placement
+    let animated: Bool
+}
 
-    @ViewBuilder func body(content: Content) -> some View {
-        if #available(iOS 18.0, *) {
-            content.onScrollPhaseChange { _, phase in
-                changed(phase.isScrolling)
+private final class TimelineHostingCell: UITableViewCell {
+    static let reuseIdentifier = "TimelineHostingCell"
+    let visibility = TimelineRowVisibility()
+    var boundRowID: ConversationTimelineTableView.RowID?
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+        backgroundColor = .clear
+        backgroundConfiguration = .clear()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        visibility.isVisible = false
+        visibility.isHalfVisible = false
+        boundRowID = nil
+    }
+}
+
+private final class ConversationTableView: UITableView {
+    var onCheckPinnedToBottom: (() -> Bool)?
+    private var lastBoundsHeight: CGFloat = 0
+    private var lastBottomInset: CGFloat = 0
+
+    override func layoutSubviews() {
+        let shouldPin = !isDragging && !isTracking && (onCheckPinnedToBottom?() ?? false)
+        let prevHeight = lastBoundsHeight
+        let prevBottomInset = lastBottomInset
+        super.layoutSubviews()
+        let curHeight = bounds.height
+        let curBottomInset = adjustedContentInset.bottom
+        lastBoundsHeight = curHeight
+        lastBottomInset = curBottomInset
+        let viewportShrank = (prevHeight > 0 && curHeight < prevHeight - 0.5) || (curBottomInset > prevBottomInset + 0.5)
+        if shouldPin && viewportShrank {
+            let maxY = max(-adjustedContentInset.top, contentSize.height + adjustedContentInset.bottom - bounds.height)
+            if contentOffset.y < maxY - 1 {
+                setContentOffset(CGPoint(x: 0, y: maxY), animated: false)
             }
-        } else {
-            content.simultaneousGesture(
-                DragGesture(minimumDistance: 8).updating($touching) { _, value, _ in value = true }
+        }
+    }
+}
+
+private struct ConversationTimelineTableView: UIViewRepresentable {
+    enum Section: Hashable { case header, messages, footer }
+
+    enum RowID: Hashable {
+        case accountBanner
+        case historyStatus
+        case loadOlder
+        case item(String)
+        case loadNewer
+    }
+
+    enum HistoryStatusKind: Equatable {
+        case failed
+        case loading
+        case emptyFileTransfer
+        case emptyIndexed
+    }
+
+    let chat: Chat
+    let store: DemoStore
+    let native: NativeWorkspace?
+    let scrollState: TimelineScrollState
+    let accountLabel: String
+    let historyStatus: HistoryStatusKind?
+    let showLoadOlder: Bool
+    let showLoadNewer: Bool
+    let items: [TimelineDisplayItem]
+    let latestKey: MessageKey?
+    let firstHistoryKey: MessageKey?
+    let timelineInitialized: Bool
+    let readingSearchTarget: Bool
+    let searchAnchor: MessageKey?
+    let alignedSearchTarget: MessageKey?
+    let highlightedOrigin: String?
+    let patWiggleKey: MessageKey?
+    let savingImageGroupID: String?
+    let canView: Bool
+    let canSend: Bool
+    let sceneActive: Bool
+    let isReadingForNotification: Bool
+    let timelineJump: TimelineJump?
+    let onRetryHistoryRead: () -> Void
+    let onLoadOlder: () -> Void
+    let onLoadNewer: () -> Void
+    let onReachedTop: () -> Void
+    let onScrollChanged: (Bool) -> Void
+    let onReadVisible: (ChatMessage) -> Void
+    let onAlignedSearchTarget: (MessageKey) -> Void
+    let onFinishedJump: (UUID) -> Void
+    let onCollapseImageGroup: (String) -> Void
+    let renderSingle: (ChatMessage, MessageKey?) -> AnyView
+    let renderImageGroup: (String, [ChatMessage], MessageKey?) -> AnyView
+
+    @Environment(\.timeZone) private var timeZone
+    @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeUIView(context: Context) -> ConversationTableView {
+        let tableView = ConversationTableView(frame: .zero, style: .plain)
+        tableView.separatorStyle = .none
+        tableView.allowsSelection = false
+        tableView.backgroundColor = .clear
+        tableView.keyboardDismissMode = .interactive
+        tableView.contentInsetAdjustmentBehavior = .automatic
+        tableView.selfSizingInvalidation = .enabledIncludingConstraints
+        tableView.sectionHeaderTopPadding = 0
+        tableView.estimatedSectionHeaderHeight = 0
+        tableView.estimatedSectionFooterHeight = 0
+        tableView.contentInset = UIEdgeInsets(top: 10, left: 0, bottom: 10, right: 0)
+        tableView.register(TimelineHostingCell.self, forCellReuseIdentifier: TimelineHostingCell.reuseIdentifier)
+        tableView.delegate = context.coordinator
+
+        let coordinator = context.coordinator
+        tableView.onCheckPinnedToBottom = { [weak coordinator] in
+            coordinator?.isNearLatest ?? false
+        }
+
+        let dataSource = UITableViewDiffableDataSource<Section, RowID>(tableView: tableView) { [weak coordinator] table, indexPath, rowID in
+            let cell = table.dequeueReusableCell(withIdentifier: TimelineHostingCell.reuseIdentifier, for: indexPath) as! TimelineHostingCell
+            cell.boundRowID = rowID
+            coordinator?.configure(cell: cell, rowID: rowID)
+            return cell
+        }
+        dataSource.defaultRowAnimation = .none
+        coordinator.dataSource = dataSource
+        coordinator.tableView = tableView
+        coordinator.applyUpdate(self, to: tableView)
+        return tableView
+    }
+
+    func updateUIView(_ tableView: ConversationTableView, context: Context) {
+        context.coordinator.applyUpdate(self, to: tableView)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITableViewDelegate {
+        private enum RowFingerprint: Equatable {
+            case accountBanner(String)
+            case historyStatus(HistoryStatusKind)
+            case loadOlder
+            case loadNewer
+            case single(
+                item: TimelineDisplayItem,
+                canView: Bool,
+                canSend: Bool,
+                sceneActive: Bool,
+                readingNotif: Bool,
+                highlighted: Bool,
+                patWiggling: Bool,
+                recalled: Bool,
+                recallPhase: RecallPhase?,
+                deliveryPhase: DeliveryPhase?,
+                unread: Bool,
+                senderName: String?
             )
-            .onChange(of: touching) { _, active in changed(active) }
+            case imageGroup(
+                item: TimelineDisplayItem,
+                canView: Bool,
+                canSend: Bool,
+                sceneActive: Bool,
+                readingNotif: Bool,
+                highlighted: Bool,
+                saving: Bool,
+                unreadMask: [Bool],
+                senderName: String?
+            )
+            case imageGroupCollapse(TimelineDisplayItem)
+        }
+
+        var parent: ConversationTimelineTableView
+        weak var tableView: ConversationTableView?
+        var dataSource: UITableViewDiffableDataSource<Section, RowID>?
+
+        private var timeZone: TimeZone
+        private var openURL: OpenURLAction
+        private var reduceMotion: Bool
+        private var itemsByID: [String: TimelineDisplayItem] = [:]
+        private var fingerprints: [RowID: RowFingerprint] = [:]
+        private var orderedMessageIDs: [String] = []
+        private var heightCache: [RowID: CGFloat] = [:]
+        private var didInitialScroll = false
+        private var lastHandledJumpID: UUID?
+        private var isApplyingProgrammaticScroll = false
+        private var lastChatID: String
+
+        var isNearLatest: Bool {
+            !parent.readingSearchTarget && parent.scrollState.edge.nearLatest
+        }
+
+        init(_ parent: ConversationTimelineTableView) {
+            self.parent = parent
+            self.timeZone = parent.timeZone
+            self.openURL = parent.openURL
+            self.reduceMotion = parent.reduceMotion
+            self.lastChatID = parent.chat.id
+        }
+
+        func applyUpdate(_ newParent: ConversationTimelineTableView, to tableView: ConversationTableView) {
+            self.parent = newParent
+            self.timeZone = newParent.timeZone
+            self.openURL = newParent.openURL
+            self.reduceMotion = newParent.reduceMotion
+
+            if lastChatID != newParent.chat.id {
+                lastChatID = newParent.chat.id
+                didInitialScroll = false
+                lastHandledJumpID = nil
+                heightCache.removeAll()
+            }
+
+            guard let dataSource else { return }
+
+            var newItemsByID: [String: TimelineDisplayItem] = [:]
+            newItemsByID.reserveCapacity(newParent.items.count)
+            var newMessageIDs: [String] = []
+            newMessageIDs.reserveCapacity(newParent.items.count)
+            var newFingerprints: [RowID: RowFingerprint] = [:]
+            newFingerprints.reserveCapacity(newParent.items.count + 4)
+
+            var snapshot = NSDiffableDataSourceSnapshot<Section, RowID>()
+            snapshot.appendSections([.header, .messages, .footer])
+
+            var headerIDs: [RowID] = [.accountBanner]
+            newFingerprints[.accountBanner] = .accountBanner(newParent.accountLabel)
+            if let status = newParent.historyStatus {
+                headerIDs.append(.historyStatus)
+                newFingerprints[.historyStatus] = .historyStatus(status)
+            }
+            if newParent.showLoadOlder {
+                headerIDs.append(.loadOlder)
+                newFingerprints[.loadOlder] = .loadOlder
+            }
+            snapshot.appendItems(headerIDs, toSection: .header)
+
+            var messageRowIDs: [RowID] = []
+            messageRowIDs.reserveCapacity(newParent.items.count)
+            for item in newParent.items {
+                let itemID = item.id
+                let rowID = RowID.item(itemID)
+                newItemsByID[itemID] = item
+                newMessageIDs.append(itemID)
+                messageRowIDs.append(rowID)
+                newFingerprints[rowID] = makeFingerprint(for: item, parent: newParent)
+            }
+            snapshot.appendItems(messageRowIDs, toSection: .messages)
+
+            if newParent.showLoadNewer {
+                snapshot.appendItems([.loadNewer], toSection: .footer)
+                newFingerprints[.loadNewer] = .loadNewer
+            }
+
+            let oldSnapshot = dataSource.snapshot()
+            let oldAllIDs = oldSnapshot.itemIdentifiers
+            let newAllIDs = snapshot.itemIdentifiers
+            let changedIDs = newAllIDs.filter { rowID in
+                guard let oldFP = fingerprints[rowID], let newFP = newFingerprints[rowID] else { return false }
+                return oldFP != newFP
+            }
+
+            itemsByID = newItemsByID
+
+            if oldAllIDs == newAllIDs {
+                fingerprints = newFingerprints
+                if !changedIDs.isEmpty {
+                    snapshot.reconfigureItems(changedIDs)
+                    dataSource.apply(snapshot, animatingDifferences: false)
+                }
+            } else {
+                // Detect prepend of older messages to preserve exact pixel scroll offset.
+                let isPrepend: Bool = {
+                    guard newParent.timelineJump == nil,
+                          !newParent.scrollState.edge.nearLatest,
+                          let oldFirst = orderedMessageIDs.first,
+                          let newIdx = newMessageIDs.firstIndex(of: oldFirst),
+                          newIdx > 0 else { return false }
+                    return true
+                }()
+
+                var anchorRowID: RowID?
+                var anchorDelta: CGFloat = 0
+                if isPrepend, let visiblePaths = tableView.indexPathsForVisibleRows {
+                    for path in visiblePaths {
+                        if let id = dataSource.itemIdentifier(for: path), case .item = id {
+                            anchorRowID = id
+                            anchorDelta = tableView.rectForRow(at: path).minY - tableView.contentOffset.y
+                            break
+                        }
+                    }
+                }
+
+                let existingSet = Set(oldAllIDs)
+                let reconfigureTargets = changedIDs.filter { existingSet.contains($0) }
+                if !reconfigureTargets.isEmpty {
+                    snapshot.reconfigureItems(reconfigureTargets)
+                }
+
+                fingerprints = newFingerprints
+                orderedMessageIDs = newMessageIDs
+
+                if let anchorRowID {
+                    UIView.performWithoutAnimation {
+                        dataSource.apply(snapshot, animatingDifferences: false)
+                        tableView.layoutIfNeeded()
+                        if let newPath = dataSource.indexPath(for: anchorRowID) {
+                            let newMinY = tableView.rectForRow(at: newPath).minY
+                            let minOffset = -tableView.adjustedContentInset.top
+                            let maxOffset = max(minOffset, tableView.contentSize.height + tableView.adjustedContentInset.bottom - tableView.bounds.height)
+                            let targetY = min(maxOffset, max(minOffset, newMinY - anchorDelta))
+                            isApplyingProgrammaticScroll = true
+                            tableView.setContentOffset(CGPoint(x: 0, y: targetY), animated: false)
+                            isApplyingProgrammaticScroll = false
+                        }
+                    }
+                } else {
+                    dataSource.apply(snapshot, animatingDifferences: false)
+                }
+            }
+            orderedMessageIDs = newMessageIDs
+
+            if !didInitialScroll && !newParent.readingSearchTarget && newParent.timelineJump == nil && !newParent.items.isEmpty {
+                didInitialScroll = true
+                tableView.layoutIfNeeded()
+                scrollToBottom(tableView, animated: false)
+                DispatchQueue.main.async { [weak self, weak tableView] in
+                    guard let self, let tableView, !tableView.isDragging, !tableView.isTracking,
+                          self.parent.timelineJump == nil, !self.parent.readingSearchTarget else { return }
+                    self.scrollToBottom(tableView, animated: false)
+                }
+            }
+
+            if let jump = newParent.timelineJump, jump.id != lastHandledJumpID {
+                lastHandledJumpID = jump.id
+                didInitialScroll = true
+                let animated = jump.animated && !reduceMotion
+                switch jump.placement {
+                case .latest:
+                    if !newParent.items.isEmpty {
+                        scrollToBottom(tableView, animated: animated)
+                    }
+                case .top, .center:
+                    if let targetRowID = resolveRowID(for: jump.key),
+                       let indexPath = dataSource.indexPath(for: targetRowID) {
+                        let position: UITableView.ScrollPosition = jump.placement == .top ? .top : .middle
+                        isApplyingProgrammaticScroll = true
+                        tableView.scrollToRow(at: indexPath, at: position, animated: animated)
+                        isApplyingProgrammaticScroll = false
+                    }
+                }
+                let finishedID = jump.id
+                Task { @MainActor [weak self] in
+                    self?.parent.onFinishedJump(finishedID)
+                }
+            }
+        }
+
+        private func makeFingerprint(for item: TimelineDisplayItem, parent: ConversationTimelineTableView) -> RowFingerprint {
+            switch item {
+            case .single(_, let message, _):
+                let highlighted = parent.searchAnchor == message.key || parent.highlightedOrigin == message.id
+                return .single(
+                    item: item,
+                    canView: parent.canView,
+                    canSend: parent.canSend,
+                    sceneActive: parent.sceneActive,
+                    readingNotif: parent.isReadingForNotification,
+                    highlighted: highlighted,
+                    patWiggling: parent.patWiggleKey == message.key,
+                    recalled: parent.store.isRecalled(message.serviceKey),
+                    recallPhase: parent.store.displayRecall(message.serviceKey),
+                    deliveryPhase: parent.store.displayPhase(message),
+                    unread: parent.store.isUnreadMessage(message.key),
+                    senderName: parent.store.verifiedSender(message)?.displayName
+                )
+            case .imageGroup(_, let groupID, let groupMessages, _):
+                let first = groupMessages[0]
+                let highlighted = parent.searchAnchor.map { anchor in groupMessages.contains(where: { $0.key == anchor }) } ?? false
+                return .imageGroup(
+                    item: item,
+                    canView: parent.canView,
+                    canSend: parent.canSend,
+                    sceneActive: parent.sceneActive,
+                    readingNotif: parent.isReadingForNotification,
+                    highlighted: highlighted,
+                    saving: parent.savingImageGroupID == groupID,
+                    unreadMask: groupMessages.map { parent.store.isUnreadMessage($0.key) },
+                    senderName: parent.store.verifiedSender(first)?.displayName
+                )
+            case .imageGroupCollapse:
+                return .imageGroupCollapse(item)
+            }
+        }
+
+        private func resolveRowID(for key: MessageKey) -> RowID? {
+            let singleID = "s-" + key.serverOrLocalID
+            if itemsByID[singleID] != nil { return .item(singleID) }
+            for (itemID, item) in itemsByID {
+                if case .imageGroup(_, _, let groupMessages, _) = item,
+                   groupMessages.contains(where: { $0.key == key }) {
+                    return .item(itemID)
+                }
+            }
+            return nil
+        }
+
+        private func scrollToBottom(_ tableView: UITableView, animated: Bool) {
+            guard let dataSource else { return }
+            let sections = dataSource.numberOfSections(in: tableView)
+            for section in stride(from: sections - 1, through: 0, by: -1) {
+                let count = dataSource.tableView(tableView, numberOfRowsInSection: section)
+                if count > 0 {
+                    isApplyingProgrammaticScroll = true
+                    tableView.scrollToRow(at: IndexPath(row: count - 1, section: section), at: .bottom, animated: animated)
+                    isApplyingProgrammaticScroll = false
+                    return
+                }
+            }
+        }
+
+        func configure(cell: TimelineHostingCell, rowID: RowID) {
+            let view: AnyView
+            switch rowID {
+            case .accountBanner:
+                view = AnyView(
+                    Label(parent.accountLabel, systemImage: "lock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                )
+            case .historyStatus:
+                switch parent.historyStatus {
+                case .failed:
+                    view = AnyView(
+                        Button("重试读取本机历史", action: parent.onRetryHistoryRead)
+                            .frame(minHeight: 44)
+                            .frame(maxWidth: .infinity)
+                    )
+                case .loading:
+                    view = AnyView(
+                        ProgressView("正在读取本机聊天记录…")
+                            .padding(.vertical, 24)
+                            .frame(maxWidth: .infinity)
+                    )
+                case .emptyFileTransfer:
+                    view = AnyView(
+                        ContentUnavailableView(
+                            AppLanguage.text("在设备之间传文件"),
+                            systemImage: parent.chat.symbol,
+                            description: Text(AppLanguage.text("发送给当前微信账号的文件传输助手。用回形针选取文件，发送前可以核对。"))
+                        )
+                    )
+                case .emptyIndexed:
+                    view = AnyView(
+                        ContentUnavailableView("暂无本机消息", systemImage: "bubble.left")
+                    )
+                case nil:
+                    view = AnyView(EmptyView())
+                }
+            case .loadOlder:
+                view = AnyView(
+                    Button(action: parent.onLoadOlder) {
+                        Label(AppLanguage.text("查看更早的本机消息"), systemImage: "clock.arrow.circlepath")
+                            .font(.footnote.weight(.medium))
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .frame(maxWidth: .infinity)
+                )
+            case .loadNewer:
+                view = AnyView(
+                    Button("查看较新的本机消息", action: parent.onLoadNewer)
+                        .frame(maxWidth: .infinity)
+                )
+            case .item(let itemID):
+                guard let item = itemsByID[itemID] else {
+                    cell.contentConfiguration = nil
+                    return
+                }
+                view = makeItemView(item, rowID: rowID)
+            }
+
+            cell.contentConfiguration = UIHostingConfiguration {
+                view
+                    .id(rowID)
+                    .environment(\.timelineRowVisibility, cell.visibility)
+                    .environment(\.timeZone, timeZone)
+                    .environment(\.openURL, openURL)
+            }
+            .margins(.horizontal, 16)
+            .margins(.vertical, 6)
+            .background(.clear)
+        }
+
+        private func makeItemView(_ item: TimelineDisplayItem, rowID: RowID) -> AnyView {
+            let store = parent.store
+            let native = parent.native
+            let scrollState = parent.scrollState
+            let onReadVisible = parent.onReadVisible
+            let onCollapseImageGroup = parent.onCollapseImageGroup
+            let readEnabled = parent.canView && parent.isReadingForNotification && parent.sceneActive
+            switch item {
+            case .single(_, let message, let showDateHeader):
+                let unread = store.isUnreadMessage(message.key)
+                let needsMediaWatch = native != nil &&
+                    (AutomaticMediaItem.supportsVisibleHistory(message) || message.attachedImage?.protectedPacket != nil)
+                let bodyContent = VStack(spacing: 12) {
+                    if showDateHeader {
+                        Text(verbatim: ConversationTimestamp.formatDayHeader(message.date, in: timeZone))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(.secondary.opacity(0.10), in: Capsule())
+                    }
+                    parent.renderSingle(message, parent.searchAnchor)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel(message.isSystemNotice ? AppLanguage.text("系统提示") : (message.outgoing ? "我" : parent.chat.title))
+                }
+                if unread && readEnabled && needsMediaWatch {
+                    return AnyView(
+                        bodyContent
+                            .modifier(VisibleMessageRead(row: message, enabled: true, unread: true) {
+                                onReadVisible(message)
+                            })
+                            .modifier(VisibleHistoryMedia(row: message, store: store, workspace: native,
+                                                          baseEnabled: true, scrollState: scrollState))
+                    )
+                } else if unread && readEnabled {
+                    return AnyView(
+                        bodyContent
+                            .modifier(VisibleMessageRead(row: message, enabled: true, unread: true) {
+                                onReadVisible(message)
+                            })
+                    )
+                } else if needsMediaWatch {
+                    return AnyView(
+                        bodyContent
+                            .modifier(VisibleHistoryMedia(row: message, store: store, workspace: native,
+                                                          baseEnabled: readEnabled, scrollState: scrollState))
+                    )
+                } else {
+                    return AnyView(bodyContent)
+                }
+            case .imageGroup(_, let groupID, let groupMessages, let showDateHeader):
+                let first = groupMessages[0]
+                return AnyView(
+                    VStack(spacing: 12) {
+                        if showDateHeader {
+                            Text(verbatim: ConversationTimestamp.formatDayHeader(first.date, in: timeZone))
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(.secondary.opacity(0.10), in: Capsule())
+                        }
+                        parent.renderImageGroup(groupID, groupMessages, parent.searchAnchor)
+                            .background {
+                                ForEach(groupMessages, id: \.key) { member in
+                                    Color.clear
+                                        .frame(width: 1, height: 1)
+                                        .modifier(VisibleMessageRead(row: member,
+                                            enabled: readEnabled,
+                                            unread: store.isUnreadMessage(member.key)) { onReadVisible(member) })
+                                }
+                                ForEach(Array(groupMessages.prefix(3)), id: \.key) { member in
+                                    Color.clear
+                                        .frame(width: 1, height: 1)
+                                        .modifier(VisibleHistoryMedia(row: member, store: store, workspace: native,
+                                                                      baseEnabled: readEnabled,
+                                                                      scrollState: scrollState))
+                                }
+                            }
+                            .accessibilityElement(children: .contain)
+                            .accessibilityLabel(first.outgoing ? "我发送的图片组" : "\(parent.chat.title)发送的图片组")
+                    }
+                )
+            case .imageGroupCollapse(let groupID, let count, let outgoing):
+                return AnyView(
+                    HStack {
+                        if outgoing { Spacer(minLength: 24) }
+                        Button {
+                            onCollapseImageGroup(groupID)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "chevron.up")
+                                    .font(.caption2.weight(.semibold))
+                                Text("收起 \(count)")
+                                    .monospacedDigit()
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(Color(.secondarySystemFill), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        if !outgoing { Spacer(minLength: 24) }
+                    }
+                )
+            }
+        }
+
+        func tableView(_ tableView: UITableView, estimatedHeightForRowAt indexPath: IndexPath) -> CGFloat {
+            guard let rowID = dataSource?.itemIdentifier(for: indexPath) else { return 64 }
+            if let cached = heightCache[rowID] { return cached }
+            switch rowID {
+            case .accountBanner, .loadOlder, .loadNewer: return 44
+            case .historyStatus: return parent.historyStatus == .loading ? 90 : 180
+            case .item(let itemID):
+                guard let item = itemsByID[itemID] else { return 64 }
+                switch item {
+                case .imageGroup(_, _, _, let showHeader): return showHeader ? 290 : 256
+                case .imageGroupCollapse: return 44
+                case .single(_, let msg, let showHeader):
+                    let header: CGFloat = showHeader ? 34 : 0
+                    if msg.attachedImage != nil || msg.attachedVideo != nil { return header + 230 }
+                    if msg.attachedSticker != nil { return header + 140 }
+                    if msg.attachedLink != nil || msg.attachedForward != nil || msg.attachedContact != nil ||
+                        msg.attachedLocation != nil || msg.attachedFile != nil { return header + 135 }
+                    if msg.isSystemNotice { return header + 38 }
+                    return header + max(64, min(260, 46 + CGFloat(msg.body.count / 18) * 20))
+                }
+            }
+        }
+
+        func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+            UITableView.automaticDimension
+        }
+
+        func tableView(_ tableView: UITableView, willDisplay cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+            guard let hostingCell = cell as? TimelineHostingCell else { return }
+            hostingCell.visibility.isVisible = true
+            updateHalfVisibility(for: hostingCell, in: tableView)
+            if let rowID = hostingCell.boundRowID {
+                let h = cell.frame.height
+                if h > 1 { recordHeight(h, for: rowID) }
+                if case .item(let itemID) = rowID,
+                   let anchor = parent.searchAnchor,
+                   parent.alignedSearchTarget != anchor,
+                   let item = itemsByID[itemID],
+                   item.primaryKey == anchor {
+                    parent.onAlignedSearchTarget(anchor)
+                    Task { @MainActor [weak self, weak tableView] in
+                        await Task.yield()
+                        guard let self, let tableView, let path = self.dataSource?.indexPath(for: rowID) else { return }
+                        self.isApplyingProgrammaticScroll = true
+                        tableView.scrollToRow(at: path, at: .middle, animated: false)
+                        self.isApplyingProgrammaticScroll = false
+                    }
+                }
+            }
+        }
+
+        func tableView(_ tableView: UITableView, didEndDisplaying cell: UITableViewCell, forRowAt indexPath: IndexPath) {
+            guard let hostingCell = cell as? TimelineHostingCell else { return }
+            hostingCell.visibility.isVisible = false
+            hostingCell.visibility.isHalfVisible = false
+            if let rowID = hostingCell.boundRowID {
+                let h = cell.frame.height
+                if h > 1 { recordHeight(h, for: rowID) }
+            }
+        }
+
+        private func recordHeight(_ height: CGFloat, for rowID: RowID) {
+            if heightCache.count >= 2000 { heightCache.removeAll(keepingCapacity: true) }
+            heightCache[rowID] = height
+        }
+
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            parent.onScrollChanged(true)
+        }
+
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            if !decelerate {
+                finishScrolling(scrollView)
+            }
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            finishScrolling(scrollView)
+        }
+
+        func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+            syncScrollMetrics(scrollView)
+            if let tableView = scrollView as? UITableView {
+                updateVisibleCellsHalfVisibility(tableView)
+            }
+        }
+
+        private func finishScrolling(_ scrollView: UIScrollView) {
+            syncScrollMetrics(scrollView)
+            if let tableView = scrollView as? UITableView {
+                updateVisibleCellsHalfVisibility(tableView)
+            }
+            parent.onScrollChanged(false)
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard !isApplyingProgrammaticScroll else { return }
+            syncScrollMetrics(scrollView)
+            if let tableView = scrollView as? UITableView {
+                updateVisibleCellsHalfVisibility(tableView)
+            }
+        }
+
+        private func syncScrollMetrics(_ scrollView: UIScrollView) {
+            guard scrollView.bounds.height > 0 else { return }
+            let inset = scrollView.adjustedContentInset
+            let maxOffsetY = max(-inset.top, scrollView.contentSize.height + inset.bottom - scrollView.bounds.height)
+            let nearLatest = scrollView.contentOffset.y >= maxOffsetY - 52
+            parent.scrollState.recordEdge(.init(latest: parent.latestKey, near: nearLatest))
+
+            guard let tableView = scrollView as? UITableView,
+                  let visiblePaths = tableView.indexPathsForVisibleRows else { return }
+            var firstVisibleKey: MessageKey?
+            for path in visiblePaths {
+                if let rowID = dataSource?.itemIdentifier(for: path),
+                   case .item(let itemID) = rowID,
+                   let key = itemsByID[itemID]?.primaryKey {
+                    firstVisibleKey = key
+                    break
+                }
+            }
+            if parent.scrollState.firstVisibleMessage != firstVisibleKey {
+                parent.scrollState.firstVisibleMessage = firstVisibleKey
+                if let key = firstVisibleKey, key == parent.firstHistoryKey,
+                   parent.timelineInitialized && !parent.scrollState.edge.nearLatest {
+                    parent.onReachedTop()
+                }
+            }
+        }
+
+        private func updateVisibleCellsHalfVisibility(_ tableView: UITableView) {
+            for case let cell as TimelineHostingCell in tableView.visibleCells {
+                updateHalfVisibility(for: cell, in: tableView)
+            }
+        }
+
+        private func updateHalfVisibility(for cell: TimelineHostingCell, in tableView: UITableView) {
+            let visibleBounds = tableView.bounds.inset(by: tableView.adjustedContentInset)
+            let frame = cell.frame
+            let overlap = frame.intersection(visibleBounds)
+            let halfVisible = !overlap.isNull && overlap.width > 0 && frame.height > 0
+                && overlap.height >= min(frame.height, visibleBounds.height) * 0.5
+            if cell.visibility.isHalfVisible != halfVisible {
+                cell.visibility.isHalfVisible = halfVisible
+            }
+        }
+    }
+}
+
+@Observable
+@MainActor
+private final class ComposerDraftState {
+    var text = ""
+    var conflict = false
+    var notSaved = false
+    @ObservationIgnored var revision: UUID?
+}
+
+private struct AutomaticMediaActivitySection: View {
+    let key: MessageKey
+    let workspace: NativeWorkspace
+
+    var body: some View {
+        let rows = workspace.automaticMediaActivity.rows(for: key)
+        if !rows.isEmpty {
+            ForEach(rows) { row in
+                AutomaticMediaStatusRow(status: row)
+                    .frame(maxWidth: 220, alignment: .leading)
+            }
+        }
+    }
+}
+
+private struct InlinePictureBubbleSlot: View {
+    let key: MessageKey
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    let scrollState: TimelineScrollState
+    let onOpen: () -> Void
+
+    var body: some View {
+        Button(action: onOpen) {
+            if let picture = workspace?.cachedConversationPicture(key, in: store, cachedOnly: true) {
+                InlineConversationPicture(picture: picture, scrollState: scrollState)
+            } else {
+                InlineMediaPlaceholder(title: "图片", symbol: "photo")
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("查看图片")
+    }
+}
+
+private struct InlineVideoBubbleSlot: View {
+    let key: MessageKey
+    let video: AttachedVideo
+    let store: DemoStore
+    let workspace: NativeWorkspace?
+    let onOpen: () -> Void
+
+    var body: some View {
+        Button(action: onOpen) {
+            VideoCard(video: video, note: AppLanguage.text("轻点播放"), enabled: true,
+                      poster: workspace?.cachedVideoPoster(key, in: store, cachedOnly: true))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct InlineFileBubbleSlot: View {
+    let key: MessageKey
+    let file: AttachedFile
+    let workspace: NativeWorkspace?
+    let onOpen: () -> Void
+
+    var body: some View {
+        Button(action: onOpen) {
+            let ready = workspace?.cachedFile(key, cachedOnly: true) != nil
+            AttachmentCard(file: file, status: ready ? AppLanguage.text("已下载") : AppLanguage.text("查看文件"),
+                           action: ready ? "checkmark.circle" : "arrow.down.circle")
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("打开文件详情")
+    }
+}
+
+private struct InlineVoiceBubbleSlot: View {
+    let key: MessageKey
+    let voice: AttachedVoice
+    let workspace: NativeWorkspace?
+    let onPlay: () -> Void
+
+    var body: some View {
+        Button(action: onPlay) {
+            VoiceCard(voice: voice, note: workspace?.hasCachedVoice(key, cachedOnly: true) == true
+                      ? AppLanguage.text("已下载 · 轻点播放") : AppLanguage.text("轻点播放"))
+        }
+        .buttonStyle(.plain)
+        .disabled(workspace?.voiceDisplay != nil)
+    }
+}
+
+private struct ConversationComposerInputSection: View {
+    let chat: Chat
+    let store: DemoStore
+    let native: NativeWorkspace?
+    let canSend: Bool
+    let scenePhase: ScenePhase
+    let isReadingForNotification: Bool
+    let restoredComposerDraft: Bool
+    let importing: Bool
+    let openingPhoto: Bool
+    let importingVideo: Bool
+    let importingFile: Bool
+    let hasAttachmentSendTask: Bool
+    let hasVoiceSendTask: Bool
+    let typeSize: DynamicTypeSize
+    let quoting: MessageKey?
+    let mentioning: [String]
+    let mentioningEveryone: Bool
+    @Bindable var composerDraft: ComposerDraftState
+    @Binding var selectedPhotos: [PhotosPickerItem]
+    @Binding var chooseMembers: Bool
+    @Binding var chooseSticker: Bool
+    @Binding var recordingVoice: Bool
+    @Binding var confirmReloadComposer: Bool
+    var composerFocused: FocusState<Bool>.Binding
+    let permitsCombinedText: (ConversationComposerDraft) -> Bool
+    let importProviders: ([NSItemProvider]) -> Bool
+    let sendAttachmentsFromComposer: (ConversationAttachmentDraft, ConversationComposerDraft?) -> Void
+    let prepareTextSend: (ConversationComposerDraft) -> Void
+    let saveComposerDraft: () -> Void
+
+    private var currentInput: ConversationComposerDraft {
+        .init(text: composerDraft.text, quote: quoting, mentions: mentioning, mentionEveryone: mentioningEveryone)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            if composerDraft.conflict {
+                HStack {
+                    Text(AppLanguage.text("此会话的本机草稿已在别处更新。"))
+                    Spacer(minLength: 4)
+                    Button(AppLanguage.text("重新载入")) { confirmReloadComposer = true }
+                        .frame(minHeight: 44)
+                }
+                .font(.footnote)
+            } else if composerDraft.notSaved {
+                Label(AppLanguage.text("草稿未能保存；关闭前可复制当前文字。"), systemImage: "exclamationmark.circle")
+                    .font(.footnote).foregroundStyle(.orange)
+            }
+            MessageComposerLayout(prefersStacked: typeSize.isAccessibilitySize) {
+                HStack(spacing: 5) {
+                    PhotosPicker(selection: $selectedPhotos, maxSelectionCount: ReviewedPictureBatch.limit,
+                                 selectionBehavior: .ordered, matching: .images, preferredItemEncoding: .current) {
+                        Group {
+                            if importing { ProgressView() }
+                            else { Image(systemName: "photo").font(.title3.weight(.semibold)) }
+                        }
+                        .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .disabled(openingPhoto || !canSend || store.attachmentBatchProgress != nil || hasAttachmentSendTask)
+                    .accessibilityLabel(AppLanguage.text("chat.composer.photos", defaultValue: "从相册选图，最多 \(ReviewedPictureBatch.limit) 张"))
+                    PasteButton(supportedContentTypes: ProviderAttachmentBatch.contentTypes) { providers in
+                        _ = importProviders(providers)
+                    }.labelStyle(.iconOnly).buttonBorderShape(.capsule)
+                        .accessibilityLabel("粘贴图片、视频或文件到草稿")
+                        .disabled(!canSend || importing || hasAttachmentSendTask)
+                    if chat.id.hasSuffix("@chatroom") {
+                        Button { chooseMembers = true } label: {
+                            Image(systemName: "at").font(.title3.weight(.semibold))
+                                .frame(minWidth: 44, minHeight: 44)
+                        }
+                        .accessibilityLabel(AppLanguage.text("提及群成员"))
+                        .disabled(!canSend)
+                    }
+                }
+                TextField(native == nil ? AppLanguage.text("输入演示消息") : AppLanguage.text("输入消息"),
+                          text: $composerDraft.text, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(typeSize.isAccessibilitySize ? 2...3 : 1...4)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .focused(composerFocused)
+                    .disabled(!restoredComposerDraft)
+                HStack(spacing: 4) {
+                    Button {
+                        composerFocused.wrappedValue = false
+                        chooseSticker = true
+                    } label: {
+                        Image(systemName: "face.smiling")
+                            .font(.title3.weight(.semibold))
+                            .frame(minWidth: 36, minHeight: 44)
+                    }
+                    .accessibilityLabel(AppLanguage.text("表情"))
+                    .disabled(!canSend)
+                    composerAction
+                }
+            }
+        }
+        .task(id: currentInput) {
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            guard !Task.isCancelled, scenePhase == .active, canSend, isReadingForNotification else { return }
+            saveComposerDraft()
+        }
+    }
+
+    @ViewBuilder private var composerAction: some View {
+        let attachments = store.attachmentDraft(in: chat.id)
+        let text = composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : currentInput
+        if attachments == nil, text == nil {
+            Button {
+                composerFocused.wrappedValue = false
+                recordingVoice = true
+            } label: {
+                Image(systemName: "mic.circle.fill")
+                    .font(.system(size: 32))
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel(AppLanguage.text("录制或导入语音消息"))
+            .disabled(!canSend || native?.voiceDisplay != nil || hasVoiceSendTask || store.voiceSendProgress != nil)
+        } else {
+            Button {
+                guard store.attachmentDraft(in: chat.id)?.id == attachments?.id else { return }
+                if let attachments {
+                    sendAttachmentsFromComposer(attachments, text)
+                } else if let text {
+                    prepareTextSend(text)
+                }
+            } label: {
+                Image(systemName: "arrow.up.circle.fill")
+                    .font(.system(size: 32))
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .accessibilityLabel(attachments?.containsOriginalMedia == true ? AppLanguage.text("核对附件") :
+                                (native == nil ? AppLanguage.text("提交本机演示消息") : AppLanguage.text("发送消息")))
+            .disabled(!canSend || (text.map { !permitsCombinedText($0) } ?? false) ||
+                      (attachments != nil && (hasAttachmentSendTask || store.attachmentBatchProgress != nil ||
+                                              openingPhoto || importingVideo || importingFile)))
         }
     }
 }
@@ -201,11 +1259,8 @@ private struct ConversationScreen: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
-    @State private var draft = ""
+    @State private var composerDraft = ComposerDraftState()
     @State private var restoredComposerDraft = false
-    @State private var composerDraftRevision: UUID?
-    @State private var composerDraftConflict = false
-    @State private var composerDraftNotSaved = false
     @State private var confirmReloadComposer = false
     @State private var confirmReadSync = false
     @State private var readBoundary: ConversationReadBoundary?
@@ -226,8 +1281,6 @@ private struct ConversationScreen: View {
     @State private var dismissedSearchTarget = false
     @State private var alignedSearchTarget: MessageKey?
     @State private var timeline = ConversationTimeline()
-    @State private var timelineEdge = ConversationTimelineEdge()
-    @State private var firstVisibleMessage: MessageKey?
     @State private var timelineJump: TimelineJump?
     @State private var notificationReader = UUID()
     @State private var isReadingForNotification = false
@@ -358,14 +1411,6 @@ private struct ConversationScreen: View {
         let packet: Data
     }
 
-    private struct TimelineJump: Identifiable {
-        enum Placement { case top, center, latest }
-        let id = UUID()
-        let key: MessageKey
-        let placement: Placement
-        let animated: Bool
-    }
-
     private enum TimelineMarker: Hashable { case latest }
 
 
@@ -473,18 +1518,18 @@ private struct ConversationScreen: View {
 
 
     private var composerDraftInput: ConversationComposerDraft {
-        .init(text: draft, quote: quoting, mentions: mentioning, mentionEveryone: mentioningEveryone)
+        .init(text: composerDraft.text, quote: quoting, mentions: mentioning, mentionEveryone: mentioningEveryone)
     }
 
     private func restoreComposerDraft() {
         let saved = store.savedComposerDraft(in: chat.id)
-        composerDraftRevision = saved?.revision
-        draft = saved?.input.text ?? ""
+        composerDraft.revision = saved?.revision
+        composerDraft.text = saved?.input.text ?? ""
         quoting = saved?.input.quote
         mentioning = saved?.input.mentions ?? []
         mentioningEveryone = saved?.input.mentionEveryone ?? false
-        composerDraftConflict = false
-        composerDraftNotSaved = false
+        composerDraft.conflict = false
+        composerDraft.notSaved = false
         restoredComposerDraft = true
     }
 
@@ -492,16 +1537,16 @@ private struct ConversationScreen: View {
         if store.afterReceiveCommit(for: chat.id, { if canView { saveComposerDraft() } }) { return }
         // An assistant draft carries live source/provenance. It must never
         // come back as an ordinary editor after that authorization ends.
-        switch store.writeComposerDraft(composerDraftInput, in: chat.id, expectedRevision: composerDraftRevision) {
+        switch store.writeComposerDraft(composerDraftInput, in: chat.id, expectedRevision: composerDraft.revision) {
         case .saved(let record):
-            composerDraftRevision = record?.revision
-            composerDraftConflict = false
-            composerDraftNotSaved = false
+            composerDraft.revision = record?.revision
+            composerDraft.conflict = false
+            composerDraft.notSaved = false
         case .stale:
-            composerDraftConflict = true
-            composerDraftNotSaved = false
+            composerDraft.conflict = true
+            composerDraft.notSaved = false
         case .unavailable:
-            composerDraftNotSaved = true
+            composerDraft.notSaved = true
         }
     }
 
@@ -542,6 +1587,7 @@ private struct ConversationScreen: View {
     @State private var historyRequest: UUID?
     @State private var scrollState = TimelineScrollState()
     @State private var cachedTimelineItems: [TimelineDisplayItem] = []
+    @State private var mediaGroupProbeToken = 0
     @State private var historyNeedsRefresh = false
 
     private func requestHistory(_ request: SQLiteInbox.WindowRequest,
@@ -626,7 +1672,7 @@ private struct ConversationScreen: View {
             if scrollState.isScrolling { historyNeedsRefresh = true; return }
             if historyNewer && result.rows.isEmpty { latestHistory(jump: true); return }
             history.refresh(result.rows, latest: result.latest, latestHasOlder: result.hasOlder,
-                            following: timelineEdge.nearLatest)
+                            following: scrollState.edge.nearLatest)
             compactHistory()
         }
     }
@@ -640,10 +1686,10 @@ private struct ConversationScreen: View {
 
     private func compactHistory() {
         guard !scrollState.isScrolling, historyWindowOverLimit else { return }
-        let anchor = firstVisibleMessage
+        let anchor = scrollState.firstVisibleMessage
         let removedLeading = history.compact(keeping: anchor)
         store.retainTimelineCache(historyWindow, in: chat.id)
-        if removedLeading, timelineJump == nil, !timelineEdge.nearLatest, let anchor,
+        if removedLeading, timelineJump == nil, !scrollState.edge.nearLatest, let anchor,
            historyWindow.contains(where: { $0.key == anchor }) {
             finishTimelinePosition(at: anchor, in: historyWindow, placement: .top, animated: false)
         }
@@ -657,7 +1703,7 @@ private struct ConversationScreen: View {
             guard historyWindow.first?.key == first.key else { return }
             history.extend(page.rows, direction: .older, more: page.hasOlder)
             guard !page.rows.isEmpty else { return }
-            let currentAnchor = firstVisibleMessage ?? first.key
+            let currentAnchor = scrollState.firstVisibleMessage ?? first.key
             compactHistory()
             // While the finger is still down, scrollPosition maintains the
             // visible ID. For an idle/manual page, restore only one anchor.
@@ -703,7 +1749,7 @@ private struct ConversationScreen: View {
     private func finishTimelinePosition(at key: MessageKey, in rows: [ChatMessage],
                                         placement: TimelineJump.Placement, animated: Bool) {
         timeline.include(key, in: rows)
-        timelineEdge.holdForJump()
+        scrollState.holdForJump()
         timelineJump = .init(key: key, placement: placement, animated: animated)
     }
 
@@ -718,9 +1764,9 @@ private struct ConversationScreen: View {
 
     private func saveReadingPosition() {
         guard timeline.initialized, !readingSearchTarget, timelineJump == nil else { return }
-        if timelineEdge.nearLatest {
+        if scrollState.edge.nearLatest {
             store.rememberConversationReadingAnchor(nil, in: chat.id)
-        } else if let firstVisibleMessage {
+        } else if let firstVisibleMessage = scrollState.firstVisibleMessage {
             store.rememberConversationReadingAnchor(firstVisibleMessage, in: chat.id)
         }
     }
@@ -770,281 +1816,167 @@ private struct ConversationScreen: View {
         } : nil
         let timelineStart = store.usesIndexedHistory ? 0 : timeline.start(in: history)
         let latest = history.last?.key
-        let timelineView = ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 12) {
-                    let accountLabel = native == nil ? AppLanguage.text("离线演示 · 内容仅保存在本机")
-                        : canView ? AppLanguage.text("授权账户 · 已连接") : AppLanguage.text("授权账户 · 已断开")
-                    Label(accountLabel, systemImage: "lock")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    if historyReadFailed {
-                        Button("重试读取本机历史", action: updateHistory)
-                            .frame(minHeight: 44)
-                    } else if store.usesIndexedHistory && !historyLoaded {
-                        ProgressView("正在读取本机聊天记录…")
-                            .padding(.vertical, 24)
-                    } else if history.isEmpty {
-                        if chat.isFileTransfer {
-                            ContentUnavailableView(AppLanguage.text("在设备之间传文件"), systemImage: chat.symbol,
-                                                   description: Text(AppLanguage.text("发送给当前微信账号的文件传输助手。用回形针选取文件，发送前可以核对。")))
-                        } else if store.usesIndexedHistory {
-                            ContentUnavailableView("暂无本机消息", systemImage: "bubble.left")
-                        }
-                    }
-                    if timelineStart > 0 || (store.usesIndexedHistory && historyOlder) {
-                        Button {
-                            if store.usesIndexedHistory { revealStoredOlder(); return }
-                            guard canView, scenePhase == .active, timelineJump == nil,
-                                  let previousFirst = timeline.revealOlder(in: history) else { return }
-                            positionTimeline(at: previousFirst, in: history, placement: .top, animated: false)
-                        } label: {
-                            Label(AppLanguage.text("查看更早的本机消息"), systemImage: "clock.arrow.circlepath")
-                                .font(.footnote.weight(.medium))
-                                .padding(.horizontal, 12)
-                                .frame(minHeight: 44)
-                        }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                    }
-                    let items = cachedTimelineItems.isEmpty && !history.isEmpty
-                        ? groupedTimelineItems(rows: history, startIndex: timelineStart)
-                        : cachedTimelineItems
-                    ForEach(items) { item in
-                        switch item {
-                        case .single(_, let message, let showDateHeader):
-                            if showDateHeader {
-                                Text(message.date, format: .dateTime.month().day().weekday())
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(.secondary.opacity(0.10), in: Capsule())
-                            }
-                            Group {
-                                if store.isRecalled(message.serviceKey) {
-                                    recalledConversationBubble(message)
-                                } else if message.isSystemNotice {
-                                    systemNoticeRow(message, highlighted: searchAnchor == message.key || highlightedOrigin == message.id)
-                                } else {
-                                    conversationBubble(message, history: history, searchAnchor: searchAnchor)
-                                }
-                            }
-                            .modifier(VisibleMessageRead(row: message,
-                                enabled: canView && isReadingForNotification && scenePhase == .active,
-                                unread: store.isUnreadMessage(message.key)) { readVisible(message) })
-                            .modifier(VisibleHistoryMedia(row: message, store: store, workspace: native,
-                                                          baseEnabled: canView && isReadingForNotification && scenePhase == .active,
-                                                          scrollState: scrollState))
-                            .id(message.key)
-                            .onAppear {
-                                if searchAnchor == message.key, alignedSearchTarget != message.key {
-                                    alignedSearchTarget = message.key
-                                    // Center again once this lazy row has its measured height.
-                                    Task { @MainActor in
-                                        await Task.yield()
-                                        if canView, readingSearchTarget,
-                                           store.searchAnchor(message.key, in: chat.id, history: messages) != nil {
-                                            proxy.scrollTo(message.key, anchor: .center)
-                                        }
-                                    }
-                                }
-                            }
-                            .accessibilityElement(children: .contain)
-                            .accessibilityLabel(message.isSystemNotice ? AppLanguage.text("系统提示") : (message.outgoing ? "我" : chat.title))
-                        case .imageGroup(_, let groupID, let groupMessages, let showDateHeader):
-                            let first = groupMessages[0]
-                            if showDateHeader {
-                                Text(first.date, format: .dateTime.month().day().weekday())
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(.secondary.opacity(0.10), in: Capsule())
-                            }
-                            imageGroupRow(groupID: groupID, messages: groupMessages, searchAnchor: searchAnchor)
-                                .background {
-                                    ForEach(groupMessages, id: \.key) { member in
-                                        Color.clear
-                                            .frame(width: 1, height: 1)
-                                            .modifier(VisibleMessageRead(row: member,
-                                                enabled: canView && isReadingForNotification && scenePhase == .active,
-                                                unread: store.isUnreadMessage(member.key)) { readVisible(member) })
-                                    }
-                                    ForEach(Array(groupMessages.prefix(3)), id: \.key) { member in
-                                        Color.clear
-                                            .frame(width: 1, height: 1)
-                                            .modifier(VisibleHistoryMedia(row: member, store: store, workspace: native,
-                                                                          baseEnabled: canView && isReadingForNotification && scenePhase == .active,
-                                                                          scrollState: scrollState))
-                                    }
-                                }
-                                .id(first.key)
-                                .accessibilityElement(children: .contain)
-                                .accessibilityLabel(first.outgoing ? "我发送的图片组" : "\(chat.title)发送的图片组")
-                        case .imageGroupCollapse(let groupID, let count, let outgoing):
-                            HStack {
-                                if outgoing { Spacer(minLength: 24) }
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.2)) {
-                                        _ = expandedImageGroupIDs.remove(groupID)
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Image(systemName: "chevron.up")
-                                            .font(.caption2.weight(.semibold))
-                                        Text("收起 \(count)")
-                                            .monospacedDigit()
-                                    }
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(Color(.secondarySystemFill), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                if !outgoing { Spacer(minLength: 24) }
-                            }
-                        }
-                    }
-                    if historyNewer {
-                        Button("查看较新的本机消息", action: revealStoredNewer)
-                    }
-                    Color.clear.frame(height: 1).id(TimelineMarker.latest).accessibilityHidden(true)
-                }
-                .scrollTargetLayout()
-                .padding()
-                .onChange(of: history, initial: true) { _, nextHistory in
-                    let nextStart = store.usesIndexedHistory ? 0 : timeline.start(in: nextHistory)
-                    cachedTimelineItems = groupedTimelineItems(rows: nextHistory, startIndex: nextStart)
-                }
-                .onChange(of: timelineStart) { _, nextStart in
-                    cachedTimelineItems = groupedTimelineItems(rows: history, startIndex: nextStart)
-                }
-                .onChange(of: expandedImageGroupIDs) { _, _ in
-                    cachedTimelineItems = groupedTimelineItems(rows: history, startIndex: timelineStart)
-                }
-                .onGeometryChange(for: ConversationTimelineEdge.Sample?.self) { geometry in
-                    guard let viewport = geometry.bounds(of: .scrollView(axis: .vertical)), viewport.height > 0 else { return nil }
-                    let frame = geometry.frame(in: .scrollView(axis: .vertical))
-                    return .init(latest: latest, near: frame.maxY <= viewport.height + 52)
-                } action: { sample in
-                    if let sample { timelineEdge.record(sample) }
-                }
+        let accountLabel = native == nil ? AppLanguage.text("离线演示 · 内容仅保存在本机")
+            : canView ? AppLanguage.text("授权账户 · 已连接") : AppLanguage.text("授权账户 · 已断开")
+        let historyStatus: ConversationTimelineTableView.HistoryStatusKind? = {
+            if historyReadFailed { return .failed }
+            if store.usesIndexedHistory && !historyLoaded { return .loading }
+            if history.isEmpty {
+                if chat.isFileTransfer { return .emptyFileTransfer }
+                if store.usesIndexedHistory { return .emptyIndexed }
             }
-            .background(AppPalette.chatCanvas)
-            .scrollPosition(id: $firstVisibleMessage, anchor: .top)
-            .defaultScrollAnchor(timeline.initialized || readingSearchTarget ? nil : .bottom)
-            .scrollDismissesKeyboard(.interactively)
-            .modifier(TimelineScrollObserver(changed: historyScrollChanged))
-            .onChange(of: firstVisibleMessage) { _, key in
-                if let key, key == historyWindow.first?.key, timeline.initialized && !timelineEdge.nearLatest {
-                    revealStoredOlder()
+            return nil
+        }()
+        let items = cachedTimelineItems.isEmpty && !history.isEmpty
+            ? groupedTimelineItems(rows: history, startIndex: timelineStart)
+            : cachedTimelineItems
+        let timelineView = ConversationTimelineTableView(
+            chat: chat,
+            store: store,
+            native: native,
+            scrollState: scrollState,
+            accountLabel: accountLabel,
+            historyStatus: historyStatus,
+            showLoadOlder: timelineStart > 0 || (store.usesIndexedHistory && historyOlder),
+            showLoadNewer: historyNewer,
+            items: items,
+            latestKey: latest,
+            firstHistoryKey: historyWindow.first?.key,
+            timelineInitialized: timeline.initialized,
+            readingSearchTarget: readingSearchTarget,
+            searchAnchor: searchAnchor,
+            alignedSearchTarget: alignedSearchTarget,
+            highlightedOrigin: highlightedOrigin,
+            patWiggleKey: patWiggleKey,
+            savingImageGroupID: savingImageGroupID,
+            canView: canView,
+            canSend: canSend,
+            sceneActive: scenePhase == .active,
+            isReadingForNotification: isReadingForNotification,
+            timelineJump: timelineJump,
+            onRetryHistoryRead: updateHistory,
+            onLoadOlder: {
+                if store.usesIndexedHistory { revealStoredOlder(); return }
+                guard canView, scenePhase == .active, timelineJump == nil,
+                      let previousFirst = timeline.revealOlder(in: history) else { return }
+                positionTimeline(at: previousFirst, in: history, placement: .top, animated: false)
+            },
+            onLoadNewer: revealStoredNewer,
+            onReachedTop: revealStoredOlder,
+            onScrollChanged: historyScrollChanged,
+            onReadVisible: readVisible,
+            onAlignedSearchTarget: { alignedSearchTarget = $0 },
+            onFinishedJump: { finishedID in
+                if timelineJump?.id == finishedID {
+                    timelineJump = nil
+                    scrollState.finishedJump()
                 }
-            }
-            .task(id: history.map(\.key)) {
-                guard !Task.isCancelled, canView, scenePhase == .active, let native else { return }
-                let candidates = history.filter { msg in
-                    msg.imageGroupID == nil &&
-                    !probedMediaGroupKeys.contains(msg.key) &&
-                    (msg.attachedImage?.protectedPacket != nil || msg.attachedVideo?.protectedPacket != nil)
+            },
+            onCollapseImageGroup: { groupID in
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    _ = expandedImageGroupIDs.remove(groupID)
                 }
-                guard !candidates.isEmpty else { return }
-                probedMediaGroupKeys.formUnion(candidates.map(\.key))
-                let discovered = await native.extractMediaGroups(for: candidates)
-                guard !Task.isCancelled, !discovered.isEmpty else { return }
-                store.applyMediaGroupBackfill(discovered, in: chat.id)
-            }
-            .onChange(of: chat.id) { _, _ in
-                probedMediaGroupKeys.removeAll()
-            }
-            .task(id: history.isEmpty) {
-                guard !Task.isCancelled, canView, !timeline.initialized, !history.isEmpty else { return }
-                let saved = readingSearchTarget ? nil : store.conversationReadingAnchor(in: chat.id, history: history)
-                timeline.open(history, focus: searchAnchor ?? saved)
-                if let searchAnchor {
-                    positionTimeline(at: searchAnchor, in: history, placement: .center, animated: false)
-                } else if let saved {
-                    positionTimeline(at: saved, in: history, placement: .top, animated: false)
-                } else if !readingSearchTarget, let latest {
-                    positionTimeline(at: latest, in: history, placement: .latest, animated: false)
+            },
+            renderSingle: { message, anchor in
+                if store.isRecalled(message.serviceKey) {
+                    return AnyView(recalledConversationBubble(message))
+                } else if message.isSystemNotice {
+                    return AnyView(systemNoticeRow(message, highlighted: anchor == message.key || highlightedOrigin == message.id))
+                } else {
+                    return AnyView(conversationBubble(message, history: history, searchAnchor: anchor))
                 }
+            },
+            renderImageGroup: { groupID, groupMessages, anchor in
+                AnyView(imageGroupRow(groupID: groupID, messages: groupMessages, searchAnchor: anchor))
             }
-            .onChange(of: searchAnchor) { _, key in
-                guard timeline.initialized, readingSearchTarget, let key else { return }
-                positionTimeline(at: key, in: history, placement: .center, animated: false)
+        )
+        .background(AppPalette.chatCanvas)
+        .onChange(of: history, initial: true) { _, nextHistory in
+            let nextStart = store.usesIndexedHistory ? 0 : timeline.start(in: nextHistory)
+            cachedTimelineItems = groupedTimelineItems(rows: nextHistory, startIndex: nextStart)
+            mediaGroupProbeToken &+= 1
+        }
+        .onChange(of: timelineStart) { _, nextStart in
+            cachedTimelineItems = groupedTimelineItems(rows: history, startIndex: nextStart)
+        }
+        .onChange(of: expandedImageGroupIDs) { _, _ in
+            cachedTimelineItems = groupedTimelineItems(rows: history, startIndex: timelineStart)
+        }
+        .task(id: mediaGroupProbeToken) {
+            guard !Task.isCancelled, canView, scenePhase == .active, let native else { return }
+            let candidates = history.filter { msg in
+                msg.imageGroupID == nil &&
+                !probedMediaGroupKeys.contains(msg.key) &&
+                (msg.attachedImage?.protectedPacket != nil || msg.attachedVideo?.protectedPacket != nil)
             }
-            .task(id: timelineJump?.id) {
-                guard let request = timelineJump else { return }
-                await Task.yield()
-                guard !Task.isCancelled, timelineJump?.id == request.id else { return }
-                defer { timelineJump = nil; timelineEdge.finishedJump() }
-                let rows = messages
-                guard canView, request.key.threadID == chat.id else { return }
-                let scroll = {
-                    switch request.placement {
-                    case .latest:
-                        if !rows.isEmpty { proxy.scrollTo(TimelineMarker.latest, anchor: .bottom) }
-                    case .top:
-                        if rows.contains(where: { $0.key == request.key }) { proxy.scrollTo(request.key, anchor: .top) }
-                    case .center:
-                        if store.searchAnchor(request.key, in: chat.id, history: rows) != nil {
-                            proxy.scrollTo(request.key, anchor: .center)
-                        }
-                    }
-                }
-                if request.animated && !reduceMotion { withAnimation(.easeOut(duration: 0.22), scroll) }
-                else { scroll() }
+            guard !candidates.isEmpty else { return }
+            probedMediaGroupKeys.formUnion(candidates.map(\.key))
+            let discovered = await native.extractMediaGroups(for: candidates)
+            guard !Task.isCancelled, !discovered.isEmpty else { return }
+            store.applyMediaGroupBackfill(discovered, in: chat.id)
+        }
+        .onChange(of: chat.id) { _, _ in
+            probedMediaGroupKeys.removeAll()
+        }
+        .task(id: history.isEmpty) {
+            guard !Task.isCancelled, canView, !timeline.initialized, !history.isEmpty else { return }
+            let saved = readingSearchTarget ? nil : store.conversationReadingAnchor(in: chat.id, history: history)
+            timeline.open(history, focus: searchAnchor ?? saved)
+            if let searchAnchor {
+                positionTimeline(at: searchAnchor, in: history, placement: .center, animated: false)
+            } else if let saved {
+                positionTimeline(at: saved, in: history, placement: .top, animated: false)
+            } else if !readingSearchTarget, let latest {
+                positionTimeline(at: latest, in: history, placement: .latest, animated: false)
             }
-            .onChange(of: latest) { previous, key in
-                guard !scrollState.isScrolling, timeline.initialized, !readingSearchTarget, timelineJump == nil, let key,
-                      timelineEdge.shouldFollow(from: previous) else { return }
-                positionTimeline(at: key, in: history, placement: .latest, animated: true)
+        }
+        .onChange(of: searchAnchor) { _, key in
+            guard timeline.initialized, readingSearchTarget, let key else { return }
+            positionTimeline(at: key, in: history, placement: .center, animated: false)
+        }
+        .onChange(of: latest) { previous, key in
+            guard !scrollState.isScrolling, timeline.initialized, !readingSearchTarget, timelineJump == nil, let key,
+                  scrollState.edge.shouldFollow(from: previous) else { return }
+            positionTimeline(at: key, in: history, placement: .latest, animated: true)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            ReturnToLatestOverlay(
+                scrollState: scrollState,
+                initialized: timeline.initialized,
+                readingSearchTarget: readingSearchTarget,
+                historyNewer: historyNewer,
+                jumping: timelineJump != nil,
+                hasLatest: latest != nil,
+                unreadCount: store.unread(in: chat.id)
+            ) {
+                returnToLatest(history, endingSearch: false)
             }
-            .overlay(alignment: .bottomTrailing) {
-                if timeline.initialized && !readingSearchTarget && (historyNewer || !timelineEdge.nearLatest),
-                   timelineJump == nil, latest != nil {
-                    Button {
-                        returnToLatest(history, endingSearch: false)
-                    } label: {
-                        Label(store.unread(in: chat.id) > 0 ? "\(store.unread(in: chat.id)) 条新消息" : AppLanguage.text("回到最新"), systemImage: "arrow.down")
-                            .font(.footnote.weight(.semibold))
-                            .padding(.horizontal, 13)
-                            .frame(minHeight: 44)
-                            .background(.regularMaterial, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.teal)
-                    .padding(.trailing, 14)
-                    .padding(.bottom, 6)
-                }
+        }
+        .sheet(isPresented: $showGroupVoicePicker) {
+            if let native, native.canStartGroupVoice(chat, in: store) {
+                GroupVoicePicker(workspace: native, store: store, chat: chat)
             }
-            .sheet(isPresented: $showGroupVoicePicker) {
-                if let native, native.canStartGroupVoice(chat, in: store) {
-                    GroupVoicePicker(workspace: native, store: store, chat: chat)
-                }
+        }
+        .sheet(isPresented: Binding(get: { galleryEntry != nil }, set: { if !$0 { galleryEntry = nil } }),
+               onDismiss: {
+            let origin = galleryOrigin
+            galleryOrigin = nil
+            guard let origin, canView, scenePhase == .active,
+                  store.conversationGalleryEntry(for: origin, in: chat.id, allowChannels: native != nil) != nil
+            else { return }
+            highlightedOrigin = origin.serverOrLocalID
+            positionTimeline(at: origin, in: messages, placement: .center, animated: true)
+        }) {
+            ConversationMediaGallery(chat: chat, store: store, workspace: native, entry: $galleryEntry) { key in
+                galleryOrigin = key
+                galleryEntry = nil
             }
-            .sheet(isPresented: Binding(get: { galleryEntry != nil }, set: { if !$0 { galleryEntry = nil } }),
-                   onDismiss: {
-                let origin = galleryOrigin
-                galleryOrigin = nil
-                guard let origin, canView, scenePhase == .active,
-                      store.conversationGalleryEntry(for: origin, in: chat.id, allowChannels: native != nil) != nil
-                else { return }
-                highlightedOrigin = origin.serverOrLocalID
-                positionTimeline(at: origin, in: messages, placement: .center, animated: true)
-            }) {
-                ConversationMediaGallery(chat: chat, store: store, workspace: native, entry: $galleryEntry) { key in
-                    galleryOrigin = key
-                    galleryEntry = nil
-                }
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if readingSearchTarget {
-                    VStack(spacing: 0) {
-                        searchPositionNotice(found: searchAnchor != nil) {
-                            returnToLatest(messages, endingSearch: true)
-                        }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if readingSearchTarget {
+                VStack(spacing: 0) {
+                    searchPositionNotice(found: searchAnchor != nil) {
+                        returnToLatest(messages, endingSearch: true)
                     }
                 }
             }
@@ -1053,11 +1985,6 @@ private struct ConversationScreen: View {
             if !restoredComposerDraft { restoreComposerDraft() }
             isReadingForNotification = true
             updateNotificationReader()
-        }
-        .task(id: composerDraftInput) {
-            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-            guard !Task.isCancelled, scenePhase == .active, canSend, isReadingForNotification else { return }
-            saveComposerDraft()
         }
         .onDisappear {
             cancelHistoryRead()
@@ -1367,19 +2294,39 @@ private struct ConversationScreen: View {
                         }
                     }
                 }
-                if composerDraftConflict {
-                    HStack {
-                        Text(AppLanguage.text("此会话的本机草稿已在别处更新。"))
-                        Spacer(minLength: 4)
-                        Button(AppLanguage.text("重新载入")) { confirmReloadComposer = true }
-                            .frame(minHeight: 44)
-                    }
-                    .font(.footnote)
-                } else if composerDraftNotSaved {
-                    Label(AppLanguage.text("草稿未能保存；关闭前可复制当前文字。"), systemImage: "exclamationmark.circle")
-                        .font(.footnote).foregroundStyle(.orange)
-                }
-                composerInput(importing: importing)
+                ConversationComposerInputSection(
+                    chat: chat,
+                    store: store,
+                    native: native,
+                    canSend: canSend,
+                    scenePhase: scenePhase,
+                    isReadingForNotification: isReadingForNotification,
+                    restoredComposerDraft: restoredComposerDraft,
+                    importing: importing,
+                    openingPhoto: openingPhoto,
+                    importingVideo: importingVideo,
+                    importingFile: importingFile,
+                    hasAttachmentSendTask: attachmentSendTask != nil,
+                    hasVoiceSendTask: voiceSendTask != nil,
+                    typeSize: typeSize,
+                    quoting: quoting,
+                    mentioning: mentioning,
+                    mentioningEveryone: mentioningEveryone,
+                    composerDraft: composerDraft,
+                    selectedPhotos: $selectedPhotos,
+                    chooseMembers: $chooseMembers,
+                    chooseSticker: $chooseSticker,
+                    recordingVoice: $recordingVoice,
+                    confirmReloadComposer: $confirmReloadComposer,
+                    composerFocused: $composerFocused,
+                    permitsCombinedText: permitsCombinedText,
+                    importProviders: importProviders,
+                    sendAttachmentsFromComposer: sendAttachmentsFromComposer,
+                    prepareTextSend: { text in
+                        prepare(.compose(text.text, text.quote, text.mentions, everyone: text.mentionEveryone))
+                    },
+                    saveComposerDraft: saveComposerDraft
+                )
             }
             .padding(.horizontal)
             .padding(.vertical, 7)
@@ -1598,20 +2545,10 @@ private struct ConversationScreen: View {
                 } : nil
             )
         }
-        .sheet(item: $linkToOpen) { selection in
+        .fullScreenCover(item: $linkToOpen) { selection in
             if canView, store.isCurrentWebLink(selection) {
-                LinkOpenPanel(link: selection) {
-                    guard linkToOpen == selection, canView, scenePhase == .active,
-                          selection.id.threadID == chat.id, store.isCurrentWebLink(selection) else {
-                        linkToOpen = nil
-                        linkNotice = AppLanguage.text("此链接已不可打开。")
-                        return
-                    }
-                    linkToOpen = nil
-                    openURL(selection.address) { accepted in
-                        if !accepted { linkNotice = AppLanguage.text("系统无法打开此地址。") }
-                    }
-                }
+                LinkOpenPanel(link: selection, workspace: native, scene: chat.group ? .groupChat : .directChat,
+                              peerID: chat.id)
             } else {
                 ContentUnavailableView("此链接已不可打开", systemImage: "lock")
             }
@@ -1726,94 +2663,6 @@ private struct ConversationScreen: View {
             MemberPicker(chat: chat, store: store, workspace: native, chosen: $mentioning, everyone: $mentioningEveryone)
         }
         return conversationDialogs(for: AnyView(composerView))
-    }
-
-    private func composerInput(importing: Bool) -> some View {
-        MessageComposerLayout(prefersStacked: typeSize.isAccessibilitySize) {
-            HStack(spacing: 5) {
-                PhotosPicker(selection: $selectedPhotos, maxSelectionCount: ReviewedPictureBatch.limit,
-                             selectionBehavior: .ordered, matching: .images, preferredItemEncoding: .current) {
-                    Group {
-                        if importing { ProgressView() }
-                        else { Image(systemName: "photo").font(.title3.weight(.semibold)) }
-                    }
-                    .frame(minWidth: 44, minHeight: 44)
-                }
-                .disabled(openingPhoto || !canSend || store.attachmentBatchProgress != nil || attachmentSendTask != nil)
-                .accessibilityLabel(AppLanguage.text("chat.composer.photos", defaultValue: "从相册选图，最多 \(ReviewedPictureBatch.limit) 张"))
-                PasteButton(supportedContentTypes: ProviderAttachmentBatch.contentTypes) { providers in
-                    _ = importProviders(providers)
-                }.labelStyle(.iconOnly).buttonBorderShape(.capsule)
-                    .accessibilityLabel("粘贴图片、视频或文件到草稿")
-                    .disabled(!canSend || importing || attachmentSendTask != nil)
-                if chat.id.hasSuffix("@chatroom") {
-                    Button { chooseMembers = true } label: {
-                        Image(systemName: "at").font(.title3.weight(.semibold))
-                            .frame(minWidth: 44, minHeight: 44)
-                    }
-                    .accessibilityLabel(AppLanguage.text("提及群成员"))
-                    .disabled(!canSend)
-                }
-            }
-            composerEditor
-            HStack(spacing: 4) {
-                Button {
-                    composerFocused = false
-                    chooseSticker = true
-                } label: {
-                    Image(systemName: "face.smiling")
-                        .font(.title3.weight(.semibold))
-                        .frame(minWidth: 36, minHeight: 44)
-                }
-                .accessibilityLabel(AppLanguage.text("表情"))
-                .disabled(!canSend)
-                composerAction
-            }
-        }
-    }
-
-    private var composerEditor: some View {
-        TextField(native == nil ? AppLanguage.text("输入演示消息") : AppLanguage.text("输入消息"), text: $draft, axis: .vertical)
-            .textFieldStyle(.roundedBorder)
-            .lineLimit(typeSize.isAccessibilitySize ? 2...3 : 1...4)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .focused($composerFocused)
-            .disabled(!restoredComposerDraft)
-    }
-
-    @ViewBuilder private var composerAction: some View {
-        let attachments = store.attachmentDraft(in: chat.id)
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : composerDraftInput
-        if attachments == nil, text == nil {
-            Button {
-                composerFocused = false
-                recordingVoice = true
-            } label: {
-                Image(systemName: "mic.circle.fill")
-                    .font(.system(size: 32))
-                    .frame(minWidth: 44, minHeight: 44)
-            }
-            .accessibilityLabel(AppLanguage.text("录制或导入语音消息"))
-            .disabled(!canSend || native?.voiceDisplay != nil || voiceSendTask != nil || store.voiceSendProgress != nil)
-        } else {
-            Button {
-                guard store.attachmentDraft(in: chat.id)?.id == attachments?.id else { return }
-                if let attachments {
-                    sendAttachmentsFromComposer(attachments, text: text)
-                } else if let text {
-                    prepare(.compose(text.text, text.quote, text.mentions, everyone: text.mentionEveryone))
-                }
-            } label: {
-                Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 32))
-                    .frame(minWidth: 44, minHeight: 44)
-            }
-            .accessibilityLabel(attachments?.containsOriginalMedia == true ? AppLanguage.text("核对附件") :
-                                (native == nil ? AppLanguage.text("提交本机演示消息") : AppLanguage.text("发送消息")))
-            .disabled(!canSend || (text.map { !permitsCombinedText($0) } ?? false) ||
-                      (attachments != nil && (attachmentSendTask != nil || store.attachmentBatchProgress != nil ||
-                                              openingPhoto || importingVideo || importingFile)))
-        }
     }
 
     private func conversationDialogs(for content: AnyView) -> AnyView {
@@ -1957,7 +2806,7 @@ private struct ConversationScreen: View {
     }
 
     private func messageTimestamp(_ date: Date) -> some View {
-        Text(date, format: ConversationTimestamp.style(in: timeZone))
+        Text(verbatim: ConversationTimestamp.format(date, in: timeZone))
             .font(.caption2.monospacedDigit())
             .foregroundStyle(.secondary)
     }
@@ -2117,7 +2966,7 @@ private struct ConversationScreen: View {
 
     private func bubbleAvatarChat(for message: ChatMessage) -> Chat? {
         guard let targetID = patTargetID(for: message) else { return nil }
-        if let existing = store.chats.first(where: { $0.id == targetID }) {
+        if let existing = store.chatSummary(for: targetID) {
             return existing
         }
         let title = message.outgoing ? "我" : (store.verifiedSender(message)?.displayName ?? chat.title)
@@ -2285,10 +3134,7 @@ private struct ConversationScreen: View {
                 if !message.outgoing, !message.isLocal, !store.isRecalled(message.serviceKey),
                    let native, message.attachedFile != nil || message.attachedImage != nil ||
                     message.attachedVideo != nil || message.attachedVoice != nil || message.attachedSticker != nil {
-                    ForEach(native.automaticMediaActivity.rows(for: message.key)) { row in
-                        AutomaticMediaStatusRow(status: row)
-                            .frame(maxWidth: 220, alignment: .leading)
-                    }
+                    AutomaticMediaActivitySection(key: message.key, workspace: native)
                 }
                 if let phase = store.displayRecall(message.serviceKey) {
                     Label(phase.title, systemImage: phase == .submitting ? "clock" : "exclamationmark.circle")
@@ -2390,7 +3236,7 @@ private struct ConversationScreen: View {
         } else if let contact = message.attachedContact {
             let canOfferAdd = native != nil && contact.canAddFriend != false &&
                 contact.username != store.snapshot.account &&
-                !store.chats.contains(where: { !$0.group && $0.id == contact.username }) &&
+                !store.hasDirectChat(id: contact.username) &&
                 contact.protectedPacket != nil
             MessageCardTile(contact: contact, onAddFriend: canOfferAdd ? {
                 if let packet = contact.protectedPacket {
@@ -2448,7 +3294,7 @@ private struct ConversationScreen: View {
                     guard scenePhase == .active, canView, store.sticker(for: message.key) == sticker else { return }
                     stickerPreview = .init(key: message.key)
                 } label: {
-                    InlineStickerBubble(key: message.key, sticker: sticker, store: store, workspace: native)
+                    InlineStickerBubble(key: message.key, sticker: sticker, store: store, workspace: native, scrollState: scrollState)
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint(AppLanguage.text("轻点查看"))
@@ -2463,22 +3309,17 @@ private struct ConversationScreen: View {
             }
         } else if let voice = message.attachedVoice {
             if !message.isLocal && voice.protectedPacket != nil {
-                Button { playingVoice = .init(key: message.key) } label: {
-                    VoiceCard(voice: voice, note: native?.hasCachedVoice(message.key, cachedOnly: true) == true
-                              ? AppLanguage.text("已下载 · 轻点播放") : AppLanguage.text("轻点播放"))
+                InlineVoiceBubbleSlot(key: message.key, voice: voice, workspace: native) {
+                    playingVoice = .init(key: message.key)
                 }
-                .buttonStyle(.plain)
-                .disabled(native?.voiceDisplay != nil)
             } else {
                 VoiceCard(voice: voice, note: message.isLocal ? nil : AppLanguage.text("暂不可播放"))
             }
         } else if let video = message.attachedVideo {
             if !message.isLocal && !video.copies.isEmpty {
-                Button { openGallery(message.key) } label: {
-                    VideoCard(video: video, note: AppLanguage.text("轻点播放"), enabled: true,
-                              poster: native?.cachedVideoPoster(message.key, in: store, cachedOnly: true))
+                InlineVideoBubbleSlot(key: message.key, video: video, store: store, workspace: native) {
+                    openGallery(message.key)
                 }
-                .buttonStyle(.plain)
             } else {
                 VideoCard(video: video, note: message.isLocal ? nil : AppLanguage.text("暂不可播放"), enabled: false)
             }
@@ -2486,13 +3327,9 @@ private struct ConversationScreen: View {
             if file.uploading == true {
                 AttachmentCard(file: file, status: AppLanguage.text("上传中…"), action: nil)
             } else if !message.isLocal && file.protectedPacket != nil {
-                Button { filePreview = .init(key: message.key) } label: {
-                    let ready = native?.cachedFile(message.key, cachedOnly: true) != nil
-                    AttachmentCard(file: file, status: ready ? AppLanguage.text("已下载") : AppLanguage.text("查看文件"),
-                                   action: ready ? "checkmark.circle" : "arrow.down.circle")
+                InlineFileBubbleSlot(key: message.key, file: file, workspace: native) {
+                    filePreview = .init(key: message.key)
                 }
-                .buttonStyle(.plain)
-                .accessibilityHint("打开文件详情")
             } else {
                 AttachmentCard(file: file, status: message.isLocal ? nil : AppLanguage.text("暂不支持下载"), action: nil)
             }
@@ -2501,17 +3338,9 @@ private struct ConversationScreen: View {
                 Label("图片暂不可预览", systemImage: "photo")
                     .foregroundStyle(.secondary)
             } else {
-                Button {
+                InlinePictureBubbleSlot(key: message.key, store: store, workspace: native, scrollState: scrollState) {
                     openGallery(message.key)
-                } label: {
-                    if let picture = native?.cachedConversationPicture(message.key, in: store, cachedOnly: true) {
-                        InlineConversationPicture(picture: picture)
-                    } else {
-                        InlineMediaPlaceholder(title: "图片", symbol: "photo")
-                    }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("查看图片")
             }
         } else if message.localPicture == true && message.body == "图片" {
             Label("图片", systemImage: "photo")
@@ -2550,20 +3379,6 @@ private struct ConversationScreen: View {
             }
         }
         .accessibilityElement(children: .combine)
-    }
-
-    private enum TimelineDisplayItem: Identifiable {
-        case single(index: Int, message: ChatMessage, showDateHeader: Bool)
-        case imageGroup(firstIndex: Int, groupID: String, messages: [ChatMessage], showDateHeader: Bool)
-        case imageGroupCollapse(groupID: String, count: Int, outgoing: Bool)
-
-        var id: String {
-            switch self {
-            case .single(_, let message, _): return "s-" + message.key.serverOrLocalID
-            case .imageGroup(_, let groupID, _, _): return "g-" + groupID
-            case .imageGroupCollapse(let groupID, _, _): return "gc-" + groupID
-            }
-        }
     }
 
     private func isGroupableMedia(_ message: ChatMessage) -> Bool {
@@ -2865,13 +3680,13 @@ private struct ConversationScreen: View {
     private func openAttachmentReview(_ media: ConversationAttachmentDraft) {
         guard scenePhase == .active, canSend, attachmentReview == nil, attachmentSendTask == nil,
               !openingPhoto, !importingVideo, !importingFile else { return }
-        reviewedComposerText = draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : composerDraftInput
+        reviewedComposerText = composerDraft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : composerDraftInput
         composerFocused = false
         attachmentReview = media
     }
 
     private func permitsCombinedText(_ text: ConversationComposerDraft) -> Bool {
-        restoredComposerDraft && !composerDraftConflict && composerDraftInput == text &&
+        restoredComposerDraft && !composerDraft.conflict && composerDraftInput == text &&
             text.valid(for: chat.id) &&
             (text.quote.map { store.quoteOriginal($0) != nil } ?? true) &&
             store.permitsMentions(text.mentions, in: chat.id, everyone: text.mentionEveryone)
@@ -2906,7 +3721,7 @@ private struct ConversationScreen: View {
         }.count
         let groupID = (mergeAsImageGroup && mediaGroupCount >= 2) ? UUID().uuidString.lowercased() : nil
         let groupCount: Int? = groupID != nil ? mediaGroupCount : nil
-        let reviewed = text.map { AttachmentBatchText(input: $0, composerRevision: composerDraftRevision) }
+        let reviewed = text.map { AttachmentBatchText(input: $0, composerRevision: composerDraft.revision) }
         attachmentReview = nil
         attachmentSendTask = Task {
             defer { attachmentSendTask = nil }
@@ -3075,13 +3890,13 @@ private struct ConversationScreen: View {
         let key: MessageKey
         switch intent {
         case .compose(let body, let target, let ids, let everyone):
-            guard restoredComposerDraft, !composerDraftConflict, draft == body, quoting == target,
+            guard restoredComposerDraft, !composerDraft.conflict, composerDraft.text == body, quoting == target,
                   mentioning == ids, mentioningEveryone == everyone else { invalid = true; return }
             guard let saved = store.enqueueText(body, to: chat.id, quoting: target, mentioning: ids,
                                                 mentionEveryone: everyone,
-                                                consuming: .editor(expectedRevision: composerDraftRevision)) else {
-                if store.savedComposerDraft(in: chat.id)?.revision != composerDraftRevision {
-                    composerDraftConflict = true
+                                                consuming: .editor(expectedRevision: composerDraft.revision)) else {
+                if store.savedComposerDraft(in: chat.id)?.revision != composerDraft.revision {
+                    composerDraft.conflict = true
                 } else { invalid = true }
                 return
             }
@@ -3098,9 +3913,9 @@ private struct ConversationScreen: View {
         }
     }
     private func clearSubmittedComposer() {
-        composerDraftRevision = nil
-        composerDraftNotSaved = false
-        draft = ""
+        composerDraft.revision = nil
+        composerDraft.notSaved = false
+        composerDraft.text = ""
         quoting = nil
         mentioning = []
         mentioningEveryone = false
@@ -3565,34 +4380,41 @@ private struct RecalledCachePanel: View {
 
 private struct InlineConversationPicture: View {
     let picture: PicturePresentation
+    var scrollState: TimelineScrollState? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scene
     @State private var started = Date()
     @State private var visible = false
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30,
-                                paused: !picture.isAnimated || reduceMotion || scene != .active || !visible)) { context in
-            let elapsed = picture.endTime.map { min($0, context.date.timeIntervalSince(started)) }
-                ?? context.date.timeIntervalSince(started)
-            let index = reduceMotion ? 0 : picture.frameIndex(at: elapsed)
-            let frame = picture.images[index]
-            let tile = ConversationMediaTileSize.fitting(width: picture.images[0].width, height: picture.images[0].height)
-            Image(decorative: frame, scale: 1)
+        let tile = ConversationMediaTileSize.fitting(width: picture.images[0].width, height: picture.images[0].height)
+        if !picture.isAnimated {
+            Image(decorative: picture.images[0], scale: 1)
                 .resizable().scaledToFit()
                 .frame(width: tile.width, height: tile.height)
                 .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+                .accessibilityLabel("图片预览")
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30,
+                                    paused: reduceMotion || scene != .active || !visible || scrollState?.isScrolling == true)) { context in
+                let elapsed = picture.endTime.map { min($0, context.date.timeIntervalSince(started)) }
+                    ?? context.date.timeIntervalSince(started)
+                let index = reduceMotion ? 0 : picture.frameIndex(at: elapsed)
+                let frame = picture.images[index]
+                Image(decorative: frame, scale: 1)
+                    .resizable().scaledToFit()
+                    .frame(width: tile.width, height: tile.height)
+                    .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            }
+            .mediaRowVisibility { showing in
+                visible = showing
+                if showing { started = .now }
+            }
+            .onDisappear { visible = false }
+            .accessibilityLabel("图片预览")
         }
-        .onGeometryChange(for: Bool.self) { proxy in
-            guard let viewport = proxy.bounds(of: .scrollView(axis: .vertical)) else { return false }
-            return AutomaticMediaItem.visibleEnough(proxy.frame(in: .scrollView(axis: .vertical)), in: viewport.size)
-        } action: { showing in
-            visible = showing
-            if showing { started = .now }
-        }
-        .onDisappear { visible = false }
-        .accessibilityLabel("图片预览")
     }
 }
 
@@ -5160,8 +5982,8 @@ private struct ImageGroupBubble: View {
 
     private func cardBorderOpacity(at depth: Int) -> Double {
         switch depth {
-        case 0: return 0.14
-        case 1: return 0.12
+        case 0: return 0.18
+        case 1: return 0.14
         default: return 0.10
         }
     }
@@ -5199,12 +6021,12 @@ private struct ImageGroupBubble: View {
                         loadedSlide: loadedSlides[cardMsg.key]
                     )
                     .frame(width: 170, height: 220)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .strokeBorder(.primary.opacity(cardBorderOpacity(at: depth)), lineWidth: 0.6)
                     }
-                    .shadow(color: .black.opacity(depth == 0 ? 0.10 : 0.06), radius: depth == 0 ? 4 : 2, x: 1, y: 1)
                     .scaleEffect(cardScale(at: depth))
                     .offset(x: cardOffsetX(at: depth), y: 0)
                     .zIndex(Double(3 - depth))

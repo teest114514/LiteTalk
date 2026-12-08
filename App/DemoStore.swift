@@ -2143,11 +2143,13 @@ final class DemoStore {
     @ObservationIgnored private var timelineServices: [MessageKey: [ChatMessage]] = [:]
     @ObservationIgnored private var timelineReadBoundaries: [String: ConversationReadBoundary] = [:]
     @ObservationIgnored private var timelineCachedThread: String?
+    @ObservationIgnored private var rosterMemberIndex: [String: (hasSelf: Bool, byID: [String: GroupMember])] = [:]
     private(set) var timelineContentRevision = UUID()
     private let oldPreferences: UserDefaults?
     private let oldKey = "xiaomei.offline-demo.messages.v1"
     private(set) var snapshot: InboxSnapshot {
         didSet {
+            rosterMemberIndex.removeAll(keepingCapacity: true)
             inboxSearchRevision = UUID()
             let rowsChanged = !metadataOnlyChange && !oldValue.sharesMessages(with: snapshot)
             if rowsChanged { mentionIndex = nil }
@@ -2432,6 +2434,22 @@ final class DemoStore {
         let fallback = snapshot.directory?.createdRooms?.contains(id) == true ? "新建群聊" : id
         return .init(id: id, title: snapshot.directory?.contacts[id]?.preferredName ?? fallback,
                      symbol: group ? "person.2.fill" : "person.fill", tint: 0, group: group)
+    }
+
+    func chatSummary(for id: String) -> Chat? {
+        guard !id.isEmpty, snapshot.deletedConversations?.contains(id) != true else { return nil }
+        if source != nil, let hit = knownChats.first(where: { $0.id == id }) { return hit }
+        if id == Chat.fileTransferID { return .fileTransfer }
+        if snapshot.directory?.contacts[id] != nil || knownConversationIDs().contains(id) ||
+            snapshot.directory?.createdRooms?.contains(id) == true {
+            return describe(id)
+        }
+        return nil
+    }
+
+    func hasDirectChat(id: String) -> Bool {
+        guard !id.isEmpty, !id.hasSuffix("@chatroom"), !id.hasSuffix("@im.chatroom") else { return false }
+        return chatSummary(for: id) != nil
     }
 
     func knownGroupChat(_ id: String) -> Chat? {
@@ -4523,10 +4541,20 @@ final class DemoStore {
     }
 
     func verifiedSender(_ message: ChatMessage) -> GroupMember? {
-        guard let id = message.groupSenderID, id != boundAccount,
-              !message.outgoing, let group = roster(for: message.threadID), group.complete,
-              group.members.contains(where: { $0.id == boundAccount }) else { return nil }
-        return group.members.first(where: { $0.id == id })
+        guard let id = message.groupSenderID, id != boundAccount, !message.outgoing else { return nil }
+        if let cached = rosterMemberIndex[message.threadID] {
+            return cached.hasSelf ? cached.byID[id] : nil
+        }
+        guard let group = roster(for: message.threadID), group.complete else { return nil }
+        var hasSelf = false
+        var byID: [String: GroupMember] = [:]
+        byID.reserveCapacity(group.members.count)
+        for member in group.members {
+            if member.id == boundAccount { hasSelf = true }
+            if byID[member.id] == nil { byID[member.id] = member }
+        }
+        rosterMemberIndex[message.threadID] = (hasSelf, byID)
+        return hasSelf ? byID[id] : nil
     }
 
     func displayBody(_ message: ChatMessage) -> String {
@@ -6957,6 +6985,7 @@ final class DemoStore {
 
     private static func exactUnread(in state: InboxSnapshot) -> Set<MessageKey> {
         if let ledger = state.unreadMessageKeys { return ledger }
+        if state.unread.isEmpty { return [] }
         // Older snapshots stored counts only; they counted each appended
         // incoming row once and only allowed whole-thread clearing.
         var remaining = state.unread

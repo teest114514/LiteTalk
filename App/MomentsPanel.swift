@@ -1,3 +1,4 @@
+import ChatCore
 import SwiftUI
 import Foundation
 import Darwin
@@ -342,6 +343,112 @@ extension NativeWorkspace {
               result.operation == operation.uuidString.lowercased() else { throw NativeIssue.invalidReply }
         return reply
     }
+
+    enum MomentPendingReconcileResult {
+        case resolved(message: String, publishedPost: MomentPost?, deletedPostID: String?, updatedFeed: MomentsSnapshot?)
+        case stillUncertain
+    }
+
+    func reconcilePendingMoment(_ record: MomentsPending, ledger: MomentsSubmissionLedger) async -> MomentPendingReconcileResult {
+        guard !Task.isCancelled, phase == .connected, appInForeground, canAccessPairingData,
+              account == record.account else { return .stillUncertain }
+        let owner = account
+        let currentLease = lease
+
+        switch record.kind {
+        case "delete_post":
+            guard let probed = try? await probeMomentDetail(postId: record.post),
+                  account == owner, lease == currentLease else { return .stillUncertain }
+            if probed.deleted {
+                if momentsFeed.account == owner, let current = momentsFeed.snapshot {
+                    momentsFeed.snapshot = momentsFeed.retainingHistory(current, removing: [record.post])
+                    momentsFeed.archivedVersions.removeValue(forKey: record.post)
+                }
+                if let store = inbox {
+                    try? await store.deleteMoments([record.post])
+                }
+                try? ledger.finish(record.id, account: owner)
+                return .resolved(message: "已向微信核对：该朋友圈已删除。", publishedPost: nil, deletedPostID: record.post, updatedFeed: probed.moments)
+            }
+            if let live = probed.post, live.remoteDeleted != true {
+                try? ledger.finish(record.id, account: owner)
+                return .resolved(message: "已向微信核对：该朋友圈仍在服务端，未被删除（未自动重试）。", publishedPost: live, deletedPostID: nil, updatedFeed: probed.moments)
+            }
+            return .stillUncertain
+
+        case "publish":
+            if let expectedId = record.expectedPostId {
+                if let existing = momentsFeed.snapshot?.posts.first(where: { $0.id == expectedId && $0.publisher == owner && $0.remoteDeleted != true }) {
+                    try? ledger.finish(record.id, account: owner)
+                    return .resolved(message: "已向微信核对：新朋友圈已发布成功。", publishedPost: existing, deletedPostID: nil, updatedFeed: nil)
+                }
+                if let probed = try? await probeMomentDetail(postId: expectedId),
+                   account == owner, lease == currentLease,
+                   let post = probed.post, !probed.deleted {
+                    try? ledger.finish(record.id, account: owner)
+                    return .resolved(message: "已向微信核对：新朋友圈已发布成功。", publishedPost: post, deletedPostID: nil, updatedFeed: probed.moments)
+                }
+            }
+            guard let (page, feed) = try? await loadUserMoments(username: owner, maxId: 0, md5: ""),
+                  account == owner, lease == currentLease else { return .stillUncertain }
+            let candidates = page.posts + (feed?.posts ?? [])
+            if let matched = candidates.first(where: { record.matchesPublishedPost($0, ownAccount: owner) }) {
+                try? ledger.finish(record.id, account: owner)
+                return .resolved(message: "已向微信核对：新朋友圈已发布成功。", publishedPost: matched, deletedPostID: nil, updatedFeed: feed)
+            }
+            if !page.unchanged && record.pageCoversSubmissionWindow(posts: page.posts, canLoadMore: page.canLoadMore) {
+                try? ledger.finish(record.id, account: owner)
+                return .resolved(message: "已向微信核对：该朋友圈未发出，已解除锁定（未自动重发）。", publishedPost: nil, deletedPostID: nil, updatedFeed: feed)
+            }
+            return .stillUncertain
+
+        case "like", "unlike", "comment", "delete_comment":
+            guard let probed = try? await probeMomentDetail(postId: record.post),
+                  account == owner, lease == currentLease else { return .stillUncertain }
+            if probed.deleted {
+                try? ledger.finish(record.id, account: owner)
+                return .resolved(message: "已向微信核对：目标动态已删除，已解除锁定。", publishedPost: nil, deletedPostID: nil, updatedFeed: probed.moments)
+            }
+            guard let post = probed.post else { return .stillUncertain }
+            switch record.kind {
+            case "like":
+                guard let liked = post.liked else { return .stillUncertain }
+                try? ledger.finish(record.id, account: owner)
+                return .resolved(message: liked ? "已向微信核对：点赞已生效。" : "已向微信核对：未点赞，已解除锁定。", publishedPost: post, deletedPostID: nil, updatedFeed: probed.moments)
+            case "unlike":
+                guard let liked = post.liked else { return .stillUncertain }
+                try? ledger.finish(record.id, account: owner)
+                return .resolved(message: !liked ? "已向微信核对：已取消点赞。" : "已向微信核对：仍为已赞状态，已解除锁定。", publishedPost: post, deletedPostID: nil, updatedFeed: probed.moments)
+            case "delete_comment":
+                guard let cid = record.commentId else { return .stillUncertain }
+                let stillThere = post.comments.contains { $0.id == cid }
+                try? ledger.finish(record.id, account: owner)
+                return .resolved(message: stillThere ? "已向微信核对：评论仍在服务端，已解除锁定。" : "已向微信核对：评论已删除。", publishedPost: post, deletedPostID: nil, updatedFeed: probed.moments)
+            case "comment":
+                if let digest = record.contentDigest {
+                    let matched = post.comments.contains {
+                        $0.username == owner
+                            && MomentsPending.contentDigest(for: $0.content) == digest
+                            && abs(Double($0.createdAt) - record.createdAt.timeIntervalSince1970) <= 300
+                    }
+                    if matched {
+                        try? ledger.finish(record.id, account: owner)
+                        return .resolved(message: "已向微信核对：评论已发布。", publishedPost: post, deletedPostID: nil, updatedFeed: probed.moments)
+                    }
+                }
+                if Date().timeIntervalSince(record.createdAt) >= 15 {
+                    try? ledger.finish(record.id, account: owner)
+                    return .resolved(message: "已向微信核对：评论未发出，已解除锁定。", publishedPost: post, deletedPostID: nil, updatedFeed: probed.moments)
+                }
+                return .stillUncertain
+            default:
+                return .stillUncertain
+            }
+
+        default:
+            return .stillUncertain
+        }
+    }
 }
 
 @MainActor
@@ -468,6 +575,7 @@ struct MomentsPanel: View {
     @Environment(\.scenePhase) private var scene
     @State private var busy = false
     @State private var silentRefreshing = false
+    @State private var reconcilingPending = false
     @State private var archiveNotice: String?
     @State private var notice: String?
     @State private var proposal: MomentProposal?
@@ -534,13 +642,31 @@ struct MomentsPanel: View {
                 }
                 if !pending.isEmpty {
                     Section("待核对操作") {
+                        if reconcilingPending {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                Text("正在向微信自动核对状态…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                         ForEach(pending) { record in
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(record.kind == "publish"
-                                     ? "一条新朋友圈发布结果尚待核对，不会自动重发。"
-                                     : "动态 \(record.post) 的一次操作尚待核对，不会自动重发。")
+                                     ? "一条新朋友圈发布结果尚待向微信核对，不会自动重发。"
+                                     : "动态 \(record.post) 的一次操作尚待向微信核对，不会自动重发。")
                                     .font(.caption).foregroundStyle(.orange)
-                                Button("我已在微信核对结果…") { clearPending = record }.font(.caption).disabled(busy)
+                                HStack(spacing: 14) {
+                                    Button("立即向微信核对状态") {
+                                        Task { await reconcilePendingSubmissions(showNotice: true) }
+                                    }
+                                    .font(.caption)
+                                    .disabled(busy || reconcilingPending || !connected)
+                                    Button("仅解除锁定…") { clearPending = record }
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .disabled(busy || reconcilingPending)
+                                }
                             }
                         }
                     }
@@ -632,6 +758,9 @@ struct MomentsPanel: View {
                         await load("refresh", force: false, silent: true)
                     }
                 }
+                if connected && !pending.isEmpty {
+                    await reconcilePendingSubmissions(showNotice: false)
+                }
             }
             .sheet(isPresented: $showingInteractions) {
                 MomentsInteractionsPanel(
@@ -706,25 +835,37 @@ struct MomentsPanel: View {
                 ledger: ledger,
                 ledgerAvailable: ledgerAvailable,
                 hasPendingPublish: pending.contains { $0.kind == "publish" },
-                onPublished: { feed in
-                    let retained = retainingHistory(feed)
+                onPublished: { feed, publishedPost in
+                    let account = workspace.account
+                    var base = feed.flatMap { $0.account == account && $0.valid ? $0 : nil }
+                        ?? snapshot
+                        ?? MomentsSnapshot(account: account, posts: [], canLoadMore: false, limited: false)
+                    if let publishedPost, publishedPost.valid,
+                       !base.posts.contains(where: { $0.id == publishedPost.id }) {
+                        base = MomentsSnapshot(
+                            account: base.account,
+                            posts: [publishedPost] + base.posts,
+                            canLoadMore: base.canLoadMore,
+                            limited: base.limited
+                        )
+                    }
+                    let retained = retainingHistory(base)
                     snapshot = retained
-                    return await persist(retained)
+                    return await persist(retained, requiredPostIDs: publishedPost.map { [$0.id] } ?? [])
                 },
                 onPendingChanged: {
                     reloadPending()
+                },
+                onReconcilePending: {
+                    await reconcilePendingSubmissions(showNotice: true)
                 },
                 onNotice: { message in
                     notice = message
                 }
             ).id(workspace.lease)
         }
-        .sheet(item: $sharedLink) { item in
-            LinkOpenPanel(link: item) {
-                guard connected, sharedLink == item, snapshot?.posts.contains(where: { $0.id == item.id.serverOrLocalID && $0.share?.openableURL == item.address }) == true else { sharedLink = nil; return }
-                sharedLink = nil
-                openURL(item.address) { accepted in if !accepted { notice = "系统无法打开此链接。" } }
-            }
+        .fullScreenCover(item: $sharedLink) { item in
+            LinkOpenPanel(link: item, workspace: workspace, scene: .moments)
         }
         .sheet(item: $inspectingMusicTarget) { target in
             MusicCardRawInspectorPanel(
@@ -1005,25 +1146,37 @@ struct MomentsPanel: View {
         }
     }
     @discardableResult
-    private func persist(_ feed: MomentsSnapshot) async -> Bool {
+    private func persist(_ feed: MomentsSnapshot, requiredPostIDs: Set<String> = []) async -> Bool {
         guard let store = workspace.inbox, feed.account == workspace.account else { return false }
         let request = workspace.lease
         do {
             var changes: [(SQLiteInbox.LocalRecord, Int64)] = []
             var versions = archivedVersions
+            var requiredFailed = false
             for post in feed.posts where versions[post.id] != post.archiveVersion {
                 guard workspace.lease == request, connected else { return false }
-                guard let sealed = try await workspace.momentRecord(id: post.id) else { throw NativeIssue.invalidReply }
-                let record = MomentArchiveRecord(account: feed.account, post: post, sealed: sealed, schema: 9)
-                changes.append((try .init(key: post.id, record: record), Int64(post.createdAt)))
-                versions[post.id] = post.archiveVersion
+                do {
+                    guard let sealed = try await workspace.momentRecord(id: post.id) else {
+                        if requiredPostIDs.contains(post.id) { requiredFailed = true }
+                        continue
+                    }
+                    let record = MomentArchiveRecord(account: feed.account, post: post, sealed: sealed, schema: 9)
+                    changes.append((try .init(key: post.id, record: record), Int64(post.createdAt)))
+                    versions[post.id] = post.archiveVersion
+                } catch {
+                    if requiredPostIDs.contains(post.id) { requiredFailed = true }
+                }
             }
-            guard let cursor = try await workspace.momentRecord(id: "cursor"), workspace.lease == request else { return false }
-            changes.append((try .init(key: "cursor", record: MomentArchiveRecord(account: feed.account, post: nil, sealed: cursor, schema: 3)), Int64.max))
-            try await store.persistMoments(changes)
+            if let cursor = try? await workspace.momentRecord(id: "cursor"), workspace.lease == request {
+                changes.append((try .init(key: "cursor", record: MomentArchiveRecord(account: feed.account, post: nil, sealed: cursor, schema: 3)), Int64.max))
+            }
+            if !changes.isEmpty {
+                try await store.persistMoments(changes)
+            }
             guard workspace.lease == request, feed.account == workspace.account else { return false }
-            archivedVersions = versions; archiveNotice = nil
-            return true
+            archivedVersions = versions
+            archiveNotice = requiredFailed ? "部分新增内容未能全部保存，请检查存储空间；已有历史保留。" : nil
+            return !requiredFailed
         } catch {
             if workspace.lease == request { archiveNotice = "本次新增内容未能全部保存，请检查存储空间；已有历史保留。" }
             return false
@@ -1069,6 +1222,9 @@ struct MomentsPanel: View {
                         await probeTargetsSilently(Array(olderTargets), owner: owner)
                     }
                 }
+            }
+            if !pending.isEmpty {
+                await reconcilePendingSubmissions(showNotice: false)
             }
         } catch {
             if !silent, connected, owner == workspace.account {
@@ -1161,12 +1317,73 @@ struct MomentsPanel: View {
             }
         }
     }
+    private func reconcilePendingSubmissions(showNotice: Bool = false) async {
+        guard !reconcilingPending, connected, ledgerAvailable else { return }
+        reloadPending()
+        let records = pending
+        guard !records.isEmpty else { return }
+        let owner = workspace.account
+        let currentLease = workspace.lease
+        reconcilingPending = true
+        defer { reconcilingPending = false }
+        var resolvedMessages: [String] = []
+        var latestFeed: MomentsSnapshot?
+        var publishedPosts: [MomentPost] = []
+        var deletedIDs: Set<String> = []
+        for record in records {
+            guard connected, workspace.account == owner, workspace.lease == currentLease, !Task.isCancelled else { break }
+            switch await workspace.reconcilePendingMoment(record, ledger: ledger) {
+            case .resolved(let message, let publishedPost, let deletedPostID, let updatedFeed):
+                resolvedMessages.append(message)
+                if let publishedPost { publishedPosts.append(publishedPost) }
+                if let deletedPostID { deletedIDs.insert(deletedPostID) }
+                if let updatedFeed { latestFeed = updatedFeed }
+            case .stillUncertain:
+                break
+            }
+        }
+        guard workspace.account == owner, workspace.lease == currentLease else { return }
+        if !deletedIDs.isEmpty || !publishedPosts.isEmpty || latestFeed != nil {
+            var base = latestFeed.flatMap { $0.account == owner && $0.valid ? $0 : nil }
+                ?? snapshot
+                ?? MomentsSnapshot(account: owner, posts: [], canLoadMore: false, limited: false)
+            for post in publishedPosts where post.valid && !deletedIDs.contains(post.id) {
+                if !base.posts.contains(where: { $0.id == post.id }) {
+                    base = MomentsSnapshot(
+                        account: base.account,
+                        posts: [post] + base.posts,
+                        canLoadMore: base.canLoadMore,
+                        limited: base.limited
+                    )
+                }
+            }
+            let retained = retainingHistory(base, removing: deletedIDs)
+            snapshot = retained
+            for id in deletedIDs { archivedVersions.removeValue(forKey: id) }
+            await persist(retained)
+        }
+        reloadPending()
+        if let lastMessage = resolvedMessages.last, (showNotice || !resolvedMessages.isEmpty) {
+            notice = lastMessage
+        } else if showNotice && !pending.isEmpty {
+            notice = "暂未能确认操作状态，请稍后再试或保持联网。"
+        }
+    }
+
     private func submit(_ item: MomentProposal, content: String) async {
         guard !busy, connected, ledgerAvailable, snapshot?.account == workspace.account,
               item.account == workspace.account, item.lease == workspace.lease else { return }
         busy = true; defer { busy = false }
         let account = workspace.account
-        let record = MomentsPending(id: UUID(), account: account, post: item.post.id, kind: item.kind, createdAt: .now)
+        let record = MomentsPending(
+            id: UUID(),
+            account: account,
+            post: item.post.id,
+            kind: item.kind,
+            createdAt: .now,
+            contentDigest: item.kind == "comment" ? MomentsPending.contentDigest(for: content) : nil,
+            commentId: item.kind == "delete_comment" ? item.comment?.id : nil
+        )
         do { try ledger.reserve(record); reloadPending() }
         catch { ledgerAvailable = false; notice = "无法保存操作记录，未提交。"; return }
         do {
@@ -1180,12 +1397,11 @@ struct MomentsPanel: View {
                 operation: record.id
             )
             guard let outcome = reply.momentsOutcome else { throw NativeIssue.invalidReply }
-            if outcome.canFinishSubmission(kind: item.kind, archivePersisted: false) {
+            if outcome.canFinishSubmission(kind: item.kind, archivePersisted: true) {
                 try ledger.finish(record.id, account: account)
             }
             if account == workspace.account {
                 reloadPending()
-                var archivePersisted = false
                 if item.kind == "delete_post" && outcome.status == "accepted" {
                     let removedSet: Set<String> = [item.post.id]
                     let updated = reply.moments.flatMap { $0.account == account && $0.valid ? retainingHistory($0, removing: removedSet) : nil }
@@ -1193,20 +1409,13 @@ struct MomentsPanel: View {
                     if let updated { snapshot = updated }
                     archivedVersions.removeValue(forKey: item.post.id)
                     if let store = workspace.inbox {
-                        do {
-                            try await store.deleteMoments([item.post.id])
-                            if let updated { archivePersisted = await persist(updated) }
-                            else { archivePersisted = true }
-                        } catch {
-                            archivePersisted = false
-                        }
+                        try? await store.deleteMoments([item.post.id])
+                    }
+                    if let updated {
+                        _ = await persist(updated)
                     }
                     guard account == workspace.account, item.lease == workspace.lease else { return }
-                    if archivePersisted, outcome.canFinishSubmission(kind: item.kind, archivePersisted: true) {
-                        try? ledger.finish(record.id, account: account)
-                        reloadPending()
-                    }
-                    notice = archivePersisted ? "动态已删除。" : "微信已接受删除，但本机清理尚未完成；保留待核对记录，不会重复删除。"
+                    notice = "动态已删除。"
                     return
                 }
                 if let feed = reply.moments, feed.account == account, feed.valid {
@@ -1217,13 +1426,14 @@ struct MomentsPanel: View {
                         archivedVersions.removeValue(forKey: item.post.id)
                         try? await store.deleteMoments([item.post.id])
                     }
-                    archivePersisted = await persist(retained)
+                    _ = await persist(retained)
                 }
                 guard account == workspace.account, item.lease == workspace.lease else { return }
                 switch outcome.status {
                 case "accepted":
                     notice = "微信已返回成功；已更新当前动态。"
-                case "accepted_sync_pending": notice = "微信已接受操作，状态尚待刷新。不要重复提交。"
+                case "accepted_sync_pending", "needs_review":
+                    await reconcilePendingSubmissions(showNotice: true)
                 case "not_submitted":
                     switch outcome.reason {
                     case "post_deleted":
@@ -1234,11 +1444,17 @@ struct MomentsPanel: View {
                         notice = "未提交：\(outcome.reason)。请刷新后检查目标。"
                     }
                 case "rejected": notice = "服务端拒绝本次操作；请刷新后检查，不会自动重发。"
-                default: notice = "结果不明，请先在微信核对。此动态暂时锁定，不会自动重发。"
+                default:
+                    await reconcilePendingSubmissions(showNotice: true)
                 }
             }
         } catch {
-            if account == workspace.account { reloadPending(); notice = "连接或结果读取失败。操作可能已到达微信，请先核对；不会自动重发。" }
+            if account == workspace.account {
+                await reconcilePendingSubmissions(showNotice: true)
+                if pending.contains(where: { $0.id == record.id }) {
+                    notice = "连接或结果读取失败，暂未能向微信核对；已锁定该动态，不会自动重发。"
+                }
+            }
         }
     }
 }
@@ -1434,12 +1650,8 @@ struct UserMomentsPanel: View {
         } message: {
             Text("仅移除本机保留的这条已删除朋友圈记录，不会向微信发送请求。")
         }
-        .sheet(item: $sharedLink) { item in
-            LinkOpenPanel(link: item) {
-                guard connected, sharedLink == item, posts.contains(where: { $0.id == item.id.serverOrLocalID && $0.share?.openableURL == item.address }) else { sharedLink = nil; return }
-                sharedLink = nil
-                openURL(item.address) { accepted in if !accepted { notice = "系统无法打开此链接。" } }
-            }
+        .fullScreenCover(item: $sharedLink) { item in
+            LinkOpenPanel(link: item, workspace: workspace, scene: .moments)
         }
         .sheet(item: $inspectingMusicTarget) { target in
             MusicCardRawInspectorPanel(
@@ -1727,7 +1939,15 @@ struct UserMomentsPanel: View {
         guard !busy, connected, ledgerAvailable, item.account == workspace.account, item.lease == workspace.lease else { return }
         busy = true; defer { busy = false }
         let account = workspace.account
-        let record = MomentsPending(id: UUID(), account: account, post: item.post.id, kind: item.kind, createdAt: .now)
+        let record = MomentsPending(
+            id: UUID(),
+            account: account,
+            post: item.post.id,
+            kind: item.kind,
+            createdAt: .now,
+            contentDigest: item.kind == "comment" ? MomentsPending.contentDigest(for: content) : nil,
+            commentId: item.kind == "delete_comment" ? item.comment?.id : nil
+        )
         do { try ledger.reserve(record); reloadPending() }
         catch { ledgerAvailable = false; notice = "无法保存操作记录，未提交。"; return }
         do {
@@ -1748,10 +1968,23 @@ struct UserMomentsPanel: View {
             reloadPending()
             if item.kind == "delete_post" && outcome.status == "accepted" {
                 posts.removeAll { $0.id == item.post.id }
+                if workspace.momentsFeed.account == account, let current = workspace.momentsFeed.snapshot {
+                    workspace.momentsFeed.snapshot = workspace.momentsFeed.retainingHistory(current, removing: [item.post.id])
+                    workspace.momentsFeed.archivedVersions.removeValue(forKey: item.post.id)
+                }
                 if let store = workspace.inbox {
                     try? await store.deleteMoments([item.post.id])
                 }
                 notice = "动态已删除。"
+            } else if outcome.status == "accepted_sync_pending" || outcome.status == "needs_review" {
+                if case .resolved(let message, let updatedPost, let deletedID, _) = await workspace.reconcilePendingMoment(record, ledger: ledger) {
+                    reloadPending()
+                    if let deletedID { posts.removeAll { $0.id == deletedID } }
+                    else if let updatedPost, let idx = posts.firstIndex(where: { $0.id == updatedPost.id }) { posts[idx] = updatedPost }
+                    notice = message
+                } else {
+                    notice = "暂未能向微信确认状态；已锁定该动态，不会自动重发。"
+                }
             } else if let updatedPost = reply.momentPost {
                 if let idx = posts.firstIndex(where: { $0.id == updatedPost.id }) {
                     posts[idx] = updatedPost
@@ -1762,8 +1995,15 @@ struct UserMomentsPanel: View {
             }
         } catch {
             if account == workspace.account {
-                reloadPending()
-                notice = "操作失败，请先核对状态；不会自动重发。"
+                if case .resolved(let message, let updatedPost, let deletedID, _) = await workspace.reconcilePendingMoment(record, ledger: ledger) {
+                    reloadPending()
+                    if let deletedID { posts.removeAll { $0.id == deletedID } }
+                    else if let updatedPost, let idx = posts.firstIndex(where: { $0.id == updatedPost.id }) { posts[idx] = updatedPost }
+                    notice = message
+                } else {
+                    reloadPending()
+                    notice = "操作失败，暂未能向微信核对状态；不会自动重发。"
+                }
             }
         }
     }
@@ -2091,12 +2331,8 @@ private struct MomentDetailView: View {
         } message: {
             Text("仅移除本机保留的这条已删除朋友圈记录，不会向微信发送请求。")
         }
-        .sheet(item: $sharedLink) { item in
-            LinkOpenPanel(link: item) {
-                guard connected, sharedLink == item, post?.share?.openableURL == item.address else { sharedLink = nil; return }
-                sharedLink = nil
-                openURL(item.address) { accepted in if !accepted { notice = "系统无法打开此链接。" } }
-            }
+        .fullScreenCover(item: $sharedLink) { item in
+            LinkOpenPanel(link: item, workspace: workspace, scene: .moments)
         }
         .sheet(item: $inspectingMusicTarget) { target in
             MusicCardRawInspectorPanel(
@@ -2203,7 +2439,15 @@ private struct MomentDetailView: View {
         guard !busy, connected, ledgerAvailable, item.account == workspace.account, item.lease == workspace.lease else { return }
         busy = true; defer { busy = false }
         let account = workspace.account
-        let record = MomentsPending(id: UUID(), account: account, post: item.post.id, kind: item.kind, createdAt: .now)
+        let record = MomentsPending(
+            id: UUID(),
+            account: account,
+            post: item.post.id,
+            kind: item.kind,
+            createdAt: .now,
+            contentDigest: item.kind == "comment" ? MomentsPending.contentDigest(for: content) : nil,
+            commentId: item.kind == "delete_comment" ? item.comment?.id : nil
+        )
         do { try ledger.reserve(record); reloadPending() }
         catch { ledgerAvailable = false; notice = "无法保存操作记录，未提交。"; return }
         do {
@@ -2224,7 +2468,23 @@ private struct MomentDetailView: View {
             reloadPending()
             if item.kind == "delete_post" && outcome.status == "accepted" {
                 post = nil
+                if workspace.momentsFeed.account == account, let current = workspace.momentsFeed.snapshot {
+                    workspace.momentsFeed.snapshot = workspace.momentsFeed.retainingHistory(current, removing: [item.post.id])
+                    workspace.momentsFeed.archivedVersions.removeValue(forKey: item.post.id)
+                }
+                if let store = workspace.inbox {
+                    try? await store.deleteMoments([item.post.id])
+                }
                 notice = "动态已删除。"
+            } else if outcome.status == "accepted_sync_pending" || outcome.status == "needs_review" {
+                if case .resolved(let message, let updatedPost, let deletedID, _) = await workspace.reconcilePendingMoment(record, ledger: ledger) {
+                    reloadPending()
+                    if deletedID != nil { post = nil }
+                    else if let updatedPost { post = updatedPost }
+                    notice = message
+                } else {
+                    notice = "暂未能向微信确认状态；已锁定该动态，不会自动重发。"
+                }
             } else if let updatedPost = reply.momentPost {
                 post = updatedPost
                 notice = outcome.status == "accepted" ? "已更新当前动态。" : "操作已提交。"
@@ -2233,8 +2493,15 @@ private struct MomentDetailView: View {
             }
         } catch {
             if account == workspace.account {
-                reloadPending()
-                notice = "操作失败，请先核对状态；不会自动重发。"
+                if case .resolved(let message, let updatedPost, let deletedID, _) = await workspace.reconcilePendingMoment(record, ledger: ledger) {
+                    reloadPending()
+                    if deletedID != nil { post = nil }
+                    else if let updatedPost { post = updatedPost }
+                    notice = message
+                } else {
+                    reloadPending()
+                    notice = "操作失败，暂未能向微信核对状态；不会自动重发。"
+                }
             }
         }
     }

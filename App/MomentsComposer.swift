@@ -165,8 +165,9 @@ struct MomentComposer: View {
     let ledger: MomentsSubmissionLedger
     let ledgerAvailable: Bool
     let hasPendingPublish: Bool
-    let onPublished: (MomentsSnapshot) async -> Bool
+    let onPublished: (MomentsSnapshot?, MomentPost?) async -> Bool
     let onPendingChanged: () -> Void
+    let onReconcilePending: () async -> Void
     let onNotice: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scene
@@ -485,7 +486,10 @@ struct MomentComposer: View {
             account: account,
             post: "publish:\(clientId)",
             kind: "publish",
-            createdAt: .now
+            createdAt: .now,
+            contentDigest: MomentsPending.contentDigest(for: draft.text),
+            mediaCount: draft.shareCard != nil ? 0 : draft.media.count,
+            hasShareCard: draft.shareCard != nil
         )
         do {
             try ledger.reserve(record)
@@ -504,30 +508,64 @@ struct MomentComposer: View {
             }
             guard workspace.account == account, workspace.lease == lease else { return }
             var archivePersisted = false
-            if let feed = reply.moments, feed.account == account, feed.valid {
-                archivePersisted = await onPublished(feed)
+            if reply.moments != nil || reply.momentPost != nil {
+                archivePersisted = await onPublished(reply.moments, reply.momentPost)
             }
             guard workspace.account == account, workspace.lease == lease else { return }
-            if outcome.status == "accepted", archivePersisted,
-               outcome.canFinishSubmission(archivePersisted: true) {
+            if outcome.status == "accepted" {
                 try? ledger.finish(operation, account: account)
                 onPendingChanged()
-            }
-            let message = outcome.userMessage(archivePersisted: archivePersisted)
-            if outcome.status == "accepted" {
+                let message = outcome.userMessage(archivePersisted: archivePersisted)
                 draft = MomentDraft()
                 onNotice(message)
                 dismiss()
-            } else {
-                issue = message
-                if outcome.status != "not_submitted" && outcome.status != "rejected" {
-                    onNotice(message)
+                return
+            }
+            if outcome.status == "accepted_sync_pending", let postId = outcome.postId {
+                try? ledger.updateExpectedPostId(operation, account: account, postId: postId)
+                onPendingChanged()
+            }
+            if outcome.status == "accepted_sync_pending" || outcome.status == "needs_review" {
+                await onReconcilePending()
+                guard workspace.account == account, workspace.lease == lease else { return }
+                let stillPending = (try? ledger.read().contains { $0.id == operation && $0.account == account }) ?? true
+                if !stillPending {
+                    let publishedMatched = workspace.momentsFeed.snapshot?.posts.contains {
+                        record.matchesPublishedPost($0, ownAccount: account)
+                    } ?? false
+                    if publishedMatched || outcome.status == "accepted_sync_pending" {
+                        draft = MomentDraft()
+                        dismiss()
+                        return
+                    }
+                    issue = "已向微信核对：该朋友圈未发出，已解除锁定（未自动重发）。"
+                    return
                 }
+            }
+            let message = outcome.userMessage(archivePersisted: archivePersisted)
+            issue = message
+            if outcome.status != "not_submitted" && outcome.status != "rejected" {
+                onNotice(message)
             }
         } catch {
             if workspace.account == account {
+                await onReconcilePending()
+                guard workspace.account == account, workspace.lease == lease else { return }
+                let stillPending = (try? ledger.read().contains { $0.id == operation && $0.account == account }) ?? true
+                if !stillPending {
+                    let publishedMatched = workspace.momentsFeed.snapshot?.posts.contains {
+                        record.matchesPublishedPost($0, ownAccount: account)
+                    } ?? false
+                    if publishedMatched {
+                        draft = MomentDraft()
+                        dismiss()
+                        return
+                    }
+                    issue = "已向微信核对：该朋友圈未发出，已解除锁定（未自动重发）。"
+                    return
+                }
                 onPendingChanged()
-                let message = "连接或结果读取失败。动态可能已提交到微信，请先核对；不会自动重发。"
+                let message = "连接或结果读取失败，暂未能联系微信核对；已锁定发布入口，不会自动重发。"
                 issue = message
                 onNotice(message)
             }

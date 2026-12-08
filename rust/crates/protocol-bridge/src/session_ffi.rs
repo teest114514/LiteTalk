@@ -709,6 +709,25 @@ enum Request {
     ContactLabels {
         generation: u64,
     },
+    #[serde(rename = "web_a8key")]
+    WebA8Key {
+        generation: u64,
+        url: String,
+        #[serde(default)]
+        scene: u32,
+        #[serde(default)]
+        reason: u32,
+        #[serde(default)]
+        friend_username: Option<String>,
+        #[serde(default)]
+        referer: Option<String>,
+        #[serde(default)]
+        cookie_base64: Option<String>,
+        #[serde(default)]
+        platform: Option<String>,
+        #[serde(default)]
+        language: Option<String>,
+    },
     SendPat {
         generation: u64,
         chat_username: String,
@@ -2478,6 +2497,7 @@ impl XMNativeSession {
                     | Request::MomentsPublish { .. }
                     | Request::MomentsForget { .. }
                     | Request::ContactLabels { .. }
+                    | Request::WebA8Key { .. }
                     | Request::OwnAccountNickname { .. }
                     | Request::ConversationContacts { .. }
                     | Request::DirectoryNames { .. }
@@ -4181,6 +4201,57 @@ impl XMNativeSession {
                     Ok(Ok(_)) => problem("cancelled"),
                     Ok(Err(error)) => session_problem(error),
                     Err(_) => problem("busy"),
+                }
+            }
+            Request::WebA8Key {
+                generation,
+                url,
+                scene,
+                reason,
+                friend_username,
+                referer,
+                cookie_base64,
+                platform,
+                language,
+            } => {
+                use base64::Engine as _;
+                let Some(scope) = self.foreground.permit(generation) else {
+                    return problem("cancelled");
+                };
+                let SessionState::Active(session) = &*state else {
+                    return problem("invalid_state");
+                };
+                let mut req = wechat_ext_compat::webview_a8key::WebA8KeyRequest::new(
+                    url, scene, reason,
+                );
+                req.friend_username = friend_username.filter(|v| !v.is_empty());
+                req.referer = referer.filter(|v| !v.is_empty());
+                if let Some(encoded) = cookie_base64.filter(|v| !v.is_empty()) {
+                    match base64::engine::general_purpose::STANDARD.decode(encoded) {
+                        Ok(bytes) => req.cookie = Some(bytes),
+                        Err(_) => return problem("invalid_request"),
+                    }
+                }
+                if let Some(language) = language {
+                    req.language = language;
+                }
+                let platform = platform.unwrap_or_else(|| "ios".to_owned());
+                match self.runtime.block_on(async {
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        session.resolve_web_a8key(
+                            req,
+                            platform,
+                            self.allowed.clone(),
+                            scope.clone(),
+                        ),
+                    )
+                    .await
+                }) {
+                    Ok(Ok(reply)) if self.is_allowed() && scope.load(Ordering::Acquire) => reply,
+                    Ok(Ok(_)) => problem("cancelled"),
+                    Ok(Err(error)) => session_problem(error),
+                    Err(_) => problem("timeout"),
                 }
             }
             Request::OwnAccountNickname { generation } => {
@@ -6043,33 +6114,56 @@ pub unsafe extern "C" fn xm_sticker_still_preview(input: *const u8, len: usize) 
 
 /// Read a verified media original from a known Saved item or added pack.
 /// # Safety
-/// Keep the control and handle live through the call. Free the reply once.
+/// Keep the control and handle live through the call, status writable and non-null trace storage writable for 256 bytes; free the reply once.
 #[no_mangle]
 pub unsafe extern "C" fn xm_session_library_sticker(
     handle: *const XMNativeSession,
     control: *const u8,
     len: usize,
+    status: *mut u8,
+    trace_out: *mut u8,
+    trace_len: usize,
 ) -> XMNativeReply {
-    let media = (|| {
-        let handle = unsafe { handle.as_ref() }?;
+    use crate::stickers::{ReadError, ReadTrace};
+    let trace = ReadTrace::default();
+    let result = (|| {
+        let handle = unsafe { handle.as_ref() }.ok_or(ReadError::Cancelled)?;
         if !handle.is_allowed() || tokio::runtime::Handle::try_current().is_ok() {
-            return None;
+            return Err(ReadError::Cancelled);
         }
-        let control = unsafe { checked_bytes(control, len, MAX_REQUEST) }?;
-        let asset = serde_json::from_slice::<crate::sticker_library::Asset>(control).ok()?;
+        let control =
+            unsafe { checked_bytes(control, len, MAX_REQUEST) }.ok_or(ReadError::NoSource)?;
+        let asset = serde_json::from_slice::<crate::sticker_library::Asset>(control)
+            .map_err(|_| ReadError::NoSource)?;
         let prepared = {
-            let state = handle.lock_operation_wait(Duration::from_secs(5))?;
+            let state = handle
+                .lock_operation_wait(Duration::from_secs(15))
+                .ok_or(ReadError::Busy)?;
             let SessionState::Active(session) = &*state else {
-                return None;
+                return Err(ReadError::Cancelled);
             };
-            session.prepare_library_asset(asset).ok()?
+            session
+                .prepare_library_asset(asset)
+                .map_err(|_| ReadError::NoSource)?
         };
         handle
             .runtime
-            .block_on(prepared.run(|| handle.is_allowed()))
-            .ok()
+            .block_on(prepared.run_traced(|| handle.is_allowed(), Some(&trace)))
     })();
-    raw_reply(media, crate::stickers::MAX_DOWNLOAD)
+    if !trace_out.is_null() && trace_len == crate::stickers::TRACE_BYTES {
+        trace.copy_into(unsafe { std::slice::from_raw_parts_mut(trace_out, trace_len) });
+    }
+    let result = result.and_then(|bytes| {
+        if (1..=crate::stickers::MAX_DOWNLOAD).contains(&bytes.len()) {
+            Ok(bytes)
+        } else {
+            Err(ReadError::Integrity)
+        }
+    });
+    if let Some(out) = unsafe { status.as_mut() } {
+        *out = result.as_ref().err().map_or(0, |error| *error as u8);
+    }
+    raw_reply(result.ok(), crate::stickers::MAX_DOWNLOAD)
 }
 
 /// Acquire and verify a scoped pack archive, or resume a retained locator.
@@ -6450,6 +6544,18 @@ pub unsafe extern "C" fn xm_session_free(handle: *mut XMNativeSession) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_web_a8key_action() {
+        let req = decode_control(
+            br#"{"action":"web_a8key","generation":1,"url":"https://mp.weixin.qq.com/s/abc","scene":1,"reason":0,"platform":"ios","friend_username":"wxid_a","cookie_base64":"AQID"}"#,
+        );
+        assert!(matches!(
+            req,
+            Some(Request::WebA8Key { generation: 1, scene: 1, ref url, .. })
+                if url == "https://mp.weixin.qq.com/s/abc"
+        ));
+    }
 
     #[test]
     fn decodes_sync_openim_contacts_action() {

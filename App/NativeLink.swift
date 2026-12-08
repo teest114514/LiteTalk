@@ -125,7 +125,7 @@ final class NativeLink: @unchecked Sendable {
         let operation: RustSession.FetchKind = switch kind {
         case .voice, .encodedVoice: .voice
         case .sticker: .sticker(traceBytes: DownloadDiagnostic.Attempt.bufferBytes)
-        case .librarySticker: .librarySticker
+        case .librarySticker: .librarySticker(traceBytes: DownloadDiagnostic.Attempt.bufferBytes)
         case .packArchive: .packArchive
         }
         do {

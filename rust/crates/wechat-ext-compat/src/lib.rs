@@ -19,6 +19,7 @@ pub mod peer_identity;
 pub mod status_notify_ext;
 pub mod still_image;
 pub mod upload_reconcile;
+pub mod webview_a8key;
 pub mod wxgf_ext;
 
 #[cfg(test)]

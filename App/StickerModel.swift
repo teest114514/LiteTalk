@@ -98,7 +98,7 @@ struct StickerReadFailure: Error {
 /// Not an archive: iOS can purge files. Recall disallows another download.
 struct VerifiedStickerCache: Sendable {
     static let maxFiles = 96
-    static let maxBytes = 32 * 1024 * 1024
+    static let maxBytes = 64 * 1024 * 1024
     static let maxAge: TimeInterval = 14 * 24 * 3600
 
     let root: URL
@@ -223,7 +223,7 @@ struct StickerFrames: @unchecked Sendable {
         return ends.firstIndex(where: { $0 > position }) ?? 0
     }
 
-    static let receiveLimit = 2 * 1024 * 1024
+    static let receiveLimit = 16 * 1024 * 1024
 
     static func decode(_ bytes: Data, onlyGIF: Bool, maxDisplayEdge: Int = 512) throws -> StickerFrames {
         guard !bytes.isEmpty, bytes.count <= receiveLimit,
@@ -234,7 +234,7 @@ struct StickerFrames: @unchecked Sendable {
               CGImageSourceGetStatus(source) == .statusComplete, (1...512).contains(maxDisplayEdge)
         else { throw StickerIssue.unsupported }
         let count = CGImageSourceGetCount(source)
-        guard (1...(onlyGIF ? 60 : 120)).contains(count) else { throw StickerIssue.unsupported }
+        guard (1...(onlyGIF ? 60 : 300)).contains(count) else { throw StickerIssue.unsupported }
         // Keep the retained decoded frames within the same mobile memory
         // budget even when the source has a larger canvas or more frames.
         let displayEdge = onlyGIF ? maxDisplayEdge :

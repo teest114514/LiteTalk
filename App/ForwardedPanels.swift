@@ -1,3 +1,4 @@
+import ChatCore
 import AVKit
 import SwiftUI
 
@@ -607,18 +608,19 @@ private struct ForwardedItemRow: View {
                 }
             }
         }
-        .alert("打开链接？", isPresented: Binding(get: { openLinkURL != nil }, set: { if !$0 { openLinkURL = nil } })) {
-            Button("打开") {
-                if let url = openLinkURL {
-                    #if os(iOS)
-                    UIApplication.shared.open(url)
-                    #endif
+        .fullScreenCover(item: Binding(get: { openLinkURL.map(ForwardedLinkTarget.init) },
+                                      set: { if $0 == nil { openLinkURL = nil } })) { target in
+            WeChatWebViewer(
+                initialURL: target.url,
+                accountID: workspace?.account,
+                accountDisplayName: workspace?.accountDisplayName,
+                resolver: workspace.map { workspace in
+                    { url, reason, referer, cookie in
+                        await workspace.resolveWeChatWebPage(url: url, scene: .directChat, reason: reason,
+                                                             referer: referer, cookieBase64: cookie)
+                    }
                 }
-                openLinkURL = nil
-            }
-            Button("取消", role: .cancel) { openLinkURL = nil }
-        } message: {
-            Text(openLinkURL?.absoluteString ?? "")
+            )
         }
     }
 
@@ -998,4 +1000,9 @@ private struct ForwardedItemRow: View {
             mediaError = "下载失败，请稍后重试"
         }
     }
+}
+
+private struct ForwardedLinkTarget: Identifiable, Equatable {
+    let url: URL
+    var id: String { url.absoluteString }
 }

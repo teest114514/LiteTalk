@@ -25,6 +25,7 @@ pub enum ExtensionService {
     Favorites,
     Payments,
     ContactLabels,
+    WebView,
 }
 
 impl ExtensionService {
@@ -35,6 +36,7 @@ impl ExtensionService {
             Self::Favorites => "Favorites service",
             Self::Payments => "Payments service",
             Self::ContactLabels => "Contact labels service",
+            Self::WebView => "WebView A8Key service",
         }
     }
 }

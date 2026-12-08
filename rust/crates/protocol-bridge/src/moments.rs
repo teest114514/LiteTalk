@@ -424,7 +424,8 @@ impl State {
     }
     pub fn update_post(&mut self, post: MomentPost) -> bool {
         let mut candidate = self.clone();
-        if let Ok(id) = post.id.parse::<u64>() {
+        let inserted_id = post.id.parse::<u64>().ok();
+        if let Some(id) = inserted_id {
             if candidate.user_posts.contains_key(&id) {
                 candidate.user_posts.insert(id, post.clone());
             }
@@ -434,7 +435,21 @@ impl State {
                 return true;
             }
         }
-        if !candidate.insert(post) || !candidate.fits() {
+        if !candidate.insert(post) {
+            return false;
+        }
+        while !candidate.fits() && candidate.posts.len() > 1 {
+            let evict_id = candidate
+                .posts
+                .keys()
+                .copied()
+                .find(|k| Some(*k) != inserted_id);
+            let Some(id) = evict_id else { break };
+            candidate.posts.remove(&id);
+            candidate.delete_accepted.remove(&id);
+            candidate.remote_deleted.remove(&id);
+        }
+        if !candidate.fits() {
             return false;
         }
         *self = candidate;

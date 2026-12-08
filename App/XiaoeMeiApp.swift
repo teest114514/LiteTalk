@@ -1687,13 +1687,14 @@ struct Avatar: View {
     }
 
     var body: some View {
+        let isSelf = workspace.map { !$0.account.isEmpty && chat.id.caseInsensitiveCompare($0.account) == .orderedSame } ?? false
         let identity = "\(workspace?.account ?? "")|\(room ?? "")|\(chat.id)"
-        let displayImage = (loaded?.identity == identity ? loaded?.image : nil)
-            ?? store.flatMap { workspace?.cachedAvatarInMemory(peer: chat.id, room: room, store: $0) }
+        let displayImage: UIImage? = isSelf ? nil : ((loaded?.identity == identity ? loaded?.image : nil)
+            ?? store.flatMap { workspace?.cachedAvatarInMemory(peer: chat.id, room: room, store: $0) })
         let shape = RoundedRectangle(cornerRadius: size * 0.29)
-        let taskKey = displayImage == nil
+        let taskKey = (!isSelf && displayImage == nil)
             ? "\(identity)|\(workspace?.avatarEpoch.uuidString ?? "off")"
-            : identity
+            : ""
         return Group {
             if let displayImage {
                 Image(uiImage: displayImage).resizable().scaledToFill()
@@ -1708,7 +1709,7 @@ struct Avatar: View {
             .clipShape(shape)
             .accessibilityHidden(true)
             .task(id: taskKey) {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !taskKey.isEmpty else { return }
                 if loaded?.identity != identity { loaded = nil }
                 if loaded == nil, let store, let workspace {
                     if let cached = workspace.cachedAvatarInMemory(peer: chat.id, room: room, store: store) {

@@ -1537,17 +1537,41 @@ struct AutomaticMediaCache {
         let copy: AutomaticMediaCopy
     }
     private(set) var entries: [Entry] = []
-    var bytes: UInt64 { entries.reduce(0) { $0 + $1.copy.storageBytes } }
+    private var bySlot: [AutomaticMediaItem.Slot: Entry] = [:]
+    private(set) var bytes: UInt64 = 0
 
-    mutating func retain(where keep: (AutomaticMediaItem) -> Bool) { entries.removeAll { !keep($0.item) || !$0.copy.ready } }
+    func entry(for slot: AutomaticMediaItem.Slot) -> Entry? {
+        bySlot[slot]
+    }
+
+    mutating func retain(where keep: (AutomaticMediaItem) -> Bool) {
+        entries.removeAll { !keep($0.item) || !$0.copy.ready }
+        bySlot.removeAll(keepingCapacity: true)
+        var total: UInt64 = 0
+        for entry in entries {
+            bySlot[entry.item.slot] = entry
+            total += entry.copy.storageBytes
+        }
+        bytes = total
+    }
 
     mutating func insert(_ item: AutomaticMediaItem, copy: AutomaticMediaCopy) {
         let stored = copy.storageBytes
         guard copy.matches(item.offer), (1...MediaDownloadPolicy.maxCacheBytes).contains(stored) else { return }
-        entries.removeAll { $0.item.slot == item.slot }
+        if let existing = bySlot.removeValue(forKey: item.slot) {
+            entries.removeAll { $0.item.slot == item.slot }
+            bytes &-= existing.copy.storageBytes
+        }
         while !entries.isEmpty && (entries.count >= MediaDownloadPolicy.maxCacheItems ||
-                bytes + stored > MediaDownloadPolicy.maxCacheBytes) { entries.removeFirst() }
-        entries.append(.init(item: item, copy: copy))
+                bytes + stored > MediaDownloadPolicy.maxCacheBytes) {
+            let removed = entries.removeFirst()
+            bySlot.removeValue(forKey: removed.item.slot)
+            bytes &-= removed.copy.storageBytes
+        }
+        let entry = Entry(item: item, copy: copy)
+        entries.append(entry)
+        bySlot[item.slot] = entry
+        bytes += stored
     }
 }
 

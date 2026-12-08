@@ -185,6 +185,7 @@ struct NativeReply: Decodable {
     let directory: DirectoryPage?
     let directoryNames: [ContactProfile]?
     let labels: [ContactLabel]?
+    let webA8Key: WeChatWebResolution?
     let contact: ContactProfile?
     let conversationContacts: [ContactProfile]?
     let roster: GroupRoster?
@@ -233,6 +234,7 @@ struct NativeReply: Decodable {
     private enum CodingKeys: String, CodingKey {
         case cloudFavoritesPage, cloudFavoriteTagIndex, cloudFavoriteDetail, cloudFavoriteWrite
         case momentsRecord, moments, momentsUserPage, momentsSync, momentPost, rawXML, momentDeleted, momentsOutcome, momentsPublishOutcome, momentsReadError, momentsMediaKind, momentsMediaError, verifiedFile, verifiedVideo, verifiedForwardStandard, verifiedPicture, verifiedTranscodedPicture, kind, error, account, pairedAccountHint, pairedProfile, pairingDiagnosticCode, connectionDiagnosticCode, ownNickname, qr, page, serverID, accepted, directory, directoryNames, labels, contact, roster, avatar, channelsCover, conversationContacts,
+             webA8Key,
              imagePreview, previewLimited, pictureMotion, mediaGroups, library, stickerServiceCode, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
              qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, pairingSeconds, lanState,
              privacyOutcome, contactRemoval, removalOutcome, groupCreation, groupManagement, groupQRCode, groupAnnouncement, saved,
@@ -728,7 +730,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     @ObservationIgnored var nextAutomaticMediaAfter: ContinuousClock.Instant?
     var automaticMediaCache = AutomaticMediaCache()
     #if os(iOS)
-    var mediaStills: [(key: MessageKey, packet: Data, image: CGImage)] = []
+    var mediaStills = MediaStillCache()
     #endif
     @ObservationIgnored var mediaSessionBudget = 64 * MediaDownloadPolicy.mib
     var mediaNetwork = MediaDownloadNetwork()

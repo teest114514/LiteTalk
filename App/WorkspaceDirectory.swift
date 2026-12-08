@@ -39,6 +39,15 @@ extension NativeWorkspace {
         return .init(key: .init(peer: peer, room: room), epoch: epoch)
     }
 
+    nonisolated private static func decodePreparedAvatar(_ pixels: Data) -> (image: UIImage, cost: Int)? {
+        guard let image = UIImage(data: pixels), let bitmap = image.cgImage,
+              let cost = ContactAvatarMemoryPolicy.cost(
+                width: bitmap.width, height: bitmap.height, bytesPerRow: bitmap.bytesPerRow
+              ) else { return nil }
+        let prepared = image.preparingForDisplay() ?? image
+        return (prepared, cost)
+    }
+
     private func decodeAvatar(_ pixels: Data) -> (image: UIImage, cost: Int)? {
         guard let image = UIImage(data: pixels), let bitmap = image.cgImage,
               let cost = ContactAvatarMemoryPolicy.cost(
@@ -65,13 +74,9 @@ extension NativeWorkspace {
         guard let diskCache = avatarDiskCache else { return nil }
         let loaded = await Task.detached(priority: .utility) { () -> (image: UIImage, cost: Int, refreshAfter: TimeInterval)? in
             guard let stored = diskCache.read(key),
-                  let image = UIImage(data: stored.pixels),
-                  let bitmap = image.cgImage,
-                  let cost = ContactAvatarMemoryPolicy.cost(
-                    width: bitmap.width, height: bitmap.height, bytesPerRow: bitmap.bytesPerRow
-                  ) else { return nil }
+                  let decoded = Self.decodePreparedAvatar(stored.pixels) else { return nil }
             diskCache.recordUse(key)
-            return (image, cost, stored.refreshAfter)
+            return (decoded.image, decoded.cost, stored.refreshAfter)
         }.value
         guard let loaded else { return nil }
         avatarCache.put(loaded.image, for: key, at: .now, lifetime: .seconds(max(60, loaded.refreshAfter)), cost: loaded.cost)
@@ -130,8 +135,11 @@ extension NativeWorkspace {
         let reply = try? await owner.call(command)
         guard receiving(owner, lease, generation), currentAvatar() else { return (nil, retry) }
         if let reply, !acceptsRead(reply, owner: owner, request: lease) { return (nil, retry) }
-        if reply?.kind == "avatar_preview", let verified = reply?.avatar, verified.matches(key),
-           let decoded = decodeAvatar(verified.pixels) {
+        if reply?.kind == "avatar_preview", let verified = reply?.avatar, verified.matches(key) {
+            let decoded = await Task.detached(priority: .utility) {
+                Self.decodePreparedAvatar(verified.pixels)
+            }.value
+            guard receiving(owner, lease, generation), currentAvatar(), let decoded else { return (nil, retry) }
             try? avatarDiskCache?.write(verified.pixels, for: key)
             let refresh: Duration = .seconds(key.room == nil ? ContactAvatarDiskCache.refreshInterval : 900)
             avatarCache.put(decoded.image, for: key, at: .now, lifetime: refresh, cost: decoded.cost)
@@ -140,8 +148,14 @@ extension NativeWorkspace {
         // Keep showing a cached thumbnail during transient failures.
         let temporary = reply == nil || reply?.error == "busy" || reply?.error == "transport_unavailable"
         let delay = temporary ? ContactAvatarDiskCache.temporaryRetryInterval : retry
-        let stale = avatarDiskCache?.read(key).flatMap { decodeAvatar($0.pixels) }
-        if stale != nil { avatarDiskCache?.recordUse(key) }
+        let diskCache = avatarDiskCache
+        let stale = await Task.detached(priority: .utility) { () -> (image: UIImage, cost: Int)? in
+            guard let stored = diskCache?.read(key),
+                  let decoded = Self.decodePreparedAvatar(stored.pixels) else { return nil }
+            diskCache?.recordUse(key)
+            return decoded
+        }.value
+        guard currentAvatar() else { return (nil, delay) }
         avatarCache.put(stale?.image, for: key, at: .now, lifetime: delay, cost: stale?.cost ?? 0)
         return (stale?.image, delay)
     }
@@ -1096,5 +1110,33 @@ extension NativeWorkspace {
         } catch {
             return .failure(.init(message: error.localizedDescription))
         }
+    }
+}
+
+extension NativeWorkspace {
+    /// Ask WeChat to authorize a web address for this account. Returns nil when the account is not
+    /// connected or the request failed; the caller then loads the address without account identity.
+    func resolveWeChatWebPage(url: URL, scene: WeChatWebScene, reason: UInt32 = 0, peerID: String? = nil,
+                              referer: URL? = nil, cookieBase64: String? = nil) async -> WeChatWebResolution? {
+        guard !Task.isCancelled, phase == .connected, appInForeground, let owner = link,
+              receptionGeneration != 0 else { return nil }
+        let request = lease, generation = receptionGeneration
+        guard receiving(owner, request, generation) else { return nil }
+        #if os(iOS)
+        let platform = "ios"
+        #else
+        let platform = "macos"
+        #endif
+        var payload: [String: Any] = [
+            "action": "web_a8key", "generation": generation, "url": url.absoluteString,
+            "scene": scene.rawValue, "reason": reason, "platform": platform, "language": "zh_CN",
+        ]
+        if let peerID, !peerID.isEmpty { payload["friend_username"] = peerID }
+        if let referer { payload["referer"] = referer.absoluteString }
+        if let cookieBase64, !cookieBase64.isEmpty { payload["cookie_base64"] = cookieBase64 }
+        guard let reply = try? await owner.call(payload), receiving(owner, request, generation),
+              acceptsRead(reply, owner: owner, request: request),
+              reply.kind == "web_a8key" else { return nil }
+        return reply.webA8Key
     }
 }

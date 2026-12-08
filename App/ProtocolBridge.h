@@ -122,7 +122,7 @@ XMNativeReply xm_session_fetch_sticker(const XMNativeSession *session, const uin
                                       const XMFileTransfer *transfer, uint8_t *status,
                                       uint8_t *trace, size_t trace_len);
 XMNativeReply xm_sticker_still_preview(const uint8_t *input, size_t len);
-XMNativeReply xm_session_library_sticker(const XMNativeSession *session, const uint8_t *input, size_t len);
+XMNativeReply xm_session_library_sticker(const XMNativeSession *session, const uint8_t *input, size_t len, uint8_t *status, uint8_t *trace, size_t trace_len);
 XMNativeReply xm_session_download_sticker_pack(const XMNativeSession *session, const uint8_t *input, size_t len);
 XMNativeReply xm_make_sticker(const uint8_t *options, size_t options_len,
                                const uint8_t *source, size_t source_len);

@@ -291,6 +291,19 @@ fn post_readback_update_does_not_move_paging_cursor_and_refuses_oversized_view()
 }
 
 #[test]
+fn update_post_evicts_oldest_when_at_capacity() {
+    let mut state = State::default();
+    for id in 1..=(MAX_POSTS as u64) {
+        assert!(state.insert(post(id)));
+    }
+    assert_eq!(state.posts.len(), MAX_POSTS);
+    assert!(state.update_post(post(MAX_POSTS as u64 + 1)));
+    assert_eq!(state.posts.len(), MAX_POSTS);
+    assert!(!state.posts.contains_key(&1));
+    assert!(state.posts.contains_key(&(MAX_POSTS as u64 + 1)));
+}
+
+#[test]
 fn intent_requires_current_account_snapshot_canonical_ids_and_single_attempt() {
     let mut state = loaded();
     let request = intent("comment");

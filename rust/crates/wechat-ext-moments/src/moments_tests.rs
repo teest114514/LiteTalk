@@ -315,11 +315,19 @@ fn operation_ack_checks_packed_unpacked_counts_and_signed_errors() {
     ] {
         decode_operation(&response).unwrap();
     }
+    let rejected = success(&[p::uint(2, 1), p::int32(3, -1)]);
+    let err = decode_operation(&rejected).unwrap_err();
+    assert_eq!(
+        wechat_ext_rpc::ExtensionServiceRejected::find(&err),
+        Some(wechat_ext_rpc::ExtensionServiceRejected::new(
+            wechat_ext_rpc::ExtensionService::Moments,
+            -1
+        ))
+    );
     for response in [
         success(&[]),
         success(&[p::uint(2, 1)]),
         success(&[p::uint(2, 0), p::uint(3, 0)]),
-        success(&[p::uint(2, 1), p::int32(3, -1)]),
         success(&[p::uint(2, 1), p::bytes(3, &[0x80])]),
         success(&[p::uint(2, 2), p::bytes(3, &[0, 0])]),
     ] {

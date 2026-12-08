@@ -92,7 +92,7 @@ private enum MomentsChecks {
 
         for status in ["accepted", "accepted_sync_pending", "needs_review", "not_submitted", "rejected"] {
             let outcome = MomentsOutcome(operation: "fixture", post: post.id, status: status, reason: "fixture")
-            check(outcome.canFinishSubmission(kind: "delete_post", archivePersisted: false) == ["not_submitted", "rejected"].contains(status))
+            check(outcome.canFinishSubmission(kind: "delete_post", archivePersisted: false) == ["accepted", "not_submitted", "rejected"].contains(status))
             check(outcome.canFinishSubmission(kind: "delete_post", archivePersisted: true) == ["accepted", "not_submitted", "rejected"].contains(status))
             check(outcome.canFinishSubmission(kind: "comment", archivePersisted: false) == ["accepted", "not_submitted", "rejected"].contains(status))
         }
@@ -129,7 +129,7 @@ private enum MomentsChecks {
         for (status, expectedNoArchive, expectedArchived) in [
             ("not_submitted", true, true),
             ("rejected", true, true),
-            ("accepted", false, true),
+            ("accepted", true, true),
             ("accepted_sync_pending", false, false),
             ("needs_review", false, false),
         ] {
@@ -161,9 +161,19 @@ private enum MomentsChecks {
         check(try MomentsSubmissionLedger(url: url).read().contains { $0.id == deleting.id && $0.kind == "delete_post" })
         fails { try ledger.reserve(.init(id: UUID(), account: "fixture_self", post: post.id, kind: "comment", createdAt: .now)) }
         try ledger.finish(deleting.id, account: "fixture_self")
-        let publishing = MomentsPending(id: UUID(), account: "fixture_self", post: "publish:0123456789abcdef0123456789abcdef", kind: "publish", createdAt: .now)
+        let publishing = MomentsPending(
+            id: UUID(),
+            account: "fixture_self",
+            post: "publish:0123456789abcdef0123456789abcdef",
+            kind: "publish",
+            createdAt: .now,
+            contentDigest: MomentsPending.contentDigest(for: "测试动态"),
+            mediaCount: 0,
+            hasShareCard: false
+        )
         try ledger.reserve(publishing)
-        check(try MomentsSubmissionLedger(url: url).read().contains { $0.id == publishing.id && $0.kind == "publish" })
+        try ledger.updateExpectedPostId(publishing.id, account: "fixture_self", postId: "4242")
+        check(try ledger.read().contains { $0.id == publishing.id && $0.kind == "publish" && $0.expectedPostId == "4242" })
         // Concurrent publish for same account must be rejected until resolved.
         fails { try ledger.reserve(.init(id: UUID(), account: "fixture_self", post: "publish:fedcba9876543210fedcba9876543210", kind: "publish", createdAt: .now)) }
         // Malformed publish post token must be rejected.
@@ -171,6 +181,18 @@ private enum MomentsChecks {
         try ledger.finish(publishing.id, account: "fixture_self")
         let persisted=String(decoding:try Data(contentsOf:url),as:UTF8.self)
         precondition(!persisted.contains("content") && !persisted.contains("测试动态") && !persisted.contains("普通评论"))
+        // Verify publish matching & legacy JSON decoding without optional fields.
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let ownPublished = MomentPost(id: "5001", publisher: "fixture_self", nickname: "me", createdAt: 1_700_000_005, content: "测试动态", mediaCount: 0, media: [], mediaIssue: nil, share: nil, liked: false, likeCount: 0, commentCount: 0, likes: [], comments: [], version: String(repeating: "a", count: 64))
+        let fingerprinted = MomentsPending(id: UUID(), account: "fixture_self", post: "publish:0123456789abcdef0123456789abcdef", kind: "publish", createdAt: now, contentDigest: MomentsPending.contentDigest(for: "测试动态"), mediaCount: 0, hasShareCard: false)
+        check(fingerprinted.matchesPublishedPost(ownPublished, ownAccount: "fixture_self"))
+        let wrongContent = MomentsPending(id: UUID(), account: "fixture_self", post: "publish:0123456789abcdef0123456789abcdef", kind: "publish", createdAt: now, contentDigest: MomentsPending.contentDigest(for: "另一条"), mediaCount: 0, hasShareCard: false)
+        check(!wrongContent.matchesPublishedPost(ownPublished, ownAccount: "fixture_self"))
+        let legacyJSON = #"[{"id":"00000000-0000-0000-0000-000000000001","account":"fixture_self","post":"publish:0123456789abcdef0123456789abcdef","kind":"publish","createdAt":721728000}]"#
+        let decodedLegacy = try JSONDecoder().decode([MomentsPending].self, from: Data(legacyJSON.utf8))
+        check(decodedLegacy.count == 1 && decodedLegacy[0].expectedPostId == nil)
+        check(fingerprinted.pageCoversSubmissionWindow(posts: [], canLoadMore: true, now: now.addingTimeInterval(20)))
+        check(!fingerprinted.pageCoversSubmissionWindow(posts: [], canLoadMore: true, now: now.addingTimeInterval(5)))
         for (post,kind) in [("01","like"),("0","like"),("1","reply")] {
             fails { try ledger.reserve(.init(id:UUID(),account:"fixture_self",post:post,kind:kind,createdAt:.now)) }
         }

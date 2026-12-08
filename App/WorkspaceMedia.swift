@@ -11,6 +11,44 @@ import UIKit
 import UserNotifications
 #endif
 
+#if os(iOS)
+struct MediaStillCache {
+    private var order: [MessageKey] = []
+    private var byKey: [MessageKey: (packet: Data, image: CGImage)] = [:]
+
+    func image(for key: MessageKey, packet: Data) -> CGImage? {
+        guard let hit = byKey[key], hit.packet == packet else { return nil }
+        return hit.image
+    }
+
+    mutating func set(_ image: CGImage, for key: MessageKey, packet: Data) {
+        if byKey[key] != nil {
+            order.removeAll { $0 == key }
+        } else if order.count >= MediaDownloadPolicy.maxCacheItems {
+            let evicted = order.removeFirst()
+            byKey.removeValue(forKey: evicted)
+        }
+        order.append(key)
+        byKey[key] = (packet, image)
+    }
+
+    mutating func removeAll() {
+        order.removeAll()
+        byKey.removeAll()
+    }
+
+    mutating func removeAll(threadID: String) {
+        order.removeAll { key in
+            if key.threadID == threadID {
+                byKey.removeValue(forKey: key)
+                return true
+            }
+            return false
+        }
+    }
+}
+#endif
+
 enum AutomaticMediaDownlink {
     @TaskLocal static var signal: FileTransferSignal?
 }
@@ -317,7 +355,7 @@ extension NativeWorkspace {
         automaticMediaQueue = .init()
         automaticMediaCache = .init()
         #if os(iOS)
-        mediaStills = []
+        mediaStills.removeAll()
         #endif
         automaticMediaCachedBytes = 0
         automaticMediaActivity = .init()
@@ -1146,13 +1184,11 @@ extension NativeWorkspace {
     func cachedVideoPoster(_ key: MessageKey, in store: DemoStore, cachedOnly: Bool = false) -> CGImage? {
         guard inbox === store, phase == .connected, appInForeground, let packet = store.video(for: key, cachedOnly: cachedOnly)?.protectedPacket
         else { return nil }
-        return mediaStills.first { $0.key == key && $0.packet == packet }?.image
+        return mediaStills.image(for: key, packet: packet)
     }
 
     private func rememberMediaStill(_ image: CGImage, key: MessageKey, packet: Data) {
-        mediaStills.removeAll { $0.key == key }
-        if mediaStills.count >= MediaDownloadPolicy.maxCacheItems { mediaStills.removeFirst() }
-        mediaStills.append((key, packet, image))
+        mediaStills.set(image, for: key, packet: packet)
     }
 
     func publishCachedVideo(_ movie: StagedVideo, key: MessageKey, kind: VideoKind, permits: () -> Bool = { true }) async {
@@ -1244,7 +1280,7 @@ extension NativeWorkspace {
             }
         }
         guard phase == .connected, appInForeground, let packet = store.picture(for: key, cachedOnly: cachedOnly)?.protectedPacket,
-              let still = mediaStills.first(where: { $0.key == key && $0.packet == packet })?.image else { return nil }
+              let still = mediaStills.image(for: key, packet: packet) else { return nil }
         return (.init(images: [still], ends: [], cycles: nil, limited: false), true)
     }
 
@@ -1338,8 +1374,10 @@ extension NativeWorkspace {
     private func cachedMedia(_ key: MessageKey, kind: AutomaticMediaItem.Slot.Kind, cachedOnly: Bool = false) -> AutomaticMediaCache.Entry? {
         guard phase == .connected, appInForeground, let inbox else { return nil }
         let slot = AutomaticMediaItem.Slot(key: key, kind: kind)
-        return automaticMediaCache.entries.first { $0.item.slot == slot &&
-            stillOffers($0.item, inbox: inbox, cachedOnly: cachedOnly) && $0.copy.ready }
+        guard let entry = automaticMediaCache.entry(for: slot),
+              stillOffers(entry.item, inbox: inbox, cachedOnly: cachedOnly),
+              entry.copy.ready else { return nil }
+        return entry
     }
     func previewPicture(_ key: MessageKey, using variant: PictureVariant, reservation: UInt64? = nil,
                         quoted: Bool = false, allowConcurrent: Bool = false, permits: () -> Bool = { true }) async throws -> PicturePresentation {
@@ -1761,7 +1799,7 @@ extension NativeWorkspace {
         _ = automaticMediaActivity.retain { $0.key.threadID != thread }
         automaticMediaCache.retain { $0.key.threadID != thread }
         automaticMediaCachedBytes = automaticMediaCache.bytes
-        mediaStills.removeAll { $0.key.threadID == thread }
+        mediaStills.removeAll(threadID: thread)
         manualDownloadJournal.removeMessages(keys)
         try await AccountMediaCache.shared.removePrivateCopies(account: account, keys: keys)
         if let stickerCache = try? VerifiedStickerCache.appCache(account: account) {

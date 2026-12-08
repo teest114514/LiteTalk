@@ -240,6 +240,7 @@ struct SavedStickerSource {
     aes_key: Option<String>,
     extern_url: Option<String>,
     extern_md5: Option<String>,
+    product_id: Option<String>,
 }
 
 impl SavedStickerSource {
@@ -266,11 +267,15 @@ impl SavedStickerSource {
             extern_md5: field_str(9)
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| valid_digest(s)),
+            product_id: field_str(7)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| valid_product(s) && s != BUILTIN),
         };
         (source.original_url.is_some()
             || source.extern_url.is_some()
             || (source.encrypted_url.is_some() && source.aes_key.is_some())
-            || source.thumbnail_url.is_some())
+            || source.thumbnail_url.is_some()
+            || source.product_id.is_some())
         .then_some(source)
     }
 }
@@ -597,6 +602,54 @@ where
     Err(anyhow!("Saved list exceeds mobile read budget"))
 }
 
+async fn preload_saved_metadata<P>(
+    client: &NativeClient,
+    saved: &mut Saved,
+    prior: Option<&HashMap<String, SavedStickerSource>>,
+    permit: &P,
+) where
+    P: Fn() -> bool,
+{
+    if let Some(prior_urls) = prior {
+        for id in &saved.order {
+            if let Some(src) = prior_urls.get(id) {
+                if saved.urls.len() < ITEM_LIMIT {
+                    saved.urls.entry(id.clone()).or_insert_with(|| src.clone());
+                }
+            }
+        }
+    }
+    let missing: Vec<String> = saved
+        .order
+        .iter()
+        .filter(|id| !saved.urls.contains_key(*id))
+        .take(ITEM_LIMIT)
+        .cloned()
+        .collect();
+    for batch in missing.chunks(100) {
+        if !permit() {
+            break;
+        }
+        let Ok(req) = wechat_protocol::custom_stickers::custom_sticker_metadata_request(batch)
+        else {
+            continue;
+        };
+        if let Ok(Ok(raw)) =
+            tokio::time::timeout(Duration::from_secs(15), client.custom_stickers_raw(&req)).await
+        {
+            if let Ok(page) = wechat_protocol::custom_stickers::decode_custom_stickers(&raw) {
+                for row in page.metadata {
+                    if let Some(source) = SavedStickerSource::from_meta(&row) {
+                        if saved.urls.len() < ITEM_LIMIT {
+                            saved.urls.insert(row.id, source);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn read_added(client: &NativeClient, permit: &impl Fn() -> bool) -> Result<Packs> {
     let mut packs = Packs::default();
     let mut cursor = vec![];
@@ -675,7 +728,14 @@ impl Library {
         fresh(&permit)?;
         match action {
             Command::Reconcile {} => {
-                let saved = read_saved(client, &permit).await?;
+                let mut saved = read_saved(client, &permit).await?;
+                preload_saved_metadata(
+                    client,
+                    &mut saved,
+                    self.saved.as_ref().map(|s| &s.urls),
+                    &permit,
+                )
+                .await;
                 let added = read_added(client, &permit).await?;
                 fresh(&permit)?;
                 let mut result = added.projection(true, true, now);
@@ -686,7 +746,14 @@ impl Library {
                 Ok(result)
             }
             Command::Saved {} => {
-                let snapshot = read_saved(client, &permit).await?;
+                let mut snapshot = read_saved(client, &permit).await?;
+                preload_saved_metadata(
+                    client,
+                    &mut snapshot,
+                    self.saved.as_ref().map(|s| &s.urls),
+                    &permit,
+                )
+                .await;
                 let result = snapshot.projection();
                 self.saved = Some(snapshot);
                 Ok(result)
@@ -1366,13 +1433,22 @@ impl Library {
             .as_ref()
             .ok_or_else(|| anyhow!("Saved list unavailable"))?;
         ensure!(list.order.contains(&item.id), "Unknown Saved sticker");
-        if let Some(cached_source) = list.urls.get(&item.id) {
-            if let Some(media) =
-                try_download_saved_source(cached_source, &item.id, &http, &permit).await?
+        let cached_source = list.urls.get(&item.id);
+        let fence: stickers::StickerReadFence = Arc::new(|| true);
+        let err = if let Some(source) = cached_source {
+            match stickers::with_legacy_http_scope(
+                fence.clone(),
+                true,
+                try_download_saved_source_traced(source, &item.id, &http, &permit, None),
+            )
+            .await
             {
-                return Ok(media);
+                Ok(media) => return Ok(media),
+                Err(e) => e,
             }
-        }
+        } else {
+            stickers::ReadError::NoSource
+        };
         let req = wechat_protocol::custom_stickers::custom_sticker_metadata_request(
             std::slice::from_ref(&item.id),
         )?;
@@ -1383,11 +1459,43 @@ impl Library {
             .metadata
             .iter()
             .find(|m| m.id == item.id)
-            .and_then(SavedStickerSource::from_meta)
-            .ok_or_else(|| anyhow!("Sticker source unavailable"))?;
-        try_download_saved_source(&fresh_source, &item.id, &http, &permit)
+            .and_then(SavedStickerSource::from_meta);
+        let mut combined_err = err;
+        if let Some(ref source) = fresh_source {
+            match stickers::with_legacy_http_scope(
+                fence.clone(),
+                true,
+                try_download_saved_source_traced(source, &item.id, &http, &permit, None),
+            )
+            .await
+            {
+                Ok(media) => return Ok(media),
+                Err(e) => combined_err = combined_err.combine(e),
+            }
+        }
+        if let Some(product_id) = fresh_source
+            .as_ref()
+            .and_then(|s| s.product_id.as_deref())
+            .or_else(|| cached_source.and_then(|s| s.product_id.as_deref()))
+        {
+            if let Some(media) = stickers::with_legacy_http_scope(
+                fence,
+                true,
+                try_download_pack_fallback(
+                    client,
+                    product_id,
+                    &item.id,
+                    &http,
+                    &permit,
+                    None,
+                ),
+            )
             .await?
-            .ok_or_else(|| anyhow!("Sticker source unavailable"))
+            {
+                return Ok(media);
+            }
+        }
+        Err(anyhow!("Sticker source unavailable ({combined_err})"))
     }
 }
 
@@ -1412,150 +1520,419 @@ enum PreparedLibraryAssetKind {
 }
 
 impl PreparedLibraryAsset {
-    pub(crate) async fn run(self, permit: impl Fn() -> bool) -> Result<Vec<u8>> {
-        let lease = self.client.account_lease()?;
-        let current = || lease.current() && permit();
-        fresh(&current)?;
+    #[allow(dead_code)]
+    pub(crate) async fn run(
+        self,
+        permit: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Vec<u8>> {
+        self.run_traced(permit, None)
+            .await
+            .map_err(|err| anyhow!("{err}"))
+    }
+
+    pub(crate) async fn run_traced(
+        self,
+        permit: impl Fn() -> bool + Send + Sync + 'static,
+        trace: Option<&stickers::ReadTrace>,
+    ) -> Result<Vec<u8>, stickers::ReadError> {
+        let lease = self
+            .client
+            .account_lease()
+            .map_err(|_| stickers::ReadError::Cancelled)?;
+        let permit = Arc::new(permit);
+        let fence_permit = permit.clone();
+        let fence: stickers::StickerReadFence =
+            Arc::new(move || lease.current() && fence_permit());
+        let current = || fence();
+        if !current() {
+            return Err(stickers::ReadError::Cancelled);
+        }
+        let client = self.client;
+        let transport = self.transport;
+        let kind = self.kind;
         let http = stickers::BoundedRead {
-            inner: &*self.transport.http,
+            inner: &*transport.http,
             exact_length: stickers::MAX_WIRE_DOWNLOAD,
         };
-        match self.kind {
-            PreparedLibraryAssetKind::PackIcon { url } => {
-                let media = download_plain_sticker_bytes(&url, &http, &current).await?;
-                fresh(&current)?;
-                ensure!(
-                    stickers::valid_image(&media, false),
-                    "Unsupported sticker icon"
-                );
-                Ok(media)
-            }
-            PreparedLibraryAssetKind::PackItem { id, url } => {
-                let (media, _) = tokio::time::timeout(
-                    Duration::from_secs(23),
-                    fetch_ios_sticker_original_async(&url, &id, &http, |_, _| fresh(&current)),
-                )
-                .await??;
-                fresh(&current)?;
-                ensure!(
-                    stickers::valid_image(&media, false),
-                    "Unsupported sticker media"
-                );
-                Ok(media)
-            }
-            PreparedLibraryAssetKind::Saved { id, cached_source } => {
-                if let Some(source) = cached_source.as_ref() {
-                    if let Some(media) =
-                        try_download_saved_source(source, &id, &http, &current).await?
-                    {
-                        return Ok(media);
+        stickers::with_legacy_http_scope(fence.clone(), true, async move {
+            match kind {
+                PreparedLibraryAssetKind::PackIcon { url } => {
+                    let traced = stickers::TraceHttp {
+                        inner: &http,
+                        trace,
+                        route: 4,
+                    };
+                    let media = download_plain_sticker_bytes(&url, &traced, &current).await?;
+                    if !current() {
+                        return Err(stickers::ReadError::Cancelled);
                     }
+                    if !valid_library_sticker_bytes(&media) {
+                        if let Some(t) = trace {
+                            t.result(4, stickers::TraceStage::Format, stickers::TraceCause::Unsupported);
+                        }
+                        return Err(stickers::ReadError::Format);
+                    }
+                    Ok(media)
                 }
-                let req = wechat_protocol::custom_stickers::custom_sticker_metadata_request(
-                    std::slice::from_ref(&id),
-                )?;
-                let raw = self.client.custom_stickers_raw(&req).await?;
-                let page = wechat_protocol::custom_stickers::decode_custom_stickers(&raw)?;
-                fresh(&current)?;
-                let fresh_source = page
-                    .metadata
-                    .iter()
-                    .find(|m| m.id == id)
-                    .and_then(SavedStickerSource::from_meta)
-                    .ok_or_else(|| anyhow!("Sticker source unavailable"))?;
-                try_download_saved_source(&fresh_source, &id, &http, &current)
-                    .await?
-                    .ok_or_else(|| anyhow!("Sticker source unavailable"))
+                PreparedLibraryAssetKind::PackItem { id, url } => {
+                    let traced = stickers::TraceHttp {
+                        inner: &http,
+                        trace,
+                        route: 1,
+                    };
+                    let (media, _) = tokio::time::timeout(
+                        Duration::from_secs(23),
+                        fetch_ios_sticker_original_async(&url, &id, &traced, |_, _| fresh(&current)),
+                    )
+                    .await
+                    .map_err(|_| stickers::ReadError::Timeout)?
+                    .map_err(|err| classify_fetch_error(&err))?;
+                    if !current() {
+                        return Err(stickers::ReadError::Cancelled);
+                    }
+                    if !valid_library_sticker_bytes(&media) {
+                        if let Some(t) = trace {
+                            t.result(1, stickers::TraceStage::Format, stickers::TraceCause::Unsupported);
+                        }
+                        return Err(stickers::ReadError::Format);
+                    }
+                    Ok(media)
+                }
+                PreparedLibraryAssetKind::Saved { id, cached_source } => {
+                    let mut combined = stickers::ReadError::NoSource;
+                    if let Some(source) = cached_source.as_ref() {
+                        match try_download_saved_source_traced(
+                            source,
+                            &id,
+                            &http,
+                            &current,
+                            trace,
+                        )
+                        .await
+                        {
+                            Ok(media) => return Ok(media),
+                            Err(stickers::ReadError::Cancelled) => {
+                                return Err(stickers::ReadError::Cancelled);
+                            }
+                            Err(err) => combined = combined.combine(err),
+                        }
+                    }
+                    let fresh_source = if let Ok(req) =
+                        wechat_protocol::custom_stickers::custom_sticker_metadata_request(
+                            std::slice::from_ref(&id),
+                        ) {
+                        match tokio::time::timeout(
+                            Duration::from_secs(15),
+                            client.custom_stickers_raw(&req),
+                        )
+                        .await
+                        {
+                            Ok(Ok(raw)) => {
+                                if !current() {
+                                    return Err(stickers::ReadError::Cancelled);
+                                }
+                                wechat_protocol::custom_stickers::decode_custom_stickers(&raw)
+                                    .ok()
+                                    .and_then(|page| {
+                                        page.metadata
+                                            .into_iter()
+                                            .find(|m| m.id == id)
+                                            .and_then(|m| SavedStickerSource::from_meta(&m))
+                                    })
+                            }
+                            Ok(Err(_)) => {
+                                combined = combined.combine(stickers::ReadError::Download);
+                                None
+                            }
+                            Err(_) => {
+                                combined = combined.combine(stickers::ReadError::Timeout);
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ref source) = fresh_source {
+                        match try_download_saved_source_traced(
+                            source,
+                            &id,
+                            &http,
+                            &current,
+                            trace,
+                        )
+                        .await
+                        {
+                            Ok(media) => return Ok(media),
+                            Err(stickers::ReadError::Cancelled) => {
+                                return Err(stickers::ReadError::Cancelled);
+                            }
+                            Err(err) => combined = combined.combine(err),
+                        }
+                    }
+                    if let Some(product_id) = fresh_source
+                        .as_ref()
+                        .and_then(|s| s.product_id.as_deref())
+                        .or_else(|| cached_source.as_ref().and_then(|s| s.product_id.as_deref()))
+                    {
+                        if let Ok(Some(media)) = try_download_pack_fallback(
+                            &client,
+                            product_id,
+                            &id,
+                            &http,
+                            &current,
+                            trace,
+                        )
+                        .await
+                        {
+                            return Ok(media);
+                        }
+                    }
+                    if combined == stickers::ReadError::NoSource {
+                        if let Some(t) = trace {
+                            t.result(1, stickers::TraceStage::Request, stickers::TraceCause::NoSource);
+                        }
+                    }
+                    Err(combined)
+                }
             }
-        }
+        })
+        .await
     }
 }
 
-async fn try_download_saved_source(
+fn valid_library_sticker_bytes(bytes: &[u8]) -> bool {
+    stickers::valid_image(bytes, false)
+        || (bytes.len() <= stickers::MAX_DOWNLOAD
+            && bytes.starts_with(b"wxgf")
+            && wechat_ext_compat::wxgf_ext::wxgf_hevc_still(bytes).is_ok())
+}
+
+fn classify_fetch_error(err: &anyhow::Error) -> stickers::ReadError {
+    if let Some(read_err) = err.downcast_ref::<stickers::ReadError>() {
+        return *read_err;
+    }
+    let msg = err.to_string();
+    if msg.contains("Authorization") || msg.contains("ended") || msg.contains("Cancelled") {
+        stickers::ReadError::Cancelled
+    } else if msg.contains("sticker_source_not_allowed") || msg.contains("sticker_source_dns_not_public") {
+        stickers::ReadError::AddressNotApproved
+    } else if msg.contains("media_integrity_failed")
+        || msg.contains("sticker_response_too_large")
+        || msg.contains("sticker_content_encoding_refused")
+    {
+        stickers::ReadError::Integrity
+    } else if msg.contains("image_") || msg.contains("wxgf_") {
+        stickers::ReadError::Format
+    } else {
+        stickers::ReadError::Download
+    }
+}
+
+async fn try_download_pack_fallback(
+    client: &NativeClient,
+    product_id: &str,
+    id: &str,
+    http: &stickers::BoundedRead<'_>,
+    permit: &impl Fn() -> bool,
+    trace: Option<&stickers::ReadTrace>,
+) -> Result<Option<Vec<u8>>> {
+    fresh(permit)?;
+    let Ok(Ok(detail)) =
+        tokio::time::timeout(Duration::from_secs(15), client.sticker_pack_detail(product_id)).await
+    else {
+        return Ok(None);
+    };
+    fresh(permit)?;
+    let Some(item) = detail.items.into_iter().find(|entry| entry.id == id) else {
+        return Ok(None);
+    };
+    let pack_source = SavedStickerSource {
+        original_url: (!item.original_url.trim().is_empty())
+            .then(|| item.original_url.trim().to_owned())
+            .filter(|u| validate_ios_sticker_url(u).is_ok()),
+        thumbnail_url: (!item.thumbnail_url.trim().is_empty())
+            .then(|| item.thumbnail_url.trim().to_owned())
+            .filter(|u| validate_ios_sticker_url(u).is_ok()),
+        ..Default::default()
+    };
+    Ok(
+        try_download_saved_source_traced(&pack_source, id, http, permit, trace)
+            .await
+            .ok(),
+    )
+}
+
+async fn try_download_saved_source_traced(
     source: &SavedStickerSource,
     id: &str,
     http: &stickers::BoundedRead<'_>,
     permit: &impl Fn() -> bool,
-) -> Result<Option<Vec<u8>>> {
-    // 1. Plain URLs: original_url (verified or valid image), then extern_url.
-    for (maybe_url, expected_md5) in [
-        (source.original_url.as_deref(), Some(id)),
-        (source.extern_url.as_deref(), source.extern_md5.as_deref()),
-    ] {
-        let Some(url) = maybe_url else { continue };
-        if validate_ios_sticker_url(url).is_err() {
-            continue;
+    trace: Option<&stickers::ReadTrace>,
+) -> Result<Vec<u8>, stickers::ReadError> {
+    let mut failure = stickers::ReadError::NoSource;
+    let aes_key = source.aes_key.as_deref();
+
+    // 1. Original URL (MD5-verified, then plain/AES-decrypted fallback).
+    if let Some(url) = source.original_url.as_deref() {
+        if !permit() {
+            return Err(stickers::ReadError::Cancelled);
         }
-        let verified = if let Some(md5) = expected_md5 {
-            tokio::time::timeout(
+        if validate_ios_sticker_url(url).is_err() {
+            failure = failure.combine(stickers::ReadError::AddressNotApproved);
+        } else {
+            let traced = stickers::TraceHttp {
+                inner: http,
+                trace,
+                route: 1,
+            };
+            match tokio::time::timeout(
                 Duration::from_secs(23),
-                fetch_ios_sticker_original_async(url, md5, http, |_, _| fresh(permit)),
+                fetch_ios_sticker_original_async(url, id, &traced, |_, _| fresh(permit)),
             )
             .await
-            .ok()
-            .and_then(|r| r.ok())
-            .map(|(b, _)| b)
-        } else {
-            None
-        };
-        if let Some(media) = verified {
-            fresh(permit)?;
-            if stickers::valid_image(&media, false) {
-                return Ok(Some(media));
+            {
+                Ok(Ok((media, _))) if valid_library_sticker_bytes(&media) => return Ok(media),
+                Ok(Ok(_)) => failure = failure.combine(stickers::ReadError::Format),
+                Ok(Err(err)) => failure = failure.combine(classify_fetch_error(&err)),
+                Err(_) => failure = failure.combine(stickers::ReadError::Timeout),
             }
-        }
-        if let Ok(media) = download_plain_sticker_bytes(url, http, permit).await {
-            fresh(permit)?;
-            if stickers::valid_image(&media, false) {
-                return Ok(Some(media));
+            if !permit() {
+                return Err(stickers::ReadError::Cancelled);
+            }
+            match download_plain_sticker_bytes(url, &traced, permit).await {
+                Ok(raw) => {
+                    if valid_library_sticker_bytes(&raw) {
+                        return Ok(raw);
+                    }
+                    if let Some(dec) = aes_key.and_then(|k| decrypt_aes_sticker_candidates(&raw, k))
+                    {
+                        return Ok(dec);
+                    }
+                    failure = failure.combine(stickers::ReadError::Format);
+                }
+                Err(err) => failure = failure.combine(err),
             }
         }
     }
 
     // 2. Encrypted URL + AES key (`encrypturl` + `aeskey`).
-    if let (Some(enc_url), Some(aes_hex)) =
-        (source.encrypted_url.as_deref(), source.aes_key.as_deref())
-    {
-        if validate_ios_sticker_url(enc_url).is_ok() {
-            if let Ok(ciphertext) = download_plain_sticker_bytes(enc_url, http, permit).await {
-                fresh(permit)?;
-                if let Some(media) = decrypt_aes_sticker_candidates(&ciphertext, aes_hex) {
-                    return Ok(Some(media));
+    if let (Some(enc_url), Some(aes_hex)) = (source.encrypted_url.as_deref(), aes_key) {
+        if !permit() {
+            return Err(stickers::ReadError::Cancelled);
+        }
+        if validate_ios_sticker_url(enc_url).is_err() {
+            failure = failure.combine(stickers::ReadError::AddressNotApproved);
+        } else {
+            let traced = stickers::TraceHttp {
+                inner: http,
+                trace,
+                route: 2,
+            };
+            match download_plain_sticker_bytes(enc_url, &traced, permit).await {
+                Ok(ciphertext) => {
+                    if let Some(media) = decrypt_aes_sticker_candidates(&ciphertext, aes_hex) {
+                        return Ok(media);
+                    }
+                    if let Some(t) = trace {
+                        t.result(2, stickers::TraceStage::Format, stickers::TraceCause::Unsupported);
+                    }
+                    failure = failure.combine(stickers::ReadError::Format);
                 }
+                Err(err) => failure = failure.combine(err),
             }
         }
     }
 
-    // 3. Thumbnail URL fallback.
-    if let Some(thumb_url) = source.thumbnail_url.as_deref() {
-        if validate_ios_sticker_url(thumb_url).is_ok() {
-            if let Ok(media) = download_plain_sticker_bytes(thumb_url, http, permit).await {
-                fresh(permit)?;
-                if stickers::valid_image(&media, false) {
-                    return Ok(Some(media));
+    // 3. External/WXGF URL (`externurl`, AES-decrypted with `aeskey` if present, or plain WXGF/image).
+    if let Some(ext_url) = source.extern_url.as_deref() {
+        if !permit() {
+            return Err(stickers::ReadError::Cancelled);
+        }
+        if validate_ios_sticker_url(ext_url).is_err() {
+            failure = failure.combine(stickers::ReadError::AddressNotApproved);
+        } else {
+            let traced = stickers::TraceHttp {
+                inner: http,
+                trace,
+                route: 2,
+            };
+            match download_plain_sticker_bytes(ext_url, &traced, permit).await {
+                Ok(raw) => {
+                    if let Some(media) = aes_key
+                        .and_then(|k| decrypt_aes_sticker_candidates(&raw, k))
+                        .or_else(|| valid_library_sticker_bytes(&raw).then_some(raw))
+                    {
+                        return Ok(media);
+                    }
+                    if let Some(t) = trace {
+                        t.result(2, stickers::TraceStage::Format, stickers::TraceCause::Unsupported);
+                    }
+                    failure = failure.combine(stickers::ReadError::Format);
                 }
+                Err(err) => failure = failure.combine(err),
             }
         }
     }
-    Ok(None)
+
+    // 4. Thumbnail URL fallback (plain or AES-wrapped).
+    if let Some(thumb_url) = source.thumbnail_url.as_deref() {
+        if !permit() {
+            return Err(stickers::ReadError::Cancelled);
+        }
+        if validate_ios_sticker_url(thumb_url).is_err() {
+            failure = failure.combine(stickers::ReadError::AddressNotApproved);
+        } else {
+            let traced = stickers::TraceHttp {
+                inner: http,
+                trace,
+                route: 4,
+            };
+            match download_plain_sticker_bytes(thumb_url, &traced, permit).await {
+                Ok(raw) => {
+                    if let Some(media) = valid_library_sticker_bytes(&raw)
+                        .then_some(raw.clone())
+                        .or_else(|| aes_key.and_then(|k| decrypt_aes_sticker_candidates(&raw, k)))
+                    {
+                        return Ok(media);
+                    }
+                    if let Some(t) = trace {
+                        t.result(4, stickers::TraceStage::Format, stickers::TraceCause::Unsupported);
+                    }
+                    failure = failure.combine(stickers::ReadError::Format);
+                }
+                Err(err) => failure = failure.combine(err),
+            }
+        }
+    }
+
+    Err(failure)
 }
 
 async fn download_plain_sticker_bytes(
     url: &str,
-    http: &stickers::BoundedRead<'_>,
+    http: &dyn HttpTransport,
     permit: &impl Fn() -> bool,
-) -> Result<Vec<u8>> {
-    use wechat_protocol::transport::{HttpMethod, HttpRequest, HttpTransport};
-    fresh(permit)?;
-    let mut candidates = vec![url.to_owned()];
-    if let Some(rest) = url.strip_prefix("http://") {
-        candidates.push(format!("https://{rest}"));
-    } else if let Some(rest) = url.strip_prefix("https://") {
-        candidates.push(format!("http://{rest}"));
+) -> Result<Vec<u8>, stickers::ReadError> {
+    use wechat_protocol::transport::{HttpMethod, HttpRequest};
+    if !permit() {
+        return Err(stickers::ReadError::Cancelled);
     }
-    let mut last_err = anyhow::anyhow!("sticker_fetch_failed");
+    let mut candidates = vec![url.to_owned()];
+    if let Some(rest) = url.strip_prefix("https://") {
+        if let Ok(parsed) = validate_ios_sticker_url(url) {
+            if matches!(
+                parsed.host_str(),
+                Some("wxapp.tc.qq.com" | "snsvideo.c2c.wechat.com" | "vweixinf.tc.qq.com")
+            ) {
+                candidates.push(format!("http://{rest}"));
+            }
+        }
+    }
+    let mut last_err = stickers::ReadError::AddressNotApproved;
     for candidate in candidates {
-        fresh(permit)?;
+        if !permit() {
+            return Err(stickers::ReadError::Cancelled);
+        }
         let Ok(parsed) = validate_ios_sticker_url(&candidate) else {
             continue;
         };
@@ -1573,17 +1950,26 @@ async fn download_plain_sticker_bytes(
         .await
         {
             Ok(Ok(resp)) if resp.status == 200 => {
-                fresh(permit)?;
+                if !permit() {
+                    return Err(stickers::ReadError::Cancelled);
+                }
+                if resp.body.is_empty() {
+                    last_err = last_err.combine(stickers::ReadError::Download);
+                    continue;
+                }
                 return Ok(resp.body);
             }
             Ok(Ok(resp)) => {
-                last_err = anyhow::anyhow!("sticker_http_{}", resp.status);
+                last_err = last_err.combine(
+                    stickers::ReadError::http_status(resp.status)
+                        .unwrap_or(stickers::ReadError::Download),
+                );
             }
             Ok(Err(err)) => {
-                last_err = err;
+                last_err = last_err.combine(stickers::transport_error(&err));
             }
             Err(_) => {
-                last_err = anyhow::anyhow!("sticker_timeout");
+                last_err = last_err.combine(stickers::ReadError::Timeout);
             }
         }
     }
@@ -1599,21 +1985,26 @@ fn decrypt_aes_sticker_candidates(ciphertext: &[u8], aes_hex: &str) -> Option<Ve
         *slot = u8::from_str_radix(&aes_hex[i * 2..i * 2 + 2], 16).ok()?;
     }
     if let Ok(plain) = wechat_protocol::crypto::cbc_decrypt(ciphertext, &key) {
-        if stickers::valid_image(&plain, false) {
+        if valid_library_sticker_bytes(&plain) {
             return Some(plain);
         }
     }
     if let Ok(plain) = cbc_decrypt_with_iv(ciphertext, &key, &[0u8; 16]) {
-        if stickers::valid_image(&plain, false) {
+        if valid_library_sticker_bytes(&plain) {
             return Some(plain);
         }
     }
     if let Ok(plain) = ecb_decrypt(ciphertext, &key) {
-        if stickers::valid_image(&plain, false) {
+        if valid_library_sticker_bytes(&plain) {
             return Some(plain);
         }
     }
-    if stickers::valid_image(ciphertext, false) {
+    if let Ok(plain) = wechat_protocol::media::decrypt_cdn(ciphertext, &key) {
+        if valid_library_sticker_bytes(&plain) {
+            return Some(plain);
+        }
+    }
+    if valid_library_sticker_bytes(ciphertext) {
         return Some(ciphertext.to_vec());
     }
     None
@@ -1772,6 +2163,7 @@ mod tests {
             }
         }
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap();
         let bytes = stickers::builtin(0).unwrap().to_vec();
@@ -1963,5 +2355,103 @@ mod tests {
         assert_eq!(receipt(&Ok(no)), "rejected");
         assert_eq!(receipt(&Ok(vec![255])), "needs_review");
         assert_eq!(receipt(&Err(anyhow!("unresolved"))), "needs_review");
+    }
+
+    #[test]
+    fn saved_source_decrypts_encrypted_extern_wxgf_and_extracts_product_id() {
+        use aes::cipher::{block_padding::Pkcs7, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit};
+        use wechat_protocol::transport::{HttpMethod, HttpRequest, HttpResponse, TransportFuture};
+
+        let wxgf = include_bytes!("../../../../Fixtures/static.wxgf").to_vec();
+        assert!(valid_library_sticker_bytes(&wxgf));
+
+        let key = [0x11u8; 16];
+        let aes_hex = "11111111111111111111111111111111";
+
+        // 1. AES-128-CBC (IV = key)
+        type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+        let enc_cbc = Aes128CbcEnc::new_from_slices(&key, &key)
+            .unwrap()
+            .encrypt_padded_vec_mut::<Pkcs7>(&wxgf);
+        assert_eq!(
+            decrypt_aes_sticker_candidates(&enc_cbc, aes_hex).as_deref(),
+            Some(wxgf.as_slice())
+        );
+
+        // 2. AES-128-CBC (zero IV)
+        let enc_zero = Aes128CbcEnc::new_from_slices(&key, &[0u8; 16])
+            .unwrap()
+            .encrypt_padded_vec_mut::<Pkcs7>(&wxgf);
+        assert_eq!(
+            decrypt_aes_sticker_candidates(&enc_zero, aes_hex).as_deref(),
+            Some(wxgf.as_slice())
+        );
+
+        // 3. AES-128-ECB + PKCS7
+        let cipher = aes::Aes128::new_from_slice(&key).unwrap();
+        let pad = 16 - (wxgf.len() % 16);
+        let mut enc_ecb = wxgf.clone();
+        enc_ecb.resize(wxgf.len() + pad, pad as u8);
+        for chunk in enc_ecb.as_chunks_mut::<16>().0 {
+            cipher.encrypt_block(aes::Block::from_mut_slice(chunk));
+        }
+        assert_eq!(
+            decrypt_aes_sticker_candidates(&enc_ecb, aes_hex).as_deref(),
+            Some(wxgf.as_slice())
+        );
+
+        // 4. `SavedStickerSource::from_meta` preserves product_id even without direct URLs
+        let raw_meta = protobuf::message(&[
+            protobuf::bytes(1, DIGEST.as_bytes()),
+            protobuf::bytes(7, b"com.example.pack"),
+        ])
+        .unwrap();
+        let meta = CustomStickerMetadata {
+            id: DIGEST.into(),
+            original_url: None,
+            thumbnail_url: None,
+            raw: raw_meta,
+        };
+        let parsed = SavedStickerSource::from_meta(&meta).expect("product_id should admit source");
+        assert_eq!(parsed.product_id.as_deref(), Some("com.example.pack"));
+
+        // 5. End-to-end `try_download_saved_source_traced` with AES-CBC `extern_url`
+        struct MockHttp(Vec<u8>);
+        impl HttpTransport for MockHttp {
+            fn send<'a>(&'a self, req: HttpRequest) -> TransportFuture<'a, Result<HttpResponse>> {
+                assert_eq!(req.method, HttpMethod::Get);
+                Box::pin(async {
+                    Ok(HttpResponse {
+                        status: 200,
+                        headers: vec![],
+                        body: self.0.clone(),
+                    })
+                })
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let mock = MockHttp(enc_cbc);
+        let bounded = stickers::BoundedRead {
+            inner: &mock,
+            exact_length: stickers::MAX_WIRE_DOWNLOAD,
+        };
+        let src = SavedStickerSource {
+            extern_url: Some("https://wxapp.tc.qq.com/251/20302/stodownload?enc=1".into()),
+            aes_key: Some(aes_hex.into()),
+            ..Default::default()
+        };
+        let downloaded = rt
+            .block_on(try_download_saved_source_traced(
+                &src,
+                DIGEST,
+                &bounded,
+                &|| true,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(downloaded, wxgf);
     }
 }

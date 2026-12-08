@@ -897,9 +897,16 @@ pub fn decode_operation(raw: &[u8]) -> Result<()> {
         }
     }
     ensure!(
-        declared as usize == values.len() && values.len() <= 1 && values.iter().all(|v| *v == 0),
+        declared as usize == values.len() && values.len() <= 1,
         "Moments operation rejected"
     );
+    if let Some(&code) = values.iter().find(|&&v| v != 0) {
+        return Err(wechat_ext_rpc::ExtensionServiceRejected::new(
+            wechat_ext_rpc::ExtensionService::Moments,
+            code,
+        )
+        .into());
+    }
     Ok(())
 }
 

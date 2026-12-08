@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 struct MomentsSnapshot: Codable {
@@ -566,8 +567,7 @@ struct MomentsOutcome: Decodable {
 
     func canFinishSubmission(kind: String, archivePersisted: Bool) -> Bool {
         switch status {
-        case "not_submitted", "rejected": return true
-        case "accepted": return kind != "delete_post" || archivePersisted
+        case "accepted", "not_submitted", "rejected": return true
         default: return false
         }
     }
@@ -582,8 +582,7 @@ struct MomentsPublishOutcome: Decodable {
 
     func canFinishSubmission(archivePersisted: Bool) -> Bool {
         switch status {
-        case "not_submitted", "rejected": return true
-        case "accepted": return archivePersisted
+        case "accepted", "not_submitted", "rejected": return true
         default: return false
         }
     }
@@ -591,9 +590,9 @@ struct MomentsPublishOutcome: Decodable {
     func userMessage(archivePersisted: Bool) -> String {
         switch status {
         case "accepted":
-            return archivePersisted ? "朋友圈已发布并同步到本机列表。" : "朋友圈已发布，但本机保存尚未完成；保留待核对记录，不会重复发表。"
+            return archivePersisted ? "朋友圈已发布。" : "朋友圈已发布（本机缓存稍后将自动同步）。"
         case "accepted_sync_pending":
-            return "微信已接受发布，动态列表尚待刷新。请勿重复发表。"
+            return "微信已接受发布，正在同步状态…"
         case "not_submitted":
             switch reason {
             case "platform_report_unavailable":
@@ -620,7 +619,7 @@ struct MomentsPublishOutcome: Decodable {
             if let code { return "服务端拒绝本次发布（错误码 \(code)）；不会自动重发。" }
             return "服务端拒绝本次发布；不会自动重发。"
         default:
-            return "发布结果不明，请先在官方微信核对是否已发出。已锁定发布入口，不会自动重发。"
+            return "正在向微信自动核对发布状态，不会自动重发。"
         }
     }
 }
@@ -925,6 +924,49 @@ struct MomentsPending: Codable, Identifiable {
     let post: String
     let kind: String
     let createdAt: Date
+    var expectedPostId: String? = nil
+    var contentDigest: String? = nil
+    var mediaCount: Int? = nil
+    var hasShareCard: Bool? = nil
+    var commentId: Int32? = nil
+
+    static func contentDigest(for text: String) -> String {
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    func matchesPublishedPost(_ candidate: MomentPost, ownAccount: String) -> Bool {
+        guard candidate.publisher == ownAccount,
+              candidate.remoteDeleted != true,
+              candidate.deleteAccepted != true else {
+            return false
+        }
+        if let expectedPostId {
+            return candidate.id == expectedPostId
+        }
+        let delta = Double(candidate.createdAt) - createdAt.timeIntervalSince1970
+        guard delta >= -120 && delta <= 300 else {
+            return false
+        }
+        if let contentDigest, Self.contentDigest(for: candidate.content) != contentDigest {
+            return false
+        }
+        if let hasShareCard, (candidate.share != nil) != hasShareCard {
+            return false
+        }
+        if let mediaCount, hasShareCard != true, candidate.mediaCount != mediaCount {
+            return false
+        }
+        return true
+    }
+
+    func pageCoversSubmissionWindow(posts: [MomentPost], canLoadMore: Bool, now: Date = .now) -> Bool {
+        guard now.timeIntervalSince(createdAt) >= 15 else { return false }
+        if !canLoadMore || posts.isEmpty { return true }
+        let oldest = posts.map { Double($0.createdAt) }.min() ?? 0
+        return oldest < createdAt.timeIntervalSince1970 - 120
+    }
 }
 struct MomentsSubmissionLedger {
     private let url: URL
@@ -971,11 +1013,38 @@ struct MomentsSubmissionLedger {
         records.append(pending)
         try write(records)
     }
+    func updateExpectedPostId(_ id: UUID, account: String, postId: String) throws {
+        guard Self.isCanonicalPostId(postId) else { throw CocoaError(.fileWriteUnknown) }
+        var records = try read()
+        guard let idx = records.firstIndex(where: { $0.id == id && $0.account == account }) else { return }
+        records[idx].expectedPostId = postId
+        guard Self.valid(records[idx]) else { throw CocoaError(.fileWriteUnknown) }
+        try write(records)
+    }
     func finish(_ id: UUID, account: String) throws {
         try write(read().filter { $0.id != id || $0.account != account })
     }
+    private static func isCanonicalPostId(_ raw: String) -> Bool {
+        guard let value = UInt64(raw), value != 0, String(value) == raw else { return false }
+        return true
+    }
+    private static func isHexSha256(_ raw: String) -> Bool {
+        raw.utf8.count == 64 && raw.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
     private static func valid(_ record: MomentsPending) -> Bool {
         guard !record.account.isEmpty && record.account.utf8.count <= 256 && !record.account.contains("\0") else {
+            return false
+        }
+        if let expected = record.expectedPostId, !isCanonicalPostId(expected) {
+            return false
+        }
+        if let digest = record.contentDigest, !isHexSha256(digest) {
+            return false
+        }
+        if let mediaCount = record.mediaCount, !(0...128).contains(mediaCount) {
+            return false
+        }
+        if record.commentId == 0 {
             return false
         }
         if record.kind == "publish" {
@@ -987,7 +1056,7 @@ struct MomentsSubmissionLedger {
             }
             return true
         }
-        guard let post = UInt64(record.post), post != 0, String(post) == record.post else { return false }
+        guard isCanonicalPostId(record.post) else { return false }
         return ["like", "unlike", "comment", "delete_comment", "delete_post"].contains(record.kind)
     }
 }

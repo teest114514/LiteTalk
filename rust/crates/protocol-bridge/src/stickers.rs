@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 pub(crate) const MAX_PACKET: usize = 24 * 1024;
 pub(crate) const MAX_GIF: usize = 1024 * 1024;
-pub(crate) const MAX_DOWNLOAD: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_DOWNLOAD: usize = 16 * 1024 * 1024;
 /// The verified original limit excludes the final AES-PKCS#7 block.
 pub(crate) const MAX_WIRE_DOWNLOAD: usize = MAX_DOWNLOAD + 16;
 pub(crate) const BUILTIN_COUNT: usize = 3;
@@ -116,7 +116,7 @@ impl std::fmt::Display for ReadError {
 impl std::error::Error for ReadError {}
 
 impl ReadError {
-    fn http_status(status: u16) -> Option<Self> {
+    pub(crate) fn http_status(status: u16) -> Option<Self> {
         match status {
             408 | 504 => Some(Self::Timeout),
             410 => Some(Self::Expired),
@@ -375,6 +375,19 @@ pub(crate) fn legacy_http_scope() -> Option<StickerReadFence> {
         .try_with(Clone::clone)
         .ok()
         .filter(|current| current())
+}
+
+pub(crate) async fn with_legacy_http_scope<F, T>(
+    fence: StickerReadFence,
+    checks_identity: bool,
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    STICKER_READ_SCOPE
+        .scope(fence, HTTP_CHECKS_IDENTITY.scope(checks_identity, fut))
+        .await
 }
 
 /// Only active inside the bounded sticker request future; never a process log.
@@ -1879,7 +1892,7 @@ mod tests {
         assert!(crate::pictures::original_plan(&packet, "self", "peer", "700").is_none());
         for malformed in [
             xml.replace("sticker-thumb-fixture", "https://127.0.0.1/private"),
-            xml.replace(">96<", ">9999999<"),
+            xml.replace(">96<", ">99999999<"),
             xml.replace(
                 "</cdnthumblength>",
                 "</cdnthumblength><cdnthumblength>96</cdnthumblength>",

@@ -539,6 +539,7 @@ final class StickerTileLoader {
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var packDownloads: [String: Task<StickerPackBundle?, Never>] = [:]
     private var memoryCache: [String: Data] = [:]
+    private var memoryCacheBytes = 0
     private var packIconCache: [String: Data] = [:]
 
     func cachedBytes(id: String) -> Data? {
@@ -568,7 +569,7 @@ final class StickerTileLoader {
         defer { releaseSlot() }
         if let hit = memoryCache[id] { return hit }
         do {
-            let bytes = try await workspace.librarySticker(id: id, pack: pack)
+            let bytes = try await fetchLibraryStickerWithRetry(workspace: workspace, id: id, pack: pack)
             storeInMemory(id: id, bytes: bytes)
             return bytes
         } catch {
@@ -582,6 +583,15 @@ final class StickerTileLoader {
                 }
             }
             throw error
+        }
+    }
+
+    private func fetchLibraryStickerWithRetry(workspace: NativeWorkspace, id: String, pack: String?) async throws -> Data {
+        do {
+            return try await workspace.librarySticker(id: id, pack: pack)
+        } catch let failure as StickerReadFailure where failure.issue.shouldRetry {
+            try await Task.sleep(for: .milliseconds(300))
+            return try await workspace.librarySticker(id: id, pack: pack)
         }
     }
 
@@ -603,14 +613,22 @@ final class StickerTileLoader {
     }
 
     private func storeInMemory(id: String, bytes: Data) {
-        if memoryCache.count >= 120 {
-            memoryCache.removeAll(keepingCapacity: true)
+        if let existing = memoryCache.removeValue(forKey: id) {
+            memoryCacheBytes = max(0, memoryCacheBytes - existing.count)
         }
-        memoryCache[id] = bytes
+        if memoryCache.count >= 120 || memoryCacheBytes + bytes.count > 48 * 1024 * 1024 {
+            memoryCache.removeAll(keepingCapacity: true)
+            memoryCacheBytes = 0
+        }
+        if bytes.count <= 16 * 1024 * 1024 {
+            memoryCache[id] = bytes
+            memoryCacheBytes += bytes.count
+        }
     }
 
     func clearMemory() {
         memoryCache.removeAll()
+        memoryCacheBytes = 0
         packIconCache.removeAll()
     }
 
