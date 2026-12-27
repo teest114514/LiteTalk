@@ -2265,7 +2265,7 @@ mod tests {
         std::fs::write(&imp_file, b"staged-image").unwrap();
         std::fs::write(&keep_file, b"keep").unwrap();
 
-        let coord = MigrationCoordinator::new();
+        let coord = MigrationCoordinator::default();
         {
             let mut st = coord.state.lock().unwrap();
             st.active = true;
