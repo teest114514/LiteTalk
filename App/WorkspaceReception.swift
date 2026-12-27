@@ -21,7 +21,7 @@ extension NativeWorkspace {
         #if os(iOS)
         guard parkedSessionLease == nil else { return }
         #endif
-        guard appInForeground, phase == .connected, receptionTask == nil, let owner = link,
+        guard appInForeground, phase == .connected, !scheduledRenewalRunning, receptionTask == nil, let owner = link,
               !isPhoneDirectSetup || directNetworkAvailable != false else { return }
         let generation = owner.setPushForeground(true)
         guard generation != 0 else { return }
@@ -466,6 +466,24 @@ extension NativeWorkspace {
             if automaticMediaWaiting > 0, automaticMediaTask == nil,
                let eligibleAt = nextAutomaticMediaAfter, eligibleAt > .now {
                 plan.scheduleMaintenance(at: eligibleAt)
+            }
+            if !plan.pending, !inbox.moreMessagesPending, !scheduledRenewalRunning {
+                if nextScheduledRenewalCheckAt.map({ $0 <= .now }) ?? true {
+                    if triggerScheduledSessionRenewalIfDue(owner: owner, request: request) {
+                        return false
+                    }
+                    if let retryAt = nextScheduledRenewalCheckAt {
+                        plan.scheduleMaintenance(at: retryAt)
+                    } else if let schedule = loadSessionRenewalSchedule() {
+                        let remaining = schedule.dueAt() - Date.now.timeIntervalSince1970
+                        if remaining > 0 {
+                            let delay = Int(min(remaining, 15 * 60).rounded(.up))
+                            plan.scheduleMaintenance(at: .now + .seconds(max(1, delay)))
+                        }
+                    }
+                } else if let retryAt = nextScheduledRenewalCheckAt {
+                    plan.scheduleMaintenance(at: retryAt)
+                }
             }
         }
         return mayContinue()

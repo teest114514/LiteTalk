@@ -743,7 +743,7 @@ impl NativeConnector {
         allowed: Arc<AtomicBool>,
         cursor: &[u8],
         phone_direct: bool,
-    ) -> Result<NativeSession, (SessionError, ConnectionStep)> {
+    ) -> Result<(NativeSession, bool), (SessionError, ConnectionStep)> {
         if cursor.len() > MAX_CURSOR || (!cursor.is_empty() && wire::decode_cursor(cursor).is_err()) {
             return Err((SessionError::InvalidPage, ConnectionStep::RestoreState));
         }
@@ -778,6 +778,7 @@ impl NativeConnector {
         )
         .map_err(|error| (error, ConnectionStep::RestoreState))?;
         let step = std::cell::Cell::new(ConnectionStep::RestoreHeartbeat);
+        let renewed_during_restore = std::cell::Cell::new(false);
         // Transport still enforces each request's own timeout.
         let checked = tokio::time::timeout_at(
             deadline.0.into(),
@@ -806,7 +807,9 @@ impl NativeConnector {
                         .await
                         .map_err(classify)?;
                     let renewed = session.client.export_account_state().map_err(classify)?;
-                    verify_renewal(&previous, &renewed)
+                    verify_renewal(&previous, &renewed)?;
+                    renewed_during_restore.set(true);
+                    Ok(())
                 },
             ),
         )
@@ -824,7 +827,7 @@ impl NativeConnector {
             let _ = session.shutdown().await;
             return Err(error);
         }
-        Ok(session)
+        Ok((session, renewed_during_restore.get()))
     }
 }
 
@@ -1673,14 +1676,17 @@ impl NativeSession {
     pub(crate) async fn renew_rejected(
         &self,
         vault: &crate::session_vault::Remembered,
+        label: &str,
         allowed: Arc<AtomicBool>,
     ) -> &'static str {
         let Ok(before) = self.client.export_account_state() else { return "not_submitted" };
         if self.ensure_identity().is_err() || vault.check_device_approval(&before).is_err() {
             return "stale";
         }
+        let trimmed = label.trim();
+        let computer_name = if trimmed.is_empty() { "XiaoeMei" } else { trimmed };
         let permit = allowed.clone();
-        let result = self.client.renew_session_guarded("XiaoeMei", move || {
+        let result = self.client.renew_session_guarded(computer_name, move || {
             anyhow::ensure!(permit.load(Ordering::Acquire), "Cancelled");
             Ok(())
         }).await;

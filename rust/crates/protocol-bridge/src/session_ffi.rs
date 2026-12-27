@@ -1038,6 +1038,7 @@ enum Request {
         cursor: Vec<u8>,
     },
     RenewRejected { account: String },
+    RenewScheduled { account: String },
     Logout {
         account: String,
         operation: String,
@@ -1371,6 +1372,7 @@ pub struct XMNativeSession {
     runtime: tokio::runtime::Runtime,
     state: Mutex<SessionState>,
     login_options: OnceLock<LoginOptions>,
+    session_label: Mutex<String>,
     scene: Mutex<SceneParking>,
     allowed: Arc<AtomicBool>,
     vault: Option<Arc<Remembered>>,
@@ -1532,6 +1534,10 @@ impl XMNativeSession {
         if tokio::runtime::Handle::try_current().is_ok() {
             return None;
         }
+        let initial_label = match &state {
+            SessionState::Ready(_, label) if !label.trim().is_empty() => label.clone(),
+            _ => "XiaoeMei".to_owned(),
+        };
         Some(Self {
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1539,6 +1545,7 @@ impl XMNativeSession {
                 .ok()?,
             state: Mutex::new(state),
             login_options: OnceLock::new(),
+            session_label: Mutex::new(initial_label),
             scene: Mutex::default(),
             allowed: Arc::new(AtomicBool::new(true)),
             vault: None,
@@ -1627,6 +1634,15 @@ impl XMNativeSession {
                 Err(reply)
             }
         }
+    }
+
+    fn active_label(&self) -> String {
+        self.session_label
+            .lock()
+            .ok()
+            .map(|s| s.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "XiaoeMei".to_owned())
     }
 
     fn remembered(&self) -> Option<&Arc<Remembered>> {
@@ -3212,6 +3228,11 @@ impl XMNativeSession {
             if let Some(name) = &policy.computer_name {
                 label.clone_from(name);
             }
+            if let Ok(mut slot) = self.session_label.lock() {
+                if !label.trim().is_empty() {
+                    slot.clone_from(label);
+                }
+            }
         }
 
         match request {
@@ -3541,19 +3562,23 @@ impl XMNativeSession {
                     &cursor,
                     self.direct_cdn,
                 )) {
-                    Ok(mut session) if self.is_allowed() => {
+                    Ok((mut session, session_renewed)) if self.is_allowed() => {
                         let Ok(account) = session.bound_account() else {
                             let _ = self.runtime.block_on(session.shutdown());
                             return problem("account_mismatch");
                         };
-                        let result = json!({"kind":"connected","account":account});
+                        let result = if session_renewed {
+                            json!({"kind":"connected","account":account,"sessionRenewed":true})
+                        } else {
+                            json!({"kind":"connected","account":account})
+                        };
                         if self.direct_cdn {
                             session.enable_direct_cdn(self.allowed.clone());
                         }
                         *state = SessionState::Active(session);
                         result
                     }
-                    Ok(session) => {
+                    Ok((session, _)) => {
                         let _ = self.runtime.block_on(session.shutdown());
                         problem("cancelled")
                     }
@@ -3592,17 +3617,18 @@ impl XMNativeSession {
                     }
                 }
             }
-            Request::RenewRejected { account } => {
+            Request::RenewRejected { account } | Request::RenewScheduled { account } => {
                 let SessionState::Active(session) = &*state else { return problem("invalid_state") };
                 if !self.direct_cdn || session.bound_account() != Ok(account.as_str()) {
                     return problem("account_mismatch");
                 }
                 let Some(vault) = self.remembered() else { return problem("vault_missing") };
+                let label = self.active_label();
                 let result = self.runtime.block_on(async {
                     tokio::select! {
                         biased;
                         _ = self.pairing_cancelled() => "stale",
-                        result = session.renew_rejected(vault, self.allowed.clone()) => result,
+                        result = session.renew_rejected(vault, &label, self.allowed.clone()) => result,
                     }
                 });
                 json!({"kind":"renewal","account":account,"renewalResult":result})
@@ -9800,6 +9826,35 @@ mod tests {
             wechat_protocol::NativeClient::with_transport(options.clone(), transport.clone())
                 .unwrap();
         NativePairing::for_test(client, transport, options, attempt, deadline)
+    }
+
+    #[test]
+    fn renew_scheduled_deserializes_and_active_label_falls_back_cleanly() {
+        let req: Request = serde_json::from_str(r#"{"action":"renew_scheduled","account":"wxid_test"}"#).unwrap();
+        assert!(matches!(req, Request::RenewScheduled { account } if account == "wxid_test"));
+        let session = XMNativeSession::new(SessionState::Closed).unwrap();
+        assert_eq!(session.active_label(), "XiaoeMei");
+        *session.session_label.lock().unwrap() = "iPhone 16 Pro".into();
+        assert_eq!(session.active_label(), "iPhone 16 Pro");
+        *session.session_label.lock().unwrap() = "   ".into();
+        assert_eq!(session.active_label(), "XiaoeMei");
+
+        let saved = crate::session_vault::tests::accepted();
+        let options = NativeOptions::default();
+        let endpoints = ApprovedTcp::new([
+            (options.short_host.clone(), "192.0.2.1:80".parse().unwrap()),
+            (options.long_host.clone(), "192.0.2.2:80".parse().unwrap()),
+        ])
+        .unwrap();
+        let connector = NativeConnector::new(
+            options,
+            endpoints.protocol(),
+            saved.device.clone(),
+            saved.own_username.clone(),
+        )
+        .unwrap();
+        let ready = XMNativeSession::new(SessionState::Ready(connector, "CustomMac".into())).unwrap();
+        assert_eq!(ready.active_label(), "CustomMac");
     }
 
     #[test]

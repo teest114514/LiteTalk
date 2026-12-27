@@ -140,6 +140,7 @@ struct NativeReply: Decodable {
     let qrApprovalSeconds: Int?
     let qrRefreshesRemaining: Int?
     let savedLoginUpdated: Bool?
+    let sessionRenewed: Bool?
     let renewalResult: String?
     let pairingSeconds: Int?
     let lanState: String?
@@ -230,7 +231,7 @@ struct NativeReply: Decodable {
              webA8Key,
              sessionId, bootUrl, launchInfo, metadata, appConfig, mime, bodyBase64, progress, logs, ok, result, starred, recent, items,
              imagePreview, previewLimited, pictureMotion, mediaGroups, library, stickerServiceCode, forwarded, expanded, discovery, remark, remarkOutcome, contactPrivacy,
-             qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, savedLoginUpdated, renewalResult, pairingSeconds, lanState,
+             qrScanSeconds, qrApprovalSeconds, qrRefreshesRemaining, savedLoginUpdated, sessionRenewed, renewalResult, pairingSeconds, lanState,
              privacyOutcome, contactRemoval, removalOutcome, groupCreation, groupManagement, groupQRCode, groupAnnouncement, saved,
              groupEdit, threadPreferences, threadPreferenceOutcome, readOutcome, push, heartbeat, logout, callDecline, voiceCall,
              typingPushes, callDropped
@@ -853,6 +854,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     let momentsFeed = MomentsFeedStore()
     @ObservationIgnored var syncingMomentsInteractions = false
     @ObservationIgnored var syncingClawBot = false
+    @ObservationIgnored var scheduledRenewalRunning = false
+    @ObservationIgnored var nextScheduledRenewalCheckAt: ContinuousClock.Instant?
     @ObservationIgnored var lastMomentsSyncAt: ContinuousClock.Instant?
     @ObservationIgnored var momentsSyncHinted = false
     var diskFileProgress: DiskFileProgress?
@@ -1655,7 +1658,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             }
             needsSavedDeviceApproval = false
             connectionDiagnosticCode = nil
-            guard try await openConnectedInbox(owner, request: request, opening: .resuming) else { return }
+            guard try await openConnectedInbox(owner, request: request, opening: .resuming,
+                                               sessionIssued: reply.sessionRenewed == true) else { return }
             startForegroundReception(catchUpOnReturn: true)
         } catch {
             if lease == request {
@@ -1667,7 +1671,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
     }
 
-    private func openConnectedInbox(_ owner: NativeLink, request: UUID, opening: NativeConnectionPhase) async throws -> Bool {
+    private func openConnectedInbox(_ owner: NativeLink, request: UUID, opening: NativeConnectionPhase,
+                                    sessionIssued: Bool = false) async throws -> Bool {
         func permitted() -> Bool {
             current(owner, request) && phase == opening && appInForeground && canAccessPairingData && !Task.isCancelled
         }
@@ -1687,11 +1692,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             }
             accountStore = opened
         }
-        publishConnectedInbox()
+        publishConnectedInbox(sessionIssued: sessionIssued)
         return true
     }
 
-    private func publishConnectedInbox() {
+    private func publishConnectedInbox(sessionIssued: Bool = false) {
         finishOperation(.connected)
         inbox = accountStore
         #if os(iOS)
@@ -1700,6 +1705,11 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         retainingMessageInboxForReconnect = false
         _ = inbox?.settlePendingVoices()
         directSyncUnreachable = false
+        if explicitLoginID != nil || sessionIssued {
+            markSessionIssued()
+        } else {
+            ensureSessionRenewalScheduleInitialized()
+        }
         explicitLoginID = nil
         explicitLoginUntil = nil
         phase = .connected
@@ -1729,7 +1739,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         #if os(iOS)
         cancelAutomaticForegroundRestore()
         #endif
-        return await changeRememberedLogin(action: "forget")
+        let removed = await changeRememberedLogin(action: "forget")
+        if removed { clearSessionRenewalSchedule() }
+        return removed
     }
 
     private static func localLogoutJournal(account: String) throws -> AccountLogoutJournal {
@@ -1847,7 +1859,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         workspace.link = owner
         if let prepared {
             workspace.accountStore = DemoStore.openPreparedLiveInbox(prepared)
-            workspace.publishConnectedInbox()
+            workspace.publishConnectedInbox(sessionIssued: true)
         } else {
             workspace.retire(as: .failed(AppLanguage.text("已保存授权，暂时无法打开账户收件箱")))
         }
@@ -1955,6 +1967,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             let reply = try await owner.call(["action": "forget"])
             guard lease == request, appInForeground, !Task.isCancelled, reply.kind == "not_saved" else { return false }
             savedOnDevice = false
+            clearSessionRenewalSchedule()
             let catalog = try DirectPhoneRoutes.load(from: disk)
             try catalog.removing(expected: original).save(to: disk, replacing: catalog)
             return true
@@ -2034,7 +2047,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     }
 
     func interactiveSendScope(store: DemoStore) -> UUID? {
-        guard !syncing, activeScopedSends == 0, !workingContactEdit,
+        guard !syncing, !scheduledRenewalRunning, activeScopedSends == 0, !workingContactEdit,
               voiceDisplay == nil, incomingCallNotice == nil, incomingConference == nil else { return nil }
         return foregroundInboxScope(store: store)
     }
@@ -2053,7 +2066,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     #endif
 
     var canLogout: Bool {
-        appInForeground && phase == .connected && !syncing && activeScopedSends == 0 &&
+        appInForeground && phase == .connected && !syncing && !scheduledRenewalRunning && activeScopedSends == 0 &&
             !vaultBusy && !updatingContactChanges
     }
 
@@ -2072,6 +2085,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         do {
             logoutRecord = try logoutJournal().signOutLocally(retained: savedOnDevice)
             savedOnDevice = false
+            clearSessionRenewalSchedule()
             phoneCredentialKnown = true
             needsSavedDeviceApproval = false
             localInboxOpenTask?.cancel()
@@ -2108,6 +2122,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         let request = lease
         logoutRecord = intent
         savedOnDevice = false
+        clearSessionRenewalSchedule()
         vaultMessage = nil
         phase = .loggingOut
         stopMediaMonitor()
@@ -2220,7 +2235,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
             return
         }
         if isPhoneDirectSetup, phase == .connected, UIApplication.shared.isProtectedDataAvailable,
-           logoutRecord == nil, !vaultBusy, activeScopedSends == 0, !workingContactEdit, diskFileSignal == nil,
+           logoutRecord == nil, !vaultBusy, !scheduledRenewalRunning, activeScopedSends == 0, !workingContactEdit, diskFileSignal == nil,
            let owner = link, owner.setSceneParked(true) {
             // Keep the authenticated owner, never its old UI or push permits.
             lease = UUID()
@@ -2534,7 +2549,9 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
                 guard self.current(owner, ticket), self.phase == .resuming else { return }
                 let result = reply?.kind == "renewal" && reply?.account == self.account ? reply?.renewalResult : nil
                 switch result {
-                case "accepted": self.connectionDiagnosticCode = nil
+                case "accepted":
+                    self.connectionDiagnosticCode = nil
+                    self.markSessionIssued()
                 case "unchanged": self.connectionDiagnosticCode = "AUTH-RENEW-UNCHANGED"
                 case "rejected": self.connectionDiagnosticCode = "AUTH-RENEW-REJECTED"
                 case "failed": self.connectionDiagnosticCode = "AUTH-RENEW-FAILED"
@@ -2559,6 +2576,100 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         }
         #endif
         retire(as: .failed(issue(error)), keepingMessageInbox: hasRetainedAuthorization)
+    }
+
+    func loadSessionRenewalSchedule() -> SessionRenewalSchedule? {
+        guard !account.isEmpty,
+              let data = UserDefaults.standard.data(forKey: "xiaomei.session-renewal.v1.\(account)") else {
+            return nil
+        }
+        return try? JSONDecoder().decode(SessionRenewalSchedule.self, from: data)
+    }
+
+    func saveSessionRenewalSchedule(_ schedule: SessionRenewalSchedule) {
+        guard !account.isEmpty, let data = try? JSONEncoder().encode(schedule) else { return }
+        UserDefaults.standard.set(data, forKey: "xiaomei.session-renewal.v1.\(account)")
+    }
+
+    func markSessionIssued(at now: Date = .now) {
+        saveSessionRenewalSchedule(.issued(at: now.timeIntervalSince1970))
+        nextScheduledRenewalCheckAt = nil
+    }
+
+    func clearSessionRenewalSchedule() {
+        if !account.isEmpty {
+            UserDefaults.standard.removeObject(forKey: "xiaomei.session-renewal.v1.\(account)")
+        }
+        nextScheduledRenewalCheckAt = nil
+    }
+
+    func ensureSessionRenewalScheduleInitialized(at now: Date = .now) {
+        if loadSessionRenewalSchedule() == nil {
+            saveSessionRenewalSchedule(.issued(at: now.timeIntervalSince1970))
+        }
+    }
+
+    /// Proactive 24-hour session renewal aligned with upstream `session_renewal`.
+    /// Runs only when idle so calls, sends, syncs, and media jobs are never interrupted.
+    func triggerScheduledSessionRenewalIfDue(owner: NativeLink, request: UUID) -> Bool {
+        #if os(iOS)
+        guard isPhoneDirectSetup, savedOnDevice, logoutRecord == nil,
+              appInForeground, phase == .connected, canAccessPairingData,
+              !scheduledRenewalRunning, current(owner, request) else { return false }
+        let now = Date.now.timeIntervalSince1970
+        guard let schedule = loadSessionRenewalSchedule() else {
+            saveSessionRenewalSchedule(.issued(at: now))
+            return false
+        }
+        guard schedule.isDue(at: now) else { return false }
+        let isIdle = !syncing && !updatingOpenIMContacts && !syncingMomentsInteractions
+            && !syncingClawBot && activeScopedSends == 0 && !workingContactEdit
+            && !updatingContactChanges && !updatingDirectoryNames && !vaultBusy
+            && !readingForward && diskFileProgress == nil && !cleaningLocalStorage
+            && inFlightStickers.isEmpty
+            && voiceDisplay == nil && incomingCallNotice == nil && incomingConference == nil
+            && automaticMediaTask == nil
+        guard isIdle else {
+            nextScheduledRenewalCheckAt = .now + .seconds(Int(SessionRenewalSchedule.busyRecheckDelay))
+            return false
+        }
+        scheduledRenewalRunning = true
+        nextScheduledRenewalCheckAt = nil
+        let renewalLease = request
+        stopForegroundReception()
+        Task { [weak self, owner] in
+            guard let self else { return }
+            defer {
+                if self.lease == renewalLease || self.current(owner, renewalLease) {
+                    self.scheduledRenewalRunning = false
+                }
+                if self.current(owner, renewalLease), self.phase == .connected,
+                   self.appInForeground, self.receptionTask == nil {
+                    self.startForegroundReception(catchUpOnReturn: false)
+                }
+            }
+            let reply = try? await owner.call(["action": "renew_scheduled", "account": self.account])
+            guard self.current(owner, renewalLease), self.phase == .connected else { return }
+            if reply?.kind == "renewal" && reply?.account == self.account && reply?.renewalResult == "accepted" {
+                self.markSessionIssued()
+                self.renewalEvidence = SessionRenewalEvidence()
+            } else {
+                var next = self.loadSessionRenewalSchedule() ?? .issued(at: Date.now.timeIntervalSince1970)
+                let notSent = reply == nil
+                    || reply?.error == "busy"
+                    || (reply?.kind == "renewal" && (reply?.renewalResult == "not_submitted" || reply?.renewalResult == "stale"))
+                if notSent {
+                    next.recordNotSent(at: Date.now.timeIntervalSince1970)
+                } else {
+                    next.recordFailure(at: Date.now.timeIntervalSince1970)
+                }
+                self.saveSessionRenewalSchedule(next)
+            }
+        }
+        return true
+        #else
+        return false
+        #endif
     }
 
     func canSelectArchive(in store: DemoStore) -> Bool {
@@ -2642,6 +2753,8 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
         lastLockedHintNoticeAt = nil
         #endif
         stopForegroundReception()
+        scheduledRenewalRunning = false
+        nextScheduledRenewalCheckAt = nil
         contactProfileBackfillTask?.cancel()
         contactProfileBackfillTask = nil
         resetRemoteTyping()
