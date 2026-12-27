@@ -14,6 +14,7 @@
 
 | iOS 构建号 | 更新内容 | 对使用的影响 |
 | --- | --- | --- |
+| **146（2026-12-27）** | **同步上游 `agent-wechat` v4.18.0**、**支持 24 小时超长通话与序列号回绕**（1v1、群通话与旧版 VoIP 来电）、**桌面端正向视频方向协商与回环单测**，以及 **`chat_migration.rs` 既有测试编译错误修复**。 | 底层协议/媒体/通话 crate 与上游 `v4.18.0` 对齐；通话不再受 20 分钟时长上限限制；呼叫桌面端微信时自动按正向（0°）协商视频方向。 |
 | **145（2026-12-24）** | **同步上游 `agent-wechat` v4.14.0**（1v1 高清 24fps 视频通话上行、旧版 type-50 VoIP 语音来电支持、朋友圈新动态提示与已读同步、文本与媒体消息部分引用回复）、**微信指数（`wxindex`）搜索路由与 JSON 解析修复**、**小程序 WeUI 扩展库（`wxfa43a4a7041a84de`）识别/缓存刷新/双档下载与分包脚本合成修复**，以及**中英文风险提示与免责声明**。 | 1v1 视频通话画质更清晰（24fps），旧版语音来电可正常接听；聊天支持选取部分文字进行引用回复；微信指数趋势卡片解析更准确；依赖 `weui-miniprogram` 的小程序组件与样式恢复正常渲染。 |
 | **144（2026-12-21）** | **全仓内存泄露、Jetsam OOM 与句柄生命周期深度治理**（远程图片流式限长与 `ImageIO` 缩略图下采样、音乐封面 32 MiB 像素上限、分享扩展磁盘流式子采样防 120 MB Jetsam 强杀、Rust 响应体/迁移语音/`.wxapkg` 限长读取与 WebP `image::Limits`、PiliPlus 后台下载 `expirationHandler` 到期自动暂停、小程序 HTTP/WebSocket 会话销毁、通话/语音/助听音频管线 `deinit` 回收及续体/睡眠定时器竞态修复）、**多语种本地化词条更新**，以及 **GitHub Actions 无签名 IPA 自动构建发布流水线**。 | 长时间挂机、密集浏览大图、系统分享大图及后台缓存视频时不再触发内存暴涨或后台断言超时强杀；音视频、网络会话与文件句柄退出即释放。 |
 | **143（2026-12-18）** | **通话语音与 CallKit 修复**（接通后默认开麦、修复 CallKit 音频与来电接听生命周期并改为默认关闭、`AVAudioEngine` 配置变更自动恢复、修复异常通话提示每次启动重复弹出）、**视频号与看一看边下边播**（头部实时流解密与缓存清理）、**微信状态发布器/历史与个人资料同步**、**服务通知/发票解析优化**，以及**小程序缺失路由兜底回退**。 | 通话接通后立即正常传声，不再被 CallKit 冲突阻断；“本机通话结果未确认”提示不再每次重启重复弹出；视频号与看一看视频支持流式即点即播。 |
@@ -24,6 +25,17 @@
 | **111** | 更换图标，支持简体中文和英文，消息提示音与来电铃声由系统声音策略控制。 | 在「设置 → 语言」切换应用内语言；主屏幕名称由 iOS 的应用语言决定。静音影响声音，不影响横幅和角标。 |
 | **110** | 当 iOS 仍允许后台运行时，原长连接恢复按服务端间隔发送业务心跳。 | 有新消息提示再拉取，不增加短链轮询，后台掉线也不重连。iOS 挂起应用后不保证继续收信。 |
 | **109** | 聊天设置可切换普通／私密模式，支持通过 Face ID 销毁本机私密会话。 | 销毁会清除这台 iPhone 上该会话的私密数据与配对凭据，并切回普通模式；不会删除对方的副本。 |
+
+### Build 146（2026-12-27）详细变更
+
+- **上游同步（`agent-wechat` v4.18.0）：**
+  - 将 `rust/Cargo.toml`、`rust/Cargo.lock` 及底层协议依赖同步至上游 `thisnick/agent-wechat` 正式标签 `v4.18.0`（`53ecaa9fcbc05cc6c19906b2dbaf2acdba24cbd9`）。
+  - 同步本地补丁 crate `rust/patches/wechat-platform` 至 `4.18.0`（补齐 `bind_tcp_exclusive` / `is_port_unavailable` 导出与 `network.rs` 三方合并，完整保留 iOS `cfg` 补丁及 `current_wifi_pair` / `scoped_wifi_pair`），并同步更新 `docs/DEVELOPMENT.md`。
+- **24 小时超长通话与桌面端视频方向协商：**
+  - 将 1v1 通话窗口 `DIRECT_CALL_WINDOW` 与群通话 `cutoff` 由 20 分钟提升至 24 小时，并在 1v1 通话（`call_voice.rs`）、群通话（`conference.rs`）及旧版 VoIP 来电（`legacy.rs`）分别启用 `DirectMediaHost::allow_legacy_wrap` / `LegacyRelayCipher::set_allow_sequence_wrap`。
+  - 适配上游 `NegotiatedMedia.video_rotate_param` 桌面端正向视频方向协商（`Some(1)` 使用 `wire_code = 2`），并在 `call_voice.rs` 新增回环单元测试 `ios_call_video_uses_upright_wire_orientation_for_desktop_peer` 锁定两种方向码。
+- **测试修复：**
+  - 修复 `rust/crates/protocol-bridge/src/chat_migration.rs` 中既有测试编译错误（`MigrationCoordinator::new()` → `MigrationCoordinator::default()`）。
 
 ### Build 145（2026-12-24）详细变更
 

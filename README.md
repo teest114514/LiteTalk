@@ -14,6 +14,7 @@ English | [简体中文](README.zh-CN.md)
 
 | iOS build | Changes | What it means for you |
 | --- | --- | --- |
+| **146 (2026-12-27)** | **Upstream `agent-wechat` v4.18.0 sync**, **24-hour call duration & legacy sequence wrap** (direct, conference, and legacy VoIP calls), **desktop upright video orientation negotiation** with loopback test coverage, and **`chat_migration.rs` unit test fix**. | Underlying protocol/media/call crates stay aligned with upstream `v4.18.0`; calls are no longer cut off at 20 minutes; video calls to desktop WeChat negotiate upright (`0°`) wire orientation automatically. |
 | **145 (2026-12-24)** | **Upstream `agent-wechat` v4.14.0 sync** (HD 24fps 1-on-1 video uplink, legacy type-50 VoIP voice call support, Moments new-feed indicator & read sync, partial-text quoted replies for text/media), **WeChat Index (`wxindex`) search routes & JSON parsing fixes**, **Mini Program WeUI extended library (`wxfa43a4a7041a84de`) detection & split-package synthesis fixes**, plus **bilingual Disclaimer & Risk Notice**. | 1-on-1 video calls stream sharper 24fps video and incoming legacy voice calls connect properly; you can quote partial text from messages; WeChat Index trend cards parse reliably; Mini Programs depending on `weui-miniprogram` render with full components and styles. |
 | **144 (2026-12-21)** | **Full-repository memory-leak, Jetsam OOM & lifecycle hardening** (`BoundedRemoteImageFetcher` downsampling, `MusicArtworkCache` 32 MiB cap, Share Extension disk-backed `ImageIO` subsampling, Rust chunk-bounded HTTP/cache/migration reads & WebP `image::Limits`, PiliPlus background download `expirationHandler` pause protection, Mini Program `URLSession`/WebSocket teardown, `CallDeviceAudio`/`VoiceCapture`/`HearingAidController` `deinit` cleanup, and continuation/sleep-timer race fixes) plus **automated unsigned IPA GitHub Actions release workflow** and localization updates. | Long sessions, heavy media browsing, Share Sheet sharing, and background video caching no longer risk Jetsam OOM or background assertion kills; audio/network/file handles tear down cleanly without leaks. |
 | **143 (2026-12-18)** | **Call audio & CallKit fixes** (default unmute on connect, CallKit audio/answer lifecycle + opt-in default, `AVAudioEngine` configuration-change recovery, persistent acknowledgement of interrupted call notices), **Channels/Top Story streaming video playback** (on-the-fly prefix decryption + cache pruning), **Text Status composer/history & profile sync**, **service-push/invoice parsing**, and **Mini Program route fallback**. | Calls transmit your voice immediately upon connecting without CallKit audio conflicts; interrupted-call prompts no longer repeat on every launch; Channels and Top Story videos stream directly without waiting for full download. |
@@ -24,6 +25,17 @@ English | [简体中文](README.zh-CN.md)
 | **111** | New icon, English and Simplified Chinese language options, and system-controlled message and incoming-call sounds. | Choose a language in **Settings → Language**. The Home Screen name follows the language assigned by iOS. Silent Mode controls sound, not banners or badges. |
 | **110** | Restored the server-scheduled heartbeat on an existing connection while iOS still allows background execution. | The connection can keep receiving message hints without short-link polling. The app does not reconnect in the background, and delivery is not guaranteed after iOS suspends it. |
 | **109** | Added a chat settings shortcut for switching modes and Face ID–authorized removal of local private chat data. | Removal deletes this device's private chat data and pairing credentials, then returns the chat to Standard mode. It does not remove the other person's copy. |
+
+### Build 146 (2026-12-27) Detailed Changelog
+
+- **Upstream Sync (`agent-wechat` v4.18.0):**
+  - Synced `rust/Cargo.toml`, `rust/Cargo.lock`, and protocol crates to upstream `thisnick/agent-wechat` release tag `v4.18.0` (`53ecaa9fcbc05cc6c19906b2dbaf2acdba24cbd9`).
+  - Updated `rust/patches/wechat-platform` to `4.18.0` (exporting `bind_tcp_exclusive` / `is_port_unavailable` and three-way merging `network.rs` while preserving iOS `cfg` patches and `current_wifi_pair` / `scoped_wifi_pair`), and updated `docs/DEVELOPMENT.md`.
+- **24-Hour Calls & Desktop Video Orientation Negotiation:**
+  - Raised `DIRECT_CALL_WINDOW` and conference call `cutoff` from 20 minutes to 24 hours, and enabled `DirectMediaHost::allow_legacy_wrap` / `LegacyRelayCipher::set_allow_sequence_wrap` across direct (`call_voice.rs`), conference (`conference.rs`), and legacy VoIP (`legacy.rs`) call paths.
+  - Adapted to upstream `NegotiatedMedia.video_rotate_param` desktop upright video orientation negotiation (`Some(1)` → `wire_code = 2`) and added loopback unit test `ios_call_video_uses_upright_wire_orientation_for_desktop_peer` with strict orientation assertions.
+- **Test Fix:**
+  - Fixed a pre-existing compile error in `rust/crates/protocol-bridge/src/chat_migration.rs` (`MigrationCoordinator::new()` → `MigrationCoordinator::default()`).
 
 ### Build 145 (2026-12-24) Detailed Changelog
 
