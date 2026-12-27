@@ -108,25 +108,14 @@ pub const REVOKE_CHATROOM_QRCODE_CGI: u16 = 700;
 pub const REVOKE_CHATROOM_QRCODE_PATH: &str = "/cgi-bin/micromsg-bin/revokechatroomqrcode";
 pub const MOD_ONLY_ADMIN_TOPIC_CMD_ID: u32 = 76;
 
-// 7. Msg Remind & Batch Revoke
-pub const SET_MSG_REMIND_CGI: u16 = 525;
-pub const SET_MSG_REMIND_PATH: &str = "/cgi-bin/micromsg-bin/setmsgremind";
-pub const GET_REMIND_CGI: u16 = 866;
-pub const GET_REMIND_PATH: &str = "/cgi-bin/micromsg-bin/getremind";
+// 7. Msg Remind (clear only; set/list/batch_revoke delegate to upstream wechat_protocol)
 pub const CLEAR_REMIND_CGI: u16 = 7295;
 pub const CLEAR_REMIND_PATH: &str = "/cgi-bin/micromsg-bin/clearremind";
-pub const BATCH_REVOKE_MSG_CGI: u16 = 24609;
-pub const BATCH_REVOKE_MSG_PATH: &str = "/cgi-bin/micromsg-bin/batchrevokemsg";
 
-// 8. Contact Deep Remark
+// 8. Contact Deep Remark (multi-phone oplog only; desc/card_img delegate to upstream wechat_protocol)
 pub const OPLOG_CGI: u16 = 681;
 pub const OPLOG_PATH: &str = "/cgi-bin/micromsg-bin/oplog";
-pub const MOD_DESCRIPTION_CMD_ID: u32 = 54;
 pub const MOD_PHONE_NUM_LIST_CMD_ID: u32 = 60;
-pub const UPLOAD_CARD_IMG_CGI: u16 = 575;
-pub const UPLOAD_CARD_IMG_PATH: &str = "/cgi-bin/micromsg-bin/uploadcardimg";
-pub const DELETE_CARD_IMG_CGI: u16 = 576;
-pub const DELETE_CARD_IMG_PATH: &str = "/cgi-bin/micromsg-bin/deletecardimg";
 
 // 9. SNS Extended
 pub const SNS_TAG_LIST_CGI: u16 = 292;
@@ -141,8 +130,6 @@ pub const SNS_WITH_TA_PAGE_CGI: u16 = 6843;
 pub const SNS_WITH_TA_PAGE_PATH: &str = "/cgi-bin/micromsg-bin/mmsnswithtapage";
 pub const SNS_BGM_SEARCH_CGI: u16 = 11030;
 pub const SNS_BGM_SEARCH_PATH: &str = "/cgi-bin/micromsg-bin/mmsnsbgmsearch";
-pub const SNS_STICKY_ON_TOP_CGI: u16 = 11969;
-pub const SNS_STICKY_ON_TOP_PATH: &str = "/cgi-bin/micromsg-bin/mmsnsstickyontop";
 pub const MOD_USER_IMG_CMD_ID: u32 = 35;
 
 // 16. MassSend, ForcePush, FacingChatRoom, Radar, MobileContacts, FavInfo, SubscribeMsg, InvoiceTitle
@@ -172,12 +159,6 @@ pub const AUTOFILL_SAVE_CGI: u16 = 1180;
 pub const AUTOFILL_SAVE_PATH: &str = "/cgi-bin/mmbiz-bin/wxaapp/autofill/saveinfo";
 pub const AUTOFILL_DELETE_CGI: u16 = 1194;
 pub const AUTOFILL_DELETE_PATH: &str = "/cgi-bin/mmbiz-bin/wxaapp/autofill/deleteinfo";
-
-// 10. Fav Star
-pub const ENABLE_FAV_STAR_CGI: u16 = 9565;
-pub const ENABLE_FAV_STAR_PATH: &str = "/cgi-bin/micromsg-bin/enablefavstar";
-pub const STAR_FAV_CGI: u16 = 14387;
-pub const STAR_FAV_PATH: &str = "/cgi-bin/micromsg-bin/starfav";
 
 // 11. WeRun Extended
 pub const WERUN_HISTORY_CGI: u16 = 4835;
@@ -221,9 +202,7 @@ pub const MOD_SOCIAL_BLACKLIST_CMD_ID: u32 = 72;
 pub const GENERAL_SET_CGI: u16 = 177;
 pub const GENERAL_SET_PATH: &str = "/cgi-bin/micromsg-bin/generalset";
 
-// 14. Light Tools & Web/Article Helpers
-pub const TEXT_LANG_DETECT_CGI: u16 = 15957;
-pub const TEXT_LANG_DETECT_PATH: &str = "/cgi-bin/spr-bin/textlangdetect";
+// 14. Light Tools & Web/Article Helpers (lang_detect delegates to upstream wechat_protocol)
 pub const WEB_TRANSLATION_H5_CGI: u16 = 4653;
 pub const WEB_TRANSLATION_H5_PATH: &str = "/cgi-bin/spr-bin/webtranslationh5";
 pub const BIZ_LISTEN_AUDIO_INIT_CGI: u16 = 23050;
@@ -2733,125 +2712,16 @@ pub struct MsgRemindReply {
     pub revoked_count: u32,
 }
 
-pub async fn msg_remind_action_guarded<F: Fn() -> Result<()>>(
+pub async fn msg_remind_clear_guarded<F: Fn() -> Result<()>>(
     rpc: &ExtensionRpcSession,
-    op: &str,
-    chat_name: Option<&str>,
-    title: Option<&str>,
-    desc: Option<&str>,
-    trigger_time: u32,
-    new_msg_id: u64,
-    msg_ids: &[u64],
     before_submit: F,
-) -> Result<MsgRemindReply> {
-    let chat = chat_name.unwrap_or("").trim().to_owned();
-    let t = title.unwrap_or("").trim().to_owned();
-    let d = desc.unwrap_or("").trim().to_owned();
-    let ids = msg_ids.to_vec();
-
-    match op {
-        "set" => {
-            ensure!(!chat.is_empty(), "missing_chat_name");
-            let rid = format!("rem_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|v| v.as_millis()).unwrap_or(0));
-            let f = call_cat1_cgi(
-                rpc,
-                SET_MSG_REMIND_CGI,
-                SET_MSG_REMIND_PATH,
-                true,
-                Some(1),
-                move |state, _| {
-                    let ext = p::message(&[
-                        p::bytes(1, t.as_bytes()),
-                        p::bytes(2, d.as_bytes()),
-                        p::bytes(3, state.own_username.as_bytes()),
-                        p::uint(4, new_msg_id),
-                        p::bytes(5, chat.as_bytes()),
-                        p::uint(6, 1),
-                    ])?;
-                    let remind = p::message(&[
-                        p::bytes(1, rid.as_bytes()),
-                        p::uint(2, 1),
-                        p::uint(3, u64::from(trigger_time)),
-                        p::bytes(5, &ext),
-                    ])?;
-                    Ok(vec![p::uint(2, 1), p::bytes(3, &remind), p::uint(4, 1)])
-                },
-                before_submit,
-            )
-            .await?;
-            Ok(MsgRemindReply {
-                items: Vec::new(),
-                remind_id: opt_str(&f, 2)?.filter(|s| !s.is_empty()),
-                revoked_count: 0,
-            })
-        }
-        "clear" => {
-            let _ = call_cat1_cgi(rpc, CLEAR_REMIND_CGI, CLEAR_REMIND_PATH, true, Some(1), |_, _| Ok(vec![]), before_submit).await?;
-            Ok(MsgRemindReply { items: Vec::new(), remind_id: None, revoked_count: 0 })
-        }
-        "batch_revoke" => {
-            ensure!(!chat.is_empty() && !ids.is_empty(), "missing_revoke_targets");
-            let f = call_cat1_cgi(
-                rpc,
-                BATCH_REVOKE_MSG_CGI,
-                BATCH_REVOKE_MSG_PATH,
-                true,
-                Some(1),
-                move |state, _| {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|v| v.as_secs()).unwrap_or(0);
-                    let mut out = vec![
-                        p::bytes(2, state.own_username.as_bytes()),
-                        p::bytes(3, chat.as_bytes()),
-                        p::uint(4, ids.len() as u64),
-                        p::uint(5, now),
-                    ];
-                    for id in &ids {
-                        let item = p::message(&[p::uint(1, *id)])?;
-                        out.push(p::bytes(6, &item));
-                    }
-                    Ok(out)
-                },
-                before_submit,
-            )
-            .await?;
-            Ok(MsgRemindReply {
-                items: Vec::new(),
-                remind_id: None,
-                revoked_count: repeated_bytes(&f, 3).len() as u32,
-            })
-        }
-        _ => {
-            let f = call_cat1_cgi(
-                rpc,
-                GET_REMIND_CGI,
-                GET_REMIND_PATH,
-                true,
-                Some(1),
-                |_, _| Ok(vec![p::uint(2, 0), p::uint(3, 30)]),
-                before_submit,
-            )
-            .await?;
-            let mut items = Vec::new();
-            for rb in repeated_bytes(&f, 2) {
-                if let Ok(rf) = p::decode(rb) {
-                    let ext = p::optional_data(&rf, 5)?.and_then(|b| p::decode(b).ok());
-                    items.push(MsgRemindItem {
-                        remind_id: opt_str(&rf, 1)?.unwrap_or_default(),
-                        trigger_time: opt_u32(&rf, 3)?.unwrap_or(0),
-                        title: ext.as_ref().and_then(|e| opt_str(e, 1).ok().flatten()).unwrap_or_default(),
-                        desc: ext.as_ref().and_then(|e| opt_str(e, 2).ok().flatten()).unwrap_or_default(),
-                        chat_name: ext.as_ref().and_then(|e| opt_str(e, 5).ok().flatten()).unwrap_or_default(),
-                        new_msg_id: ext.as_ref().and_then(|e| opt_u64(e, 4).ok().flatten()).unwrap_or(0),
-                    });
-                }
-            }
-            Ok(MsgRemindReply { items, remind_id: None, revoked_count: 0 })
-        }
-    }
+) -> Result<()> {
+    let _ = call_cat1_cgi(rpc, CLEAR_REMIND_CGI, CLEAR_REMIND_PATH, true, Some(1), |_, _| Ok(vec![]), before_submit).await?;
+    Ok(())
 }
 
 // ============================================================================
-// 8. Contact Deep Remark (描述/多电话/备注附图)
+// 8. Contact Deep Remark (multi-phone oplog; desc & remark image delegate to upstream)
 // ============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2861,91 +2731,23 @@ pub struct ContactDeepRemarkReply {
     pub ok: bool,
 }
 
-pub async fn contact_deep_remark_guarded<F: Fn() -> Result<()>>(
+pub async fn contact_mod_phones_guarded<F: Fn() -> Result<()>>(
     rpc: &ExtensionRpcSession,
-    op: &str,
     username: &str,
-    description: Option<&str>,
     phones: &[String],
-    image_bytes: Option<&[u8]>,
     before_submit: F,
 ) -> Result<ContactDeepRemarkReply> {
     let uname = username.trim().to_owned();
     ensure!(!uname.is_empty(), "missing_username");
-
-    match op {
-        "mod_desc" => {
-            let desc = description.unwrap_or("").trim().to_owned();
-            let buf = p::message(&[p::bytes(1, uname.as_bytes()), p::bytes(2, desc.as_bytes())])?;
-            send_oplog_raw(rpc, MOD_DESCRIPTION_CMD_ID, buf, before_submit).await?;
-            Ok(ContactDeepRemarkReply { card_img_url: None, ok: true })
-        }
-        "mod_phones" => {
-            let mut list_fields = vec![p::uint(1, phones.len() as u64)];
-            for ph in phones {
-                let item = p::message(&[p::bytes(1, ph.trim().as_bytes())])?;
-                list_fields.push(p::bytes(2, &item));
-            }
-            let info = p::message(&list_fields)?;
-            let buf = p::message(&[p::bytes(1, uname.as_bytes()), p::bytes(2, &info)])?;
-            send_oplog_raw(rpc, MOD_PHONE_NUM_LIST_CMD_ID, buf, before_submit).await?;
-            Ok(ContactDeepRemarkReply { card_img_url: None, ok: true })
-        }
-        "upload_card_img" => {
-            let data = image_bytes.ok_or_else(|| anyhow::anyhow!("missing_image_bytes"))?;
-            ensure!(!data.is_empty() && data.len() <= 2 * 1024 * 1024, "invalid_card_img_size");
-            let total_len = data.len();
-            let cid = format!("ci_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
-            let chunk_size = 64 * 1024;
-            let mut start_pos = 0usize;
-            let mut card_url = None;
-            while start_pos < total_len {
-                let end = (start_pos + chunk_size).min(total_len);
-                let chunk = data[start_pos..end].to_vec();
-                let chunk_len = chunk.len();
-                let cid_c = cid.clone();
-                let u_c = uname.clone();
-                let f = call_cat1_cgi(
-                    rpc,
-                    UPLOAD_CARD_IMG_CGI,
-                    UPLOAD_CARD_IMG_PATH,
-                    true,
-                    Some(1),
-                    move |_, _| {
-                        Ok(vec![
-                            p::bytes(2, cid_c.as_bytes()),
-                            p::uint(3, total_len as u64),
-                            p::uint(4, start_pos as u64),
-                            p::uint(5, chunk_len as u64),
-                            p::bytes(6, &p::buffer(&chunk)),
-                            p::bytes(7, u_c.as_bytes()),
-                        ])
-                    },
-                    &before_submit,
-                )
-                .await?;
-                if let Some(u) = opt_str(&f, 5)?.filter(|s| !s.is_empty()) {
-                    card_url = Some(u);
-                }
-                start_pos = end;
-            }
-            Ok(ContactDeepRemarkReply { card_img_url: card_url, ok: true })
-        }
-        "delete_card_img" => {
-            let _ = call_cat1_cgi(
-                rpc,
-                DELETE_CARD_IMG_CGI,
-                DELETE_CARD_IMG_PATH,
-                true,
-                Some(1),
-                move |_, _| Ok(vec![p::bytes(2, uname.as_bytes())]),
-                before_submit,
-            )
-            .await?;
-            Ok(ContactDeepRemarkReply { card_img_url: None, ok: true })
-        }
-        _ => anyhow::bail!("unsupported_contact_deep_remark_op"),
+    let mut list_fields = vec![p::uint(1, phones.len() as u64)];
+    for ph in phones {
+        let item = p::message(&[p::bytes(1, ph.trim().as_bytes())])?;
+        list_fields.push(p::bytes(2, &item));
     }
+    let info = p::message(&list_fields)?;
+    let buf = p::message(&[p::bytes(1, uname.as_bytes()), p::bytes(2, &info)])?;
+    send_oplog_raw(rpc, MOD_PHONE_NUM_LIST_CMD_ID, buf, before_submit).await?;
+    Ok(ContactDeepRemarkReply { card_img_url: None, ok: true })
 }
 
 // ============================================================================
@@ -3314,47 +3116,8 @@ pub async fn sns_extra_action_ext_guarded<F: Fn() -> Result<()>>(
             send_oplog_raw(rpc, MOD_USER_IMG_CMD_ID, buf, before_submit).await?;
             Ok(SnsExtraReply { ok: true, ..Default::default() })
         }
-        "sticky" | "unsticky" => {
-            let fid = feed_id.ok_or_else(|| anyhow::anyhow!("missing_feed_id"))?;
-            let sticky_action = if op == "sticky" { 1u64 } else { 2u64 };
-            let _ = call_cat1_cgi(
-                rpc,
-                SNS_STICKY_ON_TOP_CGI,
-                SNS_STICKY_ON_TOP_PATH,
-                true,
-                Some(1),
-                move |_, _| Ok(vec![p::uint(2, fid), p::uint(3, sticky_action)]),
-                before_submit,
-            )
-            .await?;
-            Ok(SnsExtraReply { ok: true, ..Default::default() })
-        }
         _ => anyhow::bail!("unsupported_sns_extra_op"),
     }
-}
-
-// ============================================================================
-// 10. Fav Star (收藏星标置顶)
-// ============================================================================
-
-pub async fn fav_star_action_guarded<F: Fn() -> Result<()>>(
-    rpc: &ExtensionRpcSession,
-    fav_id: u32,
-    star: bool,
-    before_submit: F,
-) -> Result<bool> {
-    let _ = call_cat1_cgi(rpc, ENABLE_FAV_STAR_CGI, ENABLE_FAV_STAR_PATH, true, Some(1), |_, _| Ok(vec![]), &before_submit).await;
-    let _ = call_cat1_cgi(
-        rpc,
-        STAR_FAV_CGI,
-        STAR_FAV_PATH,
-        true,
-        Some(1),
-        move |_, _| Ok(vec![p::uint(2, u64::from(fav_id)), p::uint(3, if star { 1 } else { 2 })]),
-        before_submit,
-    )
-    .await?;
-    Ok(star)
 }
 
 // ============================================================================
@@ -4232,25 +3995,6 @@ pub async fn light_tool_action_guarded<F: Fn() -> Result<()>>(
 ) -> Result<LightToolReply> {
     let txt = text.unwrap_or("").trim().to_owned();
     match op {
-        "lang_detect" => {
-            ensure!(!txt.is_empty(), "missing_text");
-            let f = call_cat1_cgi(
-                rpc,
-                TEXT_LANG_DETECT_CGI,
-                TEXT_LANG_DETECT_PATH,
-                true,
-                Some(1),
-                move |_, _| Ok(vec![p::bytes(2, txt.as_bytes()), boolean(3, true), boolean(5, true)]),
-                before_submit,
-            )
-            .await?;
-            Ok(LightToolReply {
-                detected_lang: opt_str(&f, 3)?.filter(|s| !s.is_empty()),
-                suggestions: Vec::new(),
-                covers: Vec::new(),
-                story: None,
-            })
-        }
         "keyboard_sug" => {
             ensure!(!txt.is_empty(), "missing_query");
             let f = call_cat1_cgi(
@@ -5953,13 +5697,8 @@ mod tests {
         assert_eq!(RECOMMEND_PANEL_EMOJI_CGI, 3793);
         assert_eq!(GET_RECOMMEND_RINGBACK_CGI, 4215);
         assert_eq!(ROOM_TOOLS_ALTER_TODO_CGI, 3618);
-        assert_eq!(SET_MSG_REMIND_CGI, 525);
-        assert_eq!(BATCH_REVOKE_MSG_CGI, 24609);
-        assert_eq!(UPLOAD_CARD_IMG_CGI, 575);
-        assert_eq!(STAR_FAV_CGI, 14387);
         assert_eq!(WERUN_HISTORY_CGI, 4835);
         assert_eq!(RCPT_QUERY_CGI, 417);
-        assert_eq!(TEXT_LANG_DETECT_CGI, 15957);
         assert_eq!(KEYBOARD_SUG_CGI, 4591);
         assert_eq!(MY_REDPACKET_COVER_CGI, 8946);
 

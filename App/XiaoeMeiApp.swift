@@ -2959,7 +2959,7 @@ private struct ConversationBoxView: View {
                 (!unreadOnly || store.unread(in: chat.id) > 0)
         }
         let rows = term.isEmpty ? allBoxRows : allBoxRows.filter { chat in
-            if store.currentTitle(chat).localizedStandardContains(term) || chat.id.localizedStandardContains(term) {
+            if store.matchesIdentity(chat, term: term) {
                 return true
             }
             if let latest = listing.latest[chat.id] {

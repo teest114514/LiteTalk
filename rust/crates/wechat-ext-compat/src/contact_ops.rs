@@ -123,8 +123,9 @@ pub fn primary_flags_covering(record: &ContactRecord, required: u32) -> Option<u
 pub fn thread_preference_flags(record: &ContactRecord) -> Result<ThreadPreferenceFlags> {
     let group = record.username.ends_with("@chatroom")
         && crate::peer_identity::is_group_peer(&record.username);
+    let clawbot = wechat_protocol::clawbot::is_clawbot_chat(&record.username);
     ensure!(
-        group || !record.username.contains('@'),
+        group || clawbot || !record.username.contains('@'),
         "ordinary_contact_required"
     );
     let snapshot = ContactFields::read(record)?;

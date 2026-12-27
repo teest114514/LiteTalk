@@ -36,6 +36,12 @@ pub(crate) fn valid_target(thread: &str, own: &str) -> bool {
         || (!own.is_empty()
             && !thread.eq_ignore_ascii_case(own)
             && crate::native_session::directory_actions::enterprise(thread))
+        || (!own.is_empty()
+            && !thread.eq_ignore_ascii_case(own)
+            && wechat_protocol::clawbot::is_clawbot_chat(thread)
+            && thread.len() > 7
+            && thread.len() <= 256
+            && !thread.chars().any(|c| c.is_whitespace() || c.is_control()))
 }
 
 impl Intent {
@@ -170,7 +176,63 @@ pub(crate) fn wecom(thread: &str, own: &str, flag: u32, ext: u32) -> Option<Snap
     })
 }
 
+/// WeChat ClawBot (`@weclaw`) contacts live on `bypgetcontact` / `bypoplog`
+/// and support pinning and muting independently of ordinary oplog contacts.
+pub(crate) fn clawbot(record: ContactRecord, thread: &str, own: &str) -> Option<Snapshot> {
+    if record.username != thread
+        || !valid_target(thread, own)
+        || !wechat_protocol::clawbot::is_clawbot_chat(thread)
+        || record.raw.len() > 64 * 1024
+    {
+        return None;
+    }
+    let parsed = wechat_ext_compat::contact_ops::thread_preference_flags(&record).ok();
+    let pinned = parsed.as_ref().and_then(|f| f.pinned).unwrap_or(false);
+    let muted = parsed.as_ref().and_then(|f| f.muted).unwrap_or(false);
+    let mut hash = Sha256::new();
+    hash.update(b"ios-clawbot-preference-v1\0");
+    hash.update(own.as_bytes());
+    hash.update([0]);
+    hash.update(thread.as_bytes());
+    hash.update([0]);
+    hash.update(&record.raw);
+    Some(Snapshot {
+        thread: thread.to_owned(),
+        record: None,
+        version: format!("{:x}", hash.finalize()),
+        flags: ThreadPreferenceFlags {
+            pinned: Some(pinned),
+            muted: Some(muted),
+            direct_folded: None,
+            group_folded: None,
+        },
+        can_pin: true,
+        can_mute: true,
+        can_fold: false,
+    })
+}
+
 impl Snapshot {
+    pub(crate) fn clawbot_request(
+        &self,
+        state: &wechat_protocol::AccountState,
+        intent: &Intent,
+    ) -> anyhow::Result<wechat_protocol::ContactRpc> {
+        use wechat_protocol::clawbot::{setting_request, ClawBotChatSetting};
+        anyhow::ensure!(
+            self.record.is_none()
+                && wechat_protocol::clawbot::is_clawbot_chat(&self.thread)
+                && self.permits(intent),
+            "wrong ClawBot preference"
+        );
+        let setting = match intent.kind {
+            Kind::Pin => ClawBotChatSetting::Pin,
+            Kind::Mute => ClawBotChatSetting::Mute,
+            Kind::Fold => anyhow::bail!("ClawBot chats cannot be folded"),
+        };
+        setting_request(state, &self.thread, setting, intent.value)
+    }
+
     pub(crate) fn wecom_requests(
         &self,
         intent: &Intent,
@@ -384,5 +446,88 @@ mod fold_tests {
             action.action(),
             GroupMutation::Fold { folded: true, .. }
         ));
+    }
+
+    #[test]
+    fn clawbot_thread_preference_builds_bypoplog_and_verifies_pin_and_mute() {
+        assert!(valid_target("bot@weclaw", "own"));
+        assert!(!valid_target("@weclaw", "own"));
+        assert!(!valid_target("bot@weclaw", "bot@weclaw"));
+        let options = wechat_protocol::NativeOptions::default();
+        let state = wechat_protocol::AccountState {
+            schema: 1,
+            device: wechat_protocol::DeviceProfile::generate("synthetic-device".into()).unwrap(),
+            uin: 1,
+            own_username: "own".into(),
+            cookie: vec![],
+            session_key: vec![0; 16],
+            request_key: vec![],
+            response_key: vec![],
+            auto_auth_key: vec![],
+            key_info: vec![],
+            database_password: vec![],
+            auth_snapshot: wechat_protocol::AuthSnapshot::default(),
+            long_host: options.long_host,
+            short_host: options.short_host,
+        };
+        let initial = clawbot(
+            crate::contact_remark::fixture_record("bot@weclaw", "Bot", 0, b""),
+            "bot@weclaw",
+            "own",
+        )
+        .unwrap();
+        let pin_intent = Intent {
+            account: "own".into(),
+            thread: "bot@weclaw".into(),
+            operation: "66666666-6666-4666-8666-666666666666".into(),
+            expected_version: initial.version.clone(),
+            kind: Kind::Pin,
+            value: true,
+            require_unfold: false,
+        };
+        assert!(initial.permits(&pin_intent));
+        let rpc = initial.clawbot_request(&state, &pin_intent).unwrap();
+        assert_eq!(rpc.cgi, 12607);
+        assert_eq!(rpc.path, "/cgi-bin/micromsg-bin/bypoplog");
+
+        let pinned = clawbot(
+            crate::contact_remark::fixture_record("bot@weclaw", "Bot", 0x800, b""),
+            "bot@weclaw",
+            "own",
+        )
+        .unwrap();
+        assert!(pinned.matches(&pin_intent));
+
+        let mute_intent = Intent {
+            account: "own".into(),
+            thread: "bot@weclaw".into(),
+            operation: "77777777-7777-4777-8777-777777777777".into(),
+            expected_version: pinned.version.clone(),
+            kind: Kind::Mute,
+            value: true,
+            require_unfold: false,
+        };
+        assert!(pinned.permits(&mute_intent));
+        let mute_rpc = pinned.clawbot_request(&state, &mute_intent).unwrap();
+        assert_eq!(mute_rpc.cgi, 12607);
+        assert_eq!(mute_rpc.path, "/cgi-bin/micromsg-bin/bypoplog");
+        let muted = clawbot(
+            crate::contact_remark::fixture_record("bot@weclaw", "Bot", 0xA00, b""),
+            "bot@weclaw",
+            "own",
+        )
+        .unwrap();
+        assert!(muted.matches(&mute_intent));
+
+        let fold_intent = Intent {
+            account: "own".into(),
+            thread: "bot@weclaw".into(),
+            operation: "88888888-8888-4888-8888-888888888888".into(),
+            expected_version: muted.version.clone(),
+            kind: Kind::Fold,
+            value: true,
+            require_unfold: false,
+        };
+        assert!(!muted.permits(&fold_intent));
     }
 }

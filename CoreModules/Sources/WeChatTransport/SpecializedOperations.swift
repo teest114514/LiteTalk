@@ -65,6 +65,8 @@ extension RustSession {
         public let openIMSyncPending: Bool
         public let openIMContactSequence: UInt32?
         public let typingPushesPending: Bool
+        public let clawbotSyncPending: Bool
+        public let clawbotContactPending: Bool
     }
 
     private func onSessionQueue<Value>(using selected: DispatchQueue? = nil, _ operation: @escaping @Sendable (OpaquePointer) throws -> Value) async throws -> Value {
@@ -367,7 +369,9 @@ extension RustSession {
                      momentsPending: bits & 0x20 != 0, favoritesPending: bits & 0x40 != 0,
                      openIMSyncPending: bits & 0x100 != 0,
                      openIMContactSequence: bits & 0x200 != 0 ? UInt32(truncatingIfNeeded: bits >> 16) : nil,
-                     typingPushesPending: bits & 0x400 != 0)
+                     typingPushesPending: bits & 0x400 != 0,
+                     clawbotSyncPending: bits & 0x800 != 0,
+                     clawbotContactPending: bits & 0x1000 != 0)
     }
     public func setSceneParked(_ parked: Bool) -> Bool { xm_session_set_scene_parked(handle, parked ? 1 : 0) == 1 }
     public func waitForSceneQueue() async {

@@ -524,14 +524,17 @@ fn parse_location_element(doc: &roxmltree::Document<'_>) -> Option<MomentLocatio
         return None;
     }
     let poi_address = clean("poiAddress", 512).unwrap_or_default();
-    let latitude = node
+    let raw_lat = node
         .attribute("latitude")
         .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && (-90.0..=90.0).contains(v));
-    let longitude = node
+        .filter(|v| v.is_finite());
+    let raw_lng = node
         .attribute("longitude")
         .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && (-180.0..=180.0).contains(v));
+        .filter(|v| v.is_finite());
+    let (ordered_lat, ordered_lng) = coordinates_in_order((raw_lat, raw_lng));
+    let latitude = ordered_lat.filter(|v| (-90.0..=90.0).contains(v));
+    let longitude = ordered_lng.filter(|v| (-180.0..=180.0).contains(v));
     Some(MomentLocation {
         city,
         poi_name,
@@ -539,6 +542,20 @@ fn parse_location_element(doc: &roxmltree::Document<'_>) -> Option<MomentLocatio
         latitude,
         longitude,
     })
+}
+
+/// Some Moments posts written by the official client exchange latitude and
+/// longitude. Only swap them when latitude is impossible and the pair forms a
+/// valid coordinate the other way round.
+fn coordinates_in_order(saved: (Option<f64>, Option<f64>)) -> (Option<f64>, Option<f64>) {
+    let (Some(lat), Some(lng)) = saved else {
+        return saved;
+    };
+    if lat.abs() > 90.0 && lat.abs() <= 180.0 && lng.abs() <= 90.0 {
+        (Some(lng), Some(lat))
+    } else {
+        saved
+    }
 }
 
 /// Decode a post, including bounded plain text and separately typed comments.

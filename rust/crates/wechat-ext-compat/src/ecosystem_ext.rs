@@ -6,7 +6,6 @@ use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use wechat_ext_rpc::{
     h5_auth_body, ExtensionRpcSession, ExtensionService, ExtensionServiceRejected, H5_AUTH_CGI,
     H5_AUTH_PATH,
@@ -33,8 +32,6 @@ pub const OPLOG_CGI: u16 = 681;
 pub const OPLOG_PATH: &str = "/cgi-bin/micromsg-bin/oplog";
 // Verified via REA on WeChat 8.0.81 CContactOPLog::add_DeleteContact: CmdId = 4 (DelContact), not 7.
 pub const DEL_CONTACT_CMD_ID: u32 = 4;
-pub const CLICK_COMMAND_CGI: u16 = 359;
-pub const CLICK_COMMAND_PATH: &str = "/cgi-bin/micromsg-bin/clickcommand";
 
 pub const H5_EXT_TRANSFER_CGI: u16 = 6673;
 pub const H5_EXT_TRANSFER_PATH: &str = "/cgi-bin/micromsg-bin/transfer/h5exttransfer";
@@ -90,14 +87,8 @@ pub const TOPSTORY_GET_COLIKE_BLOCK_LIST_PATH: &str = "/cgi-bin/mmsearch-bin/get
 pub const TOPSTORY_COLIKE_BLOCK_CGI: u16 = 2859;
 pub const TOPSTORY_COLIKE_BLOCK_PATH: &str = "/cgi-bin/mmsearch-bin/colikeblock";
 
-pub const TEXT_STATUS_ICON_CONFIG_CGI: u16 = 4255;
-pub const TEXT_STATUS_ICON_CONFIG_PATH: &str = "/cgi-bin/micromsg-bin/textstatusgeticonconfig";
-pub const TEXT_STATUS_HISTORIES_CGI: u16 = 4245;
-pub const TEXT_STATUS_HISTORIES_PATH: &str = "/cgi-bin/micromsg-bin/textstatusgetselfhistories";
 pub const MOD_TEXT_STATUS_CGI: u16 = 5293;
 pub const MOD_TEXT_STATUS_PATH: &str = "/cgi-bin/micromsg-bin/modtextstatus";
-pub const TEXT_STATUS_DELETE_CGI: u16 = 5967;
-pub const TEXT_STATUS_DELETE_PATH: &str = "/cgi-bin/micromsg-bin/textstatusdeleteselfhistory";
 
 pub const TING_DISCOVER_CGI: u16 = 11780;
 pub const TING_DISCOVER_PATH: &str = "/cgi-bin/mmlistenappsvr/discover";
@@ -609,42 +600,6 @@ pub fn apply_biz_contact_enrichment(raw: &[u8], reply: &mut BizProfileReply) -> 
         }
     }
     Ok(())
-}
-
-pub async fn click_biz_menu_guarded<F: Fn() -> Result<()>>(
-    rpc: &ExtensionRpcSession,
-    biz_username: &str,
-    button_id: u32,
-    key: &str,
-    click_type: u32,
-    before_submit: F,
-) -> Result<()> {
-    let user = biz_username.trim().to_owned();
-    ensure!(!user.is_empty(), "invalid_biz_username");
-    let click_info = format!(
-        "<info><id>{button_id}</id><key>{}</key><status>0</status><content></content></info>",
-        key.trim()
-    );
-    let ctype = if click_type == 0 { 1 } else { click_type };
-    call_cgi_with_ios_fallback(
-        rpc,
-        |state, ios| {
-            let req = p::message(&[
-                p::bytes(1, &base_req_for(state, ios)?),
-                p::uint(2, u64::from(ctype)),
-                p::bytes(3, click_info.as_bytes()),
-                p::bytes(4, user.as_bytes()),
-                p::uint(7, 1),
-            ])?;
-            Ok((CLICK_COMMAND_CGI, Cow::Borrowed(CLICK_COMMAND_PATH), req))
-        },
-        |_, raw| {
-            let f = p::decode(raw)?;
-            check_base_response(ExtensionService::Ecosystem, &f)
-        },
-        before_submit,
-    )
-    .await
 }
 
 pub async fn fetch_biz_profile_v2_guarded<F: Fn() -> Result<()>>(
@@ -3933,24 +3888,6 @@ pub fn encode_mod_text_status(
     encode_mod_text_status_with_base(state, icon_id, None, description, clear, existing_id, false)
 }
 
-fn pick_status_i18n(entries: &[&[u8]]) -> Option<String> {
-    let mut fallback: Option<String> = None;
-    for raw in entries {
-        if let Ok(f) = p::decode(raw) {
-            let locale = opt_str(&f, 1).ok().flatten().unwrap_or_default();
-            if let Some(text) = opt_str(&f, 2).ok().flatten() {
-                if locale.eq_ignore_ascii_case("zh_CN") || locale.eq_ignore_ascii_case("zh") {
-                    return Some(text);
-                }
-                if fallback.is_none() {
-                    fallback = Some(text);
-                }
-            }
-        }
-    }
-    fallback
-}
-
 fn decode_status_ext_info(raw_ext: &str) -> (String, Option<String>, String, u32) {
     let trimmed = raw_ext.trim();
     if let Ok(decoded_bytes) = STANDARD.decode(trimmed) {
@@ -4162,118 +4099,6 @@ pub async fn fetch_friends_text_statuses_guarded<F: Fn() -> Result<()>>(
     Ok(out)
 }
 
-pub async fn text_status_icons_guarded<F: Fn() -> Result<()>>(
-    rpc: &ExtensionRpcSession,
-    before_submit: F,
-) -> Result<TextStatusReply> {
-    call_cgi_ios_first(
-        rpc,
-        |state, ios| {
-            let req = p::message(&[p::bytes(1, &base_req_for(state, ios)?), p::uint(5, 1)])?;
-            Ok((TEXT_STATUS_ICON_CONFIG_CGI, Cow::Borrowed(TEXT_STATUS_ICON_CONFIG_PATH), req))
-        },
-        |_, raw| {
-            ensure!(raw.len() <= MAX_MESSAGE_BYTES, "text_status_too_large");
-            let f = p::decode(raw)?;
-            check_base_response(ExtensionService::Ecosystem, &f)?;
-            let mut group_names: HashMap<String, String> = HashMap::new();
-            let mut icons = Vec::new();
-            for cfg_bytes in repeated_bytes(&f, 5).into_iter().chain(p::optional_data(&f, 2)?.into_iter()) {
-                if let Ok(cf) = p::decode(cfg_bytes) {
-                    for gb in repeated_bytes(&cf, 3) {
-                        if let Ok(gf) = p::decode(gb) {
-                            if let (Some(gid), Some(gname)) = (
-                                opt_str(&gf, 1).ok().flatten(),
-                                pick_status_i18n(&repeated_bytes(&gf, 2)),
-                            ) {
-                                group_names.insert(gid, gname);
-                            }
-                        }
-                    }
-                    for icon_bytes in repeated_bytes(&cf, 4) {
-                        if let Ok(ic) = p::decode(icon_bytes) {
-                            let id = opt_str(&ic, 1)?.unwrap_or_default();
-                            if id.is_empty() {
-                                continue;
-                            }
-                            let mut label = None;
-                            let mut gid = None;
-                            for act_bytes in repeated_bytes(&ic, 3) {
-                                if let Ok(af) = p::decode(act_bytes) {
-                                    if label.is_none() {
-                                        label = pick_status_i18n(&repeated_bytes(&af, 3));
-                                    }
-                                    if gid.is_none() {
-                                        gid = opt_str(&af, 7).ok().flatten();
-                                    }
-                                }
-                            }
-                            let group_name = gid
-                                .as_deref()
-                                .and_then(|g| group_names.get(g).cloned())
-                                .unwrap_or_else(|| "心情".into());
-                            icons.push(TextStatusIconItem {
-                                label: label.unwrap_or_else(|| id.clone()),
-                                icon_id: id,
-                                group_name,
-                            });
-                        }
-                    }
-                }
-            }
-            Ok(TextStatusReply { icons, histories: vec![], published_status_id: None })
-        },
-        before_submit,
-    )
-    .await
-}
-
-pub async fn text_status_histories_guarded<F: Fn() -> Result<()>>(
-    rpc: &ExtensionRpcSession,
-    before_submit: F,
-) -> Result<TextStatusReply> {
-    call_cgi_ios_first(
-        rpc,
-        |state, ios| {
-            let req = p::message(&[p::bytes(1, &base_req_for(state, ios)?), p::uint(3, 0), p::uint(5, 50)])?;
-            Ok((TEXT_STATUS_HISTORIES_CGI, Cow::Borrowed(TEXT_STATUS_HISTORIES_PATH), req))
-        },
-        |_, raw| {
-            ensure!(raw.len() <= MAX_MESSAGE_BYTES, "text_status_too_large");
-            let f = p::decode(raw)?;
-            check_base_response(ExtensionService::Ecosystem, &f)?;
-            let mut histories = Vec::new();
-            for hb in repeated_bytes(&f, 2) {
-                if let Ok(hf) = p::decode(hb) {
-                    // StatusHistory: 1=statusId, 2=topicId, 3=extInfo, 4=likedCount, 5=createTime
-                    let status_id = opt_str(&hf, 1)?.unwrap_or_default();
-                    let topic_id = opt_str(&hf, 2)?.unwrap_or_default();
-                    let ext_raw = opt_str(&hf, 3)?.unwrap_or_default();
-                    let (mut icon_id, topic_title, description, ext_ct) = decode_status_ext_info(&ext_raw);
-                    if icon_id.is_empty() && !topic_id.is_empty() {
-                        icon_id = topic_id;
-                    }
-                    let liked_count = opt_i32(&hf, 4)?.unwrap_or(0).max(0) as u32;
-                    let create_time = opt_u32(&hf, 5)?.unwrap_or(ext_ct);
-                    if !status_id.is_empty() || !description.is_empty() || !icon_id.is_empty() {
-                        histories.push(TextStatusRecord {
-                            status_id,
-                            icon_id,
-                            topic_title,
-                            description,
-                            create_time,
-                            liked_count,
-                        });
-                    }
-                }
-            }
-            Ok(TextStatusReply { icons: vec![], histories, published_status_id: None })
-        },
-        before_submit,
-    )
-    .await
-}
-
 pub async fn mod_text_status_guarded<F: Fn() -> Result<()>>(
     rpc: &ExtensionRpcSession,
     icon_id: &str,
@@ -4355,58 +4180,6 @@ pub async fn mod_text_status_ext_guarded<F: Fn() -> Result<()>>(
     .await
 }
 
-pub async fn delete_text_status_guarded<F: Fn() -> Result<()>>(
-    rpc: &ExtensionRpcSession,
-    status_id: Option<&str>,
-    before_submit: F,
-) -> Result<TextStatusReply> {
-    let mut target_id = status_id.unwrap_or("").trim().to_owned();
-    if target_id.is_empty() {
-        if let Ok(prof) = crate::profile_ext::fetch_own_profile_guarded(rpc, &before_submit).await {
-            if let Some(tid) = prof.text_status_id {
-                target_id = tid;
-            }
-        }
-    }
-    if target_id.is_empty() {
-        if let Ok(hist) = text_status_histories_guarded(rpc, &before_submit).await {
-            if let Some(first) = hist.histories.first() {
-                target_id = first.status_id.clone();
-            }
-        }
-    }
-    if target_id.is_empty() {
-        return Ok(TextStatusReply {
-            icons: vec![],
-            histories: vec![],
-            published_status_id: None,
-        });
-    }
-    let tid = target_id.clone();
-    call_cgi_ios_first(
-        rpc,
-        |state, ios| {
-            // TextStatusDeleteSelfHistoryReq: 1=baseRequest, 2=textStatusId, 3=scene (1)
-            let req = p::message(&[
-                p::bytes(1, &base_req_for(state, ios)?),
-                p::bytes(2, tid.as_bytes()),
-                p::uint(3, 1),
-            ])?;
-            Ok((TEXT_STATUS_DELETE_CGI, Cow::Borrowed(TEXT_STATUS_DELETE_PATH), req))
-        },
-        |_, raw| {
-            let f = p::decode(raw)?;
-            check_base_response(ExtensionService::Ecosystem, &f)?;
-            Ok(TextStatusReply {
-                icons: vec![],
-                histories: vec![],
-                published_status_id: None,
-            })
-        },
-        before_submit,
-    )
-    .await
-}
 
 // ============================================================================
 // 4. Ting Audio Hub (听一听)

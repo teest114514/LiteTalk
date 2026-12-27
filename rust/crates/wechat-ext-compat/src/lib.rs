@@ -16,7 +16,6 @@ pub mod group_notes;
 pub mod location_ext;
 pub mod media_ext;
 pub mod message_cards;
-pub mod msg_translate;
 pub mod openim_ext;
 pub mod pat_projection;
 pub mod pb_helpers;

@@ -683,6 +683,7 @@ struct FixtureTextDriver: TextSubmissionDriver {
 struct RecallTarget: Equatable {
     let key: MessageKey
     let source: TextDelivery
+    var isFile: Bool = false
 }
 
 enum RecallPhase: String, Codable, Equatable {

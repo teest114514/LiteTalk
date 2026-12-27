@@ -179,7 +179,9 @@ final class NativeLink: @unchecked Sendable {
                   contactsPending: $0.contactsPending, catchUpPending: $0.catchUpPending,
                   momentsPending: $0.momentsPending, favoritesPending: $0.favoritesPending,
                   openIMSyncPending: $0.openIMSyncPending, openIMContactSequence: $0.openIMContactSequence,
-                  typingPushesPending: $0.typingPushesPending)
+                  typingPushesPending: $0.typingPushesPending,
+                  clawbotSyncPending: $0.clawbotSyncPending,
+                  clawbotContactPending: $0.clawbotContactPending)
         }
     }
 

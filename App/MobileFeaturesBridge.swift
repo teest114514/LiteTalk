@@ -72,6 +72,31 @@ struct MobileFeatureReply: Decodable, Sendable {
     var favSpace: FavSpaceInfoPayload? = nil
     var subscribeMsg: SubscribeMsgReplyPayload? = nil
     var invoiceTitle: InvoiceTitleReplyPayload? = nil
+    var clawbotSync: ClawBotSyncPayload? = nil
+    var clawbotContacts: [ClawBotContactPayload]? = nil
+}
+
+struct ClawBotSyncPayload: Decodable, Sendable {
+    let positionBase64: String
+    let hasMore: Bool
+    let messages: [ChatMessage]
+    var recalls: [MessageKey]? = nil
+    var recallOffsets: [Int]? = nil
+    var deferred: [DeferredCommand]? = nil
+    var readCutoffs: [String: UInt32]? = nil
+    var readControls: [RemoteReadControl]? = nil
+    var securityChecks: [SecurityCheckNotice]? = nil
+    var skippedCount: Int? = nil
+}
+
+struct ClawBotContactPayload: Decodable, Sendable {
+    let username: String
+    var nickname: String? = nil
+    var remark: String? = nil
+    var alias: String? = nil
+    var avatarUrl: String? = nil
+    var pinned: Bool? = nil
+    var muted: Bool? = nil
 }
 
 struct OwnProfilePayload: Codable, Sendable {
@@ -459,7 +484,7 @@ struct BizProfilePayload: Codable, Sendable {
 
 struct GlobalSearchResultPayload: Codable, Sendable, Identifiable, Equatable {
     var id: String {
-        "\(snsFeedId ?? "")-\(finderObjectId ?? "")-\(listenId ?? "")-\(weappAppId ?? "")-\(url)-\(bizUsername ?? "")-\(weappUsername ?? "")-\(title)"
+        "\(favoriteId.map(String.init) ?? "")-\(snsFeedId ?? "")-\(finderObjectId ?? "")-\(listenId ?? "")-\(weappAppId ?? "")-\(url)-\(bizUsername ?? "")-\(weappUsername ?? "")-\(title)"
     }
     let title: String
     let summary: String
@@ -497,6 +522,7 @@ struct GlobalSearchResultPayload: Codable, Sendable, Identifiable, Equatable {
     var indexTimestamps: [UInt64]? = nil
     var indexDateLabel: String? = nil
     var indexRateSign: Int? = nil
+    var favoriteId: UInt32? = nil
 }
 
 struct WebSearchPayload: Codable, Sendable {

@@ -72,54 +72,6 @@ pub enum ReadKind {
     MarkUnread,
 }
 
-fn parse_remote_thread_mark_unread(message: &AddMessage, own: &str) -> Option<RemoteThreadRead> {
-    if message.message_type != 51
-        || message.from != own
-        || message.created_at == 0
-        || message.content.len() > 1024 * 1024
-    {
-        return None;
-    }
-    let xml = std::str::from_utf8(&message.content).ok()?;
-    let doc = roxmltree::Document::parse_with_options(
-        xml,
-        roxmltree::ParsingOptions {
-            nodes_limit: 4096,
-            allow_dtd: false,
-            ..Default::default()
-        },
-    )
-    .ok()?;
-    let op = doc.descendants().find(|n| n.has_tag_name("op"))?;
-    let id = op
-        .attribute("id")
-        .or_else(|| op.children().find(|n| n.has_tag_name("id")).and_then(|n| n.text()))?
-        .trim();
-    if id != "13" {
-        return None;
-    }
-    let thread = op
-        .children()
-        .find(|n| n.has_tag_name("username"))
-        .and_then(|n| n.text())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let to = message.to.trim();
-            (!to.is_empty() && to != own).then_some(to)
-        })?;
-    if thread.len() > 512
-        || thread.eq_ignore_ascii_case(own)
-        || thread.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return None;
-    }
-    Some(RemoteThreadRead {
-        thread: thread.to_owned(),
-        through_time: i64::from(message.created_at),
-    })
-}
-
 pub fn remote_read(message: &AddMessage, own: &str) -> Option<(RemoteThreadRead, ReadKind)> {
     let parse = |msg: &AddMessage| {
         upstream::parse_remote_thread_read(msg, own)
@@ -131,7 +83,15 @@ pub fn remote_read(message: &AddMessage, own: &str) -> Option<(RemoteThreadRead,
                 upstream::parse_remote_thread_exit_read(msg, own).map(|r| (r, ReadKind::Exit))
             })
             .or_else(|| {
-                parse_remote_thread_mark_unread(msg, own).map(|r| (r, ReadKind::MarkUnread))
+                upstream::parse_remote_thread_unread(msg, own).map(|u| {
+                    (
+                        RemoteThreadRead {
+                            thread: u.thread,
+                            through_time: i64::from(msg.created_at),
+                        },
+                        ReadKind::MarkUnread,
+                    )
+                })
             })
     };
     parse(message).or_else(|| parse(&mobile_aliases(message)?))
@@ -139,7 +99,6 @@ pub fn remote_read(message: &AddMessage, own: &str) -> Option<(RemoteThreadRead,
 
 pub const STATUS_NOTIFY_CGI: u16 = 251;
 pub const STATUS_NOTIFY_PATH: &str = "/cgi-bin/micromsg-bin/statusnotify";
-pub const STATUS_NOTIFY_CODE_MARK_UNREAD: u64 = 13;
 pub const STATUS_NOTIFY_CODE_MIGRATE_CLOSE: u64 = 19;
 pub const STATUS_NOTIFY_CODE_MIGRATE_PAUSE: u64 = 20;
 
@@ -356,53 +315,6 @@ pub async fn send_migration_status_notify_guarded<F: Fn() -> Result<()>>(
     .await
 }
 
-pub async fn send_mark_unread_guarded<F: Fn() -> Result<()>>(
-    rpc: &ExtensionRpcSession,
-    peer_username: &str,
-    client_msg_id: &str,
-    before_submit: F,
-) -> Result<()> {
-    let peer = peer_username.trim().to_owned();
-    ensure!(
-        !peer.is_empty()
-            && peer.len() <= 512
-            && !peer.chars().any(|c| c.is_whitespace() || c.is_control()),
-        "无效的会话标识"
-    );
-    let cid = if client_msg_id.trim().is_empty() {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        format!("markunread_{now_ms}")
-    } else {
-        client_msg_id.trim().chars().take(128).collect()
-    };
-    call_cgi_with_ios_fallback(
-        rpc,
-        |state, ios| {
-            ensure!(
-                !peer.eq_ignore_ascii_case(&state.own_username),
-                "不能对当前账号自身标为未读"
-            );
-            let req = p::message(&[
-                p::bytes(1, &base_req_for(state, ios)?),
-                p::uint(2, STATUS_NOTIFY_CODE_MARK_UNREAD),
-                p::bytes(3, state.own_username.as_bytes()),
-                p::bytes(4, peer.as_bytes()),
-                p::bytes(5, cid.as_bytes()),
-            ])?;
-            Ok((STATUS_NOTIFY_CGI, Cow::Borrowed(STATUS_NOTIFY_PATH), req))
-        },
-        |_state, raw| {
-            let fields = p::decode(raw)?;
-            check_base_response(ExtensionService::Ecosystem, &fields)?;
-            Ok(())
-        },
-        before_submit,
-    )
-    .await
-}
 
 #[cfg(test)]
 mod tests {

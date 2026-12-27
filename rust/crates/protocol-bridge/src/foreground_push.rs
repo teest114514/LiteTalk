@@ -56,6 +56,8 @@ const FAVORITES_EVENT: u64 = 0x40;
 const OPENIM_SYNC_EVENT: u64 = 0x100;
 const OPENIM_CONTACT_EVENT: u64 = 0x200;
 const TYPING_PUSH_EVENT: u64 = 0x400;
+const CLAWBOT_SYNC_EVENT: u64 = 0x800;
+const CLAWBOT_CONTACT_EVENT: u64 = 0x1000;
 const OPENIM_SEQUENCE: u64 = (u32::MAX as u64) << 16;
 const ALL_EVENTS: u64 = MESSAGE_EVENT
     | CONTACT_EVENT
@@ -65,6 +67,8 @@ const ALL_EVENTS: u64 = MESSAGE_EVENT
     | OPENIM_SYNC_EVENT
     | OPENIM_CONTACT_EVENT
     | TYPING_PUSH_EVENT
+    | CLAWBOT_SYNC_EVENT
+    | CLAWBOT_CONTACT_EVENT
     | OPENIM_SEQUENCE;
 
 #[derive(Serialize)]
@@ -78,6 +82,8 @@ pub(crate) struct Snapshot {
     openim_sync_pending: bool,
     openim_contact_sequence: Option<u32>,
     typing_pushes_pending: bool,
+    clawbot_sync_pending: bool,
+    clawbot_contact_pending: bool,
 }
 
 #[derive(Serialize)]
@@ -119,6 +125,16 @@ impl Snapshot {
                 .map_or(0, |n| OPENIM_CONTACT_EVENT | (u64::from(n) << 16))
             | if self.typing_pushes_pending {
                 TYPING_PUSH_EVENT
+            } else {
+                0
+            }
+            | if self.clawbot_sync_pending {
+                CLAWBOT_SYNC_EVENT
+            } else {
+                0
+            }
+            | if self.clawbot_contact_pending {
+                CLAWBOT_CONTACT_EVENT
             } else {
                 0
             }
@@ -294,6 +310,8 @@ impl Feed {
             openim_contact_sequence: (previous & mask & OPENIM_CONTACT_EVENT != 0)
                 .then_some((previous >> 16) as u32),
             typing_pushes_pending: previous & mask & TYPING_PUSH_EVENT != 0,
+            clawbot_sync_pending: previous & mask & CLAWBOT_SYNC_EVENT != 0,
+            clawbot_contact_pending: previous & mask & CLAWBOT_CONTACT_EVENT != 0,
         })
     }
 
@@ -356,6 +374,12 @@ impl Feed {
         }
         if notice.is_openim_sync_notice() {
             self.event(OPENIM_SYNC_EVENT);
+        }
+        if notice.is_clawbot_notice() {
+            self.event(CLAWBOT_SYNC_EVENT);
+        }
+        if notice.is_clawbot_contact_notice() {
+            self.event(CLAWBOT_CONTACT_EVENT);
         }
         if notice.is_openim_contact_notice() {
             let prior = self
@@ -2010,7 +2034,8 @@ mod tests {
             serde_json::to_value(record).unwrap(),
             serde_json::json!({
                 "state":"starting", "messages_pending":true, "contacts_pending":false, "catch_up_pending":false, "moments_pending":false,
-                "favorites_pending":false,"openim_sync_pending":false,"openim_contact_sequence":null,"typing_pushes_pending":false
+                "favorites_pending":false,"openim_sync_pending":false,"openim_contact_sequence":null,"typing_pushes_pending":false,
+                "clawbot_sync_pending":false,"clawbot_contact_pending":false
             })
         );
         assert_eq!(feed.cursor().unwrap(), durable_cursor);
@@ -2129,5 +2154,32 @@ mod tests {
         assert!(gate.take_typing_pushes(generation).is_empty());
         gate.disable();
         gate.await_stopped();
+    }
+
+    #[test]
+    fn clawbot_notices_set_distinct_event_bits_without_clobbering_openim_sequence() {
+        let wake = Arc::new(Wake::default());
+        let feed = Feed::new(vec![], wake);
+        feed.observe(Notification {
+            command: wechat_protocol::push::OPENIM_CONTACT_NOTICE,
+            selector: 0x1234_5678,
+        });
+        feed.observe(Notification {
+            command: wechat_protocol::push::CLAWBOT_NOTICE,
+            selector: 24,
+        });
+        feed.observe(Notification {
+            command: wechat_protocol::push::CLAWBOT_CONTACT_NOTICE,
+            selector: 0,
+        });
+        let snap = feed.snapshot(None, false).unwrap();
+        assert!(snap.clawbot_sync_pending);
+        assert!(snap.clawbot_contact_pending);
+        assert_eq!(snap.openim_contact_sequence, Some(0x1234_5678));
+        let bits = snap.event_bits();
+        assert_ne!(bits & CLAWBOT_SYNC_EVENT, 0);
+        assert_ne!(bits & CLAWBOT_CONTACT_EVENT, 0);
+        assert_ne!(bits & OPENIM_CONTACT_EVENT, 0);
+        assert_eq!((bits >> 16) as u32, 0x1234_5678);
     }
 }

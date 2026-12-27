@@ -1106,7 +1106,7 @@ private struct ConversationTimelineTableView: UIViewRepresentable {
                     if msg.attachedImage != nil || msg.attachedVideo != nil { return header + 230 }
                     if msg.attachedSticker != nil { return header + 140 }
                     if msg.attachedLink != nil || msg.attachedForward != nil || msg.attachedContact != nil ||
-                        msg.attachedLocation != nil || msg.attachedFile != nil { return header + 135 }
+                        msg.attachedLocation != nil || msg.attachedFile != nil || msg.dueReminder != nil { return header + 135 }
                     if msg.isSystemNotice { return header + 38 }
                     return header + max(64, min(260, 46 + CGFloat(msg.body.count / 18) * 20))
                 }
@@ -1690,6 +1690,11 @@ private struct PrivateModeRoute<Private: View, Ordinary: View>: View {
     }
 }
 
+private struct DueReminderDestination: Hashable {
+    let chat: Chat
+    let target: MessageKey
+}
+
 private struct ConversationScreen: View {
     @Environment(\.timeZone) private var timeZone
     let chat: Chat
@@ -1825,6 +1830,8 @@ private struct ConversationScreen: View {
     @State private var attachmentDropTarget = false
     @State private var fileImportMode: ConversationFileImport.Mode = .automatic
     @State private var filePreview: FileSelection?
+    @State private var riskFileConfirmTarget: MessageKey?
+    @State private var dueReminderDestination: DueReminderDestination?
     @State private var importingFile = false
     @State private var fileRequest = UUID()
     @State private var fileTask: Task<Void, Never>?
@@ -3171,6 +3178,9 @@ private struct ConversationScreen: View {
             .navigationDestination(item: $tingCategoryToOpen) { card in
                 TingCategoryDetailView(card: card, workspace: native, player: cardTingPlayer)
             }
+            .navigationDestination(item: $dueReminderDestination) { dest in
+                Conversation(chat: dest.chat, store: store, native: native, initialSearchTarget: dest.target)
+            }
             .navigationDestination(isPresented: $showMyWeRunHome) {
                 WeRunUserHomeView(
                     target: WeRunHomeNavTarget(
@@ -3368,6 +3378,25 @@ private struct ConversationScreen: View {
             )
         }
         .task(id: chat.id) { await reloadPinnedTopMessages() }
+        .alert(
+            AppLanguage.text("安全风险提示"),
+            isPresented: Binding(
+                get: { riskFileConfirmTarget != nil },
+                set: { if !$0 { riskFileConfirmTarget = nil } }
+            )
+        ) {
+            if let target = riskFileConfirmTarget {
+                Button(AppLanguage.text("仍要打开"), role: .destructive) {
+                    riskFileConfirmTarget = nil
+                    filePreview = .init(key: target)
+                }
+            }
+            Button(AppLanguage.text("取消"), role: .cancel) {
+                riskFileConfirmTarget = nil
+            }
+        } message: {
+            Text(AppLanguage.text("微信安全检测提示该文件可能存在风险，请确认来源可信后再打开。"))
+        }
         .sheet(item: $cardFriendTarget) { target in
             if let native {
                 ContactCardAddFriendSheet(
@@ -4445,6 +4474,27 @@ private struct ConversationScreen: View {
                             .allowsHitTesting(false)
                     }
                 }
+                if let sec = store.securityNotice(for: message.serviceKey), sec.hasWarning {
+                    HStack(spacing: 6) {
+                        Label(
+                            sec.isRiskFile
+                                ? AppLanguage.text("微信安全提醒：该文件存在风险")
+                                : AppLanguage.text("微信安全提醒：请注意消息风险"),
+                            systemImage: "exclamationmark.shield.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        if let rawUrl = sec.riskWarningUrl,
+                           let url = URL(string: rawUrl),
+                           ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                            Button(AppLanguage.text("查看说明")) {
+                                openCardURL(rawUrl, for: message, reader: false)
+                            }
+                            .font(.caption.weight(.medium))
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
                 if let state = translationStore.voiceTranscripts[message.key] ?? translationStore.textTranslations[message.key] {
                     let isVoiceBanner = translationStore.voiceTranscripts[message.key] != nil
                     InlineTranslationBanner(
@@ -4609,6 +4659,41 @@ private struct ConversationScreen: View {
                 ForwardedCardView(record: record)
             }
             .buttonStyle(.plain)
+        } else if let due = message.dueReminder {
+            VStack(alignment: .leading, spacing: 6) {
+                Label(AppLanguage.text("消息提醒"), systemImage: "bell.badge.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+                Text(due.text ?? due.title ?? message.body)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(4)
+                if let t = due.scheduledTime, !t.isEmpty {
+                    Label(t, systemImage: "clock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !due.threadID.isEmpty, !due.serverID.isEmpty {
+                    Button {
+                        let targetKey = MessageKey(threadID: due.threadID, serverOrLocalID: due.serverID)
+                        let targetChat = due.threadID == chat.id
+                            ? chat
+                            : (store.chats.first(where: { $0.id == due.threadID }) ?? Chat(
+                                id: due.threadID,
+                                title: due.threadID,
+                                symbol: due.threadID.hasSuffix("@chatroom") ? "person.2.fill" : "person.fill",
+                                tint: 0,
+                                group: due.threadID.hasSuffix("@chatroom")
+                            ))
+                        dueReminderDestination = DueReminderDestination(chat: targetChat, target: targetKey)
+                    } label: {
+                        Label(AppLanguage.text("查看原消息"), systemImage: "arrow.uturn.forward.circle")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.borderless)
+                }
+            }
+            .frame(maxWidth: 240, alignment: .leading)
         } else if let card = message.attachedLink {
             if card.kind == .music {
                 let link = store.webLink(in: message)
@@ -4722,7 +4807,11 @@ private struct ConversationScreen: View {
                 AttachmentCard(file: file, status: AppLanguage.text("上传中…"), action: nil)
             } else if !message.isLocal && file.protectedPacket != nil {
                 InlineFileBubbleSlot(key: message.key, file: file, workspace: native) {
-                    filePreview = .init(key: message.key)
+                    if store.isRiskFileBlocked(message.serviceKey) {
+                        riskFileConfirmTarget = message.key
+                    } else {
+                        filePreview = .init(key: message.key)
+                    }
                 }
             } else {
                 AttachmentCard(file: file, status: message.isLocal ? nil : AppLanguage.text("暂不支持下载"), action: nil)

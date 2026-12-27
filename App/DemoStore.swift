@@ -763,6 +763,38 @@ struct GroupNotePayload: Codable, Equatable, Sendable {
     let complete: Bool
 }
 
+struct DueReminderPayload: Codable, Equatable, Sendable {
+    let threadID: String
+    let serverID: String
+    var title: String? = nil
+    var text: String? = nil
+    var scheduledTime: String? = nil
+}
+
+struct SecurityCheckNotice: Codable, Equatable, Sendable {
+    let threadID: String
+    let serverID: String
+    var bubbleType: Int? = nil
+    var previewType: Int? = nil
+    var frType: Int? = nil
+    var riskFileFlag: Int? = nil
+    var foldReduce: Int? = nil
+    var blockRange: Int? = nil
+    var unreadMediaExpired: Int? = nil
+    var riskFileMd5List: String? = nil
+    var riskWarningUrl: String? = nil
+
+    var isRiskFile: Bool { (riskFileFlag ?? 0) != 0 }
+    var hasWarning: Bool {
+        (bubbleType ?? 0) != 0 || (previewType ?? 0) != 0 || (riskFileFlag ?? 0) != 0
+            || (riskWarningUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+    }
+
+    static func storageKey(threadID: String, serverID: String) -> String {
+        threadID + "\0" + serverID
+    }
+}
+
 struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
     private final class ExtrasBox: @unchecked Sendable {
         var delivery: TextDelivery? = nil
@@ -799,6 +831,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         var forwardAppType: UInt32? = nil
         var forwardRich: ForwardRichInfo? = nil
         var forwardQuote: ForwardQuoteOrigin? = nil
+        var dueReminder: DueReminderPayload? = nil
 
         func copy() -> ExtrasBox {
             let copy = ExtrasBox()
@@ -836,6 +869,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
             copy.forwardAppType = forwardAppType
             copy.forwardRich = forwardRich
             copy.forwardQuote = forwardQuote
+            copy.dueReminder = dueReminder
             return copy
         }
 
@@ -874,6 +908,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
             if forwardAppType != nil { return false }
             if forwardRich != nil { return false }
             if forwardQuote != nil { return false }
+            if dueReminder != nil { return false }
             return true
         }
 
@@ -912,6 +947,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
             if forwardAppType != other.forwardAppType { return false }
             if forwardRich != other.forwardRich { return false }
             if forwardQuote != other.forwardQuote { return false }
+            if dueReminder != other.dueReminder { return false }
             return true
         }
     }
@@ -1072,6 +1108,10 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         get { extras?.forwardQuote }
         set { mutateExtras(clearing: newValue == nil) { $0.forwardQuote = newValue } }
     }
+    var dueReminder: DueReminderPayload? {
+        get { extras?.dueReminder }
+        set { mutateExtras(clearing: newValue == nil) { $0.dueReminder = newValue } }
+    }
 
     init(
         id: String,
@@ -1112,7 +1152,8 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         expandedFromBigXML: Bool? = nil,
         forwardAppType: UInt32? = nil,
         forwardRich: ForwardRichInfo? = nil,
-        forwardQuote: ForwardQuoteOrigin? = nil
+        forwardQuote: ForwardQuoteOrigin? = nil,
+        dueReminder: DueReminderPayload? = nil
     ) {
         self.id = id
         self.threadID = threadID
@@ -1154,6 +1195,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         box.forwardAppType = forwardAppType
         box.forwardRich = forwardRich
         box.forwardQuote = forwardQuote
+        box.dueReminder = dueReminder
         self.extras = box.isEmpty ? nil : box
     }
 
@@ -1181,7 +1223,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         case attachedLink, attachedForward, attachedContact, attachedLocation, attachedGroupNote
         case systemNoticeType, patNotice, localGreeting, countsAsUnread, recallWindowSeconds
         case overwriteNewMsgId, uploadPosition, callHistory, applicationMessage
-        case expandedFromBigXML, forwardAppType, forwardRich, forwardQuote
+        case expandedFromBigXML, forwardAppType, forwardRich, forwardQuote, dueReminder
     }
 
     init(from decoder: Decoder) throws {
@@ -1232,6 +1274,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         if let v = try container.decodeIfPresent(UInt32.self, forKey: .forwardAppType) { target().forwardAppType = v }
         if let v = try container.decodeIfPresent(ForwardRichInfo.self, forKey: .forwardRich) { target().forwardRich = v }
         if let v = try container.decodeIfPresent(ForwardQuoteOrigin.self, forKey: .forwardQuote) { target().forwardQuote = v }
+        if let v = try container.decodeIfPresent(DueReminderPayload.self, forKey: .dueReminder) { target().dueReminder = v }
         extras = box
     }
 
@@ -1277,6 +1320,7 @@ struct ChatMessage: Codable, Identifiable, Equatable, Sendable {
         try container.encodeIfPresent(e.forwardAppType, forKey: .forwardAppType)
         try container.encodeIfPresent(e.forwardRich, forKey: .forwardRich)
         try container.encodeIfPresent(e.forwardQuote, forKey: .forwardQuote)
+        try container.encodeIfPresent(e.dueReminder, forKey: .dueReminder)
     }
 
     var timelineTime: TimeInterval { uploadPosition?.timestamp ?? timestamp }
@@ -2586,8 +2630,32 @@ struct SyncPage: Decodable {
     var groupSavedUpdates: [String: Bool]? = nil
     var migrationEvents: [IncomingMobileMigrationEvent]? = nil
     var ownProfileUpdates: [OwnProfileSyncUpdate]? = nil
+    var securityChecks: [SecurityCheckNotice]? = nil
     /// Number of preceding projected messages for each recall, in wire order.
     var recallOffsets: [Int]? = nil
+
+    static func clawBot(
+        cursor: [UInt8],
+        messages: [ChatMessage],
+        deferred: [DeferredCommand] = [],
+        recalls: [MessageKey]? = nil,
+        readCutoffs: [String: UInt32]? = nil,
+        readControls: [RemoteReadControl]? = nil,
+        recallOffsets: [Int]? = nil,
+        securityChecks: [SecurityCheckNotice]? = nil
+    ) -> Self {
+        Self(
+            cursor: cursor,
+            hasMore: false,
+            messages: messages,
+            deferred: deferred,
+            recalls: recalls,
+            readCutoffs: readCutoffs,
+            readControls: readControls,
+            securityChecks: securityChecks,
+            recallOffsets: recallOffsets
+        )
+    }
 
     struct UploadPlan {
         var files: Set<HandledUploadNotice> = []
@@ -3098,6 +3166,7 @@ struct InboxSnapshot: Codable, Equatable {
     var unmutedObservedAt: [String: Date]?
     var composerDrafts: [String: SavedComposerDraft]?
     var deletedConversations: Set<String>?
+    var securityNotices: [String: SecurityCheckNotice]? = nil
 
     static let maxComposerDrafts = 48
     static let maxDeletedFriendRequestIdentities = 8192
@@ -4705,7 +4774,12 @@ final class DemoStore {
         }
     }
 
-    private func matchesIdentity(_ chat: Chat, query: PeerSearchQuery) -> Bool {
+    func matchesIdentity(_ chat: Chat, term: String) -> Bool {
+        let query = PeerSearchQuery(term, labels: snapshot.directory?.contactLabels ?? [])
+        return matchesIdentity(chat, query: query)
+    }
+
+    func matchesIdentity(_ chat: Chat, query: PeerSearchQuery) -> Bool {
         if chat.isFileTransfer { return query.matches([Chat.fileTransfer.title, Chat.fileTransferID]) }
         return query.matchesPeer(snapshot.directory?.contacts[chat.id], title: chat.title, id: chat.id)
     }
@@ -6589,9 +6663,130 @@ final class DemoStore {
     typealias ForegroundChatAlertSkip = MessageAlertSkip
     typealias ForegroundChatAlertDecision = MessageAlertDecision
 
+    func rememberClawBotContacts(_ rows: [ClawBotContactPayload]) -> Bool {
+        guard source == nil, isOpen, !rows.isEmpty else { return false }
+        let valid = rows.filter { $0.username.hasSuffix("@weclaw") }
+        guard !valid.isEmpty else { return false }
+        return edit { state in
+            var directory = state.directory ?? .init()
+            for item in valid {
+                let rawName = [item.remark, item.nickname, item.alias]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .first { !$0.isEmpty } ?? item.username
+                let display = DirectoryCache.validLabel(rawName) ? rawName : item.username
+                var profile: ContactProfile
+                if let existing = directory.contacts[item.username],
+                   !(existing.displayName == item.username && display != item.username) {
+                    profile = existing
+                } else if let existing = directory.contacts[item.username] {
+                    profile = ContactProfile(
+                        id: item.username,
+                        displayName: display,
+                        businessKind: existing.businessKind,
+                        nickname: existing.nickname,
+                        alias: existing.alias,
+                        remark: existing.remark,
+                        labelIds: existing.labelIds,
+                        pinned: existing.pinned,
+                        muted: existing.muted,
+                        folded: existing.folded,
+                        starred: existing.starred,
+                        blocked: existing.blocked,
+                        nicknamePinyin: existing.nicknamePinyin,
+                        remarkPinyin: existing.remarkPinyin,
+                        nicknameInitials: existing.nicknameInitials,
+                        remarkInitials: existing.remarkInitials,
+                        contactDescription: existing.contactDescription,
+                        isOpenIM: existing.isOpenIM,
+                        openIMRoomSaved: existing.openIMRoomSaved,
+                        savedToContacts: existing.savedToContacts,
+                        preferenceVersion: existing.preferenceVersion,
+                        corpName: existing.corpName,
+                        openIMAppId: existing.openIMAppId,
+                        sex: existing.sex,
+                        customInfo: existing.customInfo,
+                        province: existing.province,
+                        city: existing.city,
+                        country: existing.country,
+                        signature: existing.signature,
+                        source: existing.source,
+                        contactCreateTime: existing.contactCreateTime,
+                        friendPrivacy: existing.friendPrivacy,
+                        avatarDigest: existing.avatarDigest,
+                        textStatus: existing.textStatus,
+                        finderUsername: existing.finderUsername
+                    )
+                } else {
+                    profile = ContactProfile(id: item.username, displayName: display)
+                }
+                if let v = item.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { profile.nickname = v }
+                if let v = item.remark?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { profile.remark = v }
+                if let v = item.alias?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty { profile.alias = v }
+                if let pinned = item.pinned { profile.pinned = pinned }
+                if let muted = item.muted { profile.muted = muted }
+                if let avatar = item.avatarUrl, !avatar.isEmpty {
+                    let digest = Data(SHA256.hash(data: Data(avatar.utf8))).map { String(format: "%02x", $0) }.joined()
+                    profile.avatarDigest = digest
+                }
+                directory.contacts[item.username] = profile
+                directory.identities.insert(item.username)
+            }
+            state.directory = directory
+        }
+    }
+
+    func securityNotice(for key: MessageKey) -> SecurityCheckNotice? {
+        snapshot.securityNotices?[SecurityCheckNotice.storageKey(threadID: key.threadID, serverID: key.serverOrLocalID)]
+    }
+
+    func isRiskFileBlocked(_ key: MessageKey) -> Bool {
+        securityNotice(for: key)?.isRiskFile == true
+    }
+
+    func isOfficialAccountPeer(_ thread: String) -> Bool {
+        if ["gh_3dfda90e39d6", "gh_22b87fa7cb3c", "wxzhifu"].contains(thread) { return false }
+        if ["brandsessionholder", "newsapp"].contains(thread) { return true }
+        if let kind = snapshot.directory?.contacts[thread]?.businessKind {
+            return kind == .official
+        }
+        return thread.hasPrefix("gh_")
+    }
+
+    func notificationSummary(for message: ChatMessage) -> String {
+        if message.attachedImage != nil || message.localPicture == true { return AppLanguage.text("[图片]") }
+        if message.attachedVoice != nil { return AppLanguage.text("[语音]") }
+        if message.attachedVideo != nil { return AppLanguage.text("[视频]") }
+        if message.attachedSticker != nil { return AppLanguage.text("[动画表情]") }
+        if let file = message.attachedFile { return "[文件] \(file.name)" }
+        if let card = message.attachedLink {
+            return "[\(card.kind.title)] \(card.headline)"
+        }
+        if let record = message.attachedForward {
+            return record.title.map { "[聊天记录] \($0)" } ?? AppLanguage.text("[聊天记录]")
+        }
+        if let card = message.attachedContact {
+            return (card.cardKind == "channels" ? "[视频号名片] " : "[名片] ") + card.headline
+        }
+        if let pin = message.attachedLocation { return "[位置] \(pin.headline)" }
+        if let due = message.dueReminder {
+            return "[提醒] " + (due.text ?? due.title ?? AppLanguage.text("消息提醒"))
+        }
+        if let payment = message.applicationMessage?.paymentState {
+            return payment.kind == .transfer ? AppLanguage.text("[转账]") : AppLanguage.text("[红包]")
+        }
+        if message.applicationMessage?.paymentRole != nil { return AppLanguage.text("[群收款]") }
+        let singleLine = displayBody(message)
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !singleLine.isEmpty else { return AppLanguage.text("发来一条新消息") }
+        return singleLine.count > 80 ? String(singleLine.prefix(80)) + "…" : singleLine
+    }
+
     private func notificationBlock(for thread: String) -> ForegroundChatAlertSkip? {
         if !foregroundChatAlertsEnabled { return .disabled }
         if thread == boundAccount || !canMessageIdentity(thread) { return .unavailable }
+        if isOfficialAccountPeer(thread) { return .muted }
         if isMuted(thread) { return .muted }
         if pendingThreadPreference(thread)?.kind == .mute { return .pendingMute }
         if notificationReaders.values.contains(thread) { return .reading }
@@ -7604,6 +7799,20 @@ final class DemoStore {
             return (card.cardKind == "channels" ? "视频号名片 · " : "联系人名片 · ") + card.headline
         }
         if let pin = message.attachedLocation { return "位置 · " + pin.headline }
+        if let due = message.dueReminder {
+            let trimmedText = due.text?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedTitle = due.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let core: String = {
+                if let t = trimmedText, !t.isEmpty { return t }
+                if let t = trimmedTitle, !t.isEmpty { return t }
+                return "消息提醒"
+            }()
+            let base = core.hasPrefix("消息提醒") ? core : "消息提醒 · " + core
+            if let time = due.scheduledTime?.trimmingCharacters(in: .whitespacesAndNewlines), !time.isEmpty {
+                return base + "（\(time)）"
+            }
+            return base
+        }
         if let verifiedSenderID {
             let envelope = verifiedSenderID + ":\n"
             if message.body.hasPrefix(envelope) { return String(message.body.dropFirst(envelope.count)) }
@@ -9823,6 +10032,48 @@ final class DemoStore {
                                   replayingArchive: replayingArchive, annotate: annotateErrors)
         }
         try Self.applyPaymentUpdates(page.paymentUpdates ?? [], to: &staged, known: &known)
+        if let checks = page.securityChecks, !checks.isEmpty {
+            var notices = staged.securityNotices ?? [:]
+            var changed = false
+            for check in checks {
+                let thread = check.threadID.trimmingCharacters(in: .whitespacesAndNewlines)
+                let server = check.serverID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !thread.isEmpty, !server.isEmpty else { continue }
+                let storageKey = SecurityCheckNotice.storageKey(threadID: thread, serverID: server)
+                if var existing = notices[storageKey] {
+                    existing.bubbleType = check.bubbleType ?? existing.bubbleType
+                    existing.previewType = check.previewType ?? existing.previewType
+                    existing.frType = check.frType ?? existing.frType
+                    existing.riskFileFlag = check.riskFileFlag ?? existing.riskFileFlag
+                    existing.foldReduce = check.foldReduce ?? existing.foldReduce
+                    existing.blockRange = check.blockRange ?? existing.blockRange
+                    existing.unreadMediaExpired = check.unreadMediaExpired ?? existing.unreadMediaExpired
+                    existing.riskFileMd5List = check.riskFileMd5List ?? existing.riskFileMd5List
+                    existing.riskWarningUrl = check.riskWarningUrl ?? existing.riskWarningUrl
+                    if existing != notices[storageKey] {
+                        notices[storageKey] = existing
+                        changed = true
+                    }
+                } else {
+                    if notices.count >= 512,
+                       let oldestKey = notices.min(by: { lhs, rhs in
+                           if let l = UInt64(lhs.value.serverID), let r = UInt64(rhs.value.serverID) {
+                               return l == r ? lhs.key < rhs.key : l < r
+                           }
+                           return lhs.value.serverID == rhs.value.serverID
+                               ? lhs.key < rhs.key
+                               : lhs.value.serverID < rhs.value.serverID
+                       })?.key {
+                        notices.removeValue(forKey: oldestKey)
+                    }
+                    notices[storageKey] = check
+                    changed = true
+                }
+            }
+            if changed {
+                staged.securityNotices = notices
+            }
+        }
         Self.storeUnread(unreadKeys, in: &staged)
         if let marked = staged.markedUnreadThreads {
             let cleared = marked.filter { staged.unread[$0, default: 0] == 0 }
@@ -10668,7 +10919,7 @@ final class DemoStore {
               !isRecalled(row.serviceKey),
               !((snapshot.recallAttempts ?? []).contains { $0.key == row.serviceKey }),
               let delivery = recallSource(row.serviceKey, cachedOnly: cachedOnly) else { return nil }
-        return .init(key: row.serviceKey, source: delivery)
+        return .init(key: row.serviceKey, source: delivery, isFile: row.attachedFile != nil)
     }
 
     private func recallSource(_ key: MessageKey, cachedOnly: Bool = false) -> TextDelivery? {

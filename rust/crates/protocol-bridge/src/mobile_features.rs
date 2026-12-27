@@ -9,7 +9,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use wechat_ext_compat::{
-    cat1_ext, ecosystem_ext, group_advanced, location_ext, msg_translate, openim_ext, profile_ext,
+    cat1_ext, ecosystem_ext, group_advanced, location_ext, openim_ext, profile_ext,
     status_notify_ext, voice_trans,
 };
 use wechat_protocol::wire;
@@ -1315,6 +1315,23 @@ pub(crate) enum MobileFeatureCommand {
         #[serde(default)]
         scene: Option<u32>,
     },
+    #[serde(rename = "clawbot_sync")]
+    ClawBotSync {
+        #[serde(default)]
+        position_base64: Option<String>,
+    },
+    #[serde(rename = "clawbot_contacts")]
+    ClawBotContacts {
+        #[serde(default)]
+        chats: Vec<String>,
+    },
+    #[serde(rename = "clawbot_chat_setting")]
+    ClawBotChatSetting {
+        chat: String,
+        setting: String,
+        #[serde(default)]
+        enabled: bool,
+    },
 }
 
 impl NativeSession {
@@ -1473,8 +1490,8 @@ impl NativeSession {
                     ),
                     _ => None,
                 };
-                let res = voice_trans::transcribe_voice_guarded(
-                    &self.rpc,
+                let res = voice_trans::transcribe_voice_with_client(
+                    &self.client,
                     voice_trans::VoiceTransInput {
                         voice_id: &voice_id,
                         msg_id,
@@ -1495,21 +1512,58 @@ impl NativeSession {
                 text,
                 chat_room_id,
                 target_lang,
-                scene,
+                scene: _,
                 client_msg_id,
             } => {
-                let res = msg_translate::translate_texts_guarded(
-                    &self.rpc,
-                    &text,
-                    chat_room_id.as_deref(),
-                    &target_lang,
-                    scene,
-                    client_msg_id,
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
-                Ok(json!({ "translatedText": res }))
+                guard().map_err(classify_mobile_error)?;
+                let lang = target_lang.trim();
+                let cid = client_msg_id.filter(|&id| id != 0).unwrap_or_else(|| {
+                    let mut h: u32 = 2166136261;
+                    for b in text.as_bytes() {
+                        h ^= u32::from(*b);
+                        h = h.wrapping_mul(16777619);
+                    }
+                    h.max(1)
+                });
+                let reply = self
+                    .client
+                    .translate_texts(
+                        &[wechat_protocol::msg_translate::TranslateTextInput {
+                            client_msg_id: cid,
+                            text: text.clone(),
+                            chat_room_id: chat_room_id.filter(|r| !r.is_empty()),
+                        }],
+                        lang,
+                    )
+                    .await
+                    .map_err(classify_mobile_error)?;
+                let fallback_lang = if lang.is_empty() { "zh_CN" } else { lang };
+                let resolved_lang = reply
+                    .target_lang
+                    .unwrap_or_else(|| fallback_lang.to_owned());
+                let item = reply
+                    .items
+                    .iter()
+                    .find(|r| r.client_msg_id == cid)
+                    .cloned()
+                    .or_else(|| reply.items.into_iter().next())
+                    .ok_or_else(|| MobileFeatureError::Detail("translate_empty_reply".into()))?;
+                if item.ret != 0 && item.text.trim().is_empty() {
+                    return Err(MobileFeatureError::Detail(format!(
+                        "翻译失败，请检查目标语言或文本长度 (ret={})",
+                        item.ret
+                    )));
+                }
+                Ok(json!({
+                    "translatedText": {
+                        "clientMsgId": item.client_msg_id,
+                        "translatedText": item.text,
+                        "ret": item.ret,
+                        "brandWording": item.credit,
+                        "targetLang": resolved_lang,
+                        "canReTrans": false,
+                    }
+                }))
             }
             MobileFeatureCommand::SendLocation {
                 recipient,
@@ -1607,53 +1661,86 @@ impl NativeSession {
                 msg_type,
                 summary,
                 sender,
-                create_time,
-                msg_str_id,
-                client_buf_base64,
+                create_time: _,
+                msg_str_id: _,
+                client_buf_base64: _,
             } => {
-                let client_buf = client_buf_base64
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .and_then(|s| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, s).ok());
-                let top_id = group_advanced::set_chatroom_top_msg_guarded(
-                    &self.rpc,
-                    &room,
-                    pin,
-                    new_msg_id,
-                    msg_type,
-                    &summary,
-                    &sender,
-                    create_time,
-                    &msg_str_id,
-                    client_buf.as_deref(),
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
-                Ok(json!({ "topId": top_id, "pinned": pin }))
+                guard().map_err(classify_mobile_error)?;
+                let change = if pin {
+                    wechat_protocol::GroupPinChange::Pin {
+                        server_id: new_msg_id,
+                        message_type: msg_type,
+                        summary,
+                        sender,
+                    }
+                } else {
+                    wechat_protocol::GroupPinChange::Unpin {
+                        server_id: new_msg_id,
+                    }
+                };
+                let raw = self
+                    .client
+                    .group_pin_change_raw(&room, &change)
+                    .await
+                    .map_err(classify_mobile_error)?;
+                wechat_protocol::decode_group_pin_change(&raw).map_err(classify_mobile_error)?;
+                Ok(json!({ "topId": 0u32, "pinned": pin }))
             }
             MobileFeatureCommand::ChatroomTopMsgDetail { room, top_ids } => {
-                let items = group_advanced::fetch_chatroom_top_msg_detail_guarded(
-                    &self.rpc, &room, &top_ids, guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
-                Ok(json!({ "topMessages": items }))
+                if top_ids.is_empty() {
+                    guard().map_err(classify_mobile_error)?;
+                    let raw = self
+                        .client
+                        .group_detail_raw(&room)
+                        .await
+                        .map_err(classify_mobile_error)?;
+                    let pins =
+                        wechat_protocol::decode_group_pins(&raw).map_err(classify_mobile_error)?;
+                    let items: Vec<group_advanced::ChatRoomTopMsgSummary> = pins
+                        .into_iter()
+                        .map(|pin| group_advanced::ChatRoomTopMsgSummary {
+                            top_id: pin.id,
+                            new_msg_id: pin.server_id,
+                            msg_type: pin.message_type,
+                            summary: pin.summary,
+                            sender: pin.sender,
+                            create_time: 0,
+                            op_user_name: pin.pinned_by,
+                            client_buf_base64: None,
+                        })
+                        .collect();
+                    Ok(json!({ "topMessages": items }))
+                } else {
+                    let items = group_advanced::fetch_chatroom_top_msg_detail_guarded(
+                        &self.rpc, &room, &top_ids, guard,
+                    )
+                    .await
+                    .map_err(classify_mobile_error)?;
+                    Ok(json!({ "topMessages": items }))
+                }
             }
             MobileFeatureCommand::SetChatroomAdmin {
                 room,
                 usernames,
                 add,
             } => {
-                group_advanced::set_chatroom_admin_guarded(
-                    &self.rpc,
-                    &room,
-                    &usernames,
-                    add,
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
+                let state = self
+                    .client
+                    .export_account_state()
+                    .map_err(classify_mobile_error)?;
+                for user in &usernames {
+                    guard().map_err(classify_mobile_error)?;
+                    let req =
+                        wechat_protocol::group_administrator_request(&state, &room, user, add)
+                            .map_err(classify_mobile_error)?;
+                    let raw = self
+                        .client
+                        .group_mutation_raw(&req)
+                        .await
+                        .map_err(classify_mobile_error)?;
+                    wechat_protocol::decode_group_administration(&req, &raw)
+                        .map_err(classify_mobile_error)?;
+                }
                 Ok(json!({ "ok": true }))
             }
             MobileFeatureCommand::TransferChatroomOwner { room, new_owner } => {
@@ -1671,14 +1758,16 @@ impl NativeSession {
                 room,
                 require_approval,
             } => {
-                group_advanced::set_chatroom_access_verify_guarded(
-                    &self.rpc,
-                    &room,
-                    require_approval,
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
+                guard().map_err(classify_mobile_error)?;
+                let req = wechat_protocol::group_join_approval_request(&room, require_approval)
+                    .map_err(classify_mobile_error)?;
+                let raw = self
+                    .client
+                    .group_mutation_raw(&req)
+                    .await
+                    .map_err(classify_mobile_error)?;
+                wechat_protocol::decode_group_administration(&req, &raw)
+                    .map_err(classify_mobile_error)?;
                 Ok(json!({ "ok": true }))
             }
             MobileFeatureCommand::GetOwnProfile => {
@@ -1933,18 +2022,13 @@ impl NativeSession {
                 biz_username,
                 button_id,
                 key,
-                click_type,
+                click_type: _,
             } => {
-                ecosystem_ext::click_biz_menu_guarded(
-                    &self.rpc,
-                    &biz_username,
-                    button_id,
-                    &key,
-                    click_type,
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
+                guard().map_err(classify_mobile_error)?;
+                self.client
+                    .click_official_account_menu(&biz_username, button_id, &key)
+                    .await
+                    .map_err(classify_mobile_error)?;
                 Ok(json!({ "ok": true }))
             }
             MobileFeatureCommand::BizFollow {
@@ -1977,16 +2061,61 @@ impl NativeSession {
                 Ok(json!({ "webSearch": reply }))
             }
             MobileFeatureCommand::TextStatusIcons => {
-                let reply = ecosystem_ext::text_status_icons_guarded(&self.rpc, guard)
+                guard().map_err(classify_mobile_error)?;
+                let catalog = self
+                    .client
+                    .fetch_text_status_icons(None)
                     .await
                     .map_err(classify_mobile_error)?;
-                Ok(json!({ "textStatus": reply }))
+                let icons: Vec<ecosystem_ext::TextStatusIconItem> = catalog
+                    .groups
+                    .into_iter()
+                    .flat_map(|g| {
+                        let gname = g.name;
+                        g.icons.into_iter().map(move |ic| ecosystem_ext::TextStatusIconItem {
+                            icon_id: ic.id,
+                            label: ic.label,
+                            group_name: if ic.group_name.is_empty() {
+                                gname.clone()
+                            } else {
+                                ic.group_name
+                            },
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "textStatus": ecosystem_ext::TextStatusReply {
+                        icons,
+                        histories: vec![],
+                        published_status_id: None,
+                    }
+                }))
             }
             MobileFeatureCommand::TextStatusHistories => {
-                let reply = ecosystem_ext::text_status_histories_guarded(&self.rpc, guard)
+                guard().map_err(classify_mobile_error)?;
+                let entries = self
+                    .client
+                    .fetch_text_status_histories(50)
                     .await
                     .map_err(classify_mobile_error)?;
-                Ok(json!({ "textStatus": reply }))
+                let histories: Vec<ecosystem_ext::TextStatusRecord> = entries
+                    .into_iter()
+                    .map(|e| ecosystem_ext::TextStatusRecord {
+                        status_id: e.status_id,
+                        icon_id: e.icon_id,
+                        topic_title: (!e.icon_label.is_empty()).then_some(e.icon_label),
+                        description: e.text,
+                        create_time: e.create_time,
+                        liked_count: 0,
+                    })
+                    .collect();
+                Ok(json!({
+                    "textStatus": ecosystem_ext::TextStatusReply {
+                        icons: vec![],
+                        histories,
+                        published_status_id: None,
+                    }
+                }))
             }
             MobileFeatureCommand::TextStatusPublish {
                 icon_id,
@@ -1998,32 +2127,83 @@ impl NativeSession {
                 longitude,
                 latitude,
             } => {
-                let reply = ecosystem_ext::mod_text_status_ext_guarded(
-                    &self.rpc,
-                    &icon_id,
-                    icon_label.as_deref(),
-                    &description,
-                    false,
-                    existing_id.as_deref(),
-                    background_id.as_deref(),
-                    poi_name.as_deref(),
-                    longitude,
-                    latitude,
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
-                Ok(json!({ "textStatus": reply }))
+                let has_poi = poi_name.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    || longitude.is_some()
+                    || latitude.is_some();
+                if has_poi {
+                    let reply = ecosystem_ext::mod_text_status_ext_guarded(
+                        &self.rpc,
+                        &icon_id,
+                        icon_label.as_deref(),
+                        &description,
+                        false,
+                        existing_id.as_deref(),
+                        background_id.as_deref(),
+                        poi_name.as_deref(),
+                        longitude,
+                        latitude,
+                        guard,
+                    )
+                    .await
+                    .map_err(classify_mobile_error)?;
+                    Ok(json!({ "textStatus": reply }))
+                } else {
+                    guard().map_err(classify_mobile_error)?;
+                    let now_unix = wire::unix_time().map_err(classify_mobile_error)?;
+                    let entry = self
+                        .client
+                        .publish_text_status(&wechat_protocol::text_status::PublishTextStatusInput {
+                            icon_id,
+                            icon_label: icon_label.unwrap_or_default(),
+                            text: description,
+                            visibility: wechat_protocol::text_status::TextStatusVisibility::Everyone,
+                            existing_id,
+                            background_id,
+                            now_unix,
+                            client_msg_id: None,
+                        })
+                        .await
+                        .map_err(classify_mobile_error)?;
+                    Ok(json!({
+                        "textStatus": ecosystem_ext::TextStatusReply {
+                            icons: vec![],
+                            histories: vec![],
+                            published_status_id: (!entry.status_id.is_empty()).then_some(entry.status_id),
+                        }
+                    }))
+                }
             }
             MobileFeatureCommand::TextStatusClear { existing_id } => {
-                let reply = ecosystem_ext::delete_text_status_guarded(
-                    &self.rpc,
-                    existing_id.as_deref(),
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
-                Ok(json!({ "textStatus": reply }))
+                guard().map_err(classify_mobile_error)?;
+                let mut target_id = existing_id.unwrap_or_default().trim().to_owned();
+                if target_id.is_empty() {
+                    if let Ok(prof) = profile_ext::fetch_own_profile_guarded(&self.rpc, &guard).await {
+                        if let Some(tid) = prof.text_status_id {
+                            target_id = tid;
+                        }
+                    }
+                }
+                if target_id.is_empty() {
+                    if let Ok(hist) = self.client.fetch_text_status_histories(5).await {
+                        if let Some(first) = hist.first() {
+                            target_id = first.status_id.clone();
+                        }
+                    }
+                }
+                if !target_id.is_empty() {
+                    guard().map_err(classify_mobile_error)?;
+                    self.client
+                        .clear_text_status(&target_id)
+                        .await
+                        .map_err(classify_mobile_error)?;
+                }
+                Ok(json!({
+                    "textStatus": ecosystem_ext::TextStatusReply {
+                        icons: vec![],
+                        histories: vec![],
+                        published_status_id: None,
+                    }
+                }))
             }
             MobileFeatureCommand::TingAction {
                 op,
@@ -2150,14 +2330,36 @@ impl NativeSession {
                 peer,
                 client_msg_id,
             } => {
-                status_notify_ext::send_mark_unread_guarded(
-                    &self.rpc,
-                    &peer,
-                    client_msg_id.as_deref().unwrap_or(""),
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
+                guard().map_err(classify_mobile_error)?;
+                let peer_trimmed = peer.trim().to_owned();
+                let cid = client_msg_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(128).collect::<String>())
+                    .unwrap_or_else(|| {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0);
+                        format!("markunread_{now_ms}")
+                    });
+                let notif = wechat_protocol::SessionMarkNotification {
+                    peer_username: peer_trimmed,
+                    mark: wechat_protocol::SessionMark::Unread,
+                    client_message_id: cid,
+                };
+                if wechat_protocol::clawbot::is_clawbot_chat(&notif.peer_username) {
+                    self.client
+                        .notify_clawbot_mark(&notif)
+                        .await
+                        .map_err(classify_mobile_error)?;
+                } else {
+                    self.client
+                        .notify_session_mark(&notif)
+                        .await
+                        .map_err(classify_mobile_error)?;
+                }
                 Ok(json!({ "ok": true }))
             }
             MobileFeatureCommand::GroupAaDetail {
@@ -2379,19 +2581,89 @@ impl NativeSession {
                 new_msg_id,
                 msg_ids,
             } => {
-                let reply = cat1_ext::msg_remind_action_guarded(
-                    &self.rpc,
-                    &op,
-                    chat_name.as_deref(),
-                    title.as_deref(),
-                    desc.as_deref(),
-                    trigger_time,
-                    new_msg_id,
-                    &msg_ids,
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
+                let chat = chat_name.unwrap_or_default().trim().to_owned();
+                let t = title.unwrap_or_default().trim().to_owned();
+                let d = desc.unwrap_or_default().trim().to_owned();
+                let reply = match op.as_str() {
+                    "set" => {
+                        guard().map_err(classify_mobile_error)?;
+                        let text = if !t.is_empty() { t } else { d };
+                        let id = self
+                            .client
+                            .create_message_reminder(
+                                &wechat_protocol::message_reminders::MessageReminderInput {
+                                    chat,
+                                    server_message_id: new_msg_id,
+                                    text,
+                                    remind_at: trigger_time,
+                                },
+                            )
+                            .await
+                            .map_err(classify_mobile_error)?;
+                        cat1_ext::MsgRemindReply {
+                            items: Vec::new(),
+                            remind_id: Some(id),
+                            revoked_count: 0,
+                        }
+                    }
+                    "clear" => {
+                        cat1_ext::msg_remind_clear_guarded(&self.rpc, guard)
+                            .await
+                            .map_err(classify_mobile_error)?;
+                        cat1_ext::MsgRemindReply {
+                            items: Vec::new(),
+                            remind_id: None,
+                            revoked_count: 0,
+                        }
+                    }
+                    "batch_revoke" => {
+                        guard().map_err(classify_mobile_error)?;
+                        let now = wire::unix_time().map_err(classify_mobile_error)?;
+                        let req = wechat_protocol::BatchMessageRecall {
+                            peer_username: chat,
+                            server_ids: msg_ids.iter().map(|id| id.to_string()).collect(),
+                            requested_at: now,
+                        };
+                        let results = self
+                            .client
+                            .recall_messages(&req)
+                            .await
+                            .map_err(classify_mobile_error)?;
+                        let revoked_count = results
+                            .into_iter()
+                            .filter(|r| r.as_ref().is_some_and(|ok| ok.accepted))
+                            .count() as u32;
+                        cat1_ext::MsgRemindReply {
+                            items: Vec::new(),
+                            remind_id: None,
+                            revoked_count,
+                        }
+                    }
+                    _ => {
+                        guard().map_err(classify_mobile_error)?;
+                        let reminders = self
+                            .client
+                            .message_reminders()
+                            .await
+                            .map_err(classify_mobile_error)?;
+                        let items = reminders
+                            .into_iter()
+                            .map(|r| cat1_ext::MsgRemindItem {
+                                remind_id: r.id,
+                                trigger_time: r.remind_at,
+                                title: r.text,
+                                desc: r.chat_name.unwrap_or_default(),
+                                chat_name: r.chat,
+                                new_msg_id: r.server_message_id,
+                            })
+                            .collect();
+                        cat1_ext::MsgRemindReply {
+                            items,
+                            remind_id: None,
+                            revoked_count: 0,
+                        }
+                    }
+                };
                 Ok(json!({ "msgRemind": reply }))
             }
             MobileFeatureCommand::ContactDeepRemark {
@@ -2401,25 +2673,136 @@ impl NativeSession {
                 phones,
                 image_base64,
             } => {
-                let img = match image_base64 {
-                    Some(ref b64) if !b64.trim().is_empty() => Some(
-                        STANDARD
-                            .decode(b64.trim())
-                            .map_err(|_| MobileFeatureError::Session(SessionError::InvalidPage))?,
-                    ),
-                    _ => None,
+                let uname = username.trim().to_owned();
+                let reply = match op.as_str() {
+                    "mod_desc" => {
+                        let desc = description.unwrap_or_default().trim().to_owned();
+                        let req = wechat_protocol::contact_description_request(&uname, &desc)
+                            .map_err(classify_mobile_error)?;
+                        let body = req.body;
+                        let cgi = req.cgi;
+                        let path = req.path;
+                        self.rpc
+                            .call_cgi_guarded(
+                                |_| Ok((cgi, std::borrow::Cow::Owned(path), body)),
+                                |_, raw| {
+                                    let f = wechat_protocol::protobuf::decode(raw)?;
+                                    let ret = wechat_protocol::protobuf::base_code(&f)?;
+                                    if ret != 0 {
+                                        return Err(wechat_protocol::ServiceRejected::new(
+                                            wechat_protocol::Service::Contact,
+                                            ret,
+                                        )
+                                        .into());
+                                    }
+                                    Ok(())
+                                },
+                                guard,
+                            )
+                            .await
+                            .map_err(classify_mobile_error)?;
+                        cat1_ext::ContactDeepRemarkReply {
+                            card_img_url: None,
+                            ok: true,
+                        }
+                    }
+                    "mod_phones" => cat1_ext::contact_mod_phones_guarded(
+                        &self.rpc,
+                        &uname,
+                        &phones,
+                        guard,
+                    )
+                    .await
+                    .map_err(classify_mobile_error)?,
+                    "upload_card_img" => {
+                        let raw_img = match image_base64 {
+                            Some(ref b64) if !b64.trim().is_empty() => STANDARD
+                                .decode(b64.trim())
+                                .map_err(|_| MobileFeatureError::Session(SessionError::InvalidPage))?,
+                            _ => {
+                                return Err(MobileFeatureError::Detail("missing_image_bytes".into()))
+                            }
+                        };
+                        let prepared = wechat_media::prepare_contact_remark_image(&raw_img)
+                            .map_err(classify_mobile_error)?;
+                        let state = self
+                            .client
+                            .export_account_state()
+                            .map_err(classify_mobile_error)?;
+                        let cid = format!(
+                            "ci_{}",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0)
+                        );
+                        let mut offset = 0usize;
+                        let mut card_url = None;
+                        while offset < prepared.bytes.len() {
+                            let req = wechat_protocol::contact_remark_image_piece_request(
+                                &state,
+                                &uname,
+                                &cid,
+                                &prepared.bytes,
+                                offset,
+                            )
+                            .map_err(classify_mobile_error)?;
+                            let (cgi, path, body) = (req.cgi, req.path, req.body);
+                            let piece_reply = self
+                                .rpc
+                                .call_cgi_guarded(
+                                    |_| Ok((cgi, std::borrow::Cow::Owned(path), body)),
+                                    |_, raw| {
+                                        wechat_protocol::decode_contact_remark_image_piece(raw)
+                                    },
+                                    &guard,
+                                )
+                                .await
+                                .map_err(classify_mobile_error)?;
+                            if let Some(u) = piece_reply.url {
+                                card_url = Some(u);
+                            }
+                            let step = wechat_protocol::CONTACT_REMARK_IMAGE_PIECE_BYTES;
+                            let next = usize::try_from(piece_reply.start_pos).unwrap_or(offset + step);
+                            offset = if next > offset && next <= prepared.bytes.len() {
+                                next
+                            } else {
+                                (offset + step).min(prepared.bytes.len())
+                            };
+                        }
+                        cat1_ext::ContactDeepRemarkReply {
+                            card_img_url: card_url,
+                            ok: true,
+                        }
+                    }
+                    "delete_card_img" => {
+                        let state = self
+                            .client
+                            .export_account_state()
+                            .map_err(classify_mobile_error)?;
+                        let req =
+                            wechat_protocol::delete_contact_remark_image_request(&state, &uname)
+                                .map_err(classify_mobile_error)?;
+                        let (cgi, path, body) = (req.cgi, req.path, req.body);
+                        self.rpc
+                            .call_cgi_guarded(
+                                |_| Ok((cgi, std::borrow::Cow::Owned(path), body)),
+                                |_, raw| wechat_protocol::decode_contact_remark_image_delete(raw),
+                                guard,
+                            )
+                            .await
+                            .map_err(classify_mobile_error)?;
+                        cat1_ext::ContactDeepRemarkReply {
+                            card_img_url: None,
+                            ok: true,
+                        }
+                    }
+                    _ => {
+                        return Err(MobileFeatureError::Detail(
+                            "unsupported_contact_deep_remark_op".into(),
+                        ))
+                    }
                 };
-                let reply = cat1_ext::contact_deep_remark_guarded(
-                    &self.rpc,
-                    &op,
-                    &username,
-                    description.as_deref(),
-                    &phones,
-                    img.as_deref(),
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
                 Ok(json!({ "contactDeepRemark": reply, "ok": true }))
             }
             MobileFeatureCommand::SnsExtraAction {
@@ -2462,6 +2845,25 @@ impl NativeSession {
                         "ok": true
                     }));
                 }
+                if op == "sticky" || op == "unsticky" {
+                    let fid = feed_id.ok_or_else(|| {
+                        MobileFeatureError::Detail("missing_feed_id".into())
+                    })?;
+                    guard().map_err(classify_mobile_error)?;
+                    self.client
+                        .moments_pin(fid, op == "sticky")
+                        .await
+                        .map_err(classify_mobile_error)?;
+                    return Ok(json!({
+                        "snsExtra": {
+                            "tags": [],
+                            "bgmTitles": [],
+                            "withTaCount": 0,
+                            "ok": true,
+                        },
+                        "ok": true
+                    }));
+                }
                 let reply = cat1_ext::sns_extra_action_ext_guarded(
                     &self.rpc,
                     &op,
@@ -2481,10 +2883,12 @@ impl NativeSession {
                 Ok(json!({ "snsExtra": reply, "ok": true }))
             }
             MobileFeatureCommand::FavStarAction { fav_id, star } => {
-                let starred = cat1_ext::fav_star_action_guarded(&self.rpc, fav_id, star, guard)
+                guard().map_err(classify_mobile_error)?;
+                self.client
+                    .favorites_star(fav_id, star)
                     .await
                     .map_err(classify_mobile_error)?;
-                Ok(json!({ "favStar": starred, "ok": true }))
+                Ok(json!({ "favStar": star, "ok": true }))
             }
             MobileFeatureCommand::WeRunExtAction {
                 op,
@@ -2565,10 +2969,28 @@ impl NativeSession {
                 Ok(json!({ "ok": ok }))
             }
             MobileFeatureCommand::LightToolAction { op, text } => {
-                let reply =
-                    cat1_ext::light_tool_action_guarded(&self.rpc, &op, text.as_deref(), guard)
+                let reply = if op == "lang_detect" {
+                    let txt = text.as_deref().unwrap_or("").trim();
+                    if txt.is_empty() {
+                        return Err(MobileFeatureError::Detail("missing_text".into()));
+                    }
+                    guard().map_err(classify_mobile_error)?;
+                    let res = self
+                        .client
+                        .detect_text_language(txt)
                         .await
                         .map_err(classify_mobile_error)?;
+                    cat1_ext::LightToolReply {
+                        detected_lang: res.detected_lang,
+                        suggestions: Vec::new(),
+                        covers: Vec::new(),
+                        story: None,
+                    }
+                } else {
+                    cat1_ext::light_tool_action_guarded(&self.rpc, &op, text.as_deref(), guard)
+                        .await
+                        .map_err(classify_mobile_error)?
+                };
                 Ok(json!({ "lightTool": reply }))
             }
             MobileFeatureCommand::FinderPrepareVideo { media_url, decode_key } => {
@@ -3113,15 +3535,46 @@ impl NativeSession {
                 biz_username,
                 is_open,
             } => {
-                let reply = cat1_ext::subscribe_msg_action_ext_guarded(
-                    &self.rpc,
-                    &action,
-                    &biz_username,
-                    is_open,
-                    guard,
-                )
-                .await
-                .map_err(classify_mobile_error)?;
+                let reply = if action.trim() == "get" {
+                    guard().map_err(classify_mobile_error)?;
+                    let res = self
+                        .client
+                        .official_account_notices(
+                            biz_username.trim(),
+                            wechat_protocol::official_accounts::SubscribeMsgReadAction::Settings,
+                        )
+                        .await
+                        .map_err(classify_mobile_error)?;
+                    cat1_ext::SubscribeMsgReply {
+                        ok: true,
+                        is_open: res.is_open,
+                        notify_switch_status: res
+                            .notify_switch_status
+                            .unwrap_or(if res.is_open { 1 } else { 0 }),
+                        items: res
+                            .items
+                            .into_iter()
+                            .map(|it| cat1_ext::SubscribeMsgItemSummary {
+                                template_id: it.template_id,
+                                title: it.title,
+                                setting_status: it.setting_status,
+                                is_open: it.is_open,
+                                is_ban: it.is_ban,
+                            })
+                            .collect(),
+                        detail: None,
+                    }
+                } else {
+                    cat1_ext::subscribe_msg_action_ext_guarded(
+                        &self.rpc,
+                        &action,
+                        &biz_username,
+                        is_open,
+                        guard,
+                    )
+                    .await
+                    .map_err(classify_mobile_error)?
+                };
                 let ok = reply.ok;
                 Ok(json!({ "subscribeMsg": reply, "ok": ok }))
             }
@@ -3239,6 +3692,147 @@ impl NativeSession {
                 .await
                 .map_err(classify_mobile_error)?;
                 Ok(json!({ "topStory": reply }))
+            }
+            MobileFeatureCommand::ClawBotSync { position_base64 } => {
+                guard().map_err(classify_mobile_error)?;
+                let position = match position_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(encoded) => STANDARD
+                        .decode(encoded)
+                        .map_err(|_| MobileFeatureError::Detail("无效的 ClawBot 同步游标".into()))?,
+                    None => Vec::new(),
+                };
+                let page = self
+                    .client
+                    .clawbot_sync(&position)
+                    .await
+                    .map_err(classify_mobile_error)?;
+                let own_username = self
+                    .client
+                    .export_account_state()
+                    .map_err(|e| MobileFeatureError::Session(classify(e)))?
+                    .own_username
+                    .clone();
+                let commands: Vec<wire::SyncCommand> = page
+                    .messages
+                    .into_iter()
+                    .map(|payload| wire::SyncCommand { id: 5, payload })
+                    .collect();
+                let (
+                    messages,
+                    recalls,
+                    deferred,
+                    _quote_blocked,
+                    _friend_requests,
+                    _contact_removals,
+                    _group_departures,
+                    _moment_read,
+                    _moment_feed_read,
+                    read_cutoffs,
+                    _contact_hints,
+                    _sticker_library_changed,
+                    _payment_updates,
+                    read_controls,
+                    recall_offsets,
+                    _migration_events,
+                    _own_profile_updates,
+                    security_checks,
+                ) = crate::project_commands(commands, &own_username)
+                    .map_err(|code| MobileFeatureError::Detail(format!("ClawBot 消息解析失败 ({code})")))?;
+                Ok(json!({
+                    "clawbotSync": {
+                        "positionBase64": STANDARD.encode(&page.position),
+                        "hasMore": page.more,
+                        "messages": messages,
+                        "recalls": recalls,
+                        "recallOffsets": recall_offsets,
+                        "deferred": deferred,
+                        "readCutoffs": read_cutoffs,
+                        "readControls": read_controls,
+                        "securityChecks": security_checks,
+                        "skippedCount": page.skipped.len(),
+                    }
+                }))
+            }
+            MobileFeatureCommand::ClawBotContacts { chats } => {
+                let mut seen = std::collections::BTreeSet::new();
+                let valid: Vec<String> = chats
+                    .into_iter()
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| wechat_protocol::clawbot::is_clawbot_chat(id) && seen.insert(id.clone()))
+                    .collect();
+                if valid.is_empty() {
+                    return Ok(json!({ "clawbotContacts": [] }));
+                }
+                let state = self
+                    .client
+                    .export_account_state()
+                    .map_err(|e| MobileFeatureError::Session(classify(e)))?;
+                let mut out = Vec::new();
+                for chunk in valid.chunks(wechat_protocol::clawbot::CONTACT_LIMIT) {
+                    guard().map_err(classify_mobile_error)?;
+                    let rpc = wechat_protocol::clawbot::contacts_request(&state, chunk)
+                        .map_err(classify_mobile_error)?;
+                    let raw = self
+                        .client
+                        .contact_rpc_raw(&rpc)
+                        .await
+                        .map_err(classify_mobile_error)?;
+                    let records = wechat_protocol::clawbot::decode_contacts_response(&raw)
+                        .map_err(classify_mobile_error)?;
+                    for record in records {
+                        let flags = wechat_ext_compat::contact_ops::thread_preference_flags(&record).ok();
+                        let pinned = flags.as_ref().and_then(|f| f.pinned);
+                        let muted = flags.as_ref().and_then(|f| f.muted);
+                        out.push(json!({
+                            "username": record.username,
+                            "nickname": record.nickname,
+                            "remark": record.remark,
+                            "alias": record.alias,
+                            "avatarUrl": record.large_avatar_url.or(record.small_avatar_url),
+                            "pinned": pinned,
+                            "muted": muted,
+                        }));
+                    }
+                }
+                Ok(json!({ "clawbotContacts": out }))
+            }
+            MobileFeatureCommand::ClawBotChatSetting {
+                chat,
+                setting,
+                enabled,
+            } => {
+                guard().map_err(classify_mobile_error)?;
+                let chat_id = chat.trim().to_owned();
+                let kind = match setting.trim().to_ascii_lowercase().as_str() {
+                    "pin" => wechat_protocol::clawbot::ClawBotChatSetting::Pin,
+                    "mute" => wechat_protocol::clawbot::ClawBotChatSetting::Mute,
+                    _ => return Err(MobileFeatureError::Detail("不支持的 ClawBot 设置项".into())),
+                };
+                let state = self
+                    .client
+                    .export_account_state()
+                    .map_err(|e| MobileFeatureError::Session(classify(e)))?;
+                let rpc = wechat_protocol::clawbot::setting_request(&state, &chat_id, kind, enabled)
+                    .map_err(classify_mobile_error)?;
+                let raw = self
+                    .client
+                    .contact_rpc_raw(&rpc)
+                    .await
+                    .map_err(classify_mobile_error)?;
+                let fields = wechat_protocol::protobuf::decode(&raw)
+                    .map_err(classify_mobile_error)?;
+                let code = wechat_protocol::protobuf::base_code(&fields)
+                    .map_err(classify_mobile_error)?;
+                if code != 0 {
+                    return Err(classify_mobile_error(
+                        wechat_protocol::ServiceRejected::new(
+                            wechat_protocol::Service::ClawBot,
+                            code,
+                        )
+                        .into(),
+                    ));
+                }
+                Ok(json!({ "ok": true }))
             }
             MobileFeatureCommand::MigrationInspectQr { .. }
             | MobileFeatureCommand::MigrationResolveQr { .. }

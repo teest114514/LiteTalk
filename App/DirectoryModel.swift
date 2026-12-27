@@ -1772,6 +1772,7 @@ struct ThreadPreferences: Codable, Equatable {
             || ContactRemarkSnapshot.validPeer(id)
             || ContactRemarkSnapshot.validBusinessPeer(id)
             || DirectoryCache.validOpenIM(id)
+            || (id.hasSuffix("@weclaw") && id.count > 7 && id.utf8.count <= 256 && !id.contains(where: \.isWhitespace))
     }
 
     func valid(for threadID: String, own: String) -> Bool {

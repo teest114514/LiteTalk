@@ -92,16 +92,6 @@ pub(crate) fn repeated_bytes(fields: &[p::Field], number: u32) -> Vec<&[u8]> {
         .collect()
 }
 
-pub(crate) fn repeated_varints(fields: &[p::Field], number: u32) -> Vec<u64> {
-    fields
-        .iter()
-        .filter_map(|f| match (f.number == number, &f.value) {
-            (true, p::Value::Varint(v)) => Some(*v),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Build an `/cgi-bin/micromsg-bin/oplog` (CGI 681) request carrying one `CmdItem`.
 pub(crate) fn build_oplog_request(cmd_id: u32, cmd_buf: &[u8]) -> Result<Vec<u8>> {
     let cmd_item = p::message(&[p::uint(1, u64::from(cmd_id)), p::bytes(2, &p::buffer(cmd_buf))])?;
@@ -110,6 +100,7 @@ pub(crate) fn build_oplog_request(cmd_id: u32, cmd_buf: &[u8]) -> Result<Vec<u8>
 }
 
 /// Decode `/cgi-bin/micromsg-bin/oplog` response and return the first non-zero `Ret` or `0`.
+#[cfg(test)]
 pub(crate) fn decode_oplog_response(raw: &[u8]) -> Result<i32> {
     ensure!(raw.len() <= MAX_MESSAGE_BYTES, "Oplog response exceeds bound");
     let fields = p::decode(raw)?;

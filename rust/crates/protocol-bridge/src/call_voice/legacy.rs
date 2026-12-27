@@ -60,6 +60,99 @@ const FIRST_CHECKIN_TIMEOUT: Duration = Duration::from_secs(3);
 const TOTAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const LEGACY_SILK_BITRATE: u32 = 24_000;
+/// Start sending paced silence frames when no local audio arrives for
+/// 100 ms (5 slots). Brief jitter stays silent so live speech is not
+/// interleaved with synthetic silence.
+const SILENCE_KEEPALIVE_AFTER_SLOTS: u64 = 5;
+const SILENCE_PCM_FRAME: [i16; FRAME_SAMPLES] = [0; FRAME_SAMPLES];
+
+struct LegacyAudioTx {
+    tx_codec: LegacyAudioCodec,
+    opus_enc: OpusEncoder,
+    silk_enc: SilkFrameEncoder,
+    missing_audio_slots: u64,
+    silence_active: bool,
+    tx_started: bool,
+    rtp_seq: u16,
+    rtp_ts: u32,
+}
+
+impl LegacyAudioTx {
+    fn new(format: AudioFormat, tx_codec: LegacyAudioCodec) -> Result<Self> {
+        Ok(Self {
+            tx_codec,
+            opus_enc: OpusEncoder::new(format, 20_000)?,
+            silk_enc: SilkFrameEncoder::new(LEGACY_SILK_BITRATE)?,
+            missing_audio_slots: 0,
+            silence_active: false,
+            tx_started: false,
+            rtp_seq: 1,
+            rtp_ts: FRAME_SAMPLES as u32,
+        })
+    }
+
+    fn reset_encoder(&mut self) -> Result<()> {
+        match self.tx_codec {
+            LegacyAudioCodec::Opus => self.opus_enc.reset()?,
+            LegacyAudioCodec::Silk => self.silk_enc = SilkFrameEncoder::new(LEGACY_SILK_BITRATE)?,
+            other => anyhow::bail!("Unsupported legacy audio codec {other:?}"),
+        }
+        Ok(())
+    }
+
+    fn poll_slot(
+        &mut self,
+        cipher: &mut LegacyRelayCipher,
+        frame: Option<&[i16]>,
+        allow_silence: bool,
+        mut send: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<Option<usize>> {
+        if let Some(samples) = frame {
+            self.missing_audio_slots = 0;
+            self.silence_active = false;
+            return self.encode_and_send(cipher, samples, &mut send).map(Some);
+        }
+        self.missing_audio_slots = self.missing_audio_slots.saturating_add(1);
+        if self.missing_audio_slots <= SILENCE_KEEPALIVE_AFTER_SLOTS {
+            if self.tx_started {
+                self.rtp_ts = self.rtp_ts.wrapping_add(FRAME_SAMPLES as u32);
+            }
+            return Ok(None);
+        }
+        if !allow_silence {
+            return Ok(None);
+        }
+        if !self.silence_active {
+            self.reset_encoder()?;
+            self.silence_active = true;
+        }
+        self.encode_and_send(cipher, &SILENCE_PCM_FRAME, &mut send)
+            .map(Some)
+    }
+
+    fn encode_and_send(
+        &mut self,
+        cipher: &mut LegacyRelayCipher,
+        samples: &[i16],
+        send: &mut impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<usize> {
+        let encoded = match self.tx_codec {
+            LegacyAudioCodec::Opus => self.opus_enc.encode(samples)?,
+            LegacyAudioCodec::Silk => self.silk_enc.encode_frame(samples)?,
+            other => anyhow::bail!("Unsupported legacy audio codec {other:?}"),
+        };
+        let framed = pack_legacy_audio(self.tx_codec, self.rtp_seq, self.rtp_ts, &encoded)?;
+        self.tx_started = true;
+        self.rtp_seq = self.rtp_seq.wrapping_add(1);
+        self.rtp_ts = self.rtp_ts.wrapping_add(FRAME_SAMPLES as u32);
+        let packet = cipher.seal(LEGACY_DATA_TYPE_AUDIO, &framed)?;
+        let len = packet.len();
+        if !send(&packet)? {
+            self.reset_encoder()?;
+        }
+        Ok(len)
+    }
+}
 
 fn unix_ms() -> Result<u64> {
     Ok(u64::try_from(
@@ -709,15 +802,12 @@ fn run_media_worker(
     )?;
     cipher.set_allow_sequence_wrap(true);
     let format = AudioFormat::new(SAMPLE_RATE, 1, 20)?;
-    let mut opus_enc = OpusEncoder::new(format, 20_000)?;
+    let mut tx = LegacyAudioTx::new(format, tx_codec)?;
     let mut opus_dec = OpusDecoder::new(format)?;
-    let mut silk_enc = SilkFrameEncoder::new(LEGACY_SILK_BITRATE)?;
     let mut silk_dec = SilkFrameDecoder::new()?;
     let started = Instant::now();
     let mut pacer = FramePacer::new(format, Duration::ZERO);
     let mut last_peer_activity = Instant::now();
-    let mut rtp_seq: u16 = 1;
-    let mut rtp_ts: u32 = FRAME_SAMPLES as u32;
     let mut rx_sample_offset: u64 = 0;
     let mut buf = [0u8; 8198];
 
@@ -793,24 +883,21 @@ fn run_media_worker(
                     break;
                 }
             }
-            if let Some(frame) = next_frame {
+            let samples = next_frame.as_ref().map(|frame| {
                 use wechat_calls::native_media::DirectAudioFrame;
-                let encoded = match tx_codec {
-                    LegacyAudioCodec::Opus => opus_enc.encode(frame.samples())?,
-                    LegacyAudioCodec::Silk => silk_enc.encode_frame(frame.samples())?,
-                    _ => continue,
-                };
-                let framed = pack_legacy_audio(tx_codec, rtp_seq, rtp_ts, &encoded)?;
-                rtp_seq = rtp_seq.wrapping_add(1);
-                rtp_ts = rtp_ts.wrapping_add(FRAME_SAMPLES as u32);
-                let packet = cipher.seal(LEGACY_DATA_TYPE_AUDIO, &framed)?;
+                frame.samples()
+            });
+            let _ = tx.poll_slot(&mut cipher, samples, true, |packet| {
                 if owner.current()
                     && !owner.shared.stop.load(Ordering::Acquire)
                     && !media_stop.load(Ordering::Acquire)
                 {
-                    let _ = socket.send_to(&packet, endpoint);
+                    let _ = socket.send_to(packet, endpoint);
+                    Ok(true)
+                } else {
+                    Ok(false)
                 }
-            }
+            })?;
         }
         thread::sleep(Duration::from_millis(4));
     }
@@ -966,4 +1053,58 @@ fn connect_one_candidate(
         }
     }
     Ok((socket, endpoint, early))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_audio_tx_emits_silence_after_grace_slots_and_resumes() {
+        let format = AudioFormat::new(SAMPLE_RATE, 1, 20).unwrap();
+        let mut tx = LegacyAudioTx::new(format, LegacyAudioCodec::Opus).unwrap();
+        let mut cipher = LegacyRelayCipher::new(
+            Some([7u8; 32]),
+            42,
+            100,
+            1,
+            0,
+            LegacyEnvelopeKind::LegacyXor,
+        )
+        .unwrap();
+        let mut sent = 0usize;
+        for _ in 0..SILENCE_KEEPALIVE_AFTER_SLOTS {
+            let out = tx
+                .poll_slot(&mut cipher, None, true, |_| {
+                    sent += 1;
+                    Ok(true)
+                })
+                .unwrap();
+            assert!(out.is_none());
+        }
+        assert_eq!(sent, 0);
+
+        let out = tx
+            .poll_slot(&mut cipher, None, true, |_| {
+                sent += 1;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(out.is_some());
+        assert_eq!(sent, 1);
+        assert!(tx.silence_active);
+
+        let live = [1000i16; FRAME_SAMPLES];
+        let out = tx
+            .poll_slot(&mut cipher, Some(&live), true, |_| {
+                sent += 1;
+                Ok(true)
+            })
+            .unwrap();
+        assert!(out.is_some());
+        assert_eq!(sent, 2);
+        assert!(!tx.silence_active);
+        assert_eq!(tx.missing_audio_slots, 0);
+        assert_eq!(tx.rtp_seq, 3);
+    }
 }

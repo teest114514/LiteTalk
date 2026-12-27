@@ -1214,6 +1214,7 @@ struct GlobalWebSearchPanel: View {
     @State private var errorMessage: String?
     @State private var activeSheet: SearchActiveSheet?
     @State private var weappInfoNotice: GlobalSearchResultPayload?
+    @State private var favoritePreviewNotice: GlobalSearchResultPayload?
     @State private var suggestTask: Task<Void, Never>? = nil
     @FocusState private var searchFocused: Bool
     @ObservedObject private var tingPlayer = TingAudioPlayerController.shared
@@ -1357,6 +1358,28 @@ struct GlobalWebSearchPanel: View {
         } message: {
             if let item = weappInfoNotice {
                 Text("\(item.title)\nID: \(item.weappAppId ?? item.weappUsername ?? "")\n\(item.weappPath ?? "")")
+            }
+        }
+        .alert(
+            favoritePreviewNotice?.title ?? AppLanguage.text("收藏内容"),
+            isPresented: Binding(
+                get: { favoritePreviewNotice != nil },
+                set: { if !$0 { favoritePreviewNotice = nil } }
+            )
+        ) {
+            if let item = favoritePreviewNotice {
+                let copyText = item.summary.isEmpty ? item.title : item.summary
+                if !copyText.isEmpty {
+                    Button(AppLanguage.text("复制内容")) {
+                        UIPasteboard.general.string = copyText
+                    }
+                }
+            }
+            Button(AppLanguage.text("好"), role: .cancel) { favoritePreviewNotice = nil }
+        } message: {
+            if let item = favoritePreviewNotice {
+                let meta = [item.source, item.publishTime].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")
+                Text([item.summary, meta].filter { !$0.isEmpty }.joined(separator: "\n\n"))
             }
         }
     }
@@ -2202,6 +2225,10 @@ struct GlobalWebSearchPanel: View {
 
     private func handleTap(_ item: GlobalSearchResultPayload) {
         let kind = item.itemType ?? item.category
+        if kind == "favorite" || item.favoriteId != nil {
+            favoritePreviewNotice = item
+            return
+        }
         if let fid = item.snsFeedId, !fid.isEmpty, workspace != nil {
             activeSheet = .momentDetail(postId: fid)
             return
@@ -2370,12 +2397,15 @@ struct GlobalWebSearchPanel: View {
         if selectedVertical == .moments && offset == 0 {
             localMomentItems = await searchLocalMoments(query: trimmed)
         }
+        let localFavoriteItems: [GlobalSearchResultPayload] = (selectedVertical == .all && offset == 0)
+            ? searchLocalFavorites(query: trimmed)
+            : []
         searching = false
         loadingMore = false
         switch res {
         case .success(let reply):
             let serverItems = reply.webSearch?.items ?? []
-            var combined = localMomentItems
+            var combined = localMomentItems + localFavoriteItems
             for item in serverItems {
                 if !combined.contains(where: {
                     $0.id == item.id || ($0.snsFeedId != nil && $0.snsFeedId == item.snsFeedId)
@@ -2417,6 +2447,9 @@ struct GlobalWebSearchPanel: View {
                 if !localMomentItems.isEmpty {
                     results = filterMomentResults(localMomentItems)
                     errorMessage = nil
+                } else if !localFavoriteItems.isEmpty {
+                    results = localFavoriteItems
+                    errorMessage = nil
                 } else {
                     errorMessage = err.message
                 }
@@ -2449,6 +2482,26 @@ struct GlobalWebSearchPanel: View {
             }
             return true
         }
+    }
+
+    private func searchLocalFavorites(query trimmed: String) -> [GlobalSearchResultPayload] {
+        guard let account = workspace?.account, !account.isEmpty,
+              let snapshot = try? CloudFavoritesCache(account: account).load() else { return [] }
+        return snapshot.favorites
+            .filter { $0.matchesSearch(trimmed) }
+            .prefix(20)
+            .map { item in
+                GlobalSearchResultPayload(
+                    title: item.title.isEmpty ? item.typeTitle : item.title,
+                    summary: item.displayPreview,
+                    url: "",
+                    source: "收藏 · \(item.typeTitle)",
+                    category: "favorites",
+                    itemType: "favorite",
+                    publishTime: MomentDisplayPolicy.timestamp(item.updated),
+                    favoriteId: item.id
+                )
+            }
     }
 
     private func searchLocalMoments(query trimmed: String) async -> [GlobalSearchResultPayload] {

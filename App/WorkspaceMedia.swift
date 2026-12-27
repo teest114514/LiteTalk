@@ -2065,7 +2065,7 @@ extension NativeWorkspace {
                 "account": account, "recipient": target.key.threadID,
                 "confirmed_recipient": confirmedThread, "server_id": target.key.serverOrLocalID,
                 "source_operation": target.source.operation, "local_id": target.source.clientID,
-                "created_at": target.source.createdAt
+                "created_at": target.source.createdAt, "isFile": target.isFile
             ]])
             // The frozen store retains the result for this exact request,
             // even if the UI disconnected while the service was replying.

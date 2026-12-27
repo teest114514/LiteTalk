@@ -55,7 +55,7 @@ struct OfficialAccountsHubPanel: View {
         let extra = store.chats.filter {
             $0.id.hasPrefix("gh_") && !store.isContactRemoved($0.id)
                 && store.snapshot.directory?.contacts[$0.id]?.businessKind == .service
-                && (trimmed.isEmpty || store.currentTitle($0).localizedStandardContains(trimmed))
+                && (trimmed.isEmpty || store.matchesIdentity($0, term: trimmed))
         }
         return merge(service, extra)
     }
@@ -66,7 +66,7 @@ struct OfficialAccountsHubPanel: View {
         let serviceIDs = Set(serviceAccounts.map(\.id))
         let extra = store.chats.filter {
             $0.id.hasPrefix("gh_") && !store.isContactRemoved($0.id) && !serviceIDs.contains($0.id)
-                && (trimmed.isEmpty || store.currentTitle($0).localizedStandardContains(trimmed))
+                && (trimmed.isEmpty || store.matchesIdentity($0, term: trimmed))
         }
         return merge(official, extra).filter { !serviceIDs.contains($0.id) }
     }

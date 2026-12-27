@@ -179,7 +179,8 @@ uint8_t xm_session_set_push_wake(const XMNativeSession *session, uint64_t genera
     XMForegroundWake callback, void *context);
 /// Zero if unavailable; otherwise 0x80 | state (0-3) | message 0x04 | contact 0x08 | catch-up 0x10.
 /// Moments 0x20 | Favorites 0x40 | OpenIM sync 0x100 | OpenIM contacts
-/// 0x200 (selector in bits 16...47) | Typing pushes 0x400. Passive reads retain foreground hints.
+/// 0x200 (selector in bits 16...47) | Typing pushes 0x400 | ClawBot sync 0x800 |
+/// ClawBot contacts 0x1000. Passive reads retain foreground hints.
 uint64_t xm_session_take_push_events(const XMNativeSession *session, uint64_t generation);
 /// Publish a committed cursor without consuming queued hints.
 uint8_t xm_session_update_push_cursor(const XMNativeSession *session, uint64_t generation,

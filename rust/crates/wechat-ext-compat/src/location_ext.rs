@@ -85,23 +85,22 @@ pub fn build_static_location_xml(
     address: &str,
     poi_id: Option<&str>,
 ) -> Result<String> {
-    ensure!(
-        latitude.is_finite()
-            && longitude.is_finite()
-            && (-90.0..=90.0).contains(&latitude)
-            && (-180.0..=180.0).contains(&longitude),
-        "invalid_location_coordinates"
-    );
-    let safe_name = escape_xml_attr(if name.trim().is_empty() { "位置" } else { name })?;
-    let safe_addr = escape_xml_attr(if address.trim().is_empty() { &safe_name } else { address })?;
+    let safe_name = if name.trim().is_empty() { "位置" } else { name.trim() };
+    let safe_addr = if address.trim().is_empty() { safe_name } else { address.trim() };
+    let mut xml = wechat_protocol::location::static_location_xml(
+        latitude,
+        longitude,
+        safe_name,
+        Some(safe_addr),
+    )?;
     let safe_scale = scale.clamp(1, 20);
-    let poi_attr = match poi_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => format!(" poiid=\"{}\"", escape_xml_attr(id)?),
-        None => String::new(),
-    };
-    let xml = format!(
-        "<msg><location x=\"{latitude:.6}\" y=\"{longitude:.6}\" scale=\"{safe_scale}\" label=\"{safe_addr}\" poiname=\"{safe_name}\" maptype=\"0\"{poi_attr}/></msg>"
-    );
+    if safe_scale != 15 {
+        xml = xml.replacen("scale=\"15\"", &format!("scale=\"{safe_scale}\""), 1);
+    }
+    if let Some(id) = poi_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let escaped_id = escape_xml_attr(id)?;
+        xml = xml.replacen("/>", &format!(" poiid=\"{escaped_id}\"/>"), 1);
+    }
     ensure!(parse_static_location(&xml).is_some(), "location_xml_verification_failed");
     Ok(xml)
 }

@@ -404,6 +404,47 @@ extension NativeWorkspace {
                 plan.scheduleMaintenance(at: max(plan.openIMRetryAt ?? .now, .now + .seconds(2)))
             }
         }
+        if mayContinue(), plan.clawbotSyncHint || plan.clawbotContactHint {
+            if !plan.pending, !inbox.moreMessagesPending, !syncing, !syncingMomentsInteractions,
+               !updatingOpenIMContacts, !syncingClawBot, activeScopedSends == 0,
+               plan.clawbotRetryAt.map({ $0 <= .now }) ?? true {
+                var ok = true
+                if plan.clawbotSyncHint {
+                    let cleared = await syncClawBotPages(owner: owner, inbox: inbox, request: request, generation: generation)
+                    guard mayContinue() else { return false }
+                    if cleared {
+                        plan.clawbotSyncHint = false
+                    } else {
+                        ok = false
+                    }
+                }
+                if plan.clawbotContactHint {
+                    let chats = inbox.knownConversationIDs().filter { $0.hasSuffix("@weclaw") }
+                    if chats.isEmpty {
+                        plan.clawbotContactHint = false
+                    } else {
+                        let res = await callMobileFeature("clawbot_contacts", params: ["chats": chats])
+                        guard mayContinue() else { return false }
+                        if case .success(let reply) = res, let rows = reply.clawbotContacts {
+                            _ = inbox.rememberClawBotContacts(rows)
+                            plan.clawbotContactHint = false
+                        } else {
+                            ok = false
+                        }
+                    }
+                }
+                if ok {
+                    plan.clawbotFailures = 0
+                    plan.clawbotRetryAt = nil
+                } else {
+                    plan.clawbotFailures = min(6, plan.clawbotFailures + 1)
+                    plan.clawbotRetryAt = .now + .seconds(10 * plan.clawbotFailures)
+                }
+            }
+            if plan.clawbotSyncHint || plan.clawbotContactHint {
+                plan.scheduleMaintenance(at: max(plan.clawbotRetryAt ?? .now, .now + .seconds(2)))
+            }
+        }
         if mayContinue() {
             let pendingMoments = momentsSyncHinted || inbox.snapshot.momentsSyncPending == true
             if pendingMoments {
@@ -428,6 +469,50 @@ extension NativeWorkspace {
             }
         }
         return mayContinue()
+    }
+
+    private func syncClawBotPages(owner: NativeLink, inbox: DemoStore, request: UUID, generation: UInt64) async -> Bool {
+        syncingClawBot = true
+        defer { syncingClawBot = false }
+        let cursorKey = "xiaomei.clawbot.cursor.\(account)"
+        var cursor = UserDefaults.standard.string(forKey: cursorKey) ?? ""
+        for _ in 0..<8 {
+            guard receiving(owner, request, generation), self.inbox === inbox else { return false }
+            let params: [String: Any] = cursor.isEmpty ? [:] : ["position_base64": cursor]
+            let res = await callMobileFeature("clawbot_sync", params: params)
+            guard receiving(owner, request, generation), self.inbox === inbox else { return false }
+            guard case .success(let reply) = res, let payload = reply.clawbotSync else {
+                return false
+            }
+            let hasPayload = !payload.messages.isEmpty || !(payload.recalls ?? []).isEmpty || !(payload.readControls ?? []).isEmpty || !(payload.securityChecks ?? []).isEmpty
+            if hasPayload {
+                let page = SyncPage.clawBot(
+                    cursor: inbox.snapshot.cursor,
+                    messages: payload.messages,
+                    deferred: payload.deferred ?? [],
+                    recalls: payload.recalls,
+                    readCutoffs: payload.readCutoffs,
+                    readControls: payload.readControls,
+                    recallOffsets: payload.recallOffsets,
+                    securityChecks: payload.securityChecks
+                )
+                var committed = false
+                await inbox.refreshLive(
+                    authorized: { self.receiving(owner, request, generation) && self.inbox === inbox },
+                    queueReceivedMedia: false,
+                    didCommit: { committed = true }
+                ) { _ in page }
+                guard committed else { return false }
+            }
+            if !payload.positionBase64.isEmpty && cursor != payload.positionBase64 {
+                cursor = payload.positionBase64
+                UserDefaults.standard.set(cursor, forKey: cursorKey)
+            }
+            if !payload.hasMore {
+                return true
+            }
+        }
+        return false
     }
 
     private func fetchOwnNickname(_ owner: NativeLink, inbox: DemoStore, request: UUID,

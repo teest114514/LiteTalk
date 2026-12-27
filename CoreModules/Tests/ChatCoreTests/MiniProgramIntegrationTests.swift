@@ -9031,7 +9031,7 @@ final class MiniProgramIntegrationTests: XCTestCase {
             XCTAssertNil(host.state.errorMessage, "\(host.state.diagnosticLogs)")
             XCTAssertEqual(
                 self.storage(host, "wasm_result"),
-                "true|true|50|8.0.56|getSystemSetting:ok|50|42|42|unity-ok")
+                "true|true|50|8.0.81|getSystemSetting:ok|50|42|42|unity-ok")
         }
     }
 

@@ -654,7 +654,8 @@ extension NativeWorkspace {
                 let resolved = store.currentTitle(chat)
                 if !resolved.isEmpty && resolved != chat.id {
                     content.title = resolved
-                    content.body = AppLanguage.text("发来一条新消息")
+                    let row = store.localReadMessage(key, thread: chat.id)
+                    content.body = row.map { store.notificationSummary(for: $0) } ?? AppLanguage.text("发来一条新消息")
                 } else {
                     content.title = AppLanguage.text("小而美")
                     content.body = AppLanguage.text("有一条新消息")

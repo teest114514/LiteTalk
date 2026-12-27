@@ -1336,6 +1336,19 @@ pub(crate) struct RecallIntent {
     source_operation: String,
     local_id: u32,
     created_at: u32,
+    #[serde(default, rename = "isFile")]
+    pub(crate) is_file: bool,
+}
+
+/// Whether a recall attempt is outside WeChat's recall time window
+/// (2 minutes for normal messages, 3 hours for files, allowing 10s clock skew).
+pub(crate) fn recall_window_expired(created_at: u32, now_unix: u32, is_file: bool) -> bool {
+    if created_at == 0 || now_unix == 0 {
+        return false;
+    }
+    let limit: i64 = if is_file { 10_800 } else { 120 };
+    let age = i64::from(now_unix) - i64::from(created_at);
+    age > limit || age < -10
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3985,6 +3998,86 @@ impl NativeSession {
         let Some((encoded, duration_ms)) = voices::encode(pcm) else {
             return TextOutcome::NotSubmitted;
         };
+        if wechat_protocol::clawbot::is_clawbot_chat(intent.recipient) {
+            if quote.is_some() {
+                return TextOutcome::NotSubmitted;
+            }
+            use wechat_protocol::media::{MediaQuality, PreparedUpload};
+            let Ok(prepared) = PreparedUpload::prepare(
+                &encoded,
+                MediaQuality::Voice,
+                "voice.silk",
+                intent.recipient,
+            ) else {
+                return TextOutcome::NotSubmitted;
+            };
+            let Ok(lease) = self.client.account_lease() else {
+                return TextOutcome::NotSubmitted;
+            };
+            let current = || lease.current() && authorized.load(Ordering::Acquire);
+            if !current() {
+                return TextOutcome::NotSubmitted;
+            }
+            let client_id = format!("aw_{}", intent.operation_id.replace('-', ""));
+            let Ok(Ok(config)) =
+                tokio::time::timeout(Duration::from_secs(15), self.client.cdn_config()).await
+            else {
+                return TextOutcome::NotSubmitted;
+            };
+            let Ok(cdn) = self.bind_cdn(config, Duration::from_secs(10)) else {
+                return TextOutcome::NotSubmitted;
+            };
+            let limit = encoded.len() as u64 + 16;
+            let fence = |position, total: Option<u64>| {
+                anyhow::ensure!(current(), "Voice authorization ended");
+                anyhow::ensure!(
+                    position <= limit && total.is_none_or(|n| n <= limit),
+                    "Invalid voice transfer size"
+                );
+                Ok(())
+            };
+            let Ok(Ok(upload)) = tokio::time::timeout(
+                Duration::from_secs(40),
+                cdn.upload_with_progress_async(
+                    &prepared,
+                    cdn.http.as_ref(),
+                    &*self.transport.clock,
+                    fence,
+                ),
+            )
+            .await
+            else {
+                return TextOutcome::NotSubmitted;
+            };
+            if !current() {
+                return TextOutcome::NotSubmitted;
+            }
+            self.attempted_send.insert(intent.client_id);
+            let message = wechat_protocol::clawbot::ClawBotMessage::Voice {
+                upload: Box::new(upload),
+                duration_ms: duration_ms.max(1),
+            };
+            return match tokio::time::timeout(
+                Duration::from_secs(40),
+                self.client.send_clawbot_guarded(
+                    intent.recipient,
+                    &client_id,
+                    message,
+                    move || {
+                        anyhow::ensure!(
+                            lease.current() && authorized.load(Ordering::Acquire),
+                            "Voice send authorization ended"
+                        );
+                        Ok(())
+                    },
+                ),
+            )
+            .await
+            {
+                Ok(reply) => classify_quote(reply),
+                Err(_) => TextOutcome::NeedsReview,
+            };
+        }
         let Ok(lease) = self.client.account_lease() else {
             return TextOutcome::NotSubmitted;
         };
@@ -4168,23 +4261,42 @@ impl NativeSession {
             return TextOutcome::NotSubmitted;
         }
         let client_id = intent.client_id.to_string();
-        let result = tokio::time::timeout(
-            Duration::from_secs(20),
-            self.client.send_ordinary_file_guarded(
-                intent.recipient,
-                &client_id,
-                intent.created_at,
-                &upload,
-                move || {
-                    anyhow::ensure!(
-                        lease.current() && authorized.load(Ordering::Acquire),
-                        "File send authorization ended"
-                    );
-                    Ok(())
-                },
-            ),
-        )
-        .await;
+        let result = if wechat_protocol::clawbot::is_clawbot_chat(intent.recipient) {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                self.client.send_clawbot_guarded(
+                    intent.recipient,
+                    &client_id,
+                    wechat_protocol::clawbot::ClawBotMessage::File(Box::new(upload)),
+                    move || {
+                        anyhow::ensure!(
+                            lease.current() && authorized.load(Ordering::Acquire),
+                            "File send authorization ended"
+                        );
+                        Ok(())
+                    },
+                ),
+            )
+            .await
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(20),
+                self.client.send_ordinary_file_guarded(
+                    intent.recipient,
+                    &client_id,
+                    intent.created_at,
+                    &upload,
+                    move || {
+                        anyhow::ensure!(
+                            lease.current() && authorized.load(Ordering::Acquire),
+                            "File send authorization ended"
+                        );
+                        Ok(())
+                    },
+                ),
+            )
+            .await
+        };
         match result {
             Ok(reply) => classify_quote(reply),
             Err(_) => TextOutcome::NeedsReview,
@@ -4208,6 +4320,11 @@ impl NativeSession {
         let Some((quality, modern)) = file_send::route(input.length) else {
             return TextOutcome::NotSubmitted;
         };
+        if wechat_protocol::clawbot::is_clawbot_chat(intent.recipient)
+            && (modern || quality != MediaQuality::File)
+        {
+            return TextOutcome::NotSubmitted;
+        }
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
             || !intent.mentions.is_empty()
@@ -4521,15 +4638,26 @@ impl NativeSession {
                         .await
                 }
                 None => {
-                    self.client
-                        .send_ordinary_file_guarded(
-                            intent.recipient,
-                            &client_id,
-                            intent.created_at,
-                            &upload,
-                            guard,
-                        )
-                        .await
+                    if wechat_protocol::clawbot::is_clawbot_chat(intent.recipient) {
+                        self.client
+                            .send_clawbot_guarded(
+                                intent.recipient,
+                                &client_id,
+                                wechat_protocol::clawbot::ClawBotMessage::File(Box::new(upload)),
+                                guard,
+                            )
+                            .await
+                    } else {
+                        self.client
+                            .send_ordinary_file_guarded(
+                                intent.recipient,
+                                &client_id,
+                                intent.created_at,
+                                &upload,
+                                guard,
+                            )
+                            .await
+                    }
                 }
             }
         })
@@ -4749,6 +4877,8 @@ impl NativeSession {
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
             || !intent.mentions.is_empty()
+            || (wechat_protocol::clawbot::is_clawbot_chat(intent.recipient)
+                && (media_group.is_some() || media_quote.is_some()))
             || !authorized.load(Ordering::Acquire)
         {
             return TextOutcome::NotSubmitted;
@@ -5128,6 +5258,24 @@ impl NativeSession {
                 Ok(reply) => classify_quote(reply),
                 Err(_) => TextOutcome::NeedsReview,
             }
+        } else if wechat_protocol::clawbot::is_clawbot_chat(intent.recipient) {
+            match tokio::time::timeout(
+                Duration::from_secs(20),
+                self.client.send_clawbot_guarded(
+                    intent.recipient,
+                    &client_id,
+                    wechat_protocol::clawbot::ClawBotMessage::Video {
+                        upload: Box::new(upload),
+                        play_seconds: seconds.max(1),
+                    },
+                    before_submit,
+                ),
+            )
+            .await
+            {
+                Ok(reply) => classify_quote(reply),
+                Err(_) => TextOutcome::NeedsReview,
+            }
         } else {
             match tokio::time::timeout(
                 Duration::from_secs(20),
@@ -5206,6 +5354,8 @@ impl NativeSession {
         if self.ensure_identity().is_err()
             || !intent.valid_for(&self.expected_account)
             || !intent.mentions.is_empty()
+            || (wechat_protocol::clawbot::is_clawbot_chat(intent.recipient)
+                && (media_group.is_some() || media_quote.is_some()))
             || !authorized.load(Ordering::Acquire)
         {
             return TextOutcome::NotSubmitted;
@@ -5529,6 +5679,21 @@ impl NativeSession {
                     &client_id,
                     &upload,
                     options,
+                    check(active),
+                ),
+            )
+            .await
+            {
+                Ok(result) => classify_quote(result),
+                Err(_) => TextOutcome::NeedsReview,
+            }
+        } else if wechat_protocol::clawbot::is_clawbot_chat(intent.recipient) {
+            match tokio::time::timeout(
+                Duration::from_secs(20),
+                self.client.send_clawbot_guarded(
+                    intent.recipient,
+                    &client_id,
+                    wechat_protocol::clawbot::ClawBotMessage::Image(Box::new(upload)),
                     check(active),
                 ),
             )
@@ -6985,6 +7150,27 @@ impl NativeSession {
         let contact_fence = current.clone();
         let roster_fence = current.clone();
         let observed = tokio::time::timeout(std::time::Duration::from_secs(24), async {
+            if wechat_protocol::clawbot::is_clawbot_chat(thread) {
+                let state = self.client.export_account_state().map_err(classify)?;
+                let rpc = wechat_protocol::clawbot::contacts_request(&state, &[thread.to_owned()])
+                    .map_err(|_| SessionError::InvalidConfiguration)?;
+                let raw = self
+                    .client
+                    .contact_rpc_raw_guarded(&rpc, || {
+                        anyhow::ensure!(contact_fence(), "ClawBot scope ended");
+                        Ok(())
+                    })
+                    .await
+                    .map_err(classify)?;
+                let records =
+                    wechat_protocol::clawbot::decode_contacts_response(&raw).map_err(classify)?;
+                let record = records
+                    .into_iter()
+                    .find(|r| r.username == thread)
+                    .ok_or(SessionError::InvalidPage)?;
+                return crate::thread_preferences::clawbot(record, thread, &self.expected_account)
+                    .ok_or(SessionError::InvalidPage);
+            }
             if thread.ends_with("@openim") {
                 let raw = self
                     .client
@@ -7139,6 +7325,24 @@ impl NativeSession {
                 return Ok::<_, anyhow::Error>(receipt(&reply));
             }
             use wechat_protocol::protobuf as p;
+            if wechat_protocol::clawbot::is_clawbot_chat(&intent.thread) {
+                let state = self.client.export_account_state()?;
+                let step = view
+                    .clawbot_request(&state, &intent)
+                    .map_err(|e| e.context(NativeRequestNotSubmitted))?;
+                let raw = self
+                    .client
+                    .contact_rpc_raw_guarded(&step, before_submit)
+                    .await?;
+                let code = p::base_code(&p::decode(&raw)?)?;
+                return Ok(if code == ServiceRejected::SESSION_REJECTED {
+                    Receipt::AuthorizationEnded
+                } else if code == 0 {
+                    Receipt::Accepted
+                } else {
+                    Receipt::Rejected
+                });
+            }
             let steps = view
                 .wecom_requests(&intent)
                 .map_err(|e| e.context(NativeRequestNotSubmitted))?;
@@ -7231,19 +7435,30 @@ impl NativeSession {
             return intent.outcome("not_submitted", false);
         };
         let notification = intent.notification();
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            self.client
-                .notify_read_session_guarded(&notification, move || {
-                    if lease.current() && authorized.load(Ordering::Acquire) {
-                        Ok(())
-                    } else {
-                        Err(anyhow::anyhow!("Read notification scope ended")
-                            .context(NativeRequestNotSubmitted))
-                    }
-                }),
-        )
-        .await;
+        let outcome = if wechat_protocol::clawbot::is_clawbot_chat(&notification.peer_username) {
+            if !(lease.current() && authorized.load(Ordering::Acquire)) {
+                return intent.outcome("not_submitted", false);
+            }
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                self.client.notify_clawbot_read(&notification),
+            )
+            .await
+        } else {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                self.client
+                    .notify_read_session_guarded(&notification, move || {
+                        if lease.current() && authorized.load(Ordering::Acquire) {
+                            Ok(())
+                        } else {
+                            Err(anyhow::anyhow!("Read notification scope ended")
+                                .context(NativeRequestNotSubmitted))
+                        }
+                    }),
+            )
+            .await
+        };
         let (status, approval) = match outcome {
             Ok(Err(error)) if error.is::<NativeRequestNotSubmitted>() => {
                 return intent.outcome("not_submitted", false)
@@ -9304,20 +9519,35 @@ impl NativeSession {
                 created_at,
                 body,
                 ..
-            } => crate::text_send::classify_send(
-                self.client
-                    .send_text_guarded(
-                        &recipient,
-                        &body,
-                        wechat_protocol::TextSendOptions {
-                            created_at,
-                            client_message_id: id,
-                            source: None,
-                        },
-                        handoff,
+            } => {
+                if wechat_protocol::clawbot::is_clawbot_chat(&recipient) {
+                    crate::text_send::classify_quote(
+                        self.client
+                            .send_clawbot_guarded(
+                                &recipient,
+                                &id.to_string(),
+                                wechat_protocol::clawbot::ClawBotMessage::Text(body),
+                                handoff,
+                            )
+                            .await,
                     )
-                    .await,
-            ),
+                } else {
+                    crate::text_send::classify_send(
+                        self.client
+                            .send_text_guarded(
+                                &recipient,
+                                &body,
+                                wechat_protocol::TextSendOptions {
+                                    created_at,
+                                    client_message_id: id,
+                                    source: None,
+                                },
+                                handoff,
+                            )
+                            .await,
+                    )
+                }
+            }
             crate::combine_send::Prepared::Contact {
                 recipient,
                 created_at,
@@ -9746,6 +9976,11 @@ impl NativeSession {
         if request.validate().is_err() {
             return RecallOutcome::NotSubmitted;
         }
+        if let Ok(now) = wechat_protocol::wire::unix_time() {
+            if recall_window_expired(request.create_time, now, intent.is_file) {
+                return RecallOutcome::Rejected;
+            }
+        }
         let target = (request.peer_username.clone(), request.server_id.clone());
         if self.attempted_recall.contains(&target) {
             return RecallOutcome::NeedsReview;
@@ -9803,6 +10038,11 @@ impl NativeSession {
         };
         if request.validate().is_err() {
             return RecallOutcome::NotSubmitted;
+        }
+        if let Ok(now) = wechat_protocol::wire::unix_time() {
+            if recall_window_expired(request.create_time, now, false) {
+                return RecallOutcome::Rejected;
+            }
         }
         let target = (request.peer_username.clone(), request.server_id.clone());
         if self.attempted_recall.contains(&target) {
@@ -9881,6 +10121,28 @@ impl NativeSession {
             || !lease.current()
         {
             return TextOutcome::NotSubmitted;
+        }
+        if wechat_protocol::clawbot::is_clawbot_chat(text.recipient) {
+            if everyone || !text.mentions.is_empty() {
+                return TextOutcome::NotSubmitted;
+            }
+            self.attempted_send.insert(text.client_id);
+            let result = self
+                .client
+                .send_clawbot_guarded(
+                    text.recipient,
+                    &text.client_id.to_string(),
+                    wechat_protocol::clawbot::ClawBotMessage::Text(text.content.to_owned()),
+                    move || {
+                        anyhow::ensure!(
+                            lease.current() && authorized.load(Ordering::Acquire),
+                            "Text send authorization has ended"
+                        );
+                        Ok(())
+                    },
+                )
+                .await;
+            return classify_quote(result);
         }
         let source = if everyone {
             Some(crate::text_send::everyone_source())
@@ -10143,6 +10405,9 @@ impl NativeSession {
             || !authorized.load(Ordering::Acquire)
             || !lease.current()
         {
+            return TextOutcome::NotSubmitted;
+        }
+        if wechat_protocol::clawbot::is_clawbot_chat(text.recipient) {
             return TextOutcome::NotSubmitted;
         }
         let source = if everyone {
@@ -11950,6 +12215,36 @@ mod tests {
     }
 
     #[test]
+    fn recall_window_enforces_2min_normal_3h_file_and_future_skew() {
+        let now = 1_750_000_000u32;
+        assert!(!recall_window_expired(now - 120, now, false));
+        assert!(recall_window_expired(now - 121, now, false));
+        assert!(!recall_window_expired(now - 10_800, now, true));
+        assert!(recall_window_expired(now - 10_801, now, true));
+        assert!(!recall_window_expired(now + 10, now, false));
+        assert!(recall_window_expired(now + 11, now, false));
+        assert!(!recall_window_expired(0, now, false));
+    }
+
+    #[test]
+    fn clawbot_voice_upload_uses_media_quality_voice_filetype() {
+        use wechat_protocol::media::{MediaQuality, PreparedUpload};
+        assert!(wechat_protocol::clawbot::is_clawbot_chat("assistant@weclaw"));
+        assert!(!wechat_protocol::clawbot::is_clawbot_chat("wxid_ordinary"));
+        let sample_silk = b"#!SILK_V3\x00\x01\x02\x03";
+        let prepared = PreparedUpload::prepare(
+            sample_silk,
+            MediaQuality::Voice,
+            "voice.silk",
+            "assistant@weclaw",
+        )
+        .expect("voice upload preparation succeeds");
+        assert_eq!(prepared.kind, MediaQuality::Voice);
+        assert_eq!(prepared.kind.filetype(), 15);
+        assert_eq!(prepared.plaintext_bytes, sample_silk.len() as u32);
+    }
+
+    #[test]
     fn remark_mutation_never_passes_failed_scoped_preread() {
         use crate::contact_remark::{fixture_record, observe, Intent};
 
@@ -12397,7 +12692,8 @@ mod tests {
             server_id: "18446744073709551613".into(),
             source_operation: op.into(),
             local_id: crate::text_send::client_id(op.as_bytes()),
-            created_at: 1_700_000_000,
+            created_at: wechat_protocol::wire::unix_time().unwrap_or(1_700_000_000),
+            is_file: false,
         };
         for invalid in [
             RecallIntent {

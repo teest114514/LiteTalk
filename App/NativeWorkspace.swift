@@ -416,6 +416,8 @@ struct ForegroundPushSnapshot: Decodable {
     var openIMSyncPending: Bool? = nil
     var openIMContactSequence: UInt32? = nil
     var typingPushesPending: Bool? = nil
+    var clawbotSyncPending: Bool? = nil
+    var clawbotContactPending: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
         case state
@@ -427,6 +429,8 @@ struct ForegroundPushSnapshot: Decodable {
         case openIMSyncPending = "openim_sync_pending"
         case openIMContactSequence = "openim_contact_sequence"
         case typingPushesPending = "typing_pushes_pending"
+        case clawbotSyncPending = "clawbot_sync_pending"
+        case clawbotContactPending = "clawbot_contact_pending"
     }
 }
 
@@ -458,6 +462,10 @@ struct ForegroundInboxPlan {
     var openIMSyncHint = false
     var openIMRetryAt: ContinuousClock.Instant?
     var openIMFailures = 0
+    var clawbotSyncHint = false
+    var clawbotContactHint = false
+    var clawbotRetryAt: ContinuousClock.Instant?
+    var clawbotFailures = 0
     var directoryNames = DirectoryNameSchedule()
     var groupRosters = ForegroundRosterSchedule()
     var groupDetails = ForegroundRosterSchedule()
@@ -481,6 +489,8 @@ struct ForegroundInboxPlan {
             openIMContactHint = sequence
         }
         if snapshot.openIMSyncPending == true { openIMSyncHint = true }
+        if snapshot.clawbotSyncPending == true { clawbotSyncHint = true }
+        if snapshot.clawbotContactPending == true { clawbotContactHint = true }
         if snapshot.state == .listening, scheduling.previousPushState != .listening {
             stickerRefreshNeeded = true
             stickerRefreshFailures = 0
@@ -842,6 +852,7 @@ final class NativeWorkspace: TextSubmissionDriver, PictureSubmissionDriver, File
     var automaticMediaCachedBytes: UInt64 = 0
     let momentsFeed = MomentsFeedStore()
     @ObservationIgnored var syncingMomentsInteractions = false
+    @ObservationIgnored var syncingClawBot = false
     @ObservationIgnored var lastMomentsSyncAt: ContinuousClock.Instant?
     @ObservationIgnored var momentsSyncHinted = false
     var diskFileProgress: DiskFileProgress?

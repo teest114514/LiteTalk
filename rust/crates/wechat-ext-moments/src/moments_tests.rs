@@ -1597,3 +1597,29 @@ fn cover_post_request_and_response_match_wechat_8081() {
     .unwrap();
     assert_eq!(decode_cover_post_response(&resp).unwrap().as_deref(), Some("555666777"));
 }
+
+#[test]
+fn swapped_moments_coordinates_are_reordered_only_when_latitude_is_impossible() {
+    let parse = |lat: &str, lng: &str| {
+        let xml = format!(
+            "<TimelineObject><location city=\"City\" poiName=\"Place\" latitude=\"{lat}\" longitude=\"{lng}\"/></TimelineObject>"
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        parse_location_element(&doc).unwrap()
+    };
+    let swapped = parse("116.38405", "39.913345");
+    assert_eq!(swapped.latitude, Some(39.913345));
+    assert_eq!(swapped.longitude, Some(116.38405));
+
+    let west = parse("-122.25", "37.5");
+    assert_eq!(west.latitude, Some(37.5));
+    assert_eq!(west.longitude, Some(-122.25));
+
+    let normal = parse("39.913345", "116.38405");
+    assert_eq!(normal.latitude, Some(39.913345));
+    assert_eq!(normal.longitude, Some(116.38405));
+
+    let invalid = parse("200.5", "39.5");
+    assert_eq!(invalid.latitude, None);
+    assert_eq!(invalid.longitude, Some(39.5));
+}

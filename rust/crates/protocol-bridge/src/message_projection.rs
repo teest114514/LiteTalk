@@ -29,7 +29,7 @@ fn group(name: &str) -> bool {
 
 /// The desktop exposes plain 10000/11000 notices. Controls such as 10002
 /// remain on the typed recall/call paths; never show their XML as text.
-pub(crate) fn plain_system_notice<'a>(message: &'a AddMessage, account: &str) -> Option<&'a str> {
+pub(crate) fn plain_system_notice(message: &AddMessage, account: &str) -> Option<String> {
     if !matches!(message.message_type, 10000 | 11000)
         || message.peer == account
         || (message.from != account && message.to != account)
@@ -41,13 +41,63 @@ pub(crate) fn plain_system_notice<'a>(message: &'a AddMessage, account: &str) ->
         return None;
     }
     let text = message.content_text.as_deref()?;
-    (!text.trim().is_empty()
-        && text.len() <= 16 * 1024
-        && !text.contains(['<', '>'])
-        && !text.chars().any(|c| {
-            (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) ||
-                matches!(c, '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })).then_some(text)
+    if text.trim().is_empty()
+        || text.len() > 16 * 1024
+        || text.chars().any(|c| {
+            (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                || matches!(
+                    c,
+                    '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+    {
+        return None;
+    }
+    if !text.contains(['<', '>']) {
+        return Some(text.to_owned());
+    }
+    linked_plain_notice(text)
+}
+
+/// Extract readable text from a plain notice containing only HTTP/HTTPS anchor
+/// tags (e.g. `Tap <a href="https://...">Learn More</a>.`). Any other tag,
+/// app-internal link (`weixin://`), or unclosed tag returns `None`.
+fn linked_plain_notice(content: &str) -> Option<String> {
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    let mut saw_tag = false;
+    let mut open_anchor = false;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after_lt = &rest[lt + 1..];
+        let gt = after_lt.find('>')?;
+        let tag = &after_lt[..gt];
+        if tag.contains('<') {
+            return None;
+        }
+        let lower = tag.to_ascii_lowercase();
+        if lower == "/a" {
+            if !open_anchor {
+                return None;
+            }
+            open_anchor = false;
+        } else if lower.starts_with("a href=\"https://") || lower.starts_with("a href=\"http://") {
+            if open_anchor || !tag.ends_with('"') {
+                return None;
+            }
+            open_anchor = true;
+            saw_tag = true;
+        } else {
+            return None;
+        }
+        rest = &after_lt[gt + 1..];
+    }
+    if open_anchor || !saw_tag || rest.contains('>') {
+        return None;
+    }
+    out.push_str(rest);
+    let trimmed = out.trim();
+    (!trimmed.is_empty() && !trimmed.contains(['<', '>'])).then(|| trimmed.to_owned())
 }
 
 fn bounded_xml(text: &str) -> Option<Document<'_>> {
@@ -4375,4 +4425,338 @@ mod tests {
         assert_eq!(card["rankId"], "rank_rv_1216");
         assert_eq!(card["thumbUrl"], "https://cdn.example/cover.jpg");
     }
+
+    #[test]
+    fn linked_plain_notice_extracts_sentence_and_rejects_unsafe_tags() {
+        let restricted = "Your account has been restricted. Tap <a href=\"https://security.wechat.com/x\">Learn More</a>.";
+        let pkt = crate::fixture_message_kind("123@chatroom", "self", restricted, 200, 1, 10000);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        assert_eq!(
+            plain_system_notice(&msg, "self").as_deref(),
+            Some("Your account has been restricted. Tap Learn More.")
+        );
+        for bad in [
+            "You recalled <a href=\"weixin://revoke_edit\">Edit</a>",
+            "<sysmsg type=\"x\"><a href=\"https://y\">z</a></sysmsg>",
+            "text <img src=\"x\"/> <a href=\"https://y\">z</a>",
+            "text <a href=\"https://y\"",
+            "<a href=\"https://y\"></a>",
+        ] {
+            let pkt = crate::fixture_message_kind("123@chatroom", "self", bad, 201, 2, 10000);
+            let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+            assert_eq!(plain_system_notice(&msg, "self"), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn template_and_group_pin_system_notices_project_cleanly() {
+        let pin_xml = "<sysmsg type=\"mmchatroomtopmsg\"><mmchatroomtopmsg><op>1</op><nickname>Alice</nickname><username>wxid_a</username></mmchatroomtopmsg></sysmsg>";
+        let pkt = crate::fixture_message_kind("123@chatroom", "self", pin_xml, 202, 3, 10002);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        assert_eq!(
+            template_system_notice(&msg, "self").as_deref(),
+            Some("\"Alice\" 置顶了一条消息")
+        );
+
+        let tmpl_xml = "<sysmsg type=\"sysmsgtemplate\"><sysmsgtemplate><content_template type=\"tmpl_type_profile\"><template>$username$ 邀请 $names$ 加入了群聊</template><link_list><link name=\"username\" type=\"link_profile\"><memberlist><member><nickname>Bob</nickname></member></memberlist></link><link name=\"names\" type=\"link_profile\"><separator>、</separator><memberlist><member><nickname>Carol</nickname></member><member><nickname>Dave</nickname></member></memberlist></link></link_list></content_template></sysmsgtemplate></sysmsg>";
+        let pkt = crate::fixture_message_kind("123@chatroom", "self", tmpl_xml, 203, 4, 10002);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        assert_eq!(
+            template_system_notice(&msg, "self").as_deref(),
+            Some("Bob 邀请 Carol、Dave 加入了群聊")
+        );
+
+        let other_xml = "<sysmsg type=\"sysmsgtemplate\"><sysmsgtemplate><content_template type=\"unknown\"><pc_plain>群公告已更新</pc_plain></content_template></sysmsgtemplate></sysmsg>";
+        let pkt = crate::fixture_message_kind("123@chatroom", "self", other_xml, 204, 5, 10002);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        assert_eq!(
+            template_system_notice(&msg, "self").as_deref(),
+            Some("群公告已更新")
+        );
+    }
+
+    #[test]
+    fn security_check_and_due_reminder_cards_parse() {
+        let sec_xml = "<sysmsg type=\"secmsg\"><secmsg><chatname>wxid_peer</chatname><newmsgid>9988</newmsgid><bubble_type>1</bubble_type><risk_file_flag>2</risk_file_flag><risk_warning_url>https://security.wechat.com/warn</risk_warning_url></secmsg></sysmsg>";
+        let pkt = crate::fixture_message_kind("wxid_peer", "self", sec_xml, 205, 6, 10002);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        let sec = security_check_notice(&msg, "self").expect("secmsg");
+        assert_eq!(sec["threadID"], "wxid_peer");
+        assert_eq!(sec["serverID"], "9988");
+        assert_eq!(sec["bubbleType"], 1);
+        assert_eq!(sec["riskFileFlag"], 2);
+
+        let rem_xml = "<msg><appmsg><title>回复合同</title><type>5</type><mmreader><template_detail><line_content><topline><value><word>消息提醒</word></value></topline><lines><line><key><word>时间</word></key><value><word>2026-12-28 09:00</word></value></line></lines></line_content></template_detail></mmreader><extinfo><schedule_username>wxid_peer</schedule_username><schedule_newmsgid>7766</schedule_newmsgid><schedule_content>记得确认</schedule_content></extinfo></appmsg></msg>";
+        let pkt = crate::fixture_message_kind("notifymessage", "self", rem_xml, 206, 7, 49);
+        let msg = wechat_protocol::wire::decode_add_message(&pkt, "self").unwrap();
+        let (summary, due) = due_reminder_card(&msg, "self").expect("due reminder");
+        assert!(summary.contains("提醒"));
+        assert_eq!(due["threadID"], "wxid_peer");
+        assert_eq!(due["serverID"], "7766");
+        assert_eq!(due["text"], "记得确认");
+        assert_eq!(due["scheduledTime"], "2026-12-28 09:00");
+    }
+}
+
+/// Project `<sysmsg type="mmchatroomtopmsg">` and `<sysmsg type="sysmsgtemplate">`
+/// system notices into non-unread readable sentences (aligned with upstream #1525).
+pub(crate) fn template_system_notice(message: &AddMessage, account: &str) -> Option<String> {
+    if message.message_type != 10002 {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "sysmsg" || root.tag_name().namespace().is_some() {
+        return None;
+    }
+    match root.attribute("type") {
+        Some("mmchatroomtopmsg") => {
+            let notice = child(root, "mmchatroomtopmsg")?;
+            let op = field(notice, "op")?.trim().parse::<i32>().ok()?;
+            if op == 0 {
+                return None;
+            }
+            let pinned = op == 1;
+            let username = field(notice, "username").unwrap_or_default();
+            let nickname = field(notice, "nickname").unwrap_or_default();
+            if username == account {
+                return Some(
+                    if pinned {
+                        "你置顶了一条消息"
+                    } else {
+                        "你移除了置顶消息"
+                    }
+                    .to_owned(),
+                );
+            }
+            let name = [nickname.as_str(), username.as_str()]
+                .into_iter()
+                .find(|s| !s.trim().is_empty())?;
+            Some(if pinned {
+                format!("\"{name}\" 置顶了一条消息")
+            } else {
+                format!("\"{name}\" 移除了置顶消息")
+            })
+        }
+        Some("sysmsgtemplate") => {
+            let body = child(root, "sysmsgtemplate")?;
+            let tmpl = child(body, "content_template")?;
+            let tmpl_type = tmpl.attribute("type").unwrap_or("");
+            let expand = matches!(
+                tmpl_type,
+                "tmpl_type_profile"
+                    | "tmpl_type_profilewithrevoke"
+                    | "tmpl_type_profilewithrevokeqrcode"
+            );
+            let has_markup = |t: &str| t.contains("_wc_custom_link_") || t.contains('<');
+            if !expand {
+                let pc_plain = field(tmpl, "pc_plain")?;
+                let trimmed = pc_plain.trim();
+                return (!trimmed.is_empty() && trimmed.len() <= 16 * 1024 && !has_markup(trimmed))
+                    .then(|| trimmed.to_owned());
+            }
+            let raw_tmpl = field(tmpl, "template")?;
+            if raw_tmpl.trim().is_empty() || raw_tmpl.len() > 16 * 1024 || has_markup(&raw_tmpl) {
+                return None;
+            }
+            let mut links = std::collections::BTreeMap::<String, String>::new();
+            if let Some(link_list) = child(tmpl, "link_list") {
+                for link in link_list
+                    .children()
+                    .filter(|n| n.is_element() && n.tag_name().name() == "link")
+                {
+                    let Some(name) = link.attribute("name").map(str::trim).filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let replacement = match link.attribute("type") {
+                        Some("link_plain") => field(link, "plain").unwrap_or_default(),
+                        Some("link_profile") => {
+                            let sep = field(link, "separator").unwrap_or_default();
+                            let names: Vec<String> = child(link, "memberlist")
+                                .into_iter()
+                                .flat_map(|ml| ml.children())
+                                .filter(|n| n.is_element() && n.tag_name().name() == "member")
+                                .filter_map(|member| {
+                                    field(member, "nickname")
+                                        .filter(|s| !s.trim().is_empty())
+                                        .or_else(|| {
+                                            field(member, "username")
+                                                .filter(|s| !s.trim().is_empty())
+                                        })
+                                })
+                                .collect();
+                            names.join(&sep)
+                        }
+                        Some("link_history") => field(link, "title").unwrap_or_default(),
+                        _ => String::new(),
+                    };
+                    links.insert(name.to_owned(), replacement);
+                }
+            }
+            let mut out = String::with_capacity(raw_tmpl.len());
+            let mut rest = raw_tmpl.as_str();
+            while let Some(start) = rest.find('$') {
+                out.push_str(&rest[..start]);
+                let after = &rest[start + 1..];
+                let Some(end) = after.find('$') else {
+                    out.push('$');
+                    rest = after;
+                    continue;
+                };
+                let key = &after[..end];
+                let is_name = key.bytes().enumerate().all(|(i, b)| {
+                    if i == 0 {
+                        b.is_ascii_alphabetic() || b == b'_'
+                    } else {
+                        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+                    }
+                });
+                if !key.is_empty() && is_name {
+                    let val = links.get(key)?;
+                    out.push_str(val);
+                    rest = &after[end + 1..];
+                } else {
+                    out.push('$');
+                    rest = after;
+                }
+            }
+            out.push_str(rest);
+            let trimmed = out.trim();
+            (!trimmed.is_empty() && trimmed.len() <= 16 * 1024).then(|| trimmed.to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Parse `<sysmsg type="secmsg">` safety check metadata (aligned with upstream #1545).
+pub(crate) fn security_check_notice(
+    message: &AddMessage,
+    account: &str,
+) -> Option<serde_json::Value> {
+    if message.message_type != 10002 {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "sysmsg"
+        || root.tag_name().namespace().is_some()
+        || root.attribute("type") != Some("secmsg")
+    {
+        return None;
+    }
+    let sec = child(root, "secmsg")?;
+    let server_id = field(sec, "newmsgid").and_then(|s| id(&s))?;
+    let thread_id = field(sec, "chatname")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| message.peer.clone());
+    if thread_id.is_empty()
+        || thread_id.len() > 512
+        || thread_id.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    let mut out = serde_json::json!({
+        "threadID": thread_id,
+        "serverID": server_id,
+    });
+    for (xml_key, json_key) in [
+        ("bubble_type", "bubbleType"),
+        ("preview_type", "previewType"),
+        ("fr_type", "frType"),
+        ("risk_file_flag", "riskFileFlag"),
+        ("fold_reduce", "foldReduce"),
+        ("block_range", "blockRange"),
+        ("unread_media_expired", "unreadMediaExpired"),
+    ] {
+        if let Some(val) = field(sec, xml_key).and_then(|s| s.trim().parse::<i64>().ok()) {
+            out[json_key] = serde_json::json!(val);
+        }
+    }
+    for (xml_key, json_key) in [
+        ("risk_file_md5_list", "riskFileMd5List"),
+        ("risk_warning_url", "riskWarningUrl"),
+    ] {
+        if let Some(val) = field(sec, xml_key).filter(|s| !s.trim().is_empty() && s.len() <= 2048) {
+            out[json_key] = serde_json::json!(val.trim());
+        }
+    }
+    Some(out)
+}
+
+/// Parse due message-reminder notification cards (`type = 49, subtype = 5`,
+/// aligned with upstream #1520). Favorite reminders (`schedule_favid > 0`) are skipped.
+pub(crate) fn due_reminder_card(
+    message: &AddMessage,
+    account: &str,
+) -> Option<(String, serde_json::Value)> {
+    if message.message_type != 49 {
+        return None;
+    }
+    let doc = message_xml(message, account)?;
+    let app = link_app(doc.root_element())?;
+    if field(app, "type")?.trim() != "5" {
+        return None;
+    }
+    let is_delivery_thread = matches!(
+        message.peer.as_str(),
+        "notifymessage" | "weixin" | "newsapp" | "service_notification"
+    );
+    let schedule_container = doc.descendants().find(|n| {
+        n.is_element()
+            && (child(*n, "schedule_newmsgid").is_some()
+                || child(*n, "schedule_username").is_some()
+                || child(*n, "schedule_content").is_some())
+    });
+    let container = schedule_container?;
+    if !is_delivery_thread && child(container, "schedule_username").is_none() {
+        return None;
+    }
+    if let Some(fav_id) = field(container, "schedule_favid")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+    {
+        if fav_id > 0 {
+            return None;
+        }
+    }
+    let target_thread = field(container, "schedule_username")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(|c| c.is_control() || c.is_whitespace()))?;
+    let target_server_id = field(container, "schedule_newmsgid").and_then(|s| id(&s))?;
+    let title = field(app, "title").unwrap_or_default();
+    let text = field(container, "schedule_content").unwrap_or_default();
+    let scheduled_time = doc
+        .descendants()
+        .find(|n| {
+            n.is_element()
+                && n.tag_name().name() == "line"
+                && child(*n, "key")
+                    .and_then(|k| field(k, "word"))
+                    .is_some_and(|w| {
+                        let wl = w.to_ascii_lowercase();
+                        w.contains("时间") || wl.contains("time")
+                    })
+        })
+        .and_then(|line| child(line, "value").and_then(|v| field(v, "word")));
+    let summary = if !text.trim().is_empty() {
+        format!("消息提醒：{text}")
+    } else if !title.trim().is_empty() {
+        format!("消息提醒：{title}")
+    } else {
+        "消息提醒".to_owned()
+    };
+    let mut payload = serde_json::json!({
+        "threadID": target_thread,
+        "serverID": target_server_id,
+    });
+    if !title.trim().is_empty() {
+        payload["title"] = serde_json::json!(title.trim());
+    }
+    if !text.trim().is_empty() {
+        payload["text"] = serde_json::json!(text.trim());
+    }
+    if let Some(t) = scheduled_time.filter(|s| !s.trim().is_empty()) {
+        payload["scheduledTime"] = serde_json::json!(t.trim());
+    }
+    Some((summary, payload))
 }

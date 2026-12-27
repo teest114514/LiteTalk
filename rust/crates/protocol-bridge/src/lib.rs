@@ -359,6 +359,7 @@ fn project_batch_with_calls(
         recall_offsets,
         migration_events,
         own_profile_updates,
+        security_checks,
     ) = project_commands(batch.commands, account)?;
     serde_json::to_vec(&json!({
         "cursor": batch.cursor, "hasMore": batch.continuation,
@@ -371,6 +372,7 @@ fn project_batch_with_calls(
         "directoryDigest":directory_digest, "directoryEvents":contact_hints.directory_events,
         "callEvents":call_events, "migrationEvents":migration_events,
         "ownProfileUpdates":own_profile_updates,
+        "securityChecks":security_checks,
         "rosterVersions":contact_hints.rosters,
         "announcementVersions":contact_hints.announcements, "contactHints":contact_hints.peers,
         "pinUpdates":contact_hints.pin_updates, "muteUpdates":contact_hints.mute_updates,
@@ -430,6 +432,7 @@ type ProjectedCommands = (
     Vec<Value>,
     Vec<Value>,
     Vec<usize>,
+    Vec<Value>,
     Vec<Value>,
     Vec<Value>,
 );
@@ -498,6 +501,7 @@ pub(crate) fn project_commands(
     let mut payment_updates = Vec::new();
     let mut migration_events = Vec::new();
     let mut own_profile_updates = Vec::new();
+    let mut security_checks = Vec::new();
     for (position, command) in commands.into_iter().enumerate() {
         let family = sync_kind(command.id);
         match family {
@@ -660,6 +664,26 @@ pub(crate) fn project_commands(
                 recalls.push(json!({"threadID":msg.peer, "serverOrLocalID":recall}));
                 continue;
             }
+            if let Some(sec) = message_projection::security_check_notice(&msg, account) {
+                if security_checks.len() < 256 {
+                    security_checks.push(sec);
+                }
+                continue;
+            }
+            if let Some(body) = message_projection::template_system_notice(&msg, account) {
+                if let Some(id) = msg.server_message_id.as_deref() {
+                    messages.push(json!({
+                        "id": id,
+                        "threadID": msg.peer,
+                        "body": body,
+                        "outgoing": false,
+                        "timestamp": msg.created_at,
+                        "systemNoticeType": 10000,
+                        "countsAsUnread": false
+                    }));
+                    continue;
+                }
+            }
             if let Some((notice_type, body, pat)) = message_projection::pat_notice(&msg, account) {
                 if let Some(id) = msg.server_message_id.as_deref() {
                     let is_outgoing = pat["fromUser"].as_str() == Some(account);
@@ -813,6 +837,18 @@ pub(crate) fn project_commands(
                     emit(json!({
                         "id":id, "threadID":msg.peer, "body":"合并转发", "outgoing":msg.outgoing,
                         "timestamp":msg.created_at, "groupSenderID":group_sender, "attachedForward":card
+                    }));
+                    continue;
+                }
+                if let Some((summary, due)) = message_projection::due_reminder_card(&msg, account) {
+                    emit(json!({
+                        "id": id,
+                        "threadID": msg.peer,
+                        "body": summary,
+                        "outgoing": msg.outgoing,
+                        "timestamp": msg.created_at,
+                        "groupSenderID": group_sender,
+                        "dueReminder": due
                     }));
                     continue;
                 }
@@ -1067,6 +1103,7 @@ pub(crate) fn project_commands(
         recall_offsets,
         migration_events,
         own_profile_updates,
+        security_checks,
     ))
 }
 
