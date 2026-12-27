@@ -844,7 +844,7 @@ impl Drop for VoiceCall {
 }
 
 const DIRECT_RING_WINDOW: Duration = Duration::from_secs(60);
-const DIRECT_CALL_WINDOW: Duration = Duration::from_secs(1200);
+const DIRECT_CALL_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 // Bound setup by the same peer-silence budget as the shared media loop.
 const DIRECT_PEER_IDLE: Duration = Duration::from_secs(60);
 const DIRECT_MEDIA_SETUP: Duration = DIRECT_PEER_IDLE;
@@ -3107,15 +3107,21 @@ mod tests {
 
     #[test]
     fn ios_voice_adapter_delivers_encrypted_pcm_both_ways_on_loopback() {
-        encrypted_loopback(false);
+        encrypted_loopback(false, None);
     }
 
     #[test]
     fn ios_call_video_relays_peer_and_camera_keyframes_while_audio_stays_duplex() {
-        encrypted_loopback(true);
+        encrypted_loopback(true, None);
     }
 
-    fn encrypted_loopback(video_enabled: bool) {
+    #[test]
+    fn ios_call_video_uses_upright_wire_orientation_for_desktop_peer() {
+        encrypted_loopback(true, Some(1));
+    }
+
+    fn encrypted_loopback(video_enabled: bool, video_rotate_param: Option<u32>) {
+        let expected_orientation = if video_rotate_param == Some(1) { 2 } else { 1 };
         const KEY: [u8; 32] = [7; 32];
         let room_id = 7;
         let room_key = 9u64;
@@ -3350,13 +3356,13 @@ mod tests {
                                 if header.is_virtual_frame {
                                     // The outer header carries the virtual-frame discriminator,
                                     // not the display orientation defined in its metadata.
-                                    assert!(matches!(
+                                    assert_eq!(
                                         header.virtual_frame_orientation,
-                                        Some(1 | 2)
-                                    ));
+                                        Some(expected_orientation)
+                                    );
                                     upright_metadata = true;
                                 } else {
-                                    assert!(matches!(header.orientation, 1 | 2));
+                                    assert_eq!(header.orientation, expected_orientation);
                                     camera_uplink = true;
                                 }
                             }
@@ -3381,6 +3387,7 @@ mod tests {
             video_enabled,
             video_dec_cap_mask: 0,
             video_enc_mask: 0,
+            video_rotate_param,
         };
         // The video fixture makes just one authenticated check-in. Its media
         // starts arriving immediately, before the app claims the warmed socket.
@@ -3498,6 +3505,9 @@ mod tests {
 impl DirectMediaHost for VoiceMedia {
     type Frame = CaptureFrame;
 
+    fn allow_legacy_wrap(&self) -> bool {
+        true
+    }
     fn current(&self) -> bool {
         self.owner.progressing() && self.owner.shared.audio_open.load(Ordering::Acquire)
     }

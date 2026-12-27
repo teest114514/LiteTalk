@@ -731,7 +731,7 @@ fn run_joined(
             });
             result.failure.is_none()
         })?;
-    let cutoff = Instant::now() + Duration::from_secs(20 * 60);
+    let cutoff = Instant::now() + Duration::from_secs(24 * 60 * 60);
     let waiting_deadline = Instant::now() + Duration::from_secs(55);
     let mut seen_remote = false;
     let mut no_answer = false;
@@ -1115,6 +1115,9 @@ fn mic_permitted(audio: &CallAudioMedia, allowed: &AtomicU32, generation: u32) -
 
 impl DirectMediaHost for Media {
     type Frame = CaptureFrame;
+    fn allow_legacy_wrap(&self) -> bool {
+        true
+    }
     fn current(&self) -> bool {
         self.base.current()
     }

@@ -1,6 +1,6 @@
 [package]
 name = "wechat-platform"
-version = "4.14.0"
+version = "4.18.0"
 edition = "2021"
 rust-version = "1.93.1"
 description = "Minimal iOS cfg patch for upstream wechat-platform"

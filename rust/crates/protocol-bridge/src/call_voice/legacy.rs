@@ -707,6 +707,7 @@ fn run_media_worker(
         0,
         envelope,
     )?;
+    cipher.set_allow_sequence_wrap(true);
     let format = AudioFormat::new(SAMPLE_RATE, 1, 20)?;
     let mut opus_enc = OpusEncoder::new(format, 20_000)?;
     let mut opus_dec = OpusDecoder::new(format)?;

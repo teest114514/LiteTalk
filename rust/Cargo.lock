@@ -377,7 +377,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1256,7 +1256,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1436,7 +1436,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.101.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1690,7 +1690,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2006,8 +2006,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-calls"
-version = "4.14.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=7bfad9f333d36c8a785f7d211f23fa79bd9977bf#7bfad9f333d36c8a785f7d211f23fa79bd9977bf"
+version = "4.18.0"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=53ecaa9fcbc05cc6c19906b2dbaf2acdba24cbd9#53ecaa9fcbc05cc6c19906b2dbaf2acdba24cbd9"
 dependencies = [
  "anyhow",
  "opusic-c",
@@ -2128,8 +2128,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-media"
-version = "4.14.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=7bfad9f333d36c8a785f7d211f23fa79bd9977bf#7bfad9f333d36c8a785f7d211f23fa79bd9977bf"
+version = "4.18.0"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=53ecaa9fcbc05cc6c19906b2dbaf2acdba24cbd9#53ecaa9fcbc05cc6c19906b2dbaf2acdba24cbd9"
 dependencies = [
  "anyhow",
  "gif",
@@ -2147,7 +2147,7 @@ dependencies = [
 
 [[package]]
 name = "wechat-platform"
-version = "4.14.0"
+version = "4.18.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -2155,8 +2155,8 @@ dependencies = [
 
 [[package]]
 name = "wechat-protocol"
-version = "4.14.0"
-source = "git+https://github.com/thisnick/agent-wechat.git?rev=7bfad9f333d36c8a785f7d211f23fa79bd9977bf#7bfad9f333d36c8a785f7d211f23fa79bd9977bf"
+version = "4.18.0"
+source = "git+https://github.com/thisnick/agent-wechat.git?rev=53ecaa9fcbc05cc6c19906b2dbaf2acdba24cbd9#53ecaa9fcbc05cc6c19906b2dbaf2acdba24cbd9"
 dependencies = [
  "aes",
  "aes-gcm",

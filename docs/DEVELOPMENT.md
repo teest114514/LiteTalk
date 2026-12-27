@@ -4,7 +4,7 @@ A standalone SwiftUI chat app for iPhone with a direct WeChat connection. It doe
 
 ## Standalone Protocol & Extension Architecture
 
-- **Upstream protocol-only dependencies**: `rust/Cargo.toml` depends directly on `https://github.com/thisnick/agent-wechat` (`4.10.1`, tag `v4.10.1`, rev `c6e6c61e6398813529843a078e67d4207ff07bef`) for `wechat-protocol`, `wechat-media`, and `wechat-calls` (with a minimal `[patch]` in `rust/patches/wechat-platform` adding `target_os = "ios"` cfg branches until upstream supports iOS targets).
+- **Upstream protocol-only dependencies**: `rust/Cargo.toml` depends directly on `https://github.com/thisnick/agent-wechat` (`4.18.0`, tag `v4.18.0`, rev `53ecaa9fcbc05cc6c19906b2dbaf2acdba24cbd9`) for `wechat-protocol`, `wechat-media`, and `wechat-calls` (with a minimal `[patch]` in `rust/patches/wechat-platform` adding `target_os = "ios"` cfg branches until upstream supports iOS targets).
 - **Upstream first**: use the pinned library's public implementations, not copies of its desktop application. Extensions are for missing capabilities, iOS data projections and admission/receipt checks. Never retry a submitted write through a second implementation.
 - **Decoupled iOS extension crates**:
   - `rust/crates/wechat-ext-rpc`: guarded short-link RPC; upstream MMTLS except for Mini Program and search routes not supported by the public transport
